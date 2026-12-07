@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Lease and `SetActiveProfile` command handlers extracted from `executor_dispatch.rs`
-//! (`F-11`, `F-12`, `F-05`).
+//! (`F-11`, `F-12`, `F-05`, `R5-1`, `R5-2`, `R5-3`).
 //!
 //! Guarantees:
 //! 1. `dispatch_lock` is released BEFORE any blocking `ActionHardwarePort` I/O (`F-11`).
-//! 2. ALL `LeaseResource` mutations (`TempProfile`, `TempFanCurves`, `PowerInhibit`, `Custom`)
+//! 2. Per-domain `profile_io_lock` and `fan_curves_io_lock` serialize profile/fan I/O +
+//!    post-I/O `StateStore` commit without blocking unrelated hardware domains (`R5-3`).
+//! 3. ALL `LeaseResource` mutations (`TempProfile`, `TempFanCurves`, `PowerInhibit`, `Custom`)
 //!    commit a `StateStore` revision so `published_revision` strictly advances (`F-12`, `C05`).
-//! 3. `TempFanCurves` leases apply/revert fan profiles on `ActionHardwarePort` (`F-12`).
 //! 4. `SetActiveProfile` resolves overriding `SessionBound`/`Safety` `TempProfile` leases
-//!    BEFORE touching hardware, eliminating double-writes (`F-12`).
+//!    BEFORE touching hardware, skipping I/O when `cur_active == temp_id` and performing
+//!    exactly 1 `apply_temp_profile` write when `cur_active != temp_id` (`F-12`, `R5-2`).
 
 use serde_json::{json, Value};
 use ucc_contracts::{
@@ -16,14 +18,13 @@ use ucc_contracts::{
     LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, LeaseSpec,
     SessionIdentity, TrustZone,
 };
-use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    effective_temp_or_base, journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error,
-    unbound_hw_error,
+    effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
+    lease_temp_profile_id, map_lease_error, unbound_hw_error,
 };
-use crate::lease::{LeaseError, LeaseManager};
+use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
 
 pub(super) struct DispatchContext {
@@ -33,12 +34,10 @@ pub(super) struct DispatchContext {
     pub(super) auth: AuthContext,
     pub(super) session: Option<SessionIdentity>,
     pub(super) lease: Option<LeaseSpec>,
-    pub(super) now_ns: u64,
-    pub(super) now_boot: BootTimestamp,
     pub(super) prev_unknown_epoch: u64,
 }
 
-fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
+pub(super) fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
     if let Some(raw) = lease
         .payload
         .get("fan_profiles_json")
@@ -50,17 +49,150 @@ fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
 }
 
 impl ActionExecutor {
+    fn rollback_acquired_lease(
+        &self,
+        prev_snapshot: Option<LeaseSnapshot>,
+        lease_id: u64,
+        auth: &AuthContext,
+    ) {
+        let post_io_now_ns = self.clock.awake_now().as_nanos();
+        if let Some(prev) = prev_snapshot {
+            self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
+        } else {
+            let _ = self
+                .lease_manager
+                .release_authorized(lease_id, auth, post_io_now_ns);
+        }
+    }
+
+    /// Executes `TempProfile` hardware I/O and post-I/O `StateStore` commit while holding
+    /// `profile_io_lock` (and strictly OUTSIDE `dispatch_lock`).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_temp_profile_acquire(
+        &self,
+        ctx: &DispatchContext,
+        handle: &LeaseHandle,
+        prev_snapshot: Option<LeaseSnapshot>,
+        base_to_preserve: Option<String>,
+        effective: Option<&LeaseHandle>,
+        effective_id: String,
+        profile_changed: bool,
+        include_effective_in_data: bool,
+    ) -> ActionOutcome {
+        if profile_changed {
+            let io_res = if let Some(port) = self.hardware_port.as_ref() {
+                if let Some(temp_id) = lease_temp_profile_id(effective) {
+                    port.apply_temp_profile(temp_id)
+                } else {
+                    port.clear_temp_profile()
+                }
+            } else {
+                Err(ActionError::non_retryable(
+                    ActionErrorCode::CapabilityUnavailable,
+                    "ActionHardwarePort is not bound on ActionExecutor",
+                ))
+            };
+            if let Err(err) = io_res {
+                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    if let Some(base) = base_to_preserve {
+                        let _ = self.state_store.commit_transition(|st| {
+                            if st.desired.base_profile_id.is_empty() {
+                                st.desired.base_profile_id = base;
+                            }
+                        });
+                    }
+                    return ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    };
+                }
+                self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
+                return ActionOutcome::Rejected(err);
+            }
+        }
+
+        let post_io_now_ns = self.clock.awake_now().as_nanos();
+        let post_io_now_boot = self.clock.boot_now();
+        let mut committed_profile = false;
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            if let Some(base) = base_to_preserve {
+                if st.desired.base_profile_id.is_empty() {
+                    st.desired.base_profile_id = base;
+                }
+            }
+            if profile_changed {
+                let post_eff = self.lease_manager.effective_lease_dual(
+                    &LeaseResource::TempProfile,
+                    post_io_now_ns,
+                    post_io_now_boot,
+                );
+                let post_target =
+                    effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
+                if post_target == effective_id {
+                    st.desired.active_profile_id = effective_id.clone();
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.saturating_add(1);
+                    if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
+                    committed_profile = true;
+                }
+            }
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
+        });
+        if committed_profile {
+            self.publish_profile_applied(effective_id.clone(), rev);
+        }
+        let data = if include_effective_in_data {
+            json!({
+                "lease_id": handle.lease_id,
+                "effective_profile_id": effective_id,
+            })
+        } else {
+            json!({ "lease_id": handle.lease_id })
+        };
+        let post_snap = self.state_store.load();
+        if profile_changed && post_snap.applied.mode_reapply_pending {
+            ActionOutcome::PartiallyApplied {
+                details: json!({
+                    "generation": rev,
+                    "mode_reapply_pending": true,
+                    "transition_status": post_snap.transition_status.as_str(),
+                    "data": data,
+                }),
+            }
+        } else {
+            ActionOutcome::Applied {
+                generation: rev,
+                data,
+            }
+        }
+    }
+
     pub(super) fn dispatch_set_temp_profile(
         &self,
         ctx: DispatchContext,
         profile_id: String,
-        cur_active_profile: String,
-        cur_base_profile: String,
     ) -> ActionOutcome {
-        let became_unknown =
-            || self.state_store.load().unknown_outcome_epoch > ctx.prev_unknown_epoch;
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (handle, prev_snapshot, base_to_preserve, effective, effective_id, profile_changed) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = self.state_store.load();
+            if self.is_exec_blocked(&snap) {
+                return ActionOutcome::Rejected(hardware_unavailable_error());
+            }
+            if snap.applied.durability_unknown {
+                return ActionOutcome::Rejected(journal_recovery_blocked_error());
+            }
+            let cur_active_profile = snap.desired.active_profile_id.clone();
+            let cur_base_profile = snap.desired.base_profile_id.clone();
+            drop(snap);
+
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
             let scope = ctx
                 .lease
                 .as_ref()
@@ -70,7 +202,7 @@ impl ActionExecutor {
             let priority = LeaseManager::resolve_server_priority(ctx.auth.trust_zone, is_hw_key);
             let had_temp_lease = self
                 .lease_manager
-                .effective_lease_dual(&LeaseResource::TempProfile, ctx.now_ns, ctx.now_boot)
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
                 .is_some();
             let base_to_preserve =
                 if !had_temp_lease && cur_base_profile.is_empty() && !cur_active_profile.is_empty()
@@ -90,19 +222,17 @@ impl ActionExecutor {
                 is_active_console: false,
                 payload: json!({ "profile_id": profile_id }),
             };
-            let (handle, prev_snapshot) = match self.lease_manager.acquire_with_deadline(
-                lease_req,
-                ctx.now_ns,
-                ctx.now_boot,
-                true,
-            ) {
+            let (handle, prev_snapshot) = match self
+                .lease_manager
+                .acquire_with_deadline(lease_req, now_ns, now_boot, true)
+            {
                 Ok(pair) => pair,
                 Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
             };
             let effective = self.lease_manager.effective_lease_dual(
                 &LeaseResource::TempProfile,
-                ctx.now_ns,
-                ctx.now_boot,
+                now_ns,
+                now_boot,
             );
             let fallback_base = base_to_preserve.as_deref().unwrap_or(&cur_base_profile);
             let effective_id = effective_temp_or_base(effective.as_ref(), fallback_base).to_owned();
@@ -117,111 +247,53 @@ impl ActionExecutor {
             )
         };
 
-        // Hardware I/O executes strictly OUTSIDE dispatch_lock (F-11).
-        if profile_changed {
-            let io_res = if let Some(port) = self.hardware_port.as_ref() {
-                if let Some(temp_id) = lease_temp_profile_id(effective.as_ref()) {
-                    port.apply_temp_profile(temp_id)
-                } else {
-                    port.clear_temp_profile()
-                }
-            } else {
-                Err(ActionError::non_retryable(
-                    ActionErrorCode::CapabilityUnavailable,
-                    "ActionHardwarePort is not bound on ActionExecutor",
-                ))
-            };
-            if let Err(err) = io_res {
-                if became_unknown() {
-                    let _ = self.state_store.commit_transition(|st| {
-                        if let Some(base) = base_to_preserve {
-                            if st.desired.base_profile_id.is_empty() {
-                                st.desired.base_profile_id = base;
-                            }
-                        }
-                        st.mark_unknown_outcome();
-                    });
-                    return ActionOutcome::OutcomeUnknown {
-                        correlation_id: ctx.correlation_id,
-                    };
-                }
-                let post_io_now_ns = self.clock.awake_now().as_nanos();
-                if let Some(prev) = prev_snapshot {
-                    self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
-                } else {
-                    let _ = self.lease_manager.release_authorized(
-                        handle.lease_id,
-                        &ctx.auth,
-                        post_io_now_ns,
-                    );
-                }
-                return ActionOutcome::Rejected(err);
-            }
-        }
-
-        let post_io_now_ns = self.clock.awake_now().as_nanos();
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            if let Some(base) = base_to_preserve {
-                if st.desired.base_profile_id.is_empty() {
-                    st.desired.base_profile_id = base;
-                }
-            }
-            if profile_changed {
-                st.desired.active_profile_id = effective_id.clone();
-                st.desired.revisions.profile_gen =
-                    st.desired.revisions.profile_gen.saturating_add(1);
-                if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                    *st.transition_status = TransitionStatus::Converged;
-                }
-            }
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-        });
-        if profile_changed {
-            self.publish_profile_applied(effective_id.clone(), rev);
-        }
-        let data = json!({
-            "lease_id": handle.lease_id,
-            "effective_profile_id": effective_id,
-        });
-        let post_snap = self.state_store.load();
-        if profile_changed && post_snap.applied.mode_reapply_pending {
-            ActionOutcome::PartiallyApplied {
-                details: json!({
-                    "generation": rev,
-                    "mode_reapply_pending": true,
-                    "transition_status": post_snap.transition_status.as_str(),
-                    "data": data,
-                }),
-            }
-        } else {
-            ActionOutcome::Applied {
-                generation: rev,
-                data,
-            }
-        }
+        self.finish_temp_profile_acquire(
+            &ctx,
+            &handle,
+            prev_snapshot,
+            base_to_preserve,
+            effective.as_ref(),
+            effective_id,
+            profile_changed,
+            true,
+        )
     }
 
     pub(super) fn dispatch_clear_temp_profile(&self, ctx: DispatchContext) -> ActionOutcome {
-        let became_unknown =
-            || self.state_store.load().unknown_outcome_epoch > ctx.prev_unknown_epoch;
-        let revoked = {
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (now_ns, now_boot, revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.lease_manager
+            let snap = self.state_store.load();
+            if self.is_exec_blocked(&snap) {
+                return ActionOutcome::Rejected(hardware_unavailable_error());
+            }
+            if snap.applied.durability_unknown {
+                return ActionOutcome::Rejected(journal_recovery_blocked_error());
+            }
+            drop(snap);
+
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let revoked = self
+                .lease_manager
                 .revoke_profile_bound_authorized_with_snapshots_at(
                     &LeaseResource::TempProfile,
                     &ctx.auth,
-                    Some(ctx.now_ns),
-                )
+                    Some(now_ns),
+                );
+            (now_ns, now_boot, revoked)
         };
-        match self.reconcile_temp_profile_io(ctx.now_ns, ctx.now_boot, false) {
+        match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
             Ok(changed) => {
                 let rev = if changed.is_some() {
                     self.state_store.load().published_revision
                 } else {
                     let (r, _) = self.state_store.commit_transition(|st| {
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(ctx.now_ns);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                     });
                     r
                 };
@@ -248,7 +320,7 @@ impl ActionExecutor {
                 }
             }
             Err(err) => {
-                if became_unknown() {
+                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
                     ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     }
@@ -262,7 +334,6 @@ impl ActionExecutor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_acquire_lease(
         &self,
         ctx: DispatchContext,
@@ -270,11 +341,7 @@ impl ActionExecutor {
         scope: LeaseScope,
         ttl_ms: Option<u64>,
         payload: Value,
-        cur_active_profile: String,
-        cur_base_profile: String,
     ) -> ActionOutcome {
-        let became_unknown =
-            || self.state_store.load().unknown_outcome_epoch > ctx.prev_unknown_epoch;
         let is_temp_profile = resource == LeaseResource::TempProfile;
         let is_temp_fan = resource == LeaseResource::TempFanCurves;
         if is_temp_profile
@@ -289,12 +356,58 @@ impl ActionExecutor {
             ));
         }
 
-        let (handle, prev_snapshot, base_to_preserve, effective) = {
+        let _profile_io = if is_temp_profile {
+            Some(
+                self.profile_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        } else {
+            None
+        };
+        let _fan_io = if is_temp_fan {
+            Some(
+                self.fan_curves_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        } else {
+            None
+        };
+
+        let (
+            now_ns,
+            handle,
+            prev_snapshot,
+            base_to_preserve,
+            effective,
+            cur_active_profile,
+            cur_base_profile,
+        ) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = self.state_store.load();
+            if self.is_exec_blocked(&snap) {
+                return ActionOutcome::Rejected(hardware_unavailable_error());
+            }
+            if is_temp_profile && snap.applied.durability_unknown {
+                return ActionOutcome::Rejected(journal_recovery_blocked_error());
+            }
+            let (cur_active_profile, cur_base_profile) = if is_temp_profile {
+                (
+                    snap.desired.active_profile_id.clone(),
+                    snap.desired.base_profile_id.clone(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            drop(snap);
+
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
             let had_temp_lease = is_temp_profile
                 && self
                     .lease_manager
-                    .effective_lease_dual(&LeaseResource::TempProfile, ctx.now_ns, ctx.now_boot)
+                    .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
                     .is_some();
             let base_to_preserve = if is_temp_profile
                 && !had_temp_lease
@@ -314,26 +427,32 @@ impl ActionExecutor {
                 principal: ctx.auth.principal.clone(),
                 session: ctx.session.clone(),
                 ttl_ms,
-                revoke_on_power_state_change: is_temp_profile,
+                revoke_on_power_state_change: is_temp_profile || is_temp_fan,
                 is_active_console: false,
                 payload,
             };
-            let (handle, prev_snapshot) = match self.lease_manager.acquire_with_deadline(
-                lease_req,
-                ctx.now_ns,
-                ctx.now_boot,
-                true,
-            ) {
+            let (handle, prev_snapshot) = match self
+                .lease_manager
+                .acquire_with_deadline(lease_req, now_ns, now_boot, true)
+            {
                 Ok(pair) => pair,
                 Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
             };
             let effective = if is_temp_profile || is_temp_fan {
                 self.lease_manager
-                    .effective_lease_dual(&resource, ctx.now_ns, ctx.now_boot)
+                    .effective_lease_dual(&resource, now_ns, now_boot)
             } else {
                 None
             };
-            (handle, prev_snapshot, base_to_preserve, effective)
+            (
+                now_ns,
+                handle,
+                prev_snapshot,
+                base_to_preserve,
+                effective,
+                cur_active_profile,
+                cur_base_profile,
+            )
         };
 
         // Hardware I/O executes strictly OUTSIDE dispatch_lock (F-11).
@@ -346,83 +465,16 @@ impl ActionExecutor {
             } else {
                 String::new()
             };
-            if profile_changed {
-                let io_res = if let Some(port) = self.hardware_port.as_ref() {
-                    if let Some(temp_id) = lease_temp_profile_id(effective.as_ref()) {
-                        port.apply_temp_profile(temp_id)
-                    } else {
-                        port.clear_temp_profile()
-                    }
-                } else {
-                    Err(ActionError::non_retryable(
-                        ActionErrorCode::CapabilityUnavailable,
-                        "ActionHardwarePort is not bound on ActionExecutor",
-                    ))
-                };
-                if let Err(err) = io_res {
-                    if became_unknown() {
-                        let _ = self.state_store.commit_transition(|st| {
-                            if let Some(base) = base_to_preserve {
-                                if st.desired.base_profile_id.is_empty() {
-                                    st.desired.base_profile_id = base;
-                                }
-                            }
-                            st.mark_unknown_outcome();
-                        });
-                        return ActionOutcome::OutcomeUnknown {
-                            correlation_id: ctx.correlation_id,
-                        };
-                    }
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    if let Some(prev) = prev_snapshot {
-                        self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
-                    } else {
-                        let _ = self.lease_manager.release_authorized(
-                            handle.lease_id,
-                            &ctx.auth,
-                            post_io_now_ns,
-                        );
-                    }
-                    return ActionOutcome::Rejected(err);
-                }
-            }
-            let (rev, _) = self.state_store.commit_transition(|st| {
-                if let Some(base) = base_to_preserve {
-                    if st.desired.base_profile_id.is_empty() {
-                        st.desired.base_profile_id = base;
-                    }
-                }
-                if profile_changed {
-                    st.desired.active_profile_id = effective_id.clone();
-                    st.desired.revisions.profile_gen =
-                        st.desired.revisions.profile_gen.saturating_add(1);
-                    if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                        *st.transition_status = TransitionStatus::Converged;
-                    }
-                }
-                let commit_ns = self.clock.awake_now().as_nanos();
-                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
-            });
-            if profile_changed {
-                self.publish_profile_applied(effective_id, rev);
-            }
-            let data = json!({ "lease_id": handle.lease_id });
-            let post_snap = self.state_store.load();
-            if profile_changed && post_snap.applied.mode_reapply_pending {
-                return ActionOutcome::PartiallyApplied {
-                    details: json!({
-                        "generation": rev,
-                        "mode_reapply_pending": true,
-                        "transition_status": post_snap.transition_status.as_str(),
-                        "data": data,
-                    }),
-                };
-            }
-            return ActionOutcome::Applied {
-                generation: rev,
-                data,
-            };
+            return self.finish_temp_profile_acquire(
+                &ctx,
+                &handle,
+                prev_snapshot,
+                base_to_preserve,
+                effective.as_ref(),
+                effective_id,
+                profile_changed,
+                false,
+            );
         }
 
         // F-12: Connect TempFanCurves lease to hardware port (ApplyFanProfiles).
@@ -437,30 +489,18 @@ impl ActionExecutor {
                         &ctx.auth,
                         ctx.session.as_ref(),
                         ctx.lease.as_ref(),
-                        ctx.now_ns,
+                        now_ns,
                     )
                 } else {
                     Err(unbound_hw_error(&ctx.action_id))
                 };
                 if let Err(err) = io_res {
-                    if became_unknown() {
-                        let _ = self.state_store.commit_transition(|st| {
-                            st.mark_unknown_outcome();
-                        });
+                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
                     }
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    if let Some(prev) = prev_snapshot {
-                        self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
-                    } else {
-                        let _ = self.lease_manager.release_authorized(
-                            handle.lease_id,
-                            &ctx.auth,
-                            post_io_now_ns,
-                        );
-                    }
+                    self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
                     return ActionOutcome::Rejected(err);
                 }
             }
@@ -494,16 +534,51 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         lease_id: u64,
-        durability_unknown: bool,
     ) -> ActionOutcome {
-        let became_unknown =
-            || self.state_store.load().unknown_outcome_epoch > ctx.prev_unknown_epoch;
-        let lease_snap = {
+        // Peek target resource under dispatch_lock so we can acquire the matching per-domain
+        // I/O lock BEFORE re-entering dispatch_lock (strict lock order: domain_io -> dispatch).
+        let target_resource = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let (_, active) = self.lease_manager.active_leases_dual(now_ns, now_boot);
+            active
+                .into_iter()
+                .find(|h| h.lease_id == lease_id)
+                .map(|h| h.resource)
+        };
+        let _profile_io = if target_resource == Some(LeaseResource::TempProfile) {
+            Some(
+                self.profile_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        } else {
+            None
+        };
+        let _fan_io = if target_resource == Some(LeaseResource::TempFanCurves) {
+            Some(
+                self.fan_curves_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        } else {
+            None
+        };
+
+        let (now_ns, now_boot, lease_snap) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = self.state_store.load();
+            if self.is_exec_blocked(&snap) {
+                return ActionOutcome::Rejected(hardware_unavailable_error());
+            }
+            let durability_unknown = snap.applied.durability_unknown;
+            drop(snap);
+
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
             if durability_unknown {
-                let (_, active) = self
-                    .lease_manager
-                    .active_leases_dual(ctx.now_ns, ctx.now_boot);
+                let (_, active) = self.lease_manager.active_leases_dual(now_ns, now_boot);
                 if let Some(h) = active
                     .iter()
                     .find(|h| h.lease_id == lease_id && h.resource == LeaseResource::TempProfile)
@@ -522,22 +597,21 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(journal_recovery_blocked_error());
                 }
             }
-            match self.lease_manager.release_authorized_with_snapshot_dual(
-                lease_id,
-                &ctx.auth,
-                ctx.now_ns,
-                ctx.now_boot,
-            ) {
+            let lease_snap = match self
+                .lease_manager
+                .release_authorized_with_snapshot_dual(lease_id, &ctx.auth, now_ns, now_boot)
+            {
                 Ok(snap) => snap,
                 Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
-            }
+            };
+            (now_ns, now_boot, lease_snap)
         };
 
         let handle_id = lease_snap.handle().lease_id;
         let resource = lease_snap.handle().resource.clone();
 
         if resource == LeaseResource::TempProfile {
-            return match self.reconcile_temp_profile_io(ctx.now_ns, ctx.now_boot, false) {
+            return match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
                 Ok(changed) => {
                     let rev = if changed.is_some() {
                         self.state_store.load().published_revision
@@ -571,7 +645,7 @@ impl ActionExecutor {
                     }
                 }
                 Err(err) => {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
                         ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         }
@@ -589,8 +663,8 @@ impl ActionExecutor {
         if resource == LeaseResource::TempFanCurves {
             let next_fan = self.lease_manager.effective_lease_dual(
                 &LeaseResource::TempFanCurves,
-                ctx.now_ns,
-                ctx.now_boot,
+                now_ns,
+                now_boot,
             );
             let cmd = if let Some(eff) = next_fan.as_ref() {
                 CoreCommand::ApplyFanProfiles {
@@ -605,16 +679,13 @@ impl ActionExecutor {
                     &ctx.auth,
                     ctx.session.as_ref(),
                     ctx.lease.as_ref(),
-                    ctx.now_ns,
+                    now_ns,
                 )
             } else {
                 Err(unbound_hw_error(&ctx.action_id))
             };
             if let Err(err) = io_res {
-                if became_unknown() {
-                    let _ = self.state_store.commit_transition(|st| {
-                        st.mark_unknown_outcome();
-                    });
+                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
                     return ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     };
@@ -646,102 +717,6 @@ impl ActionExecutor {
         ActionOutcome::Applied {
             generation: rev,
             data: json!({ "released_lease_id": handle_id }),
-        }
-    }
-
-    /// F-12 + F-11: Resolves effective overriding `SessionBound`/`Safety` `TempProfile` lease
-    /// BEFORE writing to hardware, eliminating double-writes (`0` hardware writes when overridden).
-    pub(super) fn dispatch_set_active_profile(
-        &self,
-        ctx: DispatchContext,
-        profile_id: String,
-    ) -> ActionOutcome {
-        let became_unknown =
-            || self.state_store.load().unknown_outcome_epoch > ctx.prev_unknown_epoch;
-        let Some(port) = self.hardware_port.as_ref() else {
-            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
-        };
-
-        let (revoked_profile_bound, overriding_temp_id) = {
-            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
-                &LeaseResource::TempProfile,
-                ctx.now_ns,
-                ctx.now_boot,
-            );
-            let remaining = self.lease_manager.effective_lease_dual(
-                &LeaseResource::TempProfile,
-                ctx.now_ns,
-                ctx.now_boot,
-            );
-            let overriding = lease_temp_profile_id(remaining.as_ref()).map(ToOwned::to_owned);
-            (revoked, overriding)
-        };
-
-        // If a SessionBound or Safety TempProfile lease is active, update base_profile_id ONLY
-        // without issuing a redundant hardware write (0 double-writes, F-12).
-        if let Some(temp_id) = overriding_temp_id {
-            let (rev, _) = self.state_store.commit_transition(|st| {
-                st.desired.base_profile_id = profile_id.clone();
-                if st.desired.active_profile_id.is_empty() {
-                    st.desired.active_profile_id = temp_id.clone();
-                }
-                let commit_ns = self.clock.awake_now().as_nanos();
-                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
-            });
-            return ActionOutcome::Applied {
-                generation: rev,
-                data: json!({
-                    "profile_id": profile_id,
-                    "effective_profile_id": temp_id,
-                    "deferred_by_temp_lease": true,
-                }),
-            };
-        }
-
-        // No overriding lease: execute single hardware write OUTSIDE dispatch_lock (F-11).
-        let cmd = CoreCommand::SetActiveProfile {
-            profile_id: profile_id.clone(),
-        };
-        match port.execute_domain_command(
-            &cmd,
-            &ctx.auth,
-            ctx.session.as_ref(),
-            ctx.lease.as_ref(),
-            ctx.now_ns,
-        ) {
-            Ok(data) => {
-                self.set_base_profile_id(profile_id);
-                let post_snap = self.state_store.load();
-                if post_snap.applied.mode_reapply_pending {
-                    ActionOutcome::PartiallyApplied {
-                        details: json!({
-                            "generation": post_snap.published_revision,
-                            "mode_reapply_pending": true,
-                            "transition_status": post_snap.transition_status.as_str(),
-                            "data": data,
-                        }),
-                    }
-                } else {
-                    ActionOutcome::Applied {
-                        generation: post_snap.published_revision,
-                        data,
-                    }
-                }
-            }
-            Err(err) => {
-                if became_unknown() {
-                    ActionOutcome::OutcomeUnknown {
-                        correlation_id: ctx.correlation_id,
-                    }
-                } else {
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
-                    ActionOutcome::Rejected(err)
-                }
-            }
         }
     }
 }

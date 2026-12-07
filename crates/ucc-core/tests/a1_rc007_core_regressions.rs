@@ -256,9 +256,15 @@ fn f44_ssot_charging_threshold_constants_and_validator() {
             end_threshold: end,
             ..Default::default()
         };
+        let err = policy
+            .validate()
+            .expect_err("out-of-range threshold must fail");
+        assert_eq!(err, ValidationError::ThresholdOutOfRange(bad_val));
         assert_eq!(
-            policy.validate(),
-            Err(ValidationError::ThresholdOutOfRange(bad_val))
+            err.to_string(),
+            format!(
+                "Charging threshold {bad_val}% out of range (start must be 20..=95, end must be 20..=100)"
+            )
         );
     }
 

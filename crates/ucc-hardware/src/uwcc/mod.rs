@@ -1206,6 +1206,44 @@ impl UwccBackend {
         self.disable_custom_mode_0x1a_locked(&ec_guard)
     }
 
+    /// Writes `raw` to `TCC_OFFSET_C` (`0x0786`) with pre-/post-F-14 kernel compatibility.
+    ///
+    /// - First attempts a direct `ec_write(0x0786, raw)` without claiming the dead-man lease so
+    ///   post-F-14 kernels (where `0x0786` is decoupled from manual fan control) never arm a
+    ///   spurious 15 s dead-man timer.
+    /// - Only if the kernel rejects the write with a dead-man lease error (`-EACCES` / `-ESTALE`
+    ///   / `-EPIPE`) and `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised, acquires `self.deadman_lease`
+    ///   before invoking `claim_fan_owner(0)`, updates lease state under the lock, releases the
+    ///   lock, and retries `ec_write(0x0786, raw)`.
+    fn write_tcc_reg_compat(&self, raw: u8) -> Result<(), PlatformError> {
+        match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if Self::is_deadman_lease_rejected(&err)
+                    && (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
+            {
+                let issued_gen = {
+                    let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                    let issued_gen = self.transport.claim_fan_owner(0)?;
+                    lease.claimed = true;
+                    lease.owner_generation = issued_gen;
+                    lease.next_seq = 1;
+                    lease.last_proof_cycle_seq = 0;
+                    self.deadman_claimed.store(true, Ordering::Release);
+                    issued_gen
+                };
+                let retry_res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
+                if let Err(ref retry_err) = retry_res {
+                    if Self::is_deadman_lease_rejected(retry_err) {
+                        self.invalidate_deadman_lease_if_gen(issued_gen);
+                    }
+                }
+                retry_res
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Clears the software CPU TCC override (`0x0786 = 0x00`) so TjMax returns to stock.
     ///
     /// F-14 userspace/kernel compatibility contract:
@@ -1224,31 +1262,7 @@ impl UwccBackend {
         if let Ok(0x00) = self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_C) {
             return Ok(());
         }
-        match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00) {
-            Ok(()) => Ok(()),
-            Err(err)
-                if Self::is_deadman_lease_rejected(&err)
-                    && (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
-            {
-                let issued_gen = self.transport.claim_fan_owner(0)?;
-                {
-                    let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-                    lease.claimed = true;
-                    lease.owner_generation = issued_gen;
-                    lease.next_seq = 1;
-                    lease.last_proof_cycle_seq = 0;
-                    self.deadman_claimed.store(true, Ordering::Release);
-                }
-                let retry_res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00);
-                if let Err(ref retry_err) = retry_res {
-                    if Self::is_deadman_lease_rejected(retry_err) {
-                        self.invalidate_deadman_lease_if_gen(issued_gen);
-                    }
-                }
-                retry_res
-            }
-            Err(err) => Err(err),
-        }
+        self.write_tcc_reg_compat(0x00)
     }
 }
 
@@ -2399,19 +2413,7 @@ impl PlatformBackend for UwccBackend {
         // factory baseline (e.g. 0x07D9 = 25 -> 80 °C on Uniwill 0x1A); 0x00 is reserved strictly
         // for teardown on exit (`UwccBackend::drop`).
         let raw = uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c;
-        // F-14 fail-closed userspace contract: current `kernel/uwcc-rs` (`validation_gen.rs`)
-        // still gates `0x0786` under `is_manual_fan_ec_addr_gen`. Claiming the dead-man lease
-        // keeps writes fail-closed on current kernels; once Agent 3 removes `0x0786` from
-        // `is_manual_fan_ec_addr_gen` and adds `(0x0786, 0x00)` to `is_safe_fan_auto_write_gen`,
-        // this can be decoupled cleanly via kernel capability negotiation.
-        let deadman_gen = self.ensure_deadman_claimed()?;
-        let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
-        if let Err(ref err) = res {
-            if Self::is_deadman_lease_rejected(err) {
-                self.invalidate_deadman_lease_if_gen(deadman_gen);
-            }
-        }
-        res
+        self.write_tcc_reg_compat(raw)
     }
 
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {

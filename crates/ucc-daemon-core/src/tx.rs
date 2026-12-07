@@ -267,7 +267,7 @@ impl ProfileTxEngine {
 
         for (idx, step) in active_steps.iter().enumerate() {
             if self.is_cancelled() {
-                return self.reconcile_cancelled(tx_id, entries, journal_write_degraded);
+                return self.reconcile_cancelled(tx_id, entries, journal_write_degraded, &[], &[]);
             }
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
                 return self.reconcile_superseded(
@@ -276,6 +276,7 @@ impl ProfileTxEngine {
                     entries,
                     journal_write_degraded,
                     false,
+                    &[],
                     &[],
                 );
             }
@@ -390,7 +391,7 @@ impl ProfileTxEngine {
         }
 
         if self.is_cancelled() {
-            return self.reconcile_cancelled(tx_id, entries, journal_write_degraded);
+            return self.reconcile_cancelled(tx_id, entries, journal_write_degraded, &[], &[]);
         }
         if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
             return self.reconcile_superseded(
@@ -399,6 +400,7 @@ impl ProfileTxEngine {
                 entries,
                 journal_write_degraded,
                 false,
+                &[],
                 &[],
             );
         }
@@ -579,7 +581,13 @@ impl ProfileTxEngine {
 
         for idx in (0..entries.len()).rev() {
             if self.is_cancelled() {
-                return self.reconcile_cancelled(tx_id, entries, journal_write_degraded);
+                return self.reconcile_cancelled(
+                    tx_id,
+                    entries,
+                    journal_write_degraded,
+                    &degraded_domains,
+                    &unknown_domains,
+                );
             }
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
                 return self.reconcile_superseded(
@@ -589,6 +597,7 @@ impl ProfileTxEngine {
                     journal_write_degraded,
                     any_compensation_failure,
                     &degraded_domains,
+                    &unknown_domains,
                 );
             }
 
@@ -678,7 +687,11 @@ impl ProfileTxEngine {
         };
         if !entries.is_empty() && !journal_write_degraded {
             let barrier_state = match outcome {
-                TxOutcome::RolledBack if any_superseded => WriteState::Superseded,
+                TxOutcome::RolledBack | TxOutcome::PartiallyApplied
+                    if any_superseded && !any_compensation_failure =>
+                {
+                    WriteState::Superseded
+                }
                 TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
                 TxOutcome::Unknown => WriteState::OutcomeUnknown,
                 _ => WriteState::CompensationFailed,

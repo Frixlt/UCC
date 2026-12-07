@@ -21,13 +21,20 @@ use crate::journal::TxJournal;
 /// Ensures `path`'s parent directory exists and fsyncs the parent directory on Unix
 /// so atomic renames and newly created journal/settings files are crash-durable (`F-36`).
 pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
     };
-    std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
-        let dir = std::fs::File::open(parent)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(parent)?;
         if !dir.metadata()?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -35,6 +42,10 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
             ));
         }
         dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
     }
     Ok(())
 }

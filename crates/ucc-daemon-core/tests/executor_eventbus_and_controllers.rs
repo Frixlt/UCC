@@ -57,7 +57,8 @@ fn six_controllers_watchdog_recovery_safety_plane_and_strict_bounds() {
         })
         .unwrap_err();
     assert!(
-        pump_err.contains("SensorInvalid") || pump_err.contains("safety") || !pump_err.is_empty()
+        pump_err.contains("blocked by Safety Plane") && pump_err.contains("sensor_invalid"),
+        "expected Safety Plane sensor_invalid rejection, got: {pump_err}"
     );
     assert_eq!(pump_calls.load(Ordering::SeqCst), 0);
 

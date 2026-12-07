@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HA-01: Deterministic Exhaustive Formal Model Checks against Production `ucc-daemon-core`
+//! HA-01: Deterministic Model & Property Checks against Production `ucc-daemon-core`
 //! & `ucc-core` State Machines.
 //!
-//! Covers all 12 mandatory HA-01 safety and liveness properties directly against production
-//! implementations (no mocked shadow state machines).
+//! Covers HA-01 properties `P1–P7` and `P11–P12` directly against production implementations
+//! (no mocked shadow state machines):
+//! - Exhaustive / bounded-grid checks: `P5` (`WriteState` 11×11 DAG & journal transition
+//!   soundness), `P6` (`StateStore` RYW & stale-P4 grid), `P7` (`LeaseManager` priority lattice,
+//!   anti-resurrection & expired-renew matrix).
+//! - Scenario & concurrency checks: `P1–P2` (EC fencing, epoch monotonicity & P0 preemption),
+//!   `P3–P4` (lifecycle M16 transition order), `P11–P12` (bounded P0 lane).
+//!
+//! Boundary: Rust property and bounded-grid tests here complement—and do not replace—full TLC
+//! (`tla2tools.jar`) exhaustive state-space verification or `loom`/`stateright` weak-memory
+//! interleaving exploration.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -95,6 +95,31 @@ struct TelemetryBootClockState {
     watchdog_boot_deadline: Option<OpDeadline>,
 }
 
+impl TelemetryBootClockState {
+    fn record_boot_timestamp(&mut self, boot_ts: BootTimestamp) {
+        self.last_boot_timestamp = Some(match self.last_boot_timestamp {
+            Some(prev) if prev.boot_id == boot_ts.boot_id => {
+                BootTimestamp::new(boot_ts.boot_id, prev.boot_ns.max(boot_ts.boot_ns))
+            }
+            _ => boot_ts,
+        });
+    }
+
+    fn extend_watchdog_boot_deadline(&mut self, boot_ts: BootTimestamp) {
+        if boot_ts.boot_id == [0u8; 16] {
+            return;
+        }
+        let deadline_ns = boot_ts.boot_ns.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS);
+        let next_dl = match self.watchdog_boot_deadline {
+            Some(OpDeadline::Boot(prev)) if prev.boot_id == boot_ts.boot_id => {
+                BootTimestamp::new(boot_ts.boot_id, prev.boot_ns.max(deadline_ns))
+            }
+            _ => BootTimestamp::new(boot_ts.boot_id, deadline_ns),
+        };
+        self.watchdog_boot_deadline = Some(OpDeadline::Boot(next_dl));
+    }
+}
+
 /// `TelemetryStore` publishes P4 sensor samples and enforces the 3-second sensor watchdog
 /// across both `Awake` and `BootTimestamp` (`OpDeadline::{Awake, Boot}`) axes (`M16 §1.3`, `§1.4`, `F-05`).
 pub struct TelemetryStore {
@@ -193,35 +218,35 @@ impl TelemetryStore {
         sample: TelemetrySampleInput,
         boot_ts: BootTimestamp,
     ) -> TelemetryPatchOutcome {
-        let has_valid_temp = sample.cpu_temp_c.is_some_and(is_valid_temperature_c)
-            || sample.gpu_temp_c.is_some_and(is_valid_temperature_c);
-        let cancelled = sample.cancelled;
-        let outcome = self.publish_sample(sample);
-        if !cancelled {
-            let mut guard = self.boot_clock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last_boot_timestamp = Some(boot_ts);
-            if has_valid_temp && boot_ts.boot_id != [0u8; 16] {
-                let deadline_ns = boot_ts.boot_ns.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS);
-                guard.watchdog_boot_deadline = Some(OpDeadline::Boot(BootTimestamp::new(
-                    boot_ts.boot_id,
-                    deadline_ns,
-                )));
-            }
-        }
-        outcome
+        self.publish_sample_inner(sample, Some(boot_ts))
     }
 
     /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
     pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
+        self.publish_sample_inner(sample, None)
+    }
+
+    fn publish_sample_inner(
+        &self,
+        sample: TelemetrySampleInput,
+        boot_ts: Option<BootTimestamp>,
+    ) -> TelemetryPatchOutcome {
         let ts = sample.sample_started_at_ns;
         let tripped_ref = &self.watchdog_tripped_at_ns;
         let cpu_seen_ref = &self.cpu_temp_seen;
         let gpu_seen_ref = &self.gpu_temp_seen;
+        let boot_clock_ref = &self.boot_clock;
         self.state_store.patch_observed(
             ts,
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
+                if let Some(bts) = boot_ts {
+                    boot_clock_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_boot_timestamp(bts);
+                }
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
                 let mut max_valid_temp: f64 = 0.0;
@@ -278,6 +303,12 @@ impl TelemetryStore {
                         omitted_ts(sample.gpu_temp_c.is_none() && gpu_seen, &obs.gpu_temp_c),
                     ) {
                         obs.freshness.last_valid_temperature_ns = Some(ts.min(c_ts).min(g_ts));
+                        if let Some(bts) = boot_ts {
+                            boot_clock_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend_watchdog_boot_deadline(bts);
+                        }
                     }
                     // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
                     // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/timed-out/>= 80 °C.

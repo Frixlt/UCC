@@ -519,47 +519,54 @@ impl HardwareArbiter {
                 let out = match arg {
                     Err(err) => Err(err),
                     Ok(token) => {
-                        let _bus_guard = conflict_locks_for_worker.lock_for(domain);
-                        let (_, _, current_epoch) =
-                            unpack_ownership_epoch(fence.ownership_epoch.load(Ordering::SeqCst));
-                        if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
-                            Err(ArbiterError::DomainPoisoned { domain: dom })
-                        } else if fence.shutting_down.load(Ordering::Acquire) {
-                            Err(ArbiterError::WorkerStopped { domain: dom })
-                        } else if current_epoch != token.issued_epoch {
-                            Err(ArbiterError::StaleEpoch {
-                                issued_epoch: token.issued_epoch,
-                                current_epoch,
-                            })
-                        } else if token.is_cancelled()
-                            || slot_for_worker
-                                .state
-                                .compare_exchange(
-                                    TASK_PENDING,
-                                    TASK_STARTED,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_err()
-                        {
-                            Err(ArbiterError::CancelledBeforeStart)
-                        } else {
-                            match catch_unwind(AssertUnwindSafe(move || op(token))) {
-                                Ok(v) => Ok(v),
-                                Err(_) => {
-                                    let _ = fence.health[dom_idx].compare_exchange(
-                                        HEALTH_HEALTHY,
-                                        HEALTH_DEGRADED,
+                        let res = {
+                            let _bus_guard = conflict_locks_for_worker.lock_for(domain);
+                            let (_, _, current_epoch) = unpack_ownership_epoch(
+                                fence.ownership_epoch.load(Ordering::SeqCst),
+                            );
+                            if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
+                                Err(ArbiterError::DomainPoisoned { domain: dom })
+                            } else if fence.shutting_down.load(Ordering::Acquire) {
+                                Err(ArbiterError::WorkerStopped { domain: dom })
+                            } else if current_epoch != token.issued_epoch {
+                                Err(ArbiterError::StaleEpoch {
+                                    issued_epoch: token.issued_epoch,
+                                    current_epoch,
+                                })
+                            } else if token.is_cancelled()
+                                || slot_for_worker
+                                    .state
+                                    .compare_exchange(
+                                        TASK_PENDING,
+                                        TASK_STARTED,
                                         Ordering::AcqRel,
                                         Ordering::Acquire,
-                                    );
-                                    Err(ArbiterError::TaskPanicked { domain: dom })
+                                    )
+                                    .is_err()
+                            {
+                                Err(ArbiterError::CancelledBeforeStart)
+                            } else {
+                                match catch_unwind(AssertUnwindSafe(move || op(token))) {
+                                    Ok(v) => Ok(v),
+                                    Err(_) => {
+                                        let _ = fence.health[dom_idx].compare_exchange(
+                                            HEALTH_HEALTHY,
+                                            HEALTH_DEGRADED,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
+                                        Err(ArbiterError::TaskPanicked { domain: dom })
+                                    }
                                 }
                             }
-                        }
+                        };
+                        // R3-1 / F-02: Only clear `in_flight` on the worker execution path
+                        // (`Ok(token)`) so external `QueuedTask::cancel()` calls never clobber
+                        // an active task's quiescence flag.
+                        in_flight_for_worker.store(false, Ordering::SeqCst);
+                        res
                     }
                 };
-                in_flight_for_worker.store(false, Ordering::SeqCst);
                 slot_for_worker.complete(out);
             },
         );

@@ -1260,6 +1260,7 @@ impl UniwillHidTransport {
                 }
                 let any_non_black = zone_colors.iter().any(|&c| c != RgbColor::BLACK);
                 let turned_on_ec = any_non_black && state.last_ec_lightbar_power != Some(true);
+                let was_7001_powered = state.lightbar_7001_powered;
                 if any_non_black {
                     self.ensure_lightbar_ec_power_on(state)?;
                 }
@@ -1285,7 +1286,7 @@ impl UniwillHidTransport {
                 if let Err(err) = io_res {
                     if turned_on_ec
                         && !state.lid_logo_active
-                        && !state.lightbar_7001_powered
+                        && !was_7001_powered
                         && state.cached_brightness.unwrap_or(0) == 0
                     {
                         let _ = self.set_lightbar_ec_power_locked(state, false);
@@ -1617,6 +1618,7 @@ impl LightingTransport for UniwillHidTransport {
                 let lb_level = Self::scale_lightbar_7001_brightness(brightness);
                 if lb_level > 0 {
                     let turned_on_ec = state.last_ec_lightbar_power != Some(true);
+                    let was_7001_powered = state.lightbar_7001_powered;
                     self.ensure_lightbar_ec_power_on(state)?;
                     let res = self.ensure_7001_zone2_power_on(state, dev).and_then(|()| {
                         let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
@@ -1625,7 +1627,7 @@ impl LightingTransport for UniwillHidTransport {
                     if let Err(err) = res {
                         if turned_on_ec
                             && !state.lid_logo_active
-                            && !state.lightbar_7001_powered
+                            && !was_7001_powered
                             && state.cached_brightness.unwrap_or(0) == 0
                         {
                             let _ = self.set_lightbar_ec_power_locked(state, false);
@@ -1743,6 +1745,7 @@ impl LightingTransport for UniwillHidTransport {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         self.with_cached_device_retry(&mut *state, |state, dev| {
             let turned_on_ec = rgb != RgbColor::BLACK && state.last_ec_lightbar_power != Some(true);
+            let was_7001_powered = state.lightbar_7001_powered;
             if rgb != RgbColor::BLACK {
                 self.ensure_lightbar_ec_power_on(state)?;
             }
@@ -1817,7 +1820,7 @@ impl LightingTransport for UniwillHidTransport {
             if let Err(err) = io_res {
                 if turned_on_ec
                     && !state.lid_logo_active
-                    && !state.lightbar_7001_powered
+                    && !was_7001_powered
                     && state.lightbar_7000_active_zones == 0
                     && state.cached_brightness.unwrap_or(0) == 0
                 {

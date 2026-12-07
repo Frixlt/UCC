@@ -17,8 +17,8 @@ use ucc_lighting::hid_transport::{
 };
 use ucc_lighting::{
     HidDeviceInfo, HidDeviceTransport, LightingError, LightingTransport, MockHidTransport,
-    RgbColor, UniwillHidTransport, ITE_KEYBOARD_PRODUCT_ID_CE00, ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
-    ITE_USAGE_PAGE_4ZONE, ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID,
+    RgbColor, UniwillHidTransport, ITE_KEYBOARD_PRODUCT_ID_CE00, ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+    ITE_LIGHTBAR_PRODUCT_ID_5ZONE, ITE_USAGE_PAGE_4ZONE, ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID,
 };
 
 fn feature_event(path: &str, bytes: &[u8]) -> MockHidEvent {
@@ -423,4 +423,103 @@ fn f34_ite7000_base_repeat_failure_rolls_back_ec_power_rail() {
         vec![true, false],
         "EC power rail turned on for brightness must roll back when Base 500 ms repeat fails"
     );
+}
+
+#[test]
+fn r10_1_ite7001_hid_failure_after_zone2_power_on_rolls_back_ec_power_rail() {
+    struct FailAfterPowerOn7001Hid {
+        dev: HidDeviceInfo,
+        writes: AtomicUsize,
+        fail_on_write_idx: usize,
+        sent_reports: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl HidDeviceTransport for FailAfterPowerOn7001Hid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(vec![self.dev.clone()])
+        }
+
+        fn send_feature_report(&self, _path: &str, report: &[u8]) -> Result<(), LightingError> {
+            self.sent_reports.lock().unwrap().push(report.to_vec());
+            let idx = self.writes.fetch_add(1, Ordering::SeqCst);
+            if idx == self.fail_on_write_idx {
+                return Err(LightingError::WriteFailed(format!(
+                    "simulated 048D:7001 HID failure at write {idx}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0; len])
+        }
+    }
+
+    let pwr_on_pkt = vec![0x1A, 0x02, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
+
+    let run_case =
+        |label: &str,
+         fail_on_write_idx: usize,
+         op: &dyn Fn(&UniwillHidTransport) -> Result<(), LightingError>| {
+            let hid = Arc::new(FailAfterPowerOn7001Hid {
+                dev: HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                    path: format!("/dev/hidraw-7001-r10-1-{label}"),
+                },
+                writes: AtomicUsize::new(0),
+                fail_on_write_idx,
+                sent_reports: Mutex::new(Vec::new()),
+            });
+            let ec_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+            let ec_cb = Arc::clone(&ec_events);
+            let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+                .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                    ec_cb.lock().unwrap().push(on);
+                    Ok(())
+                }));
+
+            let err = op(&transport).unwrap_err();
+            assert!(
+                matches!(err, LightingError::WriteFailed(_)),
+                "{label}: expected WriteFailed, got {err:?}"
+            );
+            let reports = hid.sent_reports.lock().unwrap();
+            assert_eq!(
+                reports.first(),
+                Some(&pwr_on_pkt),
+                "{label}: first HID packet must be 0x1A 0x02 Zone 2 power-on"
+            );
+            assert_eq!(
+                reports.len(),
+                fail_on_write_idx + 1,
+                "{label}: expected failure on write index {fail_on_write_idx}"
+            );
+            assert_eq!(
+                *ec_events.lock().unwrap(),
+                vec![true, false],
+                "{label}: EC power rail 0x0748 must roll back after post-0x1A-0x02 HID failure"
+            );
+        };
+
+    // 1. write_lightbar_zones: write 0 = 0x1A 0x02, write 1 = 0x14 0x02 slot 1, write 5 = 0x08 0x22 apply.
+    run_case("zones_color_fail", 1, &|t| {
+        t.write_lightbar_zones(&[RgbColor::new(255, 10, 20); 4])
+    });
+    run_case("zones_apply_fail", 5, &|t| {
+        t.write_lightbar_zones(&[RgbColor::new(255, 10, 20); 4])
+    });
+
+    // 2. write_lightbar_brightness: write 0 = 0x1A 0x02, write 1 = 0x08 0x22 apply.
+    run_case("brightness_apply_fail", 1, &|t| {
+        t.write_lightbar_brightness(200)
+    });
+
+    // 3. write_lightbar_color: write 0 = 0x1A 0x02, write 1 = 0x14 0x02 color, write 2 = 0x08 0x22 apply.
+    run_case("color_write_fail", 1, &|t| {
+        t.write_lightbar_color(RgbColor::new(10, 200, 30))
+    });
+    run_case("color_apply_fail", 2, &|t| {
+        t.write_lightbar_color(RgbColor::new(10, 200, 30))
+    });
 }

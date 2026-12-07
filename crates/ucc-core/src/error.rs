@@ -39,7 +39,7 @@ pub enum ValidationError {
     #[error("Invalid charging thresholds: start {start}% >= end {end}%")]
     InvalidChargingThresholds { start: u8, end: u8 },
 
-    #[error("Charging threshold {0}% out of range (must be 0..=100)")]
+    #[error("Charging threshold {0}% out of range (start must be 20..=95, end must be 20..=100)")]
     ThresholdOutOfRange(u8),
 
     #[error("Invalid CPU core selection: {0}")]

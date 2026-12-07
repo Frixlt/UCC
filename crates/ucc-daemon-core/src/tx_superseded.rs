@@ -86,13 +86,22 @@ impl ProfileTxEngine {
         tx_id: u64,
         mut entries: Vec<JournalEntry>,
         mut journal_write_degraded: bool,
+        prior_degraded_domains: &[HardwareDomain],
+        prior_unknown_domains: &[HardwareDomain],
     ) -> TxExecutionReport {
+        let any_comp_unknown = !prior_unknown_domains.is_empty()
+            || entries
+                .iter()
+                .any(|e| e.state == WriteState::CompensationUnknown);
         let any_mutated = entries.iter().any(|e| {
             matches!(
                 e.state,
                 WriteState::ConfirmedApplied
                     | WriteState::OutcomeUnknown
                     | WriteState::CompensationPending
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationConflict
+                    | WriteState::CompensationUnknown
             )
         });
         let mut cancel_batch: Vec<JournalEntry> = Vec::new();
@@ -118,7 +127,7 @@ impl ProfileTxEngine {
                 }
             }
         }
-        let outcome = if journal_write_degraded {
+        let outcome = if journal_write_degraded || any_comp_unknown {
             TxOutcome::Unknown
         } else if any_mutated {
             TxOutcome::PartiallyApplied
@@ -143,14 +152,28 @@ impl ProfileTxEngine {
         } else {
             outcome
         };
-        let mode_reapply_pending = any_mutated || outcome == TxOutcome::Unknown;
+        let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
-        if mode_reapply_pending || journal_write_degraded {
+        if mode_reapply_pending
+            || journal_write_degraded
+            || !prior_degraded_domains.is_empty()
+            || !prior_unknown_domains.is_empty()
+        {
             self.state_store.commit_transition(|st| {
                 st.applied.durability_unknown |= journal_write_degraded;
                 if mode_reapply_pending {
                     st.applied.mode_reapply_pending = true;
+                }
+                for dom in prior_degraded_domains {
+                    st.observed.set_domain_health_preserving_poison(
+                        dom.as_str(),
+                        HardwareHealth::Degraded,
+                    );
+                }
+                for dom in prior_unknown_domains {
+                    st.observed
+                        .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
                 if outcome == TxOutcome::Unknown {
                     st.mark_unknown_outcome();
@@ -181,6 +204,7 @@ impl ProfileTxEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile_superseded(
         &self,
         tx_id: u64,
@@ -189,6 +213,7 @@ impl ProfileTxEngine {
         mut journal_write_degraded: bool,
         prior_comp_failure: bool,
         prior_degraded_domains: &[HardwareDomain],
+        prior_unknown_domains: &[HardwareDomain],
     ) -> TxExecutionReport {
         let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
         let mut repair_failed = false;
@@ -247,7 +272,7 @@ impl ProfileTxEngine {
             }
         }
 
-        let outcome = if repair_failed {
+        let outcome = if repair_failed || !prior_unknown_domains.is_empty() {
             TxOutcome::Unknown
         } else if has_reconcile_work {
             TxOutcome::PartiallyApplied
@@ -282,7 +307,11 @@ impl ProfileTxEngine {
             || outcome == TxOutcome::Unknown;
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
-        if mode_reapply_pending || journal_write_degraded || !prior_degraded_domains.is_empty() {
+        if mode_reapply_pending
+            || journal_write_degraded
+            || !prior_degraded_domains.is_empty()
+            || !prior_unknown_domains.is_empty()
+        {
             self.state_store.commit_transition(|st| {
                 st.applied.durability_unknown |= journal_write_degraded;
                 if mode_reapply_pending {
@@ -293,6 +322,10 @@ impl ProfileTxEngine {
                         dom.as_str(),
                         HardwareHealth::Degraded,
                     );
+                }
+                for dom in prior_unknown_domains {
+                    st.observed
+                        .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
                 if repair_failed || outcome == TxOutcome::Unknown {
                     for dom in &failed_domains {

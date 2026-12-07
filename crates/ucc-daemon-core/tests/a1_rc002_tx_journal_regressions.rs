@@ -22,6 +22,9 @@ struct ConfigurableStep {
     writes: Arc<AtomicUsize>,
     reconciled: Arc<AtomicUsize>,
     on_apply: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_compensate: Option<Arc<dyn Fn() + Send + Sync>>,
+    reconcile_fails: bool,
+    on_reconcile: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum ApplyBehavior {
@@ -33,6 +36,7 @@ enum ApplyBehavior {
 enum CompensateBehavior {
     Swapped,
     StaleRev(u64),
+    Failed,
 }
 
 impl ConfigurableStep {
@@ -49,6 +53,9 @@ impl ConfigurableStep {
             writes: Arc::new(AtomicUsize::new(0)),
             reconciled: Arc::new(AtomicUsize::new(0)),
             on_apply: None,
+            on_compensate: None,
+            reconcile_fails: false,
+            on_reconcile: None,
         }
     }
 }
@@ -88,9 +95,13 @@ impl TxStep for ConfigurableStep {
         _target: &ResourceValue,
         _expected_resource_rev: u64,
     ) -> CasOutcome {
+        if let Some(hook) = &self.on_compensate {
+            hook();
+        }
         match self.compensate_behavior {
             CompensateBehavior::Swapped => CasOutcome::Swapped,
             CompensateBehavior::StaleRev(actual_rev) => CasOutcome::StaleRev { actual_rev },
+            CompensateBehavior::Failed => CasOutcome::Failed("injected comp failure".to_string()),
         }
     }
     fn reconcile_with_winner(
@@ -99,7 +110,16 @@ impl TxStep for ConfigurableStep {
         _baseline: &ResourceValue,
     ) -> Result<(), StepError> {
         self.reconciled.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        if let Some(hook) = &self.on_reconcile {
+            hook();
+        }
+        if self.reconcile_fails {
+            Err(StepError::ApplyError(
+                "injected reconcile failure".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -475,6 +495,11 @@ fn f36_tx_journal_rejects_symlink_and_fifo_and_propagates_parent_dir_error() {
         ensure_parent_dir_durable(&invalid_child).is_err(),
         "ensure_parent_dir_durable must propagate error when parent is not a directory"
     );
+    // R4-3: relative path without explicit parent must fsync "." without error.
+    assert!(
+        ensure_parent_dir_durable(std::path::Path::new("relative_journal.jsonl")).is_ok(),
+        "ensure_parent_dir_durable must handle relative path without parent"
+    );
 }
 
 /// F-05: TxJournal records optional boot_id, detects tampering via checksum, distinguishes
@@ -545,4 +570,231 @@ fn f05_tx_journal_boot_id_distinguishes_prior_boot_and_preserves_v1_compat() {
     assert_eq!(rep_v1_in_boot_b.unresolved_tx_ids, vec![7]);
     assert_eq!(rep_v1_in_boot_b.unresolved_prior_boot_tx_ids, vec![7]);
     assert!(rep_v1_in_boot_b.tx_boot_ids.is_empty());
+}
+
+/// R4-1: Single-step and all-StaleRev transactions must write a `WriteState::Superseded`
+/// phase-4 barrier and leave 0 unresolved_tx_ids after `replay_and_recover`.
+#[test]
+fn r4_1_single_step_and_all_stale_rev_writes_superseded_barrier_with_zero_unresolved() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let jpath = dir.path().join("r4_1.jsonl");
+    let store = Arc::new(StateStore::default());
+    let journal = Arc::new(TxJournal::new(&jpath));
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    // 1. Single-step StaleRev transaction.
+    let s1 = ConfigurableStep::new(
+        "ec.single_stale",
+        ApplyBehavior::Applied,
+        CompensateBehavior::StaleRev(7),
+    );
+    let s1_reconciled = Arc::clone(&s1.reconciled);
+    let rep_single = engine.execute(
+        TxRequest {
+            target_profile_id: "p_single_stale".to_string(),
+            generation: 1,
+            expected_resource_rev: 1,
+            now_awake_ns: 100,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(s1)],
+        },
+        || PersistOutcome::StaleRevision {
+            expected: 1,
+            actual: 7,
+        },
+    );
+    assert!(rep_single.superseded);
+    assert_eq!(rep_single.entries[0].state, WriteState::Superseded);
+    assert_eq!(s1_reconciled.load(Ordering::SeqCst), 1);
+
+    // 2. Multi-step all-StaleRev transaction.
+    let m1 = ConfigurableStep::new(
+        "ec.multi_stale_1",
+        ApplyBehavior::Applied,
+        CompensateBehavior::StaleRev(8),
+    );
+    let m2 = ConfigurableStep::new(
+        "ec.multi_stale_2",
+        ApplyBehavior::Applied,
+        CompensateBehavior::StaleRev(8),
+    );
+    let rep_multi = engine.execute(
+        TxRequest {
+            target_profile_id: "p_multi_stale".to_string(),
+            generation: 2,
+            expected_resource_rev: 1,
+            now_awake_ns: 200,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(m1), Box::new(m2)],
+        },
+        || PersistOutcome::NotApplied {
+            reason: "persist rejected".to_string(),
+        },
+    );
+    assert!(rep_multi.superseded);
+    assert!(rep_multi
+        .entries
+        .iter()
+        .all(|e| e.state == WriteState::Superseded));
+
+    let raw = std::fs::read_to_string(&jpath).unwrap();
+    for tx_id in [rep_single.tx_id, rep_multi.tx_id] {
+        let tx_tag = format!("\"tx_id\":{tx_id}");
+        assert!(
+            raw.lines().any(|line| {
+                line.contains(&tx_tag)
+                    && line.contains("__tx_persisted__")
+                    && line.contains("Superseded")
+            }),
+            "tx {tx_id} must persist a Superseded phase-4 barrier"
+        );
+        assert!(
+            !raw.lines().any(|line| {
+                line.contains(&tx_tag)
+                    && line.contains("__tx_persisted__")
+                    && line.contains("CompensationFailed")
+            }),
+            "tx {tx_id} must NOT persist a CompensationFailed barrier"
+        );
+    }
+
+    let replay = journal
+        .replay_and_recover()
+        .expect("replay after StaleRev transactions");
+    assert!(
+        replay.unresolved_tx_ids.is_empty(),
+        "StaleRev transactions must leave 0 unresolved_tx_ids, got {:?}",
+        replay.unresolved_tx_ids
+    );
+}
+
+/// R4-2: `p0_latch` cancellation during compensation after `CompensationFailed` must never
+/// return `RolledBack` and must preserve degraded domain health; cancellation after `StaleRev`
+/// with `reconcile_with_winner` error must force `TxOutcome::Unknown` + `TransitionStatus::Unknown`
+/// + `HardwareHealth::Unknown`.
+#[test]
+fn r4_2_p0_latch_cancel_after_comp_failed_and_stale_rev_reconcile_error() {
+    // Part A: p0_latch engaged during CompensationFailed step.
+    let dir_a = tempfile::TempDir::new().unwrap();
+    let jpath_a = dir_a.path().join("r4_2_a.jsonl");
+    let store_a = Arc::new(StateStore::default());
+    store_a.commit_transition(|st| {
+        *st.transition_status = TransitionStatus::Converged;
+        st.observed
+            .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+    });
+    let journal_a = Arc::new(TxJournal::new(&jpath_a));
+    let engine_a = Arc::new(ProfileTxEngine::new(
+        Arc::clone(&store_a),
+        Arc::clone(&journal_a),
+    ));
+
+    let s1 = ConfigurableStep::new(
+        "ec.skipped",
+        ApplyBehavior::SkippedUnsupported,
+        CompensateBehavior::Swapped,
+    );
+    let mut s2 = ConfigurableStep::new(
+        "ec.comp_fail",
+        ApplyBehavior::Applied,
+        CompensateBehavior::Failed,
+    );
+    let eng_a_hook = Arc::clone(&engine_a);
+    s2.on_compensate = Some(Arc::new(move || {
+        eng_a_hook.set_p0_latch(true);
+    }));
+
+    let rep_a = engine_a.execute(
+        TxRequest {
+            target_profile_id: "p_comp_fail_cancel".to_string(),
+            generation: 1,
+            expected_resource_rev: 1,
+            now_awake_ns: 100,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(s1), Box::new(s2)],
+        },
+        || PersistOutcome::NotApplied {
+            reason: "persist failed".to_string(),
+        },
+    );
+    assert_ne!(
+        rep_a.outcome,
+        TxOutcome::RolledBack,
+        "p0_latch cancel after CompensationFailed must never return RolledBack"
+    );
+    assert_eq!(rep_a.outcome, TxOutcome::PartiallyApplied);
+    assert!(rep_a.mode_reapply_pending);
+    assert_eq!(
+        store_a.snapshot().observed.domain_health.get("ec").copied(),
+        Some(HardwareHealth::Degraded),
+        "degraded domain health must be preserved on p0_latch cancel"
+    );
+    assert_eq!(
+        store_a.snapshot().transition_status,
+        TransitionStatus::PartialDegraded
+    );
+
+    // Part B: p0_latch engaged during StaleRev reconcile_with_winner error.
+    let dir_b = tempfile::TempDir::new().unwrap();
+    let jpath_b = dir_b.path().join("r4_2_b.jsonl");
+    let store_b = Arc::new(StateStore::default());
+    store_b.commit_transition(|st| {
+        *st.transition_status = TransitionStatus::Converged;
+        st.observed
+            .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+    });
+    let journal_b = Arc::new(TxJournal::new(&jpath_b));
+    let engine_b = Arc::new(ProfileTxEngine::new(
+        Arc::clone(&store_b),
+        Arc::clone(&journal_b),
+    ));
+
+    let b1 = ConfigurableStep::new(
+        "ec.skipped",
+        ApplyBehavior::SkippedUnsupported,
+        CompensateBehavior::Swapped,
+    );
+    let mut b2 = ConfigurableStep::new(
+        "ec.stale_reconcile_err",
+        ApplyBehavior::Applied,
+        CompensateBehavior::StaleRev(9),
+    );
+    b2.reconcile_fails = true;
+    let eng_b_hook = Arc::clone(&engine_b);
+    b2.on_reconcile = Some(Arc::new(move || {
+        eng_b_hook.set_p0_latch(true);
+    }));
+
+    let rep_b = engine_b.execute(
+        TxRequest {
+            target_profile_id: "p_stale_err_cancel".to_string(),
+            generation: 1,
+            expected_resource_rev: 1,
+            now_awake_ns: 200,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(b1), Box::new(b2)],
+        },
+        || PersistOutcome::NotApplied {
+            reason: "persist failed".to_string(),
+        },
+    );
+    assert_eq!(
+        rep_b.outcome,
+        TxOutcome::Unknown,
+        "p0_latch cancel after StaleRev reconcile_with_winner error must force Unknown"
+    );
+    assert!(rep_b.mode_reapply_pending);
+    assert_eq!(
+        store_b.snapshot().transition_status,
+        TransitionStatus::Unknown
+    );
+    assert_eq!(
+        store_b.snapshot().observed.domain_health.get("ec").copied(),
+        Some(HardwareHealth::Unknown),
+        "unknown domain health must be applied on p0_latch cancel"
+    );
 }

@@ -48,7 +48,9 @@ pub struct ActionExecutor {
     pub(crate) clock: Arc<dyn DeterministicClock>,
     pub(crate) read_only_preview: AtomicBool,
     pub(crate) hardware_port: Option<Arc<dyn ActionHardwarePort>>,
-    pub(crate) dispatch_lock: Mutex<()>,
+    pub(crate) dispatch_lock: Mutex<Option<u64>>,
+    pub(crate) profile_io_lock: Mutex<()>,
+    pub(crate) fan_curves_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
     idempotency_cv: Condvar,
 }
@@ -74,7 +76,9 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: None,
-            dispatch_lock: Mutex::new(()),
+            dispatch_lock: Mutex::new(None),
+            profile_io_lock: Mutex::new(()),
+            fan_curves_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -103,7 +107,9 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: Some(hardware_port),
-            dispatch_lock: Mutex::new(()),
+            dispatch_lock: Mutex::new(None),
+            profile_io_lock: Mutex::new(()),
+            fan_curves_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -129,10 +135,10 @@ impl ActionExecutor {
             .unresolved_count()
     }
 
-    /// Explicitly reconciles and unpins a previously unresolved idempotency entry (`F-08`).
+    /// Explicitly reconciles and unpins a previously unresolved idempotency entry (`F-08`, `R5-6`).
     pub fn reconcile_unresolved_idempotency(&self, principal: &str, key: &str) -> bool {
         let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-        cache.reconcile_unresolved(principal, key)
+        matches!(cache.reconcile_unresolved(principal, key), Ok(true))
     }
 
     /// Computes an absolute monotonic awake-clock deadline (`ns`) from an ingress timestamp and
@@ -290,10 +296,9 @@ impl ActionExecutor {
     }
 
     /// Expires due leases at the current deterministic dual clock (`Awake` + `Boot`) and
-    /// reconciles the effective profile back to the next eligible `TempProfile` lease or
-    /// `base_profile_id` (`F-05`, `F-11`, issue #55).
+    /// reconciles `TempProfile` and `TempFanCurves` hardware state (`F-05`, `F-11`, `R5-5`).
     pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
-        let (now_ns, now_boot, needs_reconcile) = {
+        let (now_ns, now_boot, needs_temp, fan_expired) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -301,7 +306,10 @@ impl ActionExecutor {
             let temp_expired = expired
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempProfile);
-            let needs = if temp_expired {
+            let fan_expired = expired
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempFanCurves);
+            let needs_temp = if temp_expired {
                 true
             } else {
                 let snap = self.state_store.load();
@@ -317,54 +325,86 @@ impl ActionExecutor {
                         && snap.desired.base_profile_id.is_empty()
                         && !snap.desired.active_profile_id.is_empty())
             };
-            (now_ns, now_boot, needs)
+            (now_ns, now_boot, needs_temp, fan_expired)
         };
-        if !needs_reconcile {
-            return Ok(None);
-        }
-        self.reconcile_temp_profile_io(now_ns, now_boot, true)
+        let fan_res = if fan_expired {
+            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        } else {
+            Ok(())
+        };
+        let temp_res = if needs_temp {
+            self.reconcile_temp_profile_io(now_ns, now_boot, true)
+        } else {
+            Ok(None)
+        };
+        fan_res?;
+        temp_res
     }
 
-    /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` state
-    /// back to the next eligible lease or `base_profile_id` (`F-11`, issue #55).
+    /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
+    /// `TempFanCurves` state (`F-11`, `R5-5`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
-        let (now_ns, now_boot, revoked_count, temp_revoked) = {
+        let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
             let revoked = self.lease_manager.revoke_session(session);
-            let count = revoked.len();
             let temp = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempProfile);
-            (now_ns, now_boot, count, temp)
+            let fan = revoked
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempFanCurves);
+            (now_ns, now_boot, revoked.len(), temp, fan)
         };
-        if temp_revoked {
-            let _ = self.reconcile_temp_profile_io(now_ns, now_boot, true)?;
-        }
-        Ok(revoked_count)
+        let temp_res = if temp_revoked {
+            self.reconcile_temp_profile_io(now_ns, now_boot, true)
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let fan_res = if fan_revoked {
+            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        } else {
+            Ok(())
+        };
+        temp_res?;
+        fan_res?;
+        Ok(count)
     }
 
-    /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` (e.g., on AC/battery
-    /// switch or suspend/resume) and reconciles `TempProfile` state (`F-05`, `F-11`, issue #55).
+    /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` and reconciles
+    /// `TempProfile` and `TempFanCurves` state (`F-05`, `F-11`, `R5-5`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
-        let (now_ns, now_boot, revoked_count, temp_revoked) = {
+        let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
             let revoked = self
                 .lease_manager
                 .revoke_power_state_bound_dual(now_ns, now_boot);
-            let count = revoked.len();
             let temp = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempProfile);
-            (now_ns, now_boot, count, temp)
+            let fan = revoked
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempFanCurves);
+            (now_ns, now_boot, revoked.len(), temp, fan)
         };
-        if temp_revoked {
-            let _ = self.reconcile_temp_profile_io(now_ns, now_boot, true)?;
-        }
-        Ok(revoked_count)
+        let temp_res = if temp_revoked {
+            self.reconcile_temp_profile_io(now_ns, now_boot, true)
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let fan_res = if fan_revoked {
+            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        } else {
+            Ok(())
+        };
+        temp_res?;
+        fan_res?;
+        Ok(count)
     }
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
@@ -385,9 +425,22 @@ impl ActionExecutor {
             || effective_domain_health(observed_ec, arbiter_ec) == HardwareHealth::Poisoned
     }
 
-    /// Reconciles `TempProfile` hardware + `StateStore` state WITHOUT holding `dispatch_lock`
-    /// or `StateStore::writer_lock` across blocking hardware I/O (`F-11`).
+    /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
+    /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn reconcile_temp_profile_io(
+        &self,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+        degrade_on_error: bool,
+    ) -> Result<Option<String>, ActionError> {
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.reconcile_temp_profile_io_locked(now_ns, now_boot, degrade_on_error)
+    }
+
+    pub(crate) fn reconcile_temp_profile_io_locked(
         &self,
         now_ns: u64,
         now_boot: BootTimestamp,
@@ -444,17 +497,34 @@ impl ActionExecutor {
         }
 
         let post_io_now_ns = self.clock.awake_now().as_nanos();
+        let post_io_now_boot = self.clock.boot_now();
+        let mut committed = false;
         let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.active_profile_id = target_profile.clone();
-            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            let post_eff = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                post_io_now_ns,
+                post_io_now_boot,
+            );
+            let post_target =
+                effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
+            if post_target == target_profile {
+                st.desired.active_profile_id = target_profile.clone();
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+                if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                    *st.transition_status = TransitionStatus::Converged;
+                }
+                committed = true;
+            }
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-            if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                *st.transition_status = TransitionStatus::Converged;
-            }
         });
-        self.publish_profile_applied(target_profile.clone(), rev);
-        Ok(Some(target_profile))
+        if committed {
+            self.publish_profile_applied(target_profile.clone(), rev);
+            Ok(Some(target_profile))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn publish_profile_applied(&self, profile_id: String, generation: u64) {
@@ -688,18 +758,23 @@ impl ActionExecutor {
                     | ActionOutcome::PartiallyApplied { .. }
                     | ActionOutcome::OutcomeUnknown { .. }
             ) {
-                let notify = {
+                let (persist_err, notify) = {
                     let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-                    cache.commit_completed(
+                    let res = cache.commit_completed(
                         Arc::clone(&guard.principal),
                         Arc::clone(&guard.key),
                         outcome.clone(),
                     );
                     guard.armed = false;
-                    cache.has_waiters()
+                    (res.is_err(), cache.has_waiters())
                 };
                 if notify {
                     self.idempotency_cv.notify_all();
+                }
+                if persist_err {
+                    self.state_store.commit_transition(|st| {
+                        st.applied.durability_unknown = true;
+                    });
                 }
             }
         }

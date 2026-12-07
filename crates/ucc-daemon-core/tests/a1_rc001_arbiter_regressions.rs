@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Regression tests for WP-A1-1 / A1-RC-001 (`F-02`, `F-06`, `F-29`):
+//! Regression tests for WP-A1-1 / A1-RC-001 (`F-02`, `F-06`):
 //! - `F-02`: Atomic `(OwnershipState, p0_latch, epoch)` packing, synchronized enqueue (zero
 //!   spurious `StaleEpoch` for `P0Safety` vs `engage_p0_fence`), `in_flight` published before
-//!   `TASK_STARTED`, and `claim_ownership()` quiescence check across ALL 6 `HardwareDomain::ALL`.
+//!   `TASK_STARTED`, quiescence preservation when queued tasks are cancelled (`R3-1`), and
+//!   `claim_ownership()` quiescence check across ALL 6 `HardwareDomain::ALL`.
 //! - `F-06`: `PhysicalConflictSet` mutual exclusion across `Ec`, `HidLighting`, and `SysfsDevice`
 //!   while allowing `SysfsCpu`/`Nvml`/`BleCooler` parallelism; `ports.rs` alignment with
-//!   `ucc_core::execution::CommandPort` (`ArbiterCommandPort`).
-//! - `F-29`: TLA+ spec & cfg traceability checks and honest bounded-verification coverage.
+//!   `ucc_core::execution::CommandPort` (`ArbiterCommandPort`, bounded `completed_ops` ring `R3-3`).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -409,4 +409,136 @@ fn f06_arbiter_command_port_aligns_with_ucc_core_command_port() {
         Err(DispatchReject::Unauthorized)
     );
     assert_eq!(unbound.cancel(OpId(42)), CancelOutcome::NotFound);
+}
+
+#[test]
+fn r3_1_cancelling_queued_task_does_not_clear_in_flight_of_active_task() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("initial claim");
+
+    let dom = HardwareDomain::SysfsCpu;
+    let t1_entered = Arc::new(Barrier::new(2));
+    let t1_release = Arc::new(Barrier::new(2));
+
+    // T1: active task executing on the domain worker (`in_flight == true`).
+    let a1 = Arc::clone(&arbiter);
+    let e1 = Arc::clone(&t1_entered);
+    let r1 = Arc::clone(&t1_release);
+    let t1 = thread::spawn(move || {
+        a1.execute_sync(
+            dom,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(5),
+            move |_| {
+                e1.wait();
+                r1.wait();
+            },
+        )
+    });
+    t1_entered.wait();
+
+    // T2: queued behind T1 with coalesce key "k".
+    let a2 = Arc::clone(&arbiter);
+    let t2 = thread::spawn(move || {
+        a2.execute_sync(
+            dom,
+            ArbiterPriority::P2Interactive,
+            Some("k".to_string()),
+            Duration::from_secs(5),
+            |_| (),
+        )
+    });
+    while arbiter.queued_count(dom) < 1 {
+        thread::yield_now();
+    }
+
+    // T3: coalesces T2 (invoking `old.cancel(...)` on the caller thread while T1 is active),
+    // then times out while still TASK_PENDING so it prunes itself cleanly from the queue
+    // (leaving `queued_count(dom) == 0` while T1 is still executing).
+    let t3_res = arbiter.execute_sync(
+        dom,
+        ArbiterPriority::P2Interactive,
+        Some("k".to_string()),
+        Duration::from_millis(20),
+        |_| (),
+    );
+    assert!(
+        matches!(t3_res, Err(ArbiterError::TimedOut { .. })),
+        "expected T3 to time out while pending behind T1, got {t3_res:?}"
+    );
+    let t2_res = t2.join().expect("join t2");
+    assert!(
+        matches!(t2_res, Err(ArbiterError::Coalesced { .. })),
+        "expected T2 to be coalesced, got {t2_res:?}"
+    );
+    assert_eq!(arbiter.queued_count(dom), 0, "queue must be empty");
+
+    // Engage P0 fence and attempt `claim_ownership()` while T1 is STILL active.
+    // Because `queued_count == 0`, only `exec.in_flight` blocks `claim_ownership()`;
+    // T2's `cancel()` MUST NOT have cleared `in_flight`.
+    let _ = arbiter.engage_p0_fence(OwnershipState::Fenced(0));
+    let claim_err = arbiter.claim_ownership();
+    assert!(
+        matches!(
+            claim_err,
+            Err(ArbiterError::Fenced {
+                domain: "sysfs_cpu",
+                ..
+            })
+        ),
+        "claim_ownership() MUST reject while T1 is still active, got {claim_err:?}"
+    );
+
+    // Release T1 and verify `claim_ownership()` succeeds once T1 completes.
+    t1_release.wait();
+    t1.join().expect("join t1").expect("t1 ok");
+    arbiter
+        .claim_ownership()
+        .expect("claim_ownership succeeds after T1 completes");
+}
+
+#[test]
+fn r3_3_arbiter_command_port_completed_ops_is_bounded_ring_buffer() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let epoch = arbiter.claim_ownership().expect("claim");
+    let port = ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_secs(2), |_| Ok(()));
+
+    let cap = ArbiterCommandPort::MAX_COMPLETED_OPS;
+    let extra = 8usize;
+    let total = cap + extra;
+    let auth = AuthToken {
+        principal: "uid:1000".into(),
+        generation: epoch,
+    };
+
+    for i in 1..=(total as u64) {
+        let cmd = EffectCommand {
+            op_id: OpId(i),
+            lane: OffloadLane::Read,
+            resource: ResourceKey::new("sysfs.probe"),
+            target: ResourceValue::U64(i),
+            deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
+        };
+        let receipt = port.dispatch(cmd, auth.clone()).expect("dispatch ok");
+        assert_eq!(receipt.op_id, OpId(i));
+    }
+
+    // Oldest `extra` OpIds must have been evicted from the bounded ring buffer.
+    for i in 1..=(extra as u64) {
+        assert_eq!(
+            port.cancel(OpId(i)),
+            CancelOutcome::NotFound,
+            "OpId({i}) should have been evicted"
+        );
+    }
+    // Newest `cap` OpIds must still be retained.
+    assert_eq!(
+        port.cancel(OpId((extra + 1) as u64)),
+        CancelOutcome::AlreadyCompleted
+    );
+    assert_eq!(
+        port.cancel(OpId(total as u64)),
+        CancelOutcome::AlreadyCompleted
+    );
 }

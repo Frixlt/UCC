@@ -90,9 +90,9 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
     },
     WmiFeatureSupport {
         feature: WmiFeature::FanBoost,
-        requirement: DriverRequirement::DriverlessWmiAcpi,
-        transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC register 0x0751 BIT(6)",
+        requirement: DriverRequirement::SignedOemKmdfEvWhql,
+        transport_path: "UWACPIDriver.sys (EV/WHQL KMDF)",
+        notes: "EC register 0x0751 BIT(6): set_fan_boost(true) is fail-closed in Windows preview until a signed KMDF driver with kernel dead-man safety passes HIL gate G-WIN-FAN; read_fan_boost and set_fan_boost(false) remain driverless",
     },
     WmiFeatureSupport {
         feature: WmiFeature::TempSensors,
@@ -165,8 +165,7 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
 /// Returns the Windows driver signing requirement for a [`WmiFeature`].
 pub const fn feature_requirement(feature: WmiFeature) -> DriverRequirement {
     match feature {
-        WmiFeature::FanBoost
-        | WmiFeature::TempSensors
+        WmiFeature::TempSensors
         | WmiFeature::PerfProfile
         | WmiFeature::TdpPl1Pl2Pl4
         | WmiFeature::CtgpDynamicBoost
@@ -175,6 +174,7 @@ pub const fn feature_requirement(feature: WmiFeature) -> DriverRequirement {
         | WmiFeature::WebcamSwitch
         | WmiFeature::LightbarPower => DriverRequirement::DriverlessWmiAcpi,
         WmiFeature::FanControl
+        | WmiFeature::FanBoost
         | WmiFeature::OemMethodPwup
         | WmiFeature::OemMethodSmrw
         | WmiFeature::RawEcArbitraryIo => DriverRequirement::SignedOemKmdfEvWhql,
