@@ -348,8 +348,8 @@ fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
 }
 
 /// Classifies whether a `SetFanProfileCPU` / `SetFanProfileDGPU` points JSON array
-/// requires `ManageHardware` privilege (zero-speed points can drive the water-cooler
-/// fan to 0% via `max(tableCPU, tableGPU)` fallback when `tableWaterCoolerFan` is empty).
+/// requires `ManageHardware` privilege (any zero-speed `<= 0` point in `tableCPU` /
+/// `tableGPU` unconditionally requires `ManageHardware`, `F-07`).
 /// Fail-closed on oversized, overly nested, malformed, or non-array payloads.
 pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
     if points_json.len() > MAX_IPC_FRAME_BYTES

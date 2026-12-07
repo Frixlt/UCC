@@ -741,15 +741,17 @@ void MainWindow::onCopyKeyboardProfileClicked()
       QMessageBox::warning( this, "Copy Failed", "Failed to copy keyboard profile." );
       return;
     }
+    const quint64 lightingGenAtStart = m_keyboardLightingGen;
     m_profileManager->setKeyboardProfileAsync( newId, name, json, this,
-      [this, saveGen, newId, currentName, name]( bool ok, const QString &err ) {
+      [this, saveGen, lightingGenAtStart, newId, currentName, name]( bool ok, const QString &err ) {
         if ( m_closing || !m_keyboardMutationOp.isCurrent( saveGen ) )
           return;
         m_keyboardMutationOp.finish( saveGen );
         if ( ok )
         {
+          const bool lightingUnchanged = ( m_keyboardLightingGen == lightingGenAtStart );
           int newIdx = m_keyboardProfileCombo->findData( newId );
-          if ( newIdx >= 0 )
+          if ( newIdx >= 0 && lightingUnchanged )
             m_keyboardProfileCombo->setCurrentIndex( newIdx );
           statusBar()->showMessage( QString("Keyboard profile '%1' copied to '%2'").arg(currentName, name) );
           updateKeyboardProfileButtonStates();

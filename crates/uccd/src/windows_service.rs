@@ -516,6 +516,10 @@ where
         return Ok(ServerStats::default());
     }
     let _shutdown_guard = BackendShutdownGuard { backend };
+    server.prepare_listener()?;
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
     backend.activate_hardware();
     if server.is_shutdown() {
         return Ok(ServerStats::default());
@@ -548,14 +552,24 @@ where
         lifecycle.mark_stopped(0)?;
         return Ok(Ok(ServerStats::default()));
     }
-    lifecycle.mark_running()?;
 
     let server = NamedPipeServer::with_shutdown_flag(
         transport,
         Arc::clone(&backend) as Arc<dyn UccdBackend>,
-        stop_flag,
+        Arc::clone(&stop_flag),
     );
-    let serve_res = run_named_pipe_server_lifecycle(&server, backend.as_ref());
+    let mut ready_err: Option<ServiceError> = None;
+    let serve_res =
+        run_named_pipe_server_lifecycle_with_readiness(&server, backend.as_ref(), || {
+            if let Err(err) = lifecycle.mark_running() {
+                stop_flag.store(true, Ordering::SeqCst);
+                ready_err = Some(err);
+            }
+        });
+    if let Some(err) = ready_err {
+        let _ = lifecycle.mark_stopped(1);
+        return Err(err);
+    }
     let exit_code = u32::from(serve_res.is_err());
 
     if lifecycle.state() == ServiceState::Running {

@@ -3804,6 +3804,11 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3813,11 +3818,6 @@ macro_rules! impl_uccd_methods {
                     return Err(zbus::fdo::Error::AccessDenied(
                         "Polkit authorization denied".into(),
                     ));
-                }
-                if !(1..=86_400).contains(&seconds) {
-                    return Err(zbus::fdo::Error::InvalidArgs(format!(
-                        "monitor history horizon {seconds} out of range 1..=86400"
-                    )));
                 }
                 self.offload_fdo_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)

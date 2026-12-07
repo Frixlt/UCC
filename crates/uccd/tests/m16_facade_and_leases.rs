@@ -136,7 +136,10 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::SessionBound,
             ttl_ms: None,
-            payload: json!({ "secret": "peer-only" }),
+            payload: json!({
+                "secret": "peer-only",
+                "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":80}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":80}]}"#
+            }),
         }),
         lease: None,
     };

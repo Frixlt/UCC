@@ -1318,7 +1318,225 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             "charge_battery",
         );
 
-        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        struct MuxCapablePlatform {
+            inner: Arc<MockPlatformBackend>,
+            mux_writes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PlatformBackend for MuxCapablePlatform {
+            fn kind(&self) -> PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn capabilities(&self) -> PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_idx)
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_idx)
+            }
+            fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_rpm(fan_idx)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_idx, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fans_auto()
+            }
+            fn read_tdp(&self, index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(index)
+            }
+            fn read_tdp_limits(
+                &self,
+                index: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(index)
+            }
+            fn set_tdp(&self, index: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tdp(index, watts)
+            }
+            fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_perf_profile()
+            }
+            fn set_perf_profile(
+                &self,
+                profile_code: i32,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_perf_profile(profile_code)
+            }
+            fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enable)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode(mode)
+            }
+            fn read_webcam(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_webcam()
+            }
+            fn set_webcam(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_webcam(enabled)
+            }
+            fn read_tcc_offset(&self) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_tcc_offset()
+            }
+            fn set_tcc_offset(&self, offset_c: u8) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tcc_offset(offset_c)
+            }
+            fn read_pwup_level(&self) -> Result<u32, ucc_hardware::PlatformError> {
+                self.inner.read_pwup_level()
+            }
+            fn set_pwup(
+                &self,
+                enable: bool,
+                level: u32,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_pwup(enable, level)
+            }
+            fn set_lightbar_power(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_lightbar_power(enabled)
+            }
+            fn read_fn_lock(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_fn_lock()
+            }
+            fn set_fn_lock(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fn_lock(enabled)
+            }
+            fn read_win_lock(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_win_lock()
+            }
+            fn set_win_lock(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_win_lock(enabled)
+            }
+            fn read_usb_sleep_charging(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_usb_sleep_charging()
+            }
+            fn set_usb_sleep_charging(
+                &self,
+                enabled: bool,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_usb_sleep_charging(enabled)
+            }
+            fn read_charge_thresholds(&self) -> Result<(u8, u8), ucc_hardware::PlatformError> {
+                self.inner.read_charge_thresholds()
+            }
+            fn set_charge_thresholds(
+                &self,
+                start: u8,
+                end: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_charge_thresholds(start, end)
+            }
+            fn set_fan_boost(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_boost(enabled)
+            }
+            fn apply_ramfan_curve(
+                &self,
+                curve: &ucc_hardware::RamFanCurve,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.apply_ramfan_curve(curve)
+            }
+            fn poll_wmi_event(
+                &self,
+            ) -> Result<Option<ucc_hardware::UwccWmiEvent>, ucc_hardware::PlatformError>
+            {
+                self.inner.poll_wmi_event()
+            }
+            fn set_mux_boot_mode(
+                &self,
+                _mode: ucc_hardware::MuxBootMode,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.mux_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn is_deadman_lease_claimed(&self) -> bool {
+                self.inner.is_deadman_lease_claimed()
+            }
+            fn deadman_owner_generation(&self) -> Option<u64> {
+                self.inner.deadman_owner_generation()
+            }
+            fn heartbeat_deadman(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.heartbeat_deadman()
+            }
+            fn heartbeat_deadman_with_proof(
+                &self,
+                proof: ucc_hardware::ThermalCycleProof,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.heartbeat_deadman_with_proof(proof)
+            }
+            fn reset_deadman_lease(&self) {
+                self.inner.reset_deadman_lease()
+            }
+        }
+
+        seed_basic_sysfs(tmp.path(), &sysfs);
+        let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        platform.set_fan_temp(0, 55);
+        platform.set_fan_temp(1, 50);
+        platform.set_fan_speed(0, 40);
+        platform.set_fan_speed(1, 35);
+        platform.set_tdp_limits(0, (15, 90));
+        platform.set_tdp_limits(1, (20, 120));
+        platform.set_tdp_limits(2, (25, 140));
+        platform.set_tdp(0, 45).unwrap();
+        platform.set_tdp(1, 65).unwrap();
+        platform.set_tdp(2, 85).unwrap();
+        platform.set_perf_profile(2).unwrap();
+        platform.set_tcc_offset(10).unwrap();
+
+        let mux_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mux_platform: Arc<dyn PlatformBackend> = Arc::new(MuxCapablePlatform {
+            inner: Arc::clone(&platform),
+            mux_writes: Arc::clone(&mux_writes),
+        });
+
+        let lighting = Arc::new(MockLightingTransport::new());
+        lighting.set_keyboard_caps(Some(KeyboardCapabilities {
+            zones: 1,
+            max_brightness: 255,
+            max_red: 255,
+            max_green: 255,
+            max_blue: 255,
+            led_ids: vec![0],
+        }));
+        lighting.set_lightbar_caps(Some(LightbarCapabilities {
+            zones: 4,
+            max_brightness: 255,
+        }));
+
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: mux_platform,
+            sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        }));
         backend.activate_hardware();
 
         // Healthy baseline: all three SSOT policies permit mutation and seed fixtures succeed.
@@ -1369,6 +1587,15 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
         assert!(
             backend.set_charge_end_threshold(85),
             "{label}: baseline set_charge_end_threshold must succeed"
+        );
+        assert!(
+            backend.set_mux_boot_mode("dgpu_only"),
+            "{label}: baseline set_mux_boot_mode must succeed"
+        );
+        assert_eq!(
+            mux_writes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: baseline set_mux_boot_mode must reach platform backend"
         );
 
         // Induce the blocked state under test.
@@ -1494,6 +1721,7 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
 
         // Clear hardware journal before probing D-Bus mutators so we also verify zero EC writes.
         platform.clear_journal();
+        mux_writes.store(0, std::sync::atomic::Ordering::SeqCst);
 
         let mut updated_prof = custom_prof.clone();
         updated_prof.name = "RCA Gate Profile Updated".to_string();
@@ -1586,6 +1814,11 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             platform.journal().is_empty(),
             "{label}: blocked mutators must not issue EC writes; journal: {:?}",
             platform.journal()
+        );
+        assert_eq!(
+            mux_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{label}: blocked set_mux_boot_mode must not reach platform backend"
         );
 
         backend.shutdown();

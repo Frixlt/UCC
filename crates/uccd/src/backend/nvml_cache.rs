@@ -314,11 +314,12 @@ impl LiveUccdBackend {
         let Some(applied_offset) = self.set_nvidia_power_offset_internal_value(offset) else {
             return false;
         };
-        let target_profile_offset = if (0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&applied_offset) {
-            Some(applied_offset)
-        } else {
-            None
-        };
+        let target_profile_offset =
+            if (NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&applied_offset) {
+                Some(applied_offset)
+            } else {
+                None
+            };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {

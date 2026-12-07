@@ -388,6 +388,7 @@ void DashboardTab::setupUI()
     if(readOnlyPreview){m_previewFanEdited=true;return;}
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int speed=m_waterCoolerFanSelector->itemData(index).toInt();
+    m_waterCoolerReadOp.reset();
     const quint64 gen=m_wcFanWriteOp.begin();
     m_waterCoolerFanSelector->setEnabled(false);
     auto onDone=[this,speed,gen](bool applied,const QString &){
@@ -411,6 +412,7 @@ void DashboardTab::setupUI()
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
     const QString label=m_waterCoolerPumpSelector->itemText(index);
+    m_waterCoolerReadOp.reset();
     const quint64 gen=m_wcPumpWriteOp.begin();
     m_waterCoolerPumpSelector->setEnabled(false);
     m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){

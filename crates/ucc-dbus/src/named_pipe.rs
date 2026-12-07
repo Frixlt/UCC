@@ -293,6 +293,13 @@ pub trait NamedPipeTransport: Send + Sync {
     /// Validated SDDL ACL policy applied to the pipe.
     fn acl_policy(&self) -> &PipeAclPolicy;
 
+    /// Pre-binds the initial listening endpoint before signaling readiness (e.g. `SERVICE_RUNNING`).
+    ///
+    /// Default implementation is a no-op for in-memory/mock transports.
+    fn prepare_listener(&self) -> Result<(), NamedPipeError> {
+        Ok(())
+    }
+
     /// Accepts the next client connection, or returns `Ok(None)` when no further connections
     /// are pending (e.g. mock queue drained or shutdown).
     fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError>;
@@ -830,6 +837,12 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
     /// Returns a reference to the underlying transport.
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    /// Pre-binds the transport's initial listening endpoint before signaling readiness
+    /// (e.g. `SERVICE_RUNNING`).
+    pub fn prepare_listener(&self) -> Result<(), NamedPipeError> {
+        self.transport.prepare_listener()
     }
 
     /// Serves all frames on a single client connection until EOF, shutdown, timeout, or error.
@@ -2328,6 +2341,30 @@ mod win32 {
                 ))
             })
         }
+
+        /// Pre-binds the initial Named Pipe instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`
+        /// before signaling readiness (e.g. `SERVICE_RUNNING`), so pipe-creation errors
+        /// such as `ERROR_ACCESS_DENIED` surface early and clients never observe
+        /// `ERROR_FILE_NOT_FOUND` after readiness (`R4-1`).
+        ///
+        /// Idempotent: returns `Ok(())` if a listening handle is already prepared.
+        pub fn prepare_first_instance(&self) -> Result<(), NamedPipeError> {
+            let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.shutting_down.load(Ordering::SeqCst) {
+                *slot = None;
+                return Err(NamedPipeError::Shutdown);
+            }
+            if slot.is_some() {
+                return Ok(());
+            }
+            let is_first = self.first_instance.load(Ordering::SeqCst);
+            let created = self.create_pipe_instance(is_first)?;
+            if is_first {
+                self.first_instance.store(false, Ordering::SeqCst);
+            }
+            *slot = Some(created);
+            Ok(())
+        }
     }
 
     impl Win32NamedPipeTransport {
@@ -2490,6 +2527,10 @@ mod win32 {
 
         fn acl_policy(&self) -> &PipeAclPolicy {
             &self.acl_policy
+        }
+
+        fn prepare_listener(&self) -> Result<(), NamedPipeError> {
+            self.prepare_first_instance()
         }
 
         fn signal_shutdown(&self) {

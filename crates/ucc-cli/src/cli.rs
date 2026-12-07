@@ -638,10 +638,16 @@ pub enum ChargingAction {
     #[command(visible_alias = "set_thresholds")]
     SetThresholds {
         /// Start charging threshold % (20-95)
-        #[arg(value_parser = clap::value_parser!(i32).range(20..=95))]
+        #[arg(value_parser = clap::value_parser!(i32).range(
+            i64::from(*ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start())
+                ..=i64::from(*ucc_dbus::CHARGE_START_THRESHOLD_RANGE.end())
+        ))]
         start: i32,
         /// End / stop charging threshold % (20-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(20..=100))]
+        #[arg(value_parser = clap::value_parser!(i32).range(
+            i64::from(*ucc_dbus::CHARGE_END_THRESHOLD_RANGE.start())
+                ..=i64::from(*ucc_dbus::CHARGE_END_THRESHOLD_RANGE.end())
+        ))]
         end: i32,
     },
 }

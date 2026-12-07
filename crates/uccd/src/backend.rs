@@ -592,6 +592,7 @@ pub struct LiveUccdBackend {
     pub(super) latest_fans: RwLock<Option<FanTickSnapshot>>,
     pub(super) latest_fan_rpms: RwLock<Vec<Option<u32>>>,
     pub(super) fan_control_enabled: AtomicBool,
+    pub(super) deadman_cycle_seq: AtomicU64,
 
     pub(super) cooler_controller: Arc<Mutex<CoolerController>>,
     pub(super) water_cooler_enabled: AtomicBool,
@@ -899,13 +900,37 @@ impl LiveUccdBackend {
             cooling::apply_saved_wc_led_preference(&mut cooler_ctrl, led_val);
         }
         let (signal_tx, _) = broadcast::channel(256);
-        let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
+        let clock: Arc<dyn Clock> = Arc::new(RealClock);
+        let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new_with_boot_id(
             deps.sys_root.join("var/lib/ucc/tx_journal.json"),
+            clock.boot_id(),
         ));
 
         let seed_tx_id = match tx_journal.replay_and_recover() {
             Ok(r) => {
-                if !ucc_config::is_read_only_preview()
+                // F-05: Distinguish current-boot unresolved transactions (keep fail-closed) from
+                // confirmed prior-boot transactions (attributed to a previous boot_id, safely
+                // cleared on fresh boot). Legacy unattributed v1 records remain fail-closed.
+                let all_confirmed_prior_boot = r.unresolved_current_boot_tx_ids.is_empty()
+                    && !r.unresolved_prior_boot_tx_ids.is_empty()
+                    && r.unresolved_prior_boot_tx_ids
+                        .iter()
+                        .all(|id| r.tx_boot_ids.contains_key(id));
+                if !r.unresolved_current_boot_tx_ids.is_empty() {
+                    tracing::warn!(
+                        current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
+                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
+                        "TxJournal replay found unresolved transactions from current boot; mutations remain blocked"
+                    );
+                } else if all_confirmed_prior_boot {
+                    tracing::info!(
+                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
+                        "TxJournal replay cleared stale unresolved transactions from prior boot"
+                    );
+                    if !ucc_config::is_read_only_preview() {
+                        let _ = tx_journal.compact(&[]);
+                    }
+                } else if !ucc_config::is_read_only_preview()
                     && r.unresolved_tx_ids.is_empty()
                     && std::fs::metadata(tx_journal.path())
                         .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
@@ -921,9 +946,9 @@ impl LiveUccdBackend {
             device_name: deps.device_name,
             platform: deps.platform,
             uwcc_info,
-            clock: Arc::new(RealClock),
+            clock: Arc::clone(&clock),
             facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
-                Arc::new(RealClock),
+                clock,
                 Arc::clone(&tx_journal),
                 crate::facade::capability_snapshot_from_platform(&capabilities),
                 ucc_config::is_read_only_preview(),
@@ -954,6 +979,7 @@ impl LiveUccdBackend {
             latest_fans: RwLock::new(None),
             latest_fan_rpms: RwLock::new(Vec::new()),
             fan_control_enabled: AtomicBool::new(fan_enabled),
+            deadman_cycle_seq: AtomicU64::new(0),
             cooler_controller: Arc::new(Mutex::new(cooler_ctrl)),
             water_cooler_enabled: AtomicBool::new(initial_wc_enabled),
             water_cooler_user_disabled: AtomicBool::new(initial_wc_user_disabled),
@@ -2490,6 +2516,9 @@ impl LiveUccdBackend {
             self.mark_startup_degraded(false);
             self.set_activation_pending(false);
             self.facade.mark_running(false);
+            if applied_profile && !self.is_vendor_unsupported() {
+                let _ = self.facade.mark_reconciled();
+            }
         }
         tracing::info!(
             prime_ms,
@@ -2815,8 +2844,11 @@ impl LiveUccdBackend {
         let _ = self
             .facade
             .pending_power_change_temp_profile_target(&base_id);
-        self.cooler_suspending.store(true, Ordering::SeqCst);
-        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        {
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            self.cooler_suspending.store(true, Ordering::SeqCst);
+            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        }
         self.platform.reset_deadman_lease();
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -3088,16 +3120,22 @@ impl LiveUccdBackend {
                 {
                     false
                 } else {
-                    self.facade.mark_running(self.is_vendor_unsupported());
-                    // F-28 / R2-1 / R2-2: If a preceding suspend timed out or was superseded after
-                    // `mark_suspending_immediate()` engaged `Revoking`, or if the arbiter is still
-                    // `Fenced`, `mark_running` is a no-op when lifecycle remained `Running`.
-                    // Reclaim ownership when thermal safety permits, or arm
-                    // `thermal_watchdog_fenced` so subsequent `tick_fans_once` cycles can read
-                    // sensors and lift the fence once thermal safety returns to `Normal`.
-                    if !self.is_ec_poisoned()
-                        && self.facade.state_store().load().observed.lifecycle
-                            == ucc_contracts::LifecycleState::Running
+                    let marked_running = self.facade.try_mark_running(self.is_vendor_unsupported());
+                    // F-28 / R2-1 / R2-2 / R2-4:
+                    // 1. If `try_mark_running` left lifecycle in `Resuming` (e.g. blocked by
+                    //    `ResumePreconditionFailed` while thermal watchdog is active), arm
+                    //    `thermal_watchdog_fenced` so `tick_fans_once` continues polling sensors
+                    //    and completes `Resuming -> Running` recovery once `Normal`.
+                    // 2. If lifecycle remained `Running` while arbiter is still `Revoking`/`Fenced`,
+                    //    reclaim ownership when thermal safety permits, or arm
+                    //    `thermal_watchdog_fenced` on claim failure or thermal override block so
+                    //    the next `tick_fans_once` retries instead of leaving a permanent fence.
+                    let lc_after = self.facade.state_store().load().observed.lifecycle;
+                    if !self.is_ec_poisoned() && lc_after == ucc_contracts::LifecycleState::Resuming
+                    {
+                        self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                    } else if !self.is_ec_poisoned()
+                        && lc_after == ucc_contracts::LifecycleState::Running
                         && matches!(
                             self.facade.arbiter().ownership(),
                             ucc_contracts::OwnershipState::Revoking(_)
@@ -3107,10 +3145,17 @@ impl LiveUccdBackend {
                         if !self.facade.is_manual_thermal_override_blocked() {
                             if self.facade.arbiter().claim_ownership().is_ok() {
                                 self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+                            } else {
+                                self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                             }
                         } else {
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }
+                    } else if marked_running
+                        && !self.is_ec_poisoned()
+                        && lc_after == ucc_contracts::LifecycleState::Running
+                    {
+                        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                     }
                     true
                 }
@@ -3118,6 +3163,9 @@ impl LiveUccdBackend {
             if !entered_running {
                 release_resuming_if_superseded();
                 return;
+            }
+            if applied_profile && !self.is_vendor_unsupported() {
+                let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
             if !self.is_lid_closed() {
