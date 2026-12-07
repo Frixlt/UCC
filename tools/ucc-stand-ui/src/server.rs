@@ -643,6 +643,7 @@ pub struct InteractiveGuiServer {
     listener: TcpListener,
     bound_addr: SocketAddr,
     controller: Arc<Mutex<InteractiveGuiController>>,
+    playback_control: PlaybackControl,
 }
 
 impl InteractiveGuiServer {
@@ -656,10 +657,12 @@ impl InteractiveGuiServer {
         }
         let listener = TcpListener::bind(addr)?;
         let bound_addr = listener.local_addr()?;
+        let playback_control = controller.playback_control();
         Ok(Self {
             listener,
             bound_addr,
             controller: Arc::new(Mutex::new(controller)),
+            playback_control,
         })
     }
 
@@ -670,7 +673,12 @@ impl InteractiveGuiServer {
     /// Serves a single HTTP request (useful for deterministic testing).
     pub fn serve_one(&mut self) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        handle_http_connection(stream, self.bound_addr, &self.controller)
+        handle_http_connection(
+            stream,
+            self.bound_addr,
+            &self.controller,
+            &self.playback_control,
+        )
     }
 
     /// Runs the interactive HTTP server loop with bounded per-connection concurrency,
@@ -759,6 +767,7 @@ impl InteractiveGuiServer {
             }
             slot.mark_accepted();
             let controller = Arc::clone(&self.controller);
+            let playback_control = self.playback_control.clone();
             let bound_addr = self.bound_addr;
             if let Err(err) = thread::Builder::new()
                 .name("ucc-gui-conn".to_owned())
@@ -768,6 +777,7 @@ impl InteractiveGuiServer {
                         stream,
                         bound_addr,
                         &controller,
+                        &playback_control,
                         timeout,
                     ) {
                         let _ = writeln!(io::stderr(), "GUI connection error (ignored): {err}");
@@ -962,14 +972,22 @@ fn handle_http_connection(
     stream: TcpStream,
     bound_addr: SocketAddr,
     controller: &Mutex<InteractiveGuiController>,
+    playback_control: &PlaybackControl,
 ) -> io::Result<()> {
-    handle_http_connection_with_timeout(stream, bound_addr, controller, SOCKET_IO_TIMEOUT)
+    handle_http_connection_with_timeout(
+        stream,
+        bound_addr,
+        controller,
+        playback_control,
+        SOCKET_IO_TIMEOUT,
+    )
 }
 
 fn handle_http_connection_with_timeout(
     stream: TcpStream,
     bound_addr: SocketAddr,
     controller: &Mutex<InteractiveGuiController>,
+    playback_control: &PlaybackControl,
     timeout: Duration,
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
@@ -1322,11 +1340,18 @@ fn handle_http_connection_with_timeout(
             }
             match serde_json::from_slice::<GuiActionRequest>(&body) {
                 Ok(req) => {
+                    match &req {
+                        GuiActionRequest::Pause => playback_control.pause(),
+                        GuiActionRequest::Stop => playback_control.stop(),
+                        _ => {}
+                    }
                     let apply_res = {
                         let mut guard = controller
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.apply(req)
+                        guard
+                            .apply(req)
+                            .map_err(|err| (err, guard.operation_status()))
                     };
                     match apply_res {
                         Ok(state) => {
@@ -1334,13 +1359,7 @@ fn handle_http_connection_with_timeout(
                                 .map_err(|e| io::Error::other(e.to_string()))?;
                             write_resp("200 OK", "application/json", &out)
                         }
-                        Err(err) => {
-                            let err_status = {
-                                let guard = controller
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                guard.operation_status()
-                            };
+                        Err((err, err_status)) => {
                             let out = serde_json::to_vec(&serde_json::json!({
                                 "error": err.to_string(),
                                 "playing": err_status.playing,
@@ -1736,10 +1755,12 @@ mod tests {
             timeout: Duration,
         ) -> Self {
             let addr = listener.local_addr().unwrap();
+            let playback_control = ctrl.playback_control();
             let server = InteractiveGuiServer {
                 listener,
                 bound_addr: addr,
                 controller: Arc::new(Mutex::new(ctrl)),
+                playback_control,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
@@ -3645,6 +3666,122 @@ mod tests {
                 );
                 assert_eq!(g.verdict, r.verdict, "step {step} verdict");
             }
+        }
+    }
+
+    #[test]
+    fn gui_http_concurrent_pause_and_stop_interrupt_in_flight_play_burst() {
+        for (action_name, expected_phase) in [
+            ("pause", PlaybackPhase::Paused),
+            ("stop", PlaybackPhase::Stopped),
+        ] {
+            let entered_step2 = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_step2_hook = Arc::clone(&entered_step2);
+            let saw_signal = Arc::new(AtomicBool::new(false));
+            let saw_signal_hook = Arc::clone(&saw_signal);
+
+            let clock = PlaybackClock::new().with_step_hook(move |step, status, ctrl| {
+                assert_eq!(status.phase, PlaybackPhase::Playing);
+                assert!(status.playing);
+                if step == 2 {
+                    {
+                        let (lock, cvar) = &*entered_step2_hook;
+                        let mut flag = lock.lock().unwrap();
+                        *flag = true;
+                        cvar.notify_all();
+                    }
+                    // Wait cooperatively for the concurrent HTTP Pause/Stop request to signal
+                    // `PlaybackControl` before it attempts to acquire `controller.lock()`.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if ctrl.is_paused() || ctrl.is_stopped() {
+                            saw_signal_hook.store(true, Ordering::Release);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+
+            let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline)
+                .with_playback_clock(clock);
+            let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+            let guard = TestServerGuard::spawn(server);
+            let addr = guard.addr();
+            let port = addr.port();
+
+            // Launch a long Play burst in a background thread.
+            let play_handle = thread::spawn(move || {
+                let payload = r#"{"action":"play","steps":20}"#;
+                http_request(
+                    addr,
+                    &format!(
+                        "POST /api/action HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: {}
+
+{payload}",
+                        payload.len()
+                    ),
+                )
+            });
+
+            // Wait until the Play burst is actively holding `controller.lock()` at step 2.
+            {
+                let (lock, cvar) = &*entered_step2;
+                let mut flag = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !*flag {
+                    let rem = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("Play burst did not reach step 2 in time");
+                    let (g, wait_res) = cvar.wait_timeout(flag, rem).unwrap();
+                    flag = g;
+                    assert!(
+                        !wait_res.timed_out() || *flag,
+                        "Play burst did not reach step 2 in time"
+                    );
+                }
+            }
+
+            // Send concurrent HTTP Pause/Stop while Play is still executing.
+            let ctrl_payload = format!(r#"{{"action":"{action_name}"}}"#);
+            let (ctrl_head, ctrl_body) = http_request(
+                addr,
+                &format!(
+                    "POST /api/action HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: {}
+
+{ctrl_payload}",
+                    ctrl_payload.len()
+                ),
+            );
+            assert!(
+                ctrl_head.starts_with("HTTP/1.1 200 OK"),
+                "{action_name} returned non-200: {ctrl_head}"
+            );
+            let ctrl_state: InteractiveGuiState = serde_json::from_str(&ctrl_body).unwrap();
+            assert_eq!(ctrl_state.operation_status.phase, expected_phase);
+            assert!(!ctrl_state.playing);
+            assert_eq!(ctrl_state.model.inspector.current_step, 2);
+
+            let (play_head, play_body) = play_handle.join().expect("play thread panicked");
+            assert!(
+                play_head.starts_with("HTTP/1.1 200 OK"),
+                "play returned non-200: {play_head}"
+            );
+            let play_state: InteractiveGuiState = serde_json::from_str(&play_body).unwrap();
+            assert_eq!(play_state.operation_status.phase, expected_phase);
+            assert_eq!(play_state.operation_status.last_completed_steps, 2);
+            assert!(!play_state.playing);
+            assert_eq!(play_state.model.inspector.current_step, 2);
+            assert!(
+                saw_signal.load(Ordering::Acquire),
+                "step hook must observe cooperative {action_name} signal before Play finishes"
+            );
         }
     }
 }

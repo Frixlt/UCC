@@ -49,7 +49,103 @@ const RUNTIME_BINARIES: [(&str, &str); 7] = [
     ("ucc-import-check", "lib/ucc"),
 ];
 
-const USAGE: &str = "Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions [dir]|manpages [dir]|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|help>";
+const USAGE: &str = "Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions [dir]|manpages [dir]|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|semantic-check [--inventory-only]|help>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemanticCheckArgs {
+    inventory_only: bool,
+}
+
+fn parse_semantic_check_args(args: &[String]) -> Result<SemanticCheckArgs, String> {
+    let mut inventory_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "--inventory-only" => {
+                if inventory_only {
+                    return Err("Duplicate --inventory-only flag".to_string());
+                }
+                inventory_only = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown semantic-check flag: {other}"));
+            }
+            other => {
+                return Err(format!(
+                    "semantic-check received unexpected argument '{other}'"
+                ));
+            }
+        }
+    }
+    Ok(SemanticCheckArgs { inventory_only })
+}
+
+struct ReleaseTransactionOutcome {
+    changed: Vec<PathBuf>,
+    sha_updated: bool,
+}
+
+fn execute_release_transaction_with<F>(
+    root: &Path,
+    version: &str,
+    dry_run: bool,
+    resolved_sha: Option<&str>,
+    pkgbuild_paths: &[PathBuf],
+    mut update_pkgbuild_fn: F,
+) -> Result<ReleaseTransactionOutcome, Box<dyn std::error::Error>>
+where
+    F: FnMut(&Path, &str, bool) -> Result<bool, String>,
+{
+    let pre_release_snapshots: Vec<(PathBuf, String)> = if !dry_run {
+        VERSIONED_MANIFESTS
+            .iter()
+            .map(|(rel, _)| {
+                let p = root.join(rel);
+                let orig = fs::read_to_string(&p)?;
+                Ok((p, orig))
+            })
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let changed = bump_versions_in_root(root, version, dry_run)?;
+    let sha_updated = match resolved_sha {
+        Some(digest) => {
+            let mut any = false;
+            let mut sha_res: Result<(), String> = Ok(());
+            for pkgbuild_path in pkgbuild_paths {
+                match update_pkgbuild_fn(pkgbuild_path, digest, dry_run) {
+                    Ok(true) => any = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        sha_res = Err(err);
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = sha_res {
+                if !dry_run {
+                    for (snap_path, snap_content) in pre_release_snapshots.iter().rev() {
+                        if let Err(rb_err) =
+                            xtask::atomic_write_bytes(snap_path, snap_content.as_bytes(), None)
+                        {
+                            eprintln!(
+                                "warning: rollback of {} failed: {rb_err}",
+                                snap_path.display()
+                            );
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+            any
+        }
+        None => false,
+    };
+    Ok(ReleaseTransactionOutcome {
+        changed,
+        sha_updated,
+    })
+}
 
 fn is_help_command(task: &str) -> bool {
     matches!(task, "help" | "--help" | "-h")
@@ -222,55 +318,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => None,
             };
-            let pre_release_snapshots: Vec<(PathBuf, String)> = if !parsed.dry_run {
-                VERSIONED_MANIFESTS
-                    .iter()
-                    .map(|(rel, _)| {
-                        let p = root.join(rel);
-                        let orig = fs::read_to_string(&p)?;
-                        Ok((p, orig))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
-            let changed = bump_versions_in_root(&root, &parsed.version, parsed.dry_run)?;
-            let sha_updated = match &resolved_sha {
-                Some(digest) => {
-                    let mut any = false;
-                    let mut sha_res: Result<(), String> = Ok(());
-                    for pkgbuild_path in &pkgbuild_paths {
-                        match release::update_pkgbuild_sha256(pkgbuild_path, digest, parsed.dry_run)
-                        {
-                            Ok(true) => any = true,
-                            Ok(false) => {}
-                            Err(err) => {
-                                sha_res = Err(err);
-                                break;
-                            }
-                        }
-                    }
-                    if let Err(err) = sha_res {
-                        if !parsed.dry_run {
-                            for (snap_path, snap_content) in pre_release_snapshots.iter().rev() {
-                                if let Err(rb_err) = xtask::atomic_write_bytes(
-                                    snap_path,
-                                    snap_content.as_bytes(),
-                                    None,
-                                ) {
-                                    eprintln!(
-                                        "warning: rollback of {} failed: {rb_err}",
-                                        snap_path.display()
-                                    );
-                                }
-                            }
-                        }
-                        return Err(err.into());
-                    }
-                    any
-                }
-                None => false,
-            };
+            let ReleaseTransactionOutcome {
+                changed,
+                sha_updated,
+            } = execute_release_transaction_with(
+                &root,
+                &parsed.version,
+                parsed.dry_run,
+                resolved_sha.as_deref(),
+                &pkgbuild_paths,
+                release::update_pkgbuild_sha256,
+            )?;
             if parsed.dry_run {
                 println!(
                     "Dry-run complete for version {} ({} files would be updated):",
@@ -466,6 +524,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(
                     "phase3-check failed (one or more Phase 3 CI gates did not pass)".into(),
                 );
+            }
+        }
+        "semantic-check" => {
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parsed = parse_semantic_check_args(&rest)?;
+            let root = repo_root();
+            let root_inventory = arch_check::load_workspace_inventory(&root.join("Cargo.toml"))?;
+            let tools_inventory = xtask::phase3_check::load_tools_workspace_inventory(&root)?;
+            let clippy_result = if parsed.inventory_only {
+                Ok(())
+            } else {
+                let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| root.join("tools/target"));
+                xtask::phase3_check::run_tools_semantic_clippy_check(
+                    &root,
+                    &[
+                        "--profile",
+                        "sim-mode-a",
+                        "--workspace",
+                        "--all-targets",
+                        "--locked",
+                    ],
+                    &target_dir,
+                )
+            };
+            let summarize = |inv: &arch_check::WorkspaceInventory| {
+                let packages: Vec<serde_json::Value> = inv
+                    .packages
+                    .iter()
+                    .map(|pkg| {
+                        let targets: Vec<serde_json::Value> = pkg
+                            .targets
+                            .iter()
+                            .map(|t| {
+                                serde_json::json!({
+                                    "name": t.name,
+                                    "kinds": t.kinds,
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "name": pkg.name,
+                            "features": pkg.features,
+                            "targets": targets,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "workspace_root": inv.workspace_root.display().to_string(),
+                    "package_count": inv.packages.len(),
+                    "target_count": inv.packages.iter().map(|p| p.targets.len()).sum::<usize>(),
+                    "feature_count": inv.packages.iter().map(|p| p.features.len()).sum::<usize>(),
+                    "packages": packages,
+                })
+            };
+            let summary = serde_json::json!({
+                "passed": clippy_result.is_ok(),
+                "inventory_only": parsed.inventory_only,
+                "clippy_checked": !parsed.inventory_only,
+                "root_workspace": summarize(&root_inventory),
+                "tools_workspace": summarize(&tools_inventory),
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if let Err(err) = clippy_result {
+                return Err(err.into());
             }
         }
         _ => {
@@ -3329,5 +3463,134 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "--preferences is not valid for restore");
+    }
+
+    #[test]
+    fn parse_semantic_check_args_handles_flag_and_rejects_invalid_inputs() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_semantic_check_args(&s(&[])).unwrap(),
+            SemanticCheckArgs {
+                inventory_only: false
+            }
+        );
+        assert_eq!(
+            parse_semantic_check_args(&s(&["--inventory-only"])).unwrap(),
+            SemanticCheckArgs {
+                inventory_only: true
+            }
+        );
+        assert!(
+            parse_semantic_check_args(&s(&["--inventory-only", "--inventory-only"]))
+                .unwrap_err()
+                .contains("Duplicate --inventory-only")
+        );
+        assert!(parse_semantic_check_args(&s(&["--unknown"]))
+            .unwrap_err()
+            .contains("Unknown semantic-check flag"));
+        assert!(parse_semantic_check_args(&s(&["extra"]))
+            .unwrap_err()
+            .contains("unexpected argument"));
+        assert!(USAGE.contains("semantic-check [--inventory-only]"));
+    }
+
+    #[test]
+    fn release_transaction_rolls_back_all_ten_manifests_when_second_pkgbuild_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tools")).unwrap();
+        fs::create_dir_all(root.join("debian")).unwrap();
+        fs::create_dir_all(root.join("libucc-dbus")).unwrap();
+        fs::create_dir_all(root.join("kernel/uwcc-rs/packaging/arch")).unwrap();
+
+        let initial_files: [(&str, &str); 10] = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"1.1.0\"\n",
+            ),
+            (
+                "tools/Cargo.toml",
+                "[workspace.package]\nversion = \"1.1.0\"\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "project(ucc\n  DESCRIPTION \"Uniwill Control Center (UCC)\"\n  VERSION 1.1.0\n)\nset( UCC_PRERELEASE \"\" )\n",
+            ),
+            (
+                "libucc-dbus/CMakeLists.txt",
+                "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\nif( NOT _ucc_dbus_ver )\n  set( _ucc_dbus_ver \"1.1.0\" )\nendif()\n",
+            ),
+            (
+                "PKGBUILD",
+                "pkgname=ucc-rusted\npkgver=1.1.0\npkgrel=1\nsha256sums=('SKIP')\n",
+            ),
+            (
+                "ucc.spec",
+                "%global dist_version 1.1.0\nName:           ucc\nVersion:        1.1.0\nRelease:        1%{?dist}\n",
+            ),
+            (
+                "package.nix",
+                "{ stdenv, version ? \"1.1.0\", }:\nstdenv.mkDerivation { pname = \"ucc\"; }\n",
+            ),
+            (
+                "debian/changelog",
+                "ucc (1:1.1.0) unstable; urgency=medium\n\n  * Initial.\n\n -- Frixit <Frixlt@users.noreply.github.com>  Thu, 22 Oct 2026 22:00:00 +0300\n",
+            ),
+            (
+                "kernel/uwcc-rs/dkms.conf",
+                "PACKAGE_NAME=\"uwcc-rs\"\nPACKAGE_VERSION=\"1.1.0\"\n",
+            ),
+            (
+                "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+                "pkgname=uwcc-dkms\npkgver=1.1.0\n_dkms_ver=1.1.0\npkgrel=1\nsha256sums=('SKIP')\n",
+            ),
+        ];
+        assert_eq!(initial_files.len(), VERSIONED_MANIFESTS.len());
+        for (rel, content) in &initial_files {
+            fs::write(root.join(rel), content).unwrap();
+        }
+
+        let pkgbuild_paths = [
+            root.join("PKGBUILD"),
+            root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
+        ];
+        let digest = "a".repeat(64);
+        let mut calls = 0usize;
+        let err = execute_release_transaction_with(
+            root,
+            "1.2.0",
+            false,
+            Some(&digest),
+            &pkgbuild_paths,
+            |path, sha, dry_run| {
+                calls += 1;
+                if calls == 1 {
+                    release::update_pkgbuild_sha256(path, sha, dry_run)
+                } else {
+                    Err("simulated second PKGBUILD update failure".to_string())
+                }
+            },
+        )
+        .err()
+        .expect("second PKGBUILD failure must abort release transaction")
+        .to_string();
+
+        assert_eq!(calls, 2);
+        assert!(
+            err.contains("simulated second PKGBUILD update failure"),
+            "unexpected error: {err}"
+        );
+
+        for (rel, expected_content) in &initial_files {
+            let actual = fs::read_to_string(root.join(rel)).unwrap();
+            assert_eq!(
+                actual, *expected_content,
+                "manifest {rel} was not rolled back to its exact pre-release content"
+            );
+        }
+        let checked = check_versions_in_root(root).unwrap();
+        assert_eq!(checked.len(), 10);
+        assert!(checked.iter().all(|(_, ver)| ver == "1.1.0"));
     }
 }

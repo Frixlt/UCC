@@ -143,6 +143,12 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       if(NOT EXISTS "${UCC_SESSION_AGENT_BIN}" OR IS_DIRECTORY "${UCC_SESSION_AGENT_BIN}")
         message(FATAL_ERROR "UCC_SESSION_AGENT_BIN does not point to an existing executable file: ${UCC_SESSION_AGENT_BIN}")
       endif()
+      if(UNIX)
+        execute_process(COMMAND test -x "${UCC_SESSION_AGENT_BIN}" RESULT_VARIABLE _ucc_agent_exec_rc)
+        if(NOT _ucc_agent_exec_rc EQUAL 0)
+          message(FATAL_ERROR "UCC_SESSION_AGENT_BIN is not executable: ${UCC_SESSION_AGENT_BIN}")
+        endif()
+      endif()
       add_custom_command(TARGET test_gui_audit POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${UCC_SESSION_AGENT_BIN}"

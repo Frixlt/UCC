@@ -2875,6 +2875,13 @@ fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport
 
 /// Loads the canonical `cargo metadata` inventory for the isolated `tools/` workspace.
 pub fn load_tools_workspace_inventory(repo_root: &Path) -> Result<WorkspaceInventory, String> {
+    let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
+    if !manifest_meta.is_some_and(|m| m.is_file()) {
+        return Err(format!(
+            "tools/Cargo.toml does not exist or is not a file under {}",
+            repo_root.display()
+        ));
+    }
     load_workspace_inventory(&repo_root.join("tools/Cargo.toml"))
 }
 
@@ -2885,6 +2892,20 @@ pub fn run_tools_semantic_clippy_check(
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
+    let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
+    if !manifest_meta.is_some_and(|m| m.is_file()) {
+        return Err(format!(
+            "tools/Cargo.toml does not exist or is not a file under {}",
+            repo_root.display()
+        ));
+    }
+    let clippy_meta = check_path_no_symlinks(repo_root, "tools/clippy.toml")?;
+    if !clippy_meta.is_some_and(|m| m.is_file()) {
+        return Err(format!(
+            "tools/clippy.toml does not exist or is not a file under {}",
+            repo_root.display()
+        ));
+    }
     run_semantic_clippy_check(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),

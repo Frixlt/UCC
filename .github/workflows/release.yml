@@ -86,9 +86,10 @@ jobs:
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION"
       - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
+          set -euo pipefail
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -101,10 +102,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
-        run: dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast
+        run: |
+          set -euo pipefail
+          dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast | tee /tmp/workspace-release-tests.log
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
+          set -euo pipefail
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'UAPI_EOF'
           #include <stddef.h>
           #include <stdint.h>
@@ -137,14 +141,14 @@ jobs:
           UAPI_CXX_EOF
           rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
-          /tmp/uwcc_ring_buffer_test
+          /tmp/uwcc_ring_buffer_test | tee /tmp/uwcc-kernel-tests.log
           rustc --edition 2021 --test - -o /tmp/uwcc_validation_test <<EOF
           #[path = "${PWD}/kernel/uwcc-rs/src/validation_gen.rs"]
           mod validation_gen;
           #[path = "${PWD}/kernel/uwcc-rs/src/validation.rs"]
           mod validation;
           EOF
-          /tmp/uwcc_validation_test
+          /tmp/uwcc_validation_test | tee -a /tmp/uwcc-kernel-tests.log
           bash -n PKGBUILD
           bash -n ucc.install
           shellcheck -s bash -S warning PKGBUILD
@@ -161,6 +165,83 @@ jobs:
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
           test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
+
+      - name: Record verified test suite counts & stage ucc-e6-verify
+        run: |
+          set -euo pipefail
+          mkdir -p verify-artifact
+          test -x tools/target/sim-mode-a/ucc-e6-verify
+          cp tools/target/sim-mode-a/ucc-e6-verify verify-artifact/ucc-e6-verify
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          SUMMARY_RE = re.compile(
+              r"^test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;",
+              re.MULTILINE,
+          )
+          IGNORED_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+ignored\b", re.MULTILINE)
+
+          def parse_rust_test_log(log_path: Path) -> dict:
+              text = log_path.read_text(encoding="utf-8", errors="replace")
+              matches = SUMMARY_RE.findall(text)
+              if not matches:
+                  raise SystemExit(f"No cargo test summary lines found in {log_path}")
+              passed = sum(int(m[0]) for m in matches)
+              failed = sum(int(m[1]) for m in matches)
+              skipped = sum(int(m[2]) for m in matches)
+              if passed <= 0 or failed != 0:
+                  raise SystemExit(
+                      f"Invalid test counts in {log_path}: passed={passed}, failed={failed}, skipped={skipped}"
+                  )
+              skip_reasons = []
+              if skipped > 0:
+                  ignored_names = IGNORED_RE.findall(text)
+                  if ignored_names:
+                      skip_reasons = [f"ignored: {name}" for name in ignored_names]
+                  else:
+                      skip_reasons = [f"{skipped} test(s) marked #[ignore] in cargo test harness"]
+              return {
+                  "passed": passed,
+                  "failed": failed,
+                  "skipped": skipped,
+                  "skip_reasons": skip_reasons,
+              }
+
+          counts = {
+              "workspace-release-tests": {
+                  "suite": "workspace-release-tests",
+                  "executable": "dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/workspace-release-tests.log")),
+              },
+              "sim-mode-a-tests": {
+                  "suite": "sim-mode-a-tests",
+                  "executable": "cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/sim-mode-a-tests.log")),
+              },
+              "uwcc-kernel-no-std-tests": {
+                  "suite": "uwcc-kernel-no-std-tests",
+                  "executable": "rustc --edition 2021 --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/uwcc-kernel-tests.log")),
+              },
+          }
+          out = Path("verify-artifact/verify-suite-counts.json")
+          out.write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload ucc-e6-verify binary and verified suite counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ucc-e6-verify-bin
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            verify-artifact/ucc-e6-verify
+            verify-artifact/verify-suite-counts.json
 
   dist:
     name: Build vendored archive, release binaries & SBOM
@@ -214,9 +295,18 @@ jobs:
           cp PKGBUILD dist/PKGBUILD
           cp ucc.install dist/ucc.install
 
+      - name: Download ucc-e6-verify binary and verified suite counts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ucc-e6-verify-bin
+          path: verify-artifact
+
       - name: Generate and verify immutable candidate manifest
         run: |
           set -euo pipefail
+          chmod +x verify-artifact/ucc-e6-verify
+          test -x verify-artifact/ucc-e6-verify
+          test -s verify-artifact/verify-suite-counts.json
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           RUST_VERSION="$(rustc --version)"
@@ -224,6 +314,8 @@ jobs:
           import hashlib
           import json
           import os
+          import re
+          import tomllib
           from pathlib import Path
 
           version = os.environ["VERSION"]
@@ -231,10 +323,58 @@ jobs:
           rust_version = os.environ["RUST_VERSION"]
           source_tree_sha = os.environ["GITHUB_SHA"]
           dist_dir = Path("dist")
+          verify_counts_path = Path("verify-artifact/verify-suite-counts.json")
 
           def sha256_file(p: Path) -> str:
               with open(p, "rb") as fh:
                   return hashlib.file_digest(fh, "sha256").hexdigest()
+
+          verify_counts = json.loads(verify_counts_path.read_text(encoding="utf-8"))
+          required_suites = []
+          for key in ("workspace-release-tests", "sim-mode-a-tests", "uwcc-kernel-no-std-tests"):
+              entry = verify_counts.get(key)
+              if (
+                  not isinstance(entry, dict)
+                  or int(entry.get("passed", 0)) <= 0
+                  or int(entry.get("failed", -1)) != 0
+              ):
+                  raise SystemExit(
+                      f"Missing or invalid verified test suite entry {key!r} in {verify_counts_path}"
+                  )
+              required_suites.append(entry)
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_member_count = len(cargo_toml.get("workspace", {}).get("members", []))
+          if workspace_member_count <= 0:
+              raise SystemExit("Unable to determine workspace member count from Cargo.toml")
+          required_suites.append(
+              {
+                  "suite": "offline-tarball-smoke",
+                  "executable": "cargo check --workspace --offline --locked",
+                  "runner": "ubuntu-24.04",
+                  "passed": workspace_member_count,
+                  "failed": 0,
+                  "skipped": 0,
+                  "skip_reasons": [],
+              }
+          )
+
+          semver_match = re.match(
+              r"\Av?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+              r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z",
+              version.strip(),
+          )
+          if not semver_match:
+              raise SystemExit(f"Invalid semantic version: {version!r}")
+          is_ga_12_plus = semver_match.group("prerelease") is None and (
+              int(semver_match.group("major")) >= 2
+              or (int(semver_match.group("major")) == 1 and int(semver_match.group("minor")) >= 2)
+          )
+          evidence_refs = (
+              sorted(p.as_posix() for p in Path("evidence").glob("*.evidence.json") if p.is_file())
+              if is_ga_12_plus
+              else []
+          )
 
           tarball_name = f"ucc-{version}.tar.gz"
           manifest = {
@@ -269,33 +409,28 @@ jobs:
                       "sha256": sha256_file(dist_dir / "ucc.install"),
                       "path": "ucc.install",
                   },
-              ],
-              "required_suites": [
                   {
-                      "suite": "workspace-release-tests",
-                      "executable": "cargo test --workspace --release --locked",
-                      "runner": "ubuntu-24.04",
-                      "passed": 1,
-                      "failed": 0,
-                      "skipped": 0,
-                      "skip_reasons": [],
+                      "name": "RELEASE_MANIFEST.json",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/RELEASE_MANIFEST.json"),
+                      "path": "stage/share/doc/ucc/RELEASE_MANIFEST.json",
                   },
                   {
-                      "suite": "offline-tarball-smoke",
-                      "executable": "cargo check --workspace --offline --locked",
-                      "runner": "ubuntu-24.04",
-                      "passed": 1,
-                      "failed": 0,
-                      "skipped": 0,
-                      "skip_reasons": [],
+                      "name": "SBOM.json",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/SBOM.json"),
+                      "path": "stage/share/doc/ucc/SBOM.json",
                   },
               ],
-              "evidence_refs": [],
+              "required_suites": required_suites,
+              "evidence_refs": evidence_refs,
           }
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+          UCC_E6_VERIFY_BIN="verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
 
       - name: Upload release source tarball, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -324,7 +459,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Download staged release artifacts
@@ -333,13 +468,21 @@ jobs:
           name: source-dist
           path: release-assets
 
+      - name: Download ucc-e6-verify binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ucc-e6-verify-bin
+          path: verify-artifact
+
       - name: Verify immutable candidate manifest before publication
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x verify-artifact/ucc-e6-verify
+          test -x verify-artifact/ucc-e6-verify
           test -s release-assets/candidate-manifest.json
-          python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          UCC_E6_VERIFY_BIN="verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
           VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
           import json
           import os
@@ -407,6 +550,14 @@ jobs:
             fi
           fi
 
+      - name: Checkout main branch for PKGBUILD sync
+        if: "!contains(github.ref_name, '-')"
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          path: main-sync
+          persist-credentials: false
+
       - name: Sync PKGBUILD _release_sha256 on main via PR
         shell: bash
         env:
@@ -424,6 +575,7 @@ jobs:
             exit 1
           fi
 
+          cd main-sync
           MAIN_DISTVER="$(sed -nE "s/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/\1/p" PKGBUILD | head -n 1)"
           if [ "$MAIN_DISTVER" != "$VERSION" ]; then
             echo "Skipping main PKGBUILD sync: main _distver=${MAIN_DISTVER} != release ${VERSION}"

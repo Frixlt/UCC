@@ -908,6 +908,7 @@ impl StandSession {
 
         for step_idx in 1..=steps {
             if let Err(err) = self.step_forward() {
+                clock.set_status(OperationStatus::failed(0));
                 let branch = self
                     .branches
                     .get_mut(&self.active_branch)
@@ -917,8 +918,6 @@ impl StandSession {
                 self.runtime = restored;
                 branch.frames.truncate(orig_frames_len);
                 branch.cursor = orig_cursor;
-                let failed = OperationStatus::failed(0);
-                clock.set_status(failed);
                 return Err(err);
             }
             status.record_step();

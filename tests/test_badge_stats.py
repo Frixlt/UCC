@@ -1684,6 +1684,33 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
 
+    def test_cmd_check_freshness_rejects_dangling_symlink_existing_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            dangling_meta = tmp_dir / "dangling-meta.json"
+            os.symlink(tmp_dir / "missing-target.json", dangling_meta)
+            self.assertTrue(dangling_meta.is_symlink())
+            self.assertFalse(dangling_meta.exists())
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(dangling_meta),
+                        "--commit-sha",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-number",
+                        "1",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("error:", stderr_buf.getvalue())
+            self.assertIn("expected regular file", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

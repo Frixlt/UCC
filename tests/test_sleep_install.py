@@ -629,9 +629,72 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 for forbidden in ('rm ', 'rmmod ', 'modprobe '):
                     self.assertNotIn(forbidden, logged)
                 if os.path.isdir('/run/systemd/system'):
+                    import re
                     self.assertIn('udevadm control --reload-rules', logged)
                     self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
-                    self.assertIn('udevadm trigger --subsystem-match=hidraw', logged)
+                    has_ite_hidraw = False
+                    for hidraw_path in Path('/sys/class/hidraw').glob('hidraw*'):
+                        try:
+                            uevent = (hidraw_path / 'device/uevent').read_text(errors='ignore')
+                        except OSError:
+                            continue
+                        if re.search(r'HID_ID=.*:0000048D:', uevent, re.IGNORECASE):
+                            has_ite_hidraw = True
+                            break
+                    if has_ite_hidraw:
+                        self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw', logged)
+
+    def test_dkms_reload_udev_targets_only_ite_hidraw_devices(self):
+        dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'
+        with tempfile.TemporaryDirectory(prefix='ucc-dkms-ite-') as tmp:
+            root = Path(tmp)
+            stub_bin = root / 'bin'
+            stub_bin.mkdir()
+            log_file = root / 'calls.log'
+
+            (root / 'run/systemd/system').mkdir(parents=True)
+            (root / 'sys/class/hidraw/hidraw0/device').mkdir(parents=True)
+            (root / 'sys/class/hidraw/hidraw0/device/uevent').write_text(
+                'DRIVER=hid-generic\nHID_ID=0003:0000048D:00008291\n'
+            )
+            (root / 'sys/class/hidraw/hidraw1/device').mkdir(parents=True)
+            (root / 'sys/class/hidraw/hidraw1/device/uevent').write_text(
+                'DRIVER=hid-generic\nHID_ID=0003:0000046D:0000C52B\n'
+            )
+            (root / 'sys/module/uwcc_rs').mkdir(parents=True)
+
+            udevadm_stub = stub_bin / 'udevadm'
+            udevadm_stub.write_text(
+                '#!/bin/sh\nprintf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
+            )
+            udevadm_stub.chmod(0o755)
+
+            patched_script = root / 'uwcc-dkms.install'
+            script_text = dkms_install.read_text()
+            script_text = script_text.replace('/run/systemd/system', f'{root}/run/systemd/system')
+            script_text = script_text.replace('/sys/class/hidraw', f'{root}/sys/class/hidraw')
+            script_text = script_text.replace('/sys/module/uwcc_rs', f'{root}/sys/module/uwcc_rs')
+            patched_script.write_text(script_text)
+
+            env = _sanitized_bash_env({
+                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'UCC_HOOK_LOG': str(log_file),
+            })
+            log_file.write_text('')
+            proc = subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; post_upgrade 1.1.3-1 1.1.2-1', 'dkms-ite', str(patched_script)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            logged = log_file.read_text()
+            self.assertIn('udevadm control --reload-rules', logged)
+            self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
+            self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw --sysname-match=hidraw0', logged)
+            self.assertNotIn('hidraw1', logged)
+            self.assertIn('uwcc_rs', proc.stdout)
 
 class PkgbuildParallelismTest(unittest.TestCase):
     def setUp(self):

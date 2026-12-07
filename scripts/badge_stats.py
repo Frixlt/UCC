@@ -576,7 +576,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     meta_path = Path(args.existing_meta)
     existing_meta = None
-    if meta_path.exists() and not meta_path.is_file():
+    if (meta_path.is_symlink() or meta_path.exists()) and not meta_path.is_file():
         raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
     if meta_path.is_file():
         existing_meta = _load_json_dict(meta_path, "existing_meta")

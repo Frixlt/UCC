@@ -4647,6 +4647,10 @@ UNBLOCKED only here
             self.assertIn(field, schema.get("required", []), f"Schema missing required field {field}")
             self.assertIn(field, schema.get("properties", {}), f"Schema missing property {field}")
         self.assertIn("reused_components", schema.get("properties", {}))
+        self.assertEqual(
+            schema["properties"]["required_suites"]["items"]["properties"]["passed"]["minimum"],
+            1,
+        )
 
     def test_candidate_manifest_positive_mock_release_and_negative_controls(self) -> None:
         verifier_bin = self._require_ucc_e6_verify_bin()
@@ -4670,6 +4674,8 @@ UNBLOCKED only here
             art_path: str,
             art_bytes: bytes,
             tested_source_tree_sha: str | None = None,
+            target_triple: str | None = None,
+            component_digest: str | None = None,
             target_release: str = "1.2.0",
             workflow: str = ".github/workflows/release.yml",
         ) -> dict:
@@ -4687,6 +4693,10 @@ UNBLOCKED only here
             }
             if tested_source_tree_sha is not None:
                 rec["tested_source_tree_sha"] = tested_source_tree_sha
+            if target_triple is not None:
+                rec["target_triple"] = target_triple
+            if component_digest is not None:
+                rec["component_digest"] = component_digest
             payload = check_arch_docs.canonical_evidence_payload(rec)
             signed = self._sign_hybrid_via_cli(verifier_bin, ed_seed, ml_seed, payload)
             rec["ed25519_signature_hex"] = signed["ed25519_signature_hex"]
@@ -4740,6 +4750,7 @@ UNBLOCKED only here
                 release_revision=source_tree_sha,
                 art_path="ucc-1.2.0.tar.gz",
                 art_bytes=tarball_bytes,
+                target_triple=target_triple,
             )
             (root / "evidence" / "M16.CORE.evidence.json").write_text(
                 json.dumps(ev_direct, indent=2), encoding="utf-8"
@@ -4752,6 +4763,7 @@ UNBLOCKED only here
                 tested_source_tree_sha=source_tree_sha,
                 art_path="PKGBUILD",
                 art_bytes=pkg_bytes,
+                target_triple=target_triple,
             )
             (root / "evidence" / "STAND.TIER2.evidence.json").write_text(
                 json.dumps(ev_post, indent=2), encoding="utf-8"
@@ -4763,6 +4775,8 @@ UNBLOCKED only here
                 release_revision=reused_source_sha,
                 art_path="evidence/artifacts/uwcc_driver_report.json",
                 art_bytes=reused_driver_bytes,
+                target_triple=target_triple,
+                component_digest=reused_digest,
                 workflow="local-driver-in-vm-attestation",
             )
             (root / "evidence" / "STAND.DRIVER.evidence.json").write_text(
@@ -5039,6 +5053,234 @@ UNBLOCKED only here
                         check_arch_docs.main(["--mode", "release-gate", "--target-release", "1.2.0", "--artifacts-dir", str(art_dir)])
                 self.assertNotEqual(ctx.exception.code, 0)
                 self.assertIn("--artifacts-dir requires --candidate-manifest", err_buf.getvalue())
+
+            # Negative control 7 (F1): consistent target_triple mutation across manifest, artifacts, and evidence
+            # MUST fail hybrid signature verification because target_triple is cryptographically bound.
+            with self.subTest("consistent_target_triple_mutation_fails_signature"):
+                new_triple = "aarch64-unknown-linux-gnu"
+                mut = copy.deepcopy(base_manifest)
+                mut["target_triple"] = new_triple
+                for art_entry in mut["artifacts"]:
+                    art_entry["target"] = new_triple
+                mut_path = art_dir / "mut_consistent_triple.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+
+                ev_files = (
+                    (root / "evidence" / "M16.CORE.evidence.json", ev_direct),
+                    (root / "evidence" / "STAND.TIER2.evidence.json", ev_post),
+                    (root / "evidence" / "STAND.DRIVER.evidence.json", ev_reused),
+                )
+                try:
+                    for ev_file, orig_rec in ev_files:
+                        tampered_rec = copy.deepcopy(orig_rec)
+                        tampered_rec["target_triple"] = new_triple
+                        ev_file.write_text(json.dumps(tampered_rec, indent=2), encoding="utf-8")
+                    sig_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        mut_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertTrue(
+                        any("signature verification failed" in e for e in sig_errs),
+                        sig_errs,
+                    )
+                finally:
+                    for ev_file, orig_rec in ev_files:
+                        ev_file.write_text(json.dumps(orig_rec, indent=2), encoding="utf-8")
+
+            # Negative control 8 (F2): empty evidence_refs rejected for GA release, allowed for prerelease RC
+            with self.subTest("empty_evidence_refs_rejected_for_ga_allowed_for_rc"):
+                mut_ga = copy.deepcopy(base_manifest)
+                mut_ga["evidence_refs"] = []
+                mut_ga_path = art_dir / "mut_empty_ev_ga.json"
+                mut_ga_path.write_text(json.dumps(mut_ga, indent=2), encoding="utf-8")
+                ga_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_ga_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("`evidence_refs` must be non-empty for final GA release" in e for e in ga_errs),
+                    ga_errs,
+                )
+
+                mut_rc = copy.deepcopy(base_manifest)
+                mut_rc["release_version"] = "1.2.0-rc.1"
+                mut_rc["evidence_refs"] = []
+                mut_rc_path = art_dir / "mut_empty_ev_rc.json"
+                mut_rc_path.write_text(json.dumps(mut_rc, indent=2), encoding="utf-8")
+                rc_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_rc_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0-rc.1",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertEqual(rc_errs, [], f"Prerelease RC with empty evidence_refs should pass: {rc_errs}")
+
+            # Negative control 9 (F3): --expected-revision mismatch fails closed (CLI + direct)
+            with self.subTest("expected_revision_mismatch_fails_cli"):
+                wrong_rev = "d" * 40
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc_bad = check_arch_docs.main(
+                        [
+                            "--repo-root",
+                            str(root),
+                            "--mode",
+                            "release-gate",
+                            "--candidate-manifest",
+                            str(manifest_path),
+                            "--artifacts-dir",
+                            str(art_dir),
+                            "--expected-revision",
+                            wrong_rev,
+                            "--trust-anchors",
+                            str(anchors_path),
+                            "--pqc-verifier",
+                            str(verifier_bin),
+                        ]
+                    )
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("expected_revision", err_buf.getvalue())
+
+                out_ok = io.StringIO()
+                err_ok = io.StringIO()
+                with contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
+                    rc_ok = check_arch_docs.main(
+                        [
+                            "--repo-root",
+                            str(root),
+                            "--mode",
+                            "release-gate",
+                            "--candidate-manifest",
+                            str(manifest_path),
+                            "--artifacts-dir",
+                            str(art_dir),
+                            "--expected-revision",
+                            source_tree_sha,
+                            "--trust-anchors",
+                            str(anchors_path),
+                            "--pqc-verifier",
+                            str(verifier_bin),
+                        ]
+                    )
+                self.assertEqual(rc_ok, 0, err_ok.getvalue())
+
+            # Negative control 10 (F4): omitted path without artifacts_dir, null path, null reused_components
+            with self.subTest("omitted_path_and_null_field_rejection"):
+                mut_no_path = copy.deepcopy(base_manifest)
+                del mut_no_path["artifacts"][0]["path"]
+                mut_no_path_file = art_dir / "mut_no_path.json"
+                mut_no_path_file.write_text(json.dumps(mut_no_path, indent=2), encoding="utf-8")
+                # With artifacts_dir provided, omitted path falls back to name and succeeds
+                ok_fallback = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_no_path_file,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertEqual(ok_fallback, [], ok_fallback)
+                # Without artifacts_dir, omitted path fails closed
+                fail_no_dir = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_no_path_file,
+                    artifacts_dir=None,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("omits `path`" in e for e in fail_no_dir),
+                    fail_no_dir,
+                )
+
+                mut_null_path = copy.deepcopy(base_manifest)
+                mut_null_path["artifacts"][0]["path"] = None
+                mut_null_path_file = art_dir / "mut_null_path.json"
+                mut_null_path_file.write_text(json.dumps(mut_null_path, indent=2), encoding="utf-8")
+                null_path_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_null_path_file,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("`path` must be a non-empty string" in e for e in null_path_errs),
+                    null_path_errs,
+                )
+
+                mut_null_reused = copy.deepcopy(base_manifest)
+                mut_null_reused["reused_components"] = None
+                mut_null_reused_file = art_dir / "mut_null_reused.json"
+                mut_null_reused_file.write_text(json.dumps(mut_null_reused, indent=2), encoding="utf-8")
+                null_reused_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_null_reused_file,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("`reused_components` must be an array" in e for e in null_reused_errs),
+                    null_reused_errs,
+                )
+
+            # Control 11 (F5): governing release line matching (1.2.1 / 1.2.0-rc.1 -> 1.2.0) and reused <= target_rank
+            with self.subTest("governing_release_line_and_reused_component_rank"):
+                mut_patch = copy.deepcopy(base_manifest)
+                mut_patch["release_version"] = "1.2.1"
+                mut_patch_file = art_dir / "mut_patch_121.json"
+                mut_patch_file.write_text(json.dumps(mut_patch, indent=2), encoding="utf-8")
+                patch_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_patch_file,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.1",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertEqual(patch_errs, [], f"1.2.1 manifest should accept 1.2.0 governing-line evidence: {patch_errs}")
+
+                ev_200 = build_signed_evidence(
+                    req_id="V2.RELEASE",
+                    release_revision=source_tree_sha,
+                    art_path="ucc-1.2.0.tar.gz",
+                    art_bytes=tarball_bytes,
+                    target_triple=target_triple,
+                    target_release="2.0.0",
+                )
+                (root / "evidence" / "V2.RELEASE.evidence.json").write_text(
+                    json.dumps(ev_200, indent=2), encoding="utf-8"
+                )
+                mut_v2 = copy.deepcopy(base_manifest)
+                mut_v2["release_version"] = "2.0.0"
+                mut_v2["evidence_refs"] = ["evidence/V2.RELEASE.evidence.json"]
+                # reused_components still points to 1.2.0 evidence (rank 1 <= rank 2)
+                mut_v2_file = art_dir / "mut_v2_reused_v12.json"
+                mut_v2_file.write_text(json.dumps(mut_v2, indent=2), encoding="utf-8")
+                v2_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_v2_file,
+                    artifacts_dir=art_dir,
+                    release_version="2.0.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertEqual(v2_errs, [], f"2.0.0 manifest should accept 1.2.0 reused component evidence: {v2_errs}")
 
 
 if __name__ == "__main__":

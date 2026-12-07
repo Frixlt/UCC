@@ -779,8 +779,14 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                         let mut st = clock.status();
                         match next_phase {
                             Some(PlaybackPhase::Completed) => st.mark_completed(1),
-                            Some(PlaybackPhase::Paused) => st.mark_paused(),
-                            Some(PlaybackPhase::Idle) => st = OperationStatus::idle(),
+                            Some(PlaybackPhase::Paused) => {
+                                clock.pause();
+                                st.mark_paused();
+                            }
+                            Some(PlaybackPhase::Idle) => {
+                                clock.reset_signals();
+                                st = OperationStatus::idle();
+                            }
                             _ => {
                                 if st.phase == PlaybackPhase::Failed {
                                     st.mark_idle();
@@ -1235,5 +1241,85 @@ mod tests {
         assert_eq!(summary_stop.operation_status.phase, PlaybackPhase::Stopped);
         let rendered_stop = String::from_utf8(out_stop).unwrap();
         assert!(rendered_stop.contains("[STOPPED] OK (step=1, completed_steps=1)"));
+    }
+
+    #[test]
+    fn interactive_tui_synchronizes_playback_control_signals_on_back_seek_and_replay() {
+        struct SignalObserverWriter {
+            buf: Vec<u8>,
+            ctrl: crate::session::PlaybackControl,
+            snapshots: Vec<(bool, bool, OperationStatus)>,
+        }
+
+        impl io::Write for SignalObserverWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.snapshots.push((
+                    self.ctrl.is_paused(),
+                    self.ctrl.is_stopped(),
+                    self.ctrl.status(),
+                ));
+                Ok(())
+            }
+        }
+
+        let mut session = StandSession::new(12, "tui-signal-sync");
+        let mut clock = PlaybackClock::new();
+        let ctrl = clock.control();
+        let mut writer = SignalObserverWriter {
+            buf: Vec::new(),
+            ctrl: ctrl.clone(),
+            snapshots: Vec::new(),
+        };
+
+        let cmds = b"play 3\nback\nreplay\nseek 2\nstop\nreplay\nq\n";
+        let summary = run_interactive_tui_with_clock(
+            &mut session,
+            &cmds[..],
+            &mut writer,
+            80,
+            false,
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(summary.commands_processed, 7);
+        assert_eq!(summary.final_step, 0);
+        assert!(!summary.playing);
+        assert_eq!(summary.operation_status.phase, PlaybackPhase::Stopped);
+        assert!(!ctrl.is_paused());
+        assert!(ctrl.is_stopped());
+
+        // Snapshots captured on each rendered prompt frame:
+        // [0] initial, [1] after play 3, [2] after back, [3] after replay,
+        // [4] after seek 2, [5] after stop, [6] after replay.
+        assert_eq!(writer.snapshots.len(), 7);
+        assert_eq!(writer.snapshots[0], (false, false, OperationStatus::idle()));
+        assert_eq!(
+            writer.snapshots[1],
+            (false, false, OperationStatus::completed(3))
+        );
+        // StepBack (`back`) synchronizes `paused = true` on PlaybackControl.
+        assert_eq!(
+            writer.snapshots[2],
+            (true, false, OperationStatus::paused(3))
+        );
+        // Replay clears pause/stop signals and resets status to Idle.
+        assert_eq!(writer.snapshots[3], (false, false, OperationStatus::idle()));
+        // Seek synchronizes `paused = true` on PlaybackControl.
+        assert_eq!(
+            writer.snapshots[4],
+            (true, false, OperationStatus::paused(0))
+        );
+        // Stop sets `stopped = true`, `paused = false`.
+        assert_eq!(
+            writer.snapshots[5],
+            (false, true, OperationStatus::stopped(0))
+        );
+        // Replay after Stop clears `stopped = false` and resets status to Idle.
+        assert_eq!(writer.snapshots[6], (false, false, OperationStatus::idle()));
     }
 }

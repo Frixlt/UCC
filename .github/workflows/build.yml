@@ -291,6 +291,7 @@ jobs:
           cargo fetch --manifest-path tools/Cargo.toml --locked
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
+          target/debug/xtask semantic-check --inventory-only
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
@@ -389,6 +390,7 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.89.0"
+          components: clippy
       - name: Verify active MSRV toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |

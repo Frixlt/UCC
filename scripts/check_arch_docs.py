@@ -709,6 +709,12 @@ def canonical_evidence_payload(record: dict) -> bytes:
     if record.get("tested_source_tree_sha") is not None:
         parts.append(_lp_bytes(b"tested_source_tree_sha"))
         parts.append(_lp_bytes(str(record["tested_source_tree_sha"]).encode("utf-8")))
+    if record.get("target_triple") is not None:
+        parts.append(_lp_bytes(b"target_triple"))
+        parts.append(_lp_bytes(str(record["target_triple"]).encode("utf-8")))
+    if record.get("component_digest") is not None:
+        parts.append(_lp_bytes(b"component_digest"))
+        parts.append(_lp_bytes(str(record["component_digest"]).encode("utf-8")))
     return b"".join(parts)
 
 
@@ -1241,6 +1247,20 @@ def check_release_evidence_gate(
     return errors
 
 
+def _governing_release_line(version: str) -> str | None:
+    """Map a SemVer release or prerelease string to its governing release line in RELEASE_ORDER."""
+    m = SEMVER_RELEASE_RE.match(version.strip())
+    if not m:
+        return None
+    major = int(m.group("major"))
+    minor = int(m.group("minor"))
+    if major >= 2:
+        return "2.0.0"
+    if major == 1 and minor >= 2:
+        return "1.2.0"
+    return None
+
+
 def _verify_candidate_evidence_ref(
     *,
     label: str,
@@ -1252,6 +1272,7 @@ def _verify_candidate_evidence_ref(
     expected_source_tree_sha: str | None,
     expected_target_triple: str | None,
     expected_component_digest: str | None = None,
+    allow_earlier_release_line: bool = False,
     artifact_by_rel: dict[str, dict] | None = None,
     artifact_by_name: dict[str, dict] | None = None,
     verify_bin: Path | None = None,
@@ -1288,10 +1309,19 @@ def _verify_candidate_evidence_ref(
     rec_rel = rec.get("target_release")
     if not isinstance(rec_rel, str) or not rec_rel.strip():
         errs.append(f"{prefix}: missing non-empty `target_release`.")
-    elif expected_release_version is not None and rec_rel != expected_release_version:
-        errs.append(
-            f"{prefix}: target_release `{rec_rel}` != manifest release_version `{expected_release_version}`."
+    elif expected_release_version is not None:
+        governing_line = _governing_release_line(expected_release_version)
+        rel_ok = rec_rel == expected_release_version or (
+            governing_line is not None and rec_rel == governing_line
         )
+        if not rel_ok and allow_earlier_release_line and governing_line in RELEASE_ORDER:
+            target_rank = RELEASE_ORDER[governing_line]
+            if rec_rel in RELEASE_ORDER and RELEASE_ORDER[rec_rel] <= target_rank:
+                rel_ok = True
+        if not rel_ok:
+            errs.append(
+                f"{prefix}: target_release `{rec_rel}` != manifest release_version `{expected_release_version}`."
+            )
 
     workflow = rec.get("workflow")
     if not isinstance(workflow, str) or not workflow.strip():
@@ -1429,6 +1459,7 @@ def check_candidate_manifest(
     *,
     artifacts_dir: Path | None = None,
     release_version: str | None = None,
+    expected_revision: str | None = None,
     verify_bin: Path | None = None,
     trust_anchors_path: Path | None = None,
 ) -> list[str]:
@@ -1472,6 +1503,16 @@ def check_candidate_manifest(
         errors.append(f"candidate manifest invalid 40-hex `source_tree_sha`: `{source_sha}`.")
     else:
         source_sha_valid = source_sha
+
+    if expected_revision is not None:
+        if not isinstance(expected_revision, str) or not HEX_40_RE.match(expected_revision):
+            errors.append(
+                f"candidate manifest invalid expected_revision `{expected_revision}` (expected 40-hex SHA)."
+            )
+        elif source_sha_valid != expected_revision:
+            errors.append(
+                f"candidate manifest `source_tree_sha` `{source_sha_valid}` != expected_revision `{expected_revision}`."
+            )
 
     target_triple = manifest.get("target_triple")
     target_triple_valid: str | None = None
@@ -1551,9 +1592,8 @@ def check_candidate_manifest(
             if not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
                 errors.append(f"candidate manifest artifact `{art_label}` has invalid 64-hex `sha256`.")
 
-            has_path = "path" in art and art_path_rel is not None
             lookup_rel: str | None = None
-            if has_path:
+            if "path" in art:
                 if not isinstance(art_path_rel, str) or not art_path_rel.strip():
                     errors.append(f"candidate manifest artifact `{art_label}` `path` must be a non-empty string.")
                 elif art_path_rel in seen_art_paths:
@@ -1562,8 +1602,13 @@ def check_candidate_manifest(
                     seen_art_paths.add(art_path_rel)
                     artifact_by_rel[art_path_rel] = art
                     lookup_rel = art_path_rel
-            elif artifacts_dir is not None and isinstance(name, str) and name.strip():
-                lookup_rel = name
+            elif artifacts_dir is not None:
+                if isinstance(name, str) and name.strip():
+                    lookup_rel = name
+            else:
+                errors.append(
+                    f"candidate manifest artifact `{art_label}` omits `path` and no `--artifacts-dir` was provided."
+                )
 
             if lookup_rel is not None:
                 base_dir = artifacts_dir if artifacts_dir is not None else repo_root
@@ -1642,17 +1687,31 @@ def check_candidate_manifest(
                         f"candidate manifest suite `{s_label}` has skipped={skipped} > 0 without explicit non-empty `skip_reasons`."
                     )
 
-    reused_components = manifest.get("reused_components", [])
-    if reused_components is None:
+    if "reused_components" in manifest:
+        reused_components = manifest["reused_components"]
+        if not isinstance(reused_components, list):
+            errors.append("candidate manifest `reused_components` must be an array when present.")
+            reused_components = []
+    else:
         reused_components = []
-    if not isinstance(reused_components, list):
-        errors.append("candidate manifest `reused_components` must be an array when present.")
-        reused_components = []
+
+    effective_rv = release_version if release_version is not None else rv_valid
+    is_ga_release = False
+    if effective_rv is not None:
+        try:
+            routed_mode, _, routed_pre = resolve_release_gate_routing(effective_rv)
+            is_ga_release = routed_mode == "release-gate" and not routed_pre
+        except ValueError:
+            is_ga_release = False
 
     evidence_refs = manifest.get("evidence_refs")
     if not isinstance(evidence_refs, list):
         errors.append("candidate manifest `evidence_refs` must be an array of relative paths.")
         evidence_refs = []
+    elif not evidence_refs and is_ga_release:
+        errors.append(
+            f"candidate manifest `evidence_refs` must be non-empty for final GA release `{effective_rv}`."
+        )
 
     needs_trust_anchors = bool(evidence_refs) or bool(reused_components)
     anchors: dict[str, dict] = {}
@@ -1758,6 +1817,7 @@ def check_candidate_manifest(
                     expected_source_tree_sha=comp_sha_valid,
                     expected_target_triple=target_triple_valid,
                     expected_component_digest=comp_digest_valid,
+                    allow_earlier_release_line=True,
                     verify_bin=verify_bin,
                     artifact_sha_cache=artifact_sha_cache,
                 )
@@ -3439,6 +3499,7 @@ def check_repo_consistency(
                 candidate_manifest_path,
                 artifacts_dir=artifacts_dir,
                 release_version=release_version if release_version is not None else target_release,
+                expected_revision=expected_revision,
                 verify_bin=pqc_verifier_bin,
                 trust_anchors_path=trust_anchors_path,
             )
@@ -3591,6 +3652,7 @@ def main(argv: list[str] | None = None) -> int:
             cm_resolved,
             artifacts_dir=art_dir_resolved,
             release_version=norm_release_version,
+            expected_revision=args.expected_revision,
             verify_bin=pqc_resolved,
             trust_anchors_path=ta_resolved,
         )

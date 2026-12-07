@@ -12,6 +12,9 @@ if [ "$1" = "configure" ]; then
             _ucc_sleep_state="$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)"
             case "${_ucc_sleep_state}" in
                 masked|masked-runtime)
+                    if [ ! -L /etc/systemd/system/sleep.target.requires/uccd-sleep.service ]; then
+                        _ucc_keep_sleep_not_persistent=1
+                    fi
                     ;;
                 enabled)
                     systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
@@ -71,6 +74,7 @@ if [ "$1" = "configure" ]; then
                 fi
                 if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-sleep.service" ]; then
                     _ucc_had_etc_wants=1
+                    rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-sleep.service"
                 fi
             done
             if [ -L "/etc/systemd/system/sleep.target.requires/uccd-sleep.service" ]; then

@@ -310,7 +310,12 @@ run_build_only() {
     exit 1
   fi
 
-  chown -R builder: "$WORK_DIR"
+  chown root:root "$WORK_DIR" "${WORK_DIR}/pkgs"
+  chmod 0755 "$WORK_DIR" "${WORK_DIR}/pkgs"
+  chown -R builder: \
+    "${WORK_DIR}/ucc-rusted" \
+    "${WORK_DIR}/pkgs/ucc-rusted" \
+    "${WORK_DIR}/pkgs/uwcc-dkms"
 
   echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
   local makepkg_flags=(--noconfirm)
@@ -356,6 +361,11 @@ run_build_only() {
     "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
     "${OUT_DIR}/ucc-rusted.gpg"
 
+  if ! [[ ! -L "${WORK_DIR}/pkgs" && ! -L "${WORK_DIR}/pkgs/ucc-rusted" && ! -L "${WORK_DIR}/pkgs/uwcc-dkms" ]]; then
+    echo "ERROR: package output directory is a symlink under ${WORK_DIR}/pkgs" >&2
+    exit 1
+  fi
+
   shopt -s nullglob
   local copied_main=0
   local pkg base_name safe_name
@@ -363,8 +373,8 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
-      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
     base_name="$(basename "$pkg")"
@@ -378,8 +388,8 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
-      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+    if ! [[ ! -L "$pkg" && -f "$pkg" ]] || [[ "$(readlink -f "$pkg")" != "${WORK_DIR}/pkgs/"* ]]; then
+      echo "ERROR: built package entry is not a regular file inside ${WORK_DIR}/pkgs: ${pkg}" >&2
       exit 1
     fi
     base_name="$(basename "$pkg")"

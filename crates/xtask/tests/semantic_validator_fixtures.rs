@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use xtask::arch_check::{
     load_workspace_inventory, run_semantic_clippy_check, CLOCK_BOUNDARY_ADAPTER_REL,
 };
-use xtask::phase3_check::load_tools_workspace_inventory;
+use xtask::phase3_check::{load_tools_workspace_inventory, run_tools_semantic_clippy_check};
 
 fn write_file(root: &Path, rel: &str, content: &str) {
     let path = root.join(rel);
@@ -294,4 +294,151 @@ fn live_repo_workspace_inventory_covers_root_and_tools_workspaces() {
             "tools workspace package `{expected_pkg}` must have at least one target"
         );
     }
+}
+
+#[test]
+fn semantic_clippy_fails_closed_when_clippy_toml_missing_or_target_dir_invalid() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (manifest_path, clippy_conf_dir, target_dir) = create_multi_crate_fixture(
+        tmp.path(),
+        "pub struct Instant;\nimpl Instant { pub fn now() -> Self { Self } }\n",
+        "pub fn sample() -> clock_types::Instant { clock_types::Instant::now() }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+    );
+
+    // Case 1: remove clippy.toml so clippy_conf_dir is an empty existing directory.
+    fs::remove_file(clippy_conf_dir.join("clippy.toml")).expect("remove clippy.toml");
+    let err = run_semantic_clippy_check(&manifest_path, &clippy_conf_dir, &[], &target_dir)
+        .expect_err("missing clippy.toml must fail closed");
+    assert!(
+        err.contains("clippy.toml"),
+        "expected missing clippy.toml diagnostic, got: {err}"
+    );
+
+    // Case 2: restore clippy.toml, but pass a regular file as target_dir.
+    write_file(&clippy_conf_dir, "clippy.toml", "disallowed-types = []\n");
+    let file_target = tmp.path().join("not_a_dir");
+    fs::write(&file_target, "placeholder").expect("write file_target");
+    let err = run_semantic_clippy_check(&manifest_path, &clippy_conf_dir, &[], &file_target)
+        .expect_err("non-directory target_dir must fail closed");
+    assert!(
+        err.contains("target_dir") && err.contains("not a directory"),
+        "expected invalid target_dir diagnostic, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_inventory_and_semantic_clippy_reject_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (manifest_path, clippy_conf_dir, target_dir) = create_multi_crate_fixture(
+        tmp.path(),
+        "pub struct Instant;\nimpl Instant { pub fn now() -> Self { Self } }\n",
+        "pub fn sample() -> clock_types::Instant { clock_types::Instant::now() }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+        "fn main() { let _ = consumer::sample(); }\n",
+    );
+
+    // 1. Symlinked root manifest passed to load_workspace_inventory & run_semantic_clippy_check.
+    let symlink_manifest = tmp.path().join("Cargo.symlink.toml");
+    symlink(&manifest_path, &symlink_manifest).expect("create symlink manifest");
+    let inv_err = load_workspace_inventory(&symlink_manifest)
+        .expect_err("symlinked manifest must be rejected by load_workspace_inventory");
+    assert!(
+        inv_err.contains("symlink"),
+        "expected symlink diagnostic for manifest, got: {inv_err}"
+    );
+    let clippy_manifest_err =
+        run_semantic_clippy_check(&symlink_manifest, &clippy_conf_dir, &[], &target_dir)
+            .expect_err("symlinked manifest must be rejected by run_semantic_clippy_check");
+    assert!(
+        clippy_manifest_err.contains("symlink"),
+        "expected symlink diagnostic for manifest in clippy check, got: {clippy_manifest_err}"
+    );
+
+    // 2. Symlinked clippy_conf_dir passed to run_semantic_clippy_check.
+    let symlink_conf_dir = tmp.path().join("clippy_conf_link");
+    symlink(&clippy_conf_dir, &symlink_conf_dir).expect("create symlink clippy_conf_dir");
+    let conf_dir_err =
+        run_semantic_clippy_check(&manifest_path, &symlink_conf_dir, &[], &target_dir)
+            .expect_err("symlinked clippy_conf_dir must be rejected");
+    assert!(
+        conf_dir_err.contains("symlink"),
+        "expected symlink diagnostic for clippy_conf_dir, got: {conf_dir_err}"
+    );
+
+    // 3. Real clippy_conf_dir containing a symlinked clippy.toml.
+    let real_conf_dir = tmp.path().join("clippy_conf_with_symlink_toml");
+    fs::create_dir_all(&real_conf_dir).expect("create real_conf_dir");
+    symlink(
+        clippy_conf_dir.join("clippy.toml"),
+        real_conf_dir.join("clippy.toml"),
+    )
+    .expect("create symlink clippy.toml");
+    let conf_file_err = run_semantic_clippy_check(&manifest_path, &real_conf_dir, &[], &target_dir)
+        .expect_err("symlinked clippy.toml must be rejected");
+    assert!(
+        conf_file_err.contains("symlink"),
+        "expected symlink diagnostic for clippy.toml, got: {conf_file_err}"
+    );
+
+    // 4. Symlinked target_dir passed to run_semantic_clippy_check.
+    let symlink_target_dir = tmp.path().join("target_link");
+    symlink(&target_dir, &symlink_target_dir).expect("create symlink target_dir");
+    let target_err =
+        run_semantic_clippy_check(&manifest_path, &clippy_conf_dir, &[], &symlink_target_dir)
+            .expect_err("symlinked target_dir must be rejected");
+    assert!(
+        target_err.contains("symlink"),
+        "expected symlink diagnostic for target_dir, got: {target_err}"
+    );
+
+    // 5. Symlinked target src_path discovered via cargo metadata.
+    let real_lib = tmp.path().join("real_consumer_lib.rs");
+    fs::write(
+        &real_lib,
+        "pub fn sample() -> clock_types::Instant { clock_types::Instant::now() }\n",
+    )
+    .expect("write real_lib");
+    let consumer_lib = tmp.path().join("crates/consumer/src/lib.rs");
+    fs::remove_file(&consumer_lib).expect("remove original consumer lib.rs");
+    symlink(&real_lib, &consumer_lib).expect("symlink consumer lib.rs");
+    let src_err = load_workspace_inventory(&manifest_path)
+        .expect_err("symlinked target src_path must be rejected by load_workspace_inventory");
+    assert!(
+        src_err.contains("symlink"),
+        "expected symlink diagnostic for target src_path, got: {src_err}"
+    );
+
+    // 6. Phase 3 tools helpers reject symlinked tools/Cargo.toml and tools/clippy.toml.
+    let fake_repo = tmp.path().join("fake_repo");
+    fs::create_dir_all(fake_repo.join("tools")).expect("create fake tools dir");
+    symlink(&manifest_path, fake_repo.join("tools/Cargo.toml")).expect("symlink tools/Cargo.toml");
+    let tools_inv_err = load_tools_workspace_inventory(&fake_repo)
+        .expect_err("symlinked tools/Cargo.toml must be rejected");
+    assert!(
+        tools_inv_err.contains("symlink"),
+        "expected symlink diagnostic for tools/Cargo.toml, got: {tools_inv_err}"
+    );
+
+    fs::remove_file(fake_repo.join("tools/Cargo.toml")).expect("remove symlink tools/Cargo.toml");
+    write_file(
+        &fake_repo,
+        "tools/Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = []\n",
+    );
+    symlink(
+        clippy_conf_dir.join("clippy.toml"),
+        fake_repo.join("tools/clippy.toml"),
+    )
+    .expect("symlink tools/clippy.toml");
+    let tools_clippy_err = run_tools_semantic_clippy_check(&fake_repo, &[], &target_dir)
+        .expect_err("symlinked tools/clippy.toml must be rejected");
+    assert!(
+        tools_clippy_err.contains("symlink"),
+        "expected symlink diagnostic for tools/clippy.toml, got: {tools_clippy_err}"
+    );
 }

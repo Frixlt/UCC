@@ -315,6 +315,18 @@ fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn check_trusted_root_dir_meta(path: &Path, uid: u32, mode: u32) -> Result<(), String> {
+    let perms = mode & 0o777;
+    if uid != 0 || (perms & 0o022) != 0 {
+        return Err(format!(
+            "Refusing untrusted root-owned directory {} (uid={uid}, mode={perms:04o}; expected uid=0 without group/other write bits)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_dst_dir_not_symlink(dst: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dst) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
@@ -337,7 +349,28 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         ));
     }
     ensure_dst_dir_not_symlink(dst)?;
-    fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    match dir_builder.create(dst) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            ensure_dst_dir_not_symlink(dst)?;
+        }
+        Err(e) => return Err(format!("Failed to create {}: {e}", dst.display())),
+    }
+    #[cfg(unix)]
+    {
+        ensure_dst_dir_not_symlink(dst)?;
+        set_path_mode(dst, 0o700)?;
+    }
     for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
         let src_path = entry.path();
@@ -1545,24 +1578,16 @@ impl<'a> DeploymentManager<'a> {
                             canonical_deployments.display()
                         )
                     })?;
-                let deployments_mode = deployments_meta.permissions().mode() & 0o777;
-                if deployments_meta.uid() != 0 || (deployments_mode & 0o022) != 0 {
-                    return Err(format!(
-                        "Refusing untrusted deployments directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
-                        canonical_deployments.display(),
-                        deployments_meta.uid(),
-                        deployments_mode
-                    ));
-                }
-                let mode = backup_meta.permissions().mode() & 0o777;
-                if backup_meta.uid() != 0 || (mode & 0o022) != 0 {
-                    return Err(format!(
-                        "Refusing untrusted backup directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
-                        canonical_backup.display(),
-                        backup_meta.uid(),
-                        mode
-                    ));
-                }
+                check_trusted_root_dir_meta(
+                    &canonical_deployments,
+                    deployments_meta.uid(),
+                    deployments_meta.permissions().mode(),
+                )?;
+                check_trusted_root_dir_meta(
+                    &canonical_backup,
+                    backup_meta.uid(),
+                    backup_meta.permissions().mode(),
+                )?;
             }
         }
         let state: DeploymentState = read_regular_json(
@@ -2205,7 +2230,25 @@ impl<'a> DeploymentManager<'a> {
                             previous.display()
                         ));
                     }
-                    copy_dir_recursive(&previous, &settings_dir)?;
+                    let restore_tmp = crate::unique_temp_path(&settings_dir);
+                    if let Err(copy_err) = copy_dir_recursive(&previous, &restore_tmp) {
+                        let _ = fs::remove_dir_all(&restore_tmp);
+                        return Err(copy_err);
+                    }
+                    if let Err(rename_err) = fs::rename(&restore_tmp, &settings_dir) {
+                        let _ = fs::remove_dir_all(&restore_tmp);
+                        return Err(format!(
+                            "Failed atomically restoring {} from {}: {rename_err}",
+                            settings_dir.display(),
+                            previous.display()
+                        ));
+                    }
+                    crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                        format!(
+                            "Failed syncing parent directory for {}: {e}",
+                            settings_dir.display()
+                        )
+                    })?;
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -2748,6 +2791,12 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(format!(
                     "Gallery entry {} must be a regular file (not a symlink or directory)",
+                    path.display()
+                ));
+            }
+            if meta.len() == 0 {
+                return Err(format!(
+                    "Gallery entry {} is empty (0 bytes)",
                     path.display()
                 ));
             }
@@ -3828,8 +3877,17 @@ mod tests {
             GALLERY_PAGES.len()
         );
 
-        // Replace one PNG with a directory named `<page>.png`.
+        // Replace one PNG with a 0-byte regular file.
         let first_png = theme_dir.join(format!("{}.png", GALLERY_PAGES[0]));
+        fs::write(&first_png, b"").unwrap();
+        let empty_err =
+            verify_gallery_output(&theme_dir).expect_err("0-byte *.png must be rejected");
+        assert!(
+            empty_err.contains("0 bytes"),
+            "unexpected error for 0-byte png entry: {empty_err}"
+        );
+
+        // Replace one PNG with a directory named `<page>.png`.
         fs::remove_file(&first_png).unwrap();
         fs::create_dir(&first_png).unwrap();
         let dir_err =
@@ -3853,5 +3911,38 @@ mod tests {
                 "unexpected error for symlink entry: {symlink_err}"
             );
         }
+    }
+
+    #[test]
+    fn check_trusted_root_dir_meta_rejects_nonzero_uid_and_write_bits() {
+        let p = Path::new("/var/lib/ucc/deployments");
+        assert!(check_trusted_root_dir_meta(p, 0, 0o700).is_ok());
+        assert!(check_trusted_root_dir_meta(p, 0, 0o755).is_ok());
+        assert!(check_trusted_root_dir_meta(p, 0, 0o040755).is_ok());
+
+        let uid_err =
+            check_trusted_root_dir_meta(p, 1000, 0o700).expect_err("non-zero UID must be rejected");
+        assert!(uid_err.contains("uid=1000"), "unexpected error: {uid_err}");
+
+        let group_write_err = check_trusted_root_dir_meta(p, 0, 0o720)
+            .expect_err("group-writable mode (0o020) must be rejected");
+        assert!(
+            group_write_err.contains("mode=0720"),
+            "unexpected error: {group_write_err}"
+        );
+
+        let other_write_err = check_trusted_root_dir_meta(p, 0, 0o702)
+            .expect_err("world-writable mode (0o002) must be rejected");
+        assert!(
+            other_write_err.contains("mode=0702"),
+            "unexpected error: {other_write_err}"
+        );
+
+        let both_write_err = check_trusted_root_dir_meta(p, 0, 0o777)
+            .expect_err("0o022 write bits must be rejected");
+        assert!(
+            both_write_err.contains("mode=0777"),
+            "unexpected error: {both_write_err}"
+        );
     }
 }

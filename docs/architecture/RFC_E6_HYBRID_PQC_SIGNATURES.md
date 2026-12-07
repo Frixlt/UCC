@@ -44,6 +44,22 @@
 3. **Durable Anti-Downgrade Floor (`C05` / `C10`):**
    - После успешного применения `v3` верификатор обязан атомарно сохранять пару `(registry_epoch, min_schema_version = 3)` в durable-хранилище (fsync); при холодном старте любые `v2`-бандлы отклоняются fail-closed.
 
+### 2.4. Канонический payload релизных доказательств (`canonical_evidence_payload`)
+
+Для релизных evidence-записей `schema_version = 3` (доменный разделитель `UCC-RELEASE-EVIDENCE-V3`, проверяемых `scripts/check_arch_docs.py` + `ucc-e6-verify`) подписываемый байтовый буфер `canonical_evidence_payload` формируется детерминированной конкатенацией:
+
+1. **Базовые обязательные поля (фиксированный порядок):**
+   `lp("UCC-RELEASE-EVIDENCE-V3") || u32_be(schema_version) || lp(signature_algorithm) || lp(requirement_id) || lp(target_release) || lp(workflow) || lp(status) || lp(release_revision) || lp(artifact_path) || lp(artifact_sha256) || lp(signer_key_id)`,
+   где `lp(x) = u64_be(len(utf8(x))) || utf8(x)`, а `u32_be(3)` — 4-байтный big-endian идентификатор `schema_version`.
+2. **Опциональные length-prefixed поля расширения (candidate-manifest evidence records):**
+   Для записей доказательств, привязанных к кандидатному манифесту релиза (`schema_version = 3`), в конец `canonical_evidence_payload` в строго фиксированном порядке дописываются присутствующие (не-`null`) опциональные поля в виде тегированных пар `lp(field_name) || lp(field_value)`:
+   - `tested_source_tree_sha`: `lp("tested_source_tree_sha") || lp(tested_source_tree_sha)` — 40-символьный hex Git SHA протестированного дерева исходного кода (криптографически привязывает post-source-tree evidence к `source_tree_sha` манифеста).
+   - `target_triple`: `lp("target_triple") || lp(target_triple)` — целевой triple сборки/платформы (криптографически привязывает evidence к `target_triple` манифеста).
+   - `component_digest`: `lp("component_digest") || lp(component_digest)` — 64-символьный hex SHA-256 дайджест переиспользуемого компонента (криптографически привязывает evidence к `component_digest` записи `reused_components` манифеста).
+3. **Побайтовая обратная совместимость:**
+   - Если любое из опциональных полей расширения отсутствует в записи или равно `null`, соответствующая пара `lp(field_name) || lp(field_value)` **не добавляется** в payload. При отсутствии всех трёх полей `canonical_evidence_payload` остаётся **побайтово идентичным** базовому формату `schema_version = 3`.
+   - Тегирование именем поля (`lp(field_name)`) в сочетании с фиксированным каноническим порядком и 8-байтным big-endian length-prefix исключает неоднозначность границ, подмену одного опционального поля другим и отбрасывание полей после подписания.
+
 ## 3. Сравнение кандидатов зависимостей
 
 Оценка выполнена по актуальным версиям `crates.io` под MSRV репозитория (`1.89`), allowlist лицензий `deny.toml` (совместимость с `GPL-3.0-or-later`) и матрицу сборок (Linux x86_64/aarch64, Windows MSVC/GNU, Nix offline).

@@ -307,7 +307,7 @@ fn parse_workspace_inventory_json(root: &Value) -> Result<WorkspaceInventory, St
 ///
 /// Fails closed if `cargo metadata` exits non-zero or emits malformed JSON.
 pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInventory, String> {
-    if !manifest_path.is_file() {
+    if !check_file_not_symlink(manifest_path)? {
         return Err(format!(
             "manifest path does not exist or is not a file: {}",
             manifest_path.display()
@@ -359,7 +359,41 @@ stderr: {}",
         )
     })?;
 
-    parse_workspace_inventory_json(&json)
+    let inventory = parse_workspace_inventory_json(&json)?;
+    if !check_dir_not_symlink(&inventory.workspace_root)? {
+        return Err(format!(
+            "workspace root does not exist or is not a directory: {}",
+            inventory.workspace_root.display()
+        ));
+    }
+    for pkg in &inventory.packages {
+        if !check_file_not_symlink(&pkg.manifest_path)? {
+            return Err(format!(
+                "package `{}` manifest_path does not exist or is not a file: {}",
+                pkg.name,
+                pkg.manifest_path.display()
+            ));
+        }
+        if !check_dir_not_symlink(&pkg.crate_root)? {
+            return Err(format!(
+                "package `{}` crate_root does not exist or is not a directory: {}",
+                pkg.name,
+                pkg.crate_root.display()
+            ));
+        }
+        for target in &pkg.targets {
+            if !check_file_not_symlink(&target.src_path)? {
+                return Err(format!(
+                    "package `{}` target `{}` src_path does not exist or is not a file: {}",
+                    pkg.name,
+                    target.name,
+                    target.src_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(inventory)
 }
 
 /// Runs compiler/Clippy semantic lint enforcement (`clippy::disallowed_types` and
@@ -372,11 +406,42 @@ pub fn run_semantic_clippy_check(
     target_dir: &Path,
 ) -> Result<(), String> {
     let _inventory = load_workspace_inventory(manifest_path)?;
-    if !clippy_conf_dir.is_dir() {
+    if !check_dir_not_symlink(clippy_conf_dir)? {
         return Err(format!(
             "clippy config directory does not exist or is not a directory: {}",
             clippy_conf_dir.display()
         ));
+    }
+    let has_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join("clippy.toml"))?;
+    let has_dot_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join(".clippy.toml"))?;
+    if !(has_clippy_toml || has_dot_clippy_toml) {
+        return Err(format!(
+            "clippy config directory must contain a non-symlink `clippy.toml` or `.clippy.toml`: {}",
+            clippy_conf_dir.display()
+        ));
+    }
+    match fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "target_dir symlink is forbidden: {}",
+                    target_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "target_dir exists but is not a directory: {}",
+                    target_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "symlink_metadata failed for target_dir {}: {err}",
+                target_dir.display()
+            ));
+        }
     }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
@@ -11989,39 +12054,14 @@ pub const MAX_DEADMAN_MS: u32 = 60_000;
             "live repo baseline check must pass: {baseline_report:?}"
         );
 
-        // Note: `crates/ucc-hardware/src/traits.rs` (outside xtask ownership zone)
-        // may have up to 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`
-        // at lines 831, 863, 956, 960, 979, and 989.
-        // Assert zero I/O errors and zero violations anywhere outside that allowlist
-        // (subset check so removing some or all of those 6 calls passes cleanly, while
-        // any new unexpected `Instant::now()` call fails immediately).
-        const KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES: &[usize] = &[831, 863, 956, 960, 979, 989];
         let clock_report = check_clock_hygiene(repo_root);
         assert!(
             clock_report.error.is_none() && clock_report.files_scanned > 0,
             "live repo CLOCK_HYGIENE scan must succeed without I/O errors: {clock_report:?}"
         );
-        let unexpected_violations: Vec<_> = clock_report
-            .violations
-            .iter()
-            .filter(|v| v.file != REAL_CLOCK_TRAITS_REL_PATH)
-            .collect();
         assert!(
-            unexpected_violations.is_empty(),
-            "live repo must have zero CLOCK_HYGIENE violations outside `{REAL_CLOCK_TRAITS_REL_PATH}`: {unexpected_violations:?}"
-        );
-        let mut observed_traits_lines: Vec<usize> = clock_report
-            .violations
-            .iter()
-            .filter(|v| v.file == REAL_CLOCK_TRAITS_REL_PATH)
-            .map(|v| v.line)
-            .collect();
-        observed_traits_lines.sort_unstable();
-        assert!(
-            observed_traits_lines
-                .iter()
-                .all(|l| KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES.contains(l)),
-            "unexpected CLOCK_HYGIENE violation lines in `{REAL_CLOCK_TRAITS_REL_PATH}`: observed {observed_traits_lines:?}, allowlist {KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES:?}"
+            clock_report.passed && clock_report.violations.is_empty(),
+            "live repo CLOCK_HYGIENE must pass with zero violations: {clock_report:?}"
         );
     }
 
