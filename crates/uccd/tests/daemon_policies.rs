@@ -817,10 +817,11 @@ fn water_cooler_led_mode_and_pump_bounds_validation() {
         );
     }
 
-    // Unknown/out-of-range LED mode falls back safely to Static (returns true) when RGB is valid,
-    // whereas out-of-range RGB channels (< 0 or > 255) must be rejected.
-    assert!(backend.set_water_cooler_led_color(10, 20, 30, -1));
-    assert!(backend.set_water_cooler_led_color(10, 20, 30, 99));
+    // F-18: Out-of-range LED modes (< 0 or > 3) and out-of-range RGB channels (< 0 or > 255)
+    // must be rejected cleanly without mutating hardware or persisting settings.
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, -1));
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, 4));
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, 99));
     assert!(!backend.set_water_cooler_led_color(-1, 128, 128, 0));
     assert!(!backend.set_water_cooler_led_color(128, 256, 128, 1));
     assert!(!backend.set_water_cooler_led_color(128, 128, 300, 2));

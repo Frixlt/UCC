@@ -24,11 +24,35 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-const BUS_NAME    = 'com.uniwill.uccd';
+const DEFAULT_BUS_NAME = 'com.uniwill.uccd';
 const OBJECT_PATH = '/com/uniwill/uccd';
 const IFACE_NAME  = 'com.uniwill.uccd';
+// Read-only queries must accommodate uccd's UID lookup (4 s) + Polkit (5 s) budget
+// (aligned with ucc-cli's 12 s timeout and DBUS_API.md).
+const READ_TIMEOUT_MS = 12000;
+const WRITE_TIMEOUT_MS = 35000;
 const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpeed']);
 const MAX_CONCURRENT_READS = 4;
+
+function parseEnvBool(raw) {
+    if (typeof raw !== 'string') return null;
+    const v = raw.trim().toLowerCase();
+    if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
+    if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+    return null;
+}
+
+function resolveDbusTarget() {
+    const getenv = typeof GLib?.getenv === 'function' ? name => GLib.getenv(name) : () => null;
+    const rawService = getenv('UCCD_DBUS_SERVICE');
+    const customService = typeof rawService === 'string' ? rawService.trim() : '';
+    const sessionOverride = parseEnvBool(getenv('UCCD_DBUS_SESSION'));
+    const useSession = sessionOverride !== null ? sessionOverride : customService.length > 0;
+    return {
+        busName: customService.length > 0 ? customService : DEFAULT_BUS_NAME,
+        busType: useSession ? (Gio.BusType.SESSION ?? Gio.BusType.SYSTEM) : Gio.BusType.SYSTEM,
+    };
+}
 
 /**
  * Asynchronous D-Bus wrapper; daemon delays must never block GNOME Shell.
@@ -37,6 +61,9 @@ const MAX_CONCURRENT_READS = 4;
  */
 export class UccdClient {
     constructor() {
+        const target = resolveDbusTarget();
+        this._busName = target.busName;
+        this._busType = target.busType;
         this._bus = null;
         this._connected = false;
         this._destroyed = false;
@@ -69,7 +96,7 @@ export class UccdClient {
             return;
         }
         const cancellable = this._busCancellable;
-        Gio.bus_get(Gio.BusType.SYSTEM, cancellable, (_source, asyncResult) => {
+        Gio.bus_get(this._busType, cancellable, (_source, asyncResult) => {
             let bus = null;
             try {
                 bus = Gio.bus_get_finish(asyncResult);
@@ -91,7 +118,7 @@ export class UccdClient {
 
     _startWatch(cb) {
         this._watchId = Gio.bus_watch_name_on_connection(
-            this._bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
+            this._bus, this._busName, Gio.BusNameWatcherFlags.NONE,
             () => {
                 if (this._destroyed) return;
                 this._cancellable.cancel();
@@ -140,9 +167,9 @@ export class UccdClient {
         try {
             const params = args !== null
                 ? new GLib.Variant(`(${signature})`, args) : null;
-            const timeoutMs = voidResult ? 35000 : 2000;
+            const timeoutMs = voidResult ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS;
             this._bus.call(
-                BUS_NAME, OBJECT_PATH, IFACE_NAME, method, params, null,
+                this._busName, OBJECT_PATH, IFACE_NAME, method, params, null,
                 Gio.DBusCallFlags.NO_AUTO_START, timeoutMs, cancellable,
                 (connection, asyncResult) => {
                     try {

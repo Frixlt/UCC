@@ -1033,13 +1033,17 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                 let mut crate_names: Vec<String> = Vec::new();
                 for entry in entries {
                     match entry {
-                        Ok(entry) => {
-                            if let Some(name) = entry.file_name().to_str() {
+                        Ok(entry) => match entry.file_name().into_string() {
+                            Ok(name) => {
                                 if name != "uccd" && name != "xtask" {
-                                    crate_names.push(name.to_string());
+                                    crate_names.push(name);
                                 }
                             }
-                        }
+                            Err(raw) => violations.push(format!(
+                                "crates: non-UTF-8 directory entry is forbidden: {}",
+                                raw.to_string_lossy()
+                            )),
+                        },
                         Err(err) => violations.push(format!("crates: dir entry error: {err}")),
                     }
                 }
@@ -1306,6 +1310,351 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
         i += 1;
     }
     (has_hash_collection, has_allow_override)
+}
+
+// ============================================================================
+// F-30: Production Wiring & v1.2.0 Traceability Gate (`xtask wiring-check`)
+// ============================================================================
+
+pub const REQUIREMENTS_TRACEABILITY_REL_PATH: &str =
+    "docs/architecture/REQUIREMENTS_TRACEABILITY.toml";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WiringTargetStatus {
+    pub symbol: &'static str,
+    pub scope: &'static str,
+    pub production_callers: usize,
+    pub caller_files: Vec<String>,
+    pub wired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TraceabilityReleaseSummary {
+    pub release: &'static str,
+    pub total: usize,
+    pub verified: usize,
+    pub open: usize,
+    pub other: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WiringCheckReport {
+    pub status: &'static str,
+    pub passed: bool,
+    pub targets: Vec<WiringTargetStatus>,
+    pub traceability_v1_2_0: TraceabilityReleaseSummary,
+    pub blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn count_pattern_occurrences(haystack: &str, patterns: &[&str]) -> usize {
+    let mut total = 0usize;
+    for pat in patterns {
+        let mut pos = 0usize;
+        while let Some(rel) = haystack[pos..].find(pat) {
+            total += 1;
+            pos += rel + pat.len();
+        }
+    }
+    total
+}
+
+fn count_ident_occurrences(code: &str, ident: &str) -> usize {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = code[pos..].find(ident) {
+        let abs = pos + rel;
+        let end = abs + ident.len();
+        pos = end;
+        let left_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let right_ok = end == len || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
+    let mut summary = TraceabilityReleaseSummary {
+        release: "1.2.0",
+        total: 0,
+        verified: 0,
+        open: 0,
+        other: 0,
+    };
+
+    let mut in_req = false;
+    let mut cur_release: Option<String> = None;
+    let mut cur_status: Option<String> = None;
+
+    let flush = |summary: &mut TraceabilityReleaseSummary,
+                 rel: &mut Option<String>,
+                 st: &mut Option<String>| {
+        if rel.as_deref() == Some("1.2.0") {
+            summary.total += 1;
+            match st.as_deref() {
+                Some("verified") => summary.verified += 1,
+                Some("open") => summary.open += 1,
+                _ => summary.other += 1,
+            }
+        }
+        *rel = None;
+        *st = None;
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[requirement]]" {
+            if in_req {
+                flush(&mut summary, &mut cur_release, &mut cur_status);
+            }
+            in_req = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_req {
+                flush(&mut summary, &mut cur_release, &mut cur_status);
+                in_req = false;
+            }
+            continue;
+        }
+        if !in_req {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            match key {
+                "release" => cur_release = Some(val.to_string()),
+                "status" => cur_status = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    if in_req {
+        flush(&mut summary, &mut cur_release, &mut cur_status);
+    }
+
+    summary
+}
+
+/// Checks production wiring of M16/Windows subsystems in `crates/uccd/src/` and
+/// `v1.2.0` requirement closure in `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` (F-30).
+pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
+    let mut errors: Vec<String> = Vec::new();
+    let uccd_src = repo_root.join("crates/uccd/src");
+    let mut files = Vec::new();
+
+    match check_path_no_symlinks(repo_root, "crates/uccd/src") {
+        Ok(Some(meta)) if meta.is_dir() => {
+            if let Err(err) = collect_rs_files(&uccd_src, &mut files) {
+                errors.push(format!("crates/uccd/src: {err}"));
+            }
+        }
+        Ok(_) => errors.push("crates/uccd/src: directory missing".to_string()),
+        Err(err) => errors.push(format!("crates/uccd/src: {err}")),
+    }
+
+    files.sort();
+    let mut cleaned_files: Vec<(String, String)> = Vec::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match fs::read_to_string(file) {
+            Ok(content) => {
+                // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
+                let cleaned = preprocess_rust_source(&content, true, true);
+                cleaned_files.push((rel, cleaned));
+            }
+            Err(err) => errors.push(format!("{rel}: failed reading file: {err}")),
+        }
+    }
+
+    // 1. ProfileTxEngine::execute in crates/uccd/src/
+    let mut tx_callers = 0usize;
+    let mut tx_files = Vec::new();
+    for (rel, cleaned) in &cleaned_files {
+        let c = count_pattern_occurrences(
+            cleaned,
+            &[
+                "ProfileTxEngine::execute",
+                "tx_engine.execute(",
+                "tx_engine().execute(",
+            ],
+        );
+        if c > 0 {
+            tx_callers += c;
+            tx_files.push(rel.clone());
+        }
+    }
+
+    // 2. controllers::* in crates/uccd/src/
+    let mut ctrl_callers = 0usize;
+    let mut ctrl_files = Vec::new();
+    for (rel, cleaned) in &cleaned_files {
+        let c = count_pattern_occurrences(cleaned, &["controllers::"]);
+        if c > 0 {
+            ctrl_callers += c;
+            ctrl_files.push(rel.clone());
+        }
+    }
+
+    // 3. HardwareArbiter::execute_sync in crates/uccd/src/
+    let mut arb_callers = 0usize;
+    let mut arb_files = Vec::new();
+    for (rel, cleaned) in &cleaned_files {
+        let c = count_pattern_occurrences(
+            cleaned,
+            &[
+                "HardwareArbiter::execute_sync",
+                "arbiter.execute_sync",
+                "arbiter().execute_sync",
+            ],
+        );
+        if c > 0 {
+            arb_callers += c;
+            arb_files.push(rel.clone());
+        }
+    }
+
+    // 4. NamedPipeServer / run_windows_service in crates/uccd/src/main.rs
+    let mut win_callers = 0usize;
+    let mut win_files = Vec::new();
+    for (rel, cleaned) in &cleaned_files {
+        if rel == "crates/uccd/src/main.rs" {
+            let c = count_ident_occurrences(cleaned, "NamedPipeServer")
+                + count_ident_occurrences(cleaned, "run_windows_service");
+            if c > 0 {
+                win_callers += c;
+                win_files.push(rel.clone());
+            }
+        }
+    }
+
+    let targets = vec![
+        WiringTargetStatus {
+            symbol: "ProfileTxEngine::execute",
+            scope: "crates/uccd/src/**",
+            production_callers: tx_callers,
+            caller_files: tx_files,
+            wired: tx_callers > 0,
+        },
+        WiringTargetStatus {
+            symbol: "controllers::*",
+            scope: "crates/uccd/src/**",
+            production_callers: ctrl_callers,
+            caller_files: ctrl_files,
+            wired: ctrl_callers > 0,
+        },
+        WiringTargetStatus {
+            symbol: "HardwareArbiter::execute_sync",
+            scope: "crates/uccd/src/**",
+            production_callers: arb_callers,
+            caller_files: arb_files,
+            wired: arb_callers > 0,
+        },
+        WiringTargetStatus {
+            symbol: "NamedPipeServer / run_windows_service",
+            scope: "crates/uccd/src/main.rs",
+            production_callers: win_callers,
+            caller_files: win_files,
+            wired: win_callers > 0,
+        },
+    ];
+
+    // 5. REQUIREMENTS_TRACEABILITY.toml v1.2.0 open vs verified counts
+    let traceability_path = repo_root.join(REQUIREMENTS_TRACEABILITY_REL_PATH);
+    let traceability_v1_2_0 =
+        match check_path_no_symlinks(repo_root, REQUIREMENTS_TRACEABILITY_REL_PATH) {
+            Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&traceability_path) {
+                Ok(content) => parse_traceability_v1_2_0(&content),
+                Err(err) => {
+                    errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
+                    TraceabilityReleaseSummary {
+                        release: "1.2.0",
+                        total: 0,
+                        verified: 0,
+                        open: 0,
+                        other: 0,
+                    }
+                }
+            },
+            Ok(_) => {
+                errors.push(format!(
+                    "{REQUIREMENTS_TRACEABILITY_REL_PATH}: file missing"
+                ));
+                TraceabilityReleaseSummary {
+                    release: "1.2.0",
+                    total: 0,
+                    verified: 0,
+                    open: 0,
+                    other: 0,
+                }
+            }
+            Err(err) => {
+                errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
+                TraceabilityReleaseSummary {
+                    release: "1.2.0",
+                    total: 0,
+                    verified: 0,
+                    open: 0,
+                    other: 0,
+                }
+            }
+        };
+
+    let mut blockers = Vec::new();
+    for t in &targets {
+        if !t.wired {
+            blockers.push(format!(
+                "0 production callers for `{}` in {}",
+                t.symbol, t.scope
+            ));
+        }
+    }
+    if traceability_v1_2_0.open > 0 || traceability_v1_2_0.other > 0 {
+        blockers.push(format!(
+            "REQUIREMENTS_TRACEABILITY.toml release 1.2.0 has {}/{} open requirements ({} verified)",
+            traceability_v1_2_0.open + traceability_v1_2_0.other,
+            traceability_v1_2_0.total,
+            traceability_v1_2_0.verified
+        ));
+    } else if traceability_v1_2_0.total == 0 {
+        blockers
+            .push("REQUIREMENTS_TRACEABILITY.toml has 0 release 1.2.0 requirements".to_string());
+    }
+
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    let passed = blockers.is_empty() && error.is_none();
+    let status = if passed {
+        "WIRED"
+    } else {
+        "INTEGRATION_BLOCKED"
+    };
+
+    WiringCheckReport {
+        status,
+        passed,
+        targets,
+        traceability_v1_2_0,
+        blockers,
+        error,
+    }
 }
 
 #[cfg(test)]
@@ -4975,5 +5324,131 @@ disallowed_types.priority = 0xZZ
                 report.violations
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r17_uccd_facade_complexity_rejects_non_utf8_crates_entry() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = TempDir::new().unwrap();
+        let uccd_src = tmp.path().join("crates/uccd/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::write(
+            uccd_src.join("facade.rs"),
+            "pub struct UccdFacade {\n    pub id: u32,\n}\n",
+        )
+        .unwrap();
+
+        let bad_name = OsString::from_vec(vec![b'b', b'a', b'd', 0xFF]);
+        let bad_dir = tmp.path().join("crates").join(bad_name);
+        if fs::create_dir_all(&bad_dir).is_ok() {
+            let report = check_uccd_facade_complexity(tmp.path());
+            assert!(
+                !report.passed,
+                "non-UTF-8 entry under crates/ must fail closed: {report:#?}"
+            );
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("non-UTF-8 directory entry is forbidden")),
+                "expected non-UTF-8 violation, got: {:?}",
+                report.violations
+            );
+        }
+    }
+
+    #[test]
+    fn f30_wiring_check_positive_and_negative() {
+        // Negative fixture: 0 production callers (only test callers) + open v1.2.0 requirement
+        let bad_tmp = TempDir::new().unwrap();
+        fs::create_dir_all(bad_tmp.path().join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(bad_tmp.path().join("docs/architecture")).unwrap();
+        fs::write(
+            bad_tmp.path().join("crates/uccd/src/main.rs"),
+            r#"
+fn main() {}
+#[cfg(test)]
+mod tests {
+    fn dummy() {
+        let _ = ProfileTxEngine::execute;
+        let _ = controllers::FanController;
+        let _ = HardwareArbiter::execute_sync;
+        let _ = NamedPipeServer::new();
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            bad_tmp.path().join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            r#"
+[[requirement]]
+id = "M16.CORE"
+release = "1.2.0"
+status = "open"
+"#,
+        )
+        .unwrap();
+
+        let bad_rep = run_wiring_check(bad_tmp.path());
+        assert!(!bad_rep.passed);
+        assert_eq!(bad_rep.status, "INTEGRATION_BLOCKED");
+        assert!(bad_rep.targets.iter().all(|t| t.production_callers == 0));
+        assert_eq!(bad_rep.traceability_v1_2_0.open, 1);
+        assert_eq!(bad_rep.traceability_v1_2_0.verified, 0);
+
+        // Positive fixture: all 4 targets have production callers + all v1.2.0 requirements verified
+        let ok_tmp = TempDir::new().unwrap();
+        fs::create_dir_all(ok_tmp.path().join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(ok_tmp.path().join("docs/architecture")).unwrap();
+        fs::write(
+            ok_tmp.path().join("crates/uccd/src/facade.rs"),
+            r#"
+pub fn apply(tx_engine: &ProfileTxEngine, arbiter: &HardwareArbiter) {
+    let _ = controllers::CoolingController::new();
+    let _ = tx_engine.execute();
+    let _ = arbiter.execute_sync();
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ok_tmp.path().join("crates/uccd/src/main.rs"),
+            r#"
+#[cfg(windows)]
+fn start() {
+    let _ = NamedPipeServer::bind();
+    run_windows_service();
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ok_tmp.path().join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            r#"
+[[requirement]]
+id = "M16.CORE"
+release = "1.2.0"
+status = "verified"
+
+[[requirement]]
+id = "V2.UI"
+release = "2.0.0"
+status = "open"
+"#,
+        )
+        .unwrap();
+
+        let ok_rep = run_wiring_check(ok_tmp.path());
+        assert!(ok_rep.passed, "expected WIRED report: {ok_rep:#?}");
+        assert_eq!(ok_rep.status, "WIRED");
+        assert!(ok_rep.targets.iter().all(|t| t.wired));
+        assert_eq!(ok_rep.traceability_v1_2_0.total, 1);
+        assert_eq!(ok_rep.traceability_v1_2_0.verified, 1);
+        assert_eq!(ok_rep.traceability_v1_2_0.open, 0);
+        assert!(ok_rep.blockers.is_empty());
     }
 }

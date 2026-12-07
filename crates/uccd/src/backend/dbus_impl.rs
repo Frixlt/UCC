@@ -14,6 +14,7 @@ use ucc_config::{
     default_quiet_profile,
 };
 use ucc_core::{ProfileState, UccProfile, VALID_MODE_BUTTON_ACTIONS};
+use ucc_dbus::interface::MAX_DBUS_JSON_PAYLOAD_BYTES;
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
@@ -329,9 +330,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_refresh_rate(&self, _display: &str, _refresh_rate: i32) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
+        // F-16: Display refresh-rate switching is owned by `ucc-session-agent` (compositor).
+        // Retained for D-Bus backward compatibility and advertised via `GetCapabilitiesJSON`
+        // (`"displayRefreshRateSupported": false`).
         false
     }
 
@@ -709,10 +710,11 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_state(&self) -> String {
-        if self.expire_due_power_requests() && self.facade.allows_mutation() {
-            if let Some(_op_guard) = self.enter_hardware_op() {
-                self.reconcile_power_state(false);
-            }
+        // F-35: Keep OffloadLane::Read strictly read-only (no `hw_reconcile_lock`, no hardware
+        // mutations). Prune expired power requests in memory and wake the background power worker
+        // asynchronously for hardware reconciliation.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
         }
         self.current_decision_state_for(self.detect_physical_power_source())
             .profile_state
@@ -721,10 +723,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_policy_json(&self) -> String {
-        if self.expire_due_power_requests() && self.facade.allows_mutation() {
-            if let Some(_op_guard) = self.enter_hardware_op() {
-                self.reconcile_power_state(false);
-            }
+        // F-35: Strictly read-only on OffloadLane::Read; prune expired requests in memory and
+        // signal the background power worker instead of mutating hardware synchronously.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
         }
         self.current_decision().status.to_string()
     }
@@ -988,7 +990,7 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if profile_json.len() > 1024 * 1024 {
+        if profile_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
             return false;
         }
         let Ok(profile) = serde_json::from_str::<UccProfile>(profile_json) else {
@@ -2419,17 +2421,47 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn on_client_disconnected(&self, sender: &str) {
+        // F-27: Signal in-flight session-bound trackers for non-D-Bus senders (e.g. Named Pipe
+        // `pipe:...`) as well as D-Bus unique names (`:1.x`).
+        if !sender.is_empty() && !sender.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == sender {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
         self.on_dbus_client_disconnected(sender);
     }
 
     fn revoke_disconnected_client_fast(&self, sender: &str) {
+        if !sender.is_empty() && !sender.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == sender {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
         if self.record_dbus_client_disconnected(sender) {
             self.notify_disconnect_reconcile();
         }
     }
 
     fn get_capabilities_json(&self) -> String {
-        self.facade.get_capabilities_json()
+        let raw = self.facade.get_capabilities_json();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("displayRefreshRateSupported".to_string())
+                    .or_insert(Value::Bool(false));
+            }
+            if let Ok(serialized) = serde_json::to_string(&val) {
+                return serialized;
+            }
+        }
+        raw
     }
 
     fn execute_action_json(
@@ -2563,10 +2595,12 @@ impl UccdBackend for LiveUccdBackend {
             );
         let acquires_session_bound = matches!(
             &env.request.payload,
-            ActionPayload::Core(CoreCommand::AcquireLease {
-                scope: ucc_contracts::LeaseScope::SessionBound,
-                ..
-            })
+            ActionPayload::Core(
+                CoreCommand::AcquireLease {
+                    scope: ucc_contracts::LeaseScope::SessionBound,
+                    ..
+                } | CoreCommand::RegisterPowerRequest { .. }
+            )
         ) || (is_set_temp
             && env
                 .request
@@ -2592,7 +2626,7 @@ impl UccdBackend for LiveUccdBackend {
                     .retain(|(entry_id, _, _)| *entry_id != self.id);
             }
         }
-        let in_flight_disconnect_tracker = if acquires_session_bound && caller.starts_with(':') {
+        let in_flight_disconnect_tracker = if acquires_session_bound && !caller.is_empty() {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
             let id = disconnected.next_in_flight_id;
             disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
@@ -2766,6 +2800,7 @@ impl UccdBackend for LiveUccdBackend {
         if let Some((disconnected_flag, _in_flight_guard)) = in_flight_disconnect_tracker {
             if outcome_committed && disconnected_flag.load(Ordering::Acquire) {
                 let _ = self.facade.revoke_session_leases(caller);
+                self.on_dbus_client_disconnected(caller);
                 self.reconcile_expired_temp_profile_leases();
                 revoked_disconnected_caller = true;
             }
@@ -2806,7 +2841,19 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
-        self.reconcile_expired_temp_profile_leases();
+        // F-35: Strictly read-only on OffloadLane::Read (no `hw_reconcile_lock`, no hardware
+        // mutations). Prune expired power requests in memory, let `facade.get_active_leases_json`
+        // filter expired leases in memory, and wake the background worker asynchronously when
+        // hardware reconciliation is needed.
+        let expired_power = self.expire_due_power_requests();
+        let temp_lease_needs_reconcile =
+            matches!(
+                self.read_rw(&self.temp_profile_name).as_ref(),
+                Some((_, true))
+            ) && self.facade.active_temp_profile_lease_target().is_none();
+        if expired_power || temp_lease_needs_reconcile {
+            self.notify_power_event();
+        }
         self.facade.get_active_leases_json(viewer, viewer_uid)
     }
 

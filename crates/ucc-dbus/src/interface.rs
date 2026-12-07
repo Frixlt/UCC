@@ -56,6 +56,24 @@ pub(crate) fn effective_required_privilege_with_base(
     }
 }
 
+/// Returns `true` if `req` acquires a `SessionBound` lease or registers a power request
+/// that must be tracked for disconnect revocation (`F-27`).
+#[must_use]
+pub fn acquires_session_bound(req: &ucc_contracts::ActionRequest) -> bool {
+    matches!(
+        &req.payload,
+        ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::AcquireLease {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ..
+            } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
+        )
+    ) || req
+        .lease
+        .as_ref()
+        .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound)
+}
+
 /// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).
 fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLane {
     use ucc_contracts::{ActionPayload, CoreCommand};
@@ -3570,7 +3588,7 @@ macro_rules! impl_uccd_methods {
                 if !(0..=255).contains(&red)
                     || !(0..=255).contains(&green)
                     || !(0..=255).contains(&blue)
-                    || !(0..=10).contains(&mode_val)
+                    || !(0..=3).contains(&mode_val)
                 {
                     tracing::debug!(
                         "Rejecting out-of-range water cooler LED params ({red}, {green}, {blue}, {mode_val}) on D-Bus"
@@ -3997,6 +4015,20 @@ macro_rules! impl_uccd_methods {
                     };
                     serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
                 };
+                // F-38: Enforce baseline Read authorization BEFORE returning detailed parse,
+                // payload-size, or deadline diagnostics (auth-before-parse parity with ipc.rs).
+                let ingress_now = self.lanes.clock.now();
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Polkit authorization denied for ExecuteActionJSON",
+                    ));
+                }
                 if !payload_within_limit("ExecuteActionJSON", request_json) {
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::ValidationError,
@@ -4017,13 +4049,8 @@ macro_rules! impl_uccd_methods {
                             return reject_json(err);
                         }
                     };
-                // Anchor monotonic ingress timestamp immediately after cheap synchronous JSON
-                // parsing (before any async Polkit/UID/liveness/queue awaits) only when requested.
                 let deadline = parsed.deadline_ms.and_then(|ms| {
-                    self.lanes
-                        .clock
-                        .now()
-                        .checked_add(std::time::Duration::from_millis(ms))
+                    ingress_now.checked_add(std::time::Duration::from_millis(ms))
                 });
                 let required =
                     effective_required_privilege_with_base(&parsed.payload, base_required);
@@ -4045,26 +4072,10 @@ macro_rules! impl_uccd_methods {
                         ));
                     }
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let auth_ok = if let Some(dl) = deadline {
-                    let now = self.lanes.clock.now();
-                    if now >= dl {
-                        let dto = ucc_contracts::ExecuteActionResponseDto {
-                            contract_version: ucc_contracts::CONTRACT_VERSION,
-                            correlation_id: 0,
-                            outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
-                        };
-                        return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
-                    }
-                    let rem = dl.saturating_duration_since(now);
-                    match tokio::time::timeout(
-                        rem,
-                        self.authorizer.check_auth(conn, sender, auth_action),
-                    )
-                    .await
-                    {
-                        Ok(ok) => ok,
-                        Err(_) => {
+                if auth_action != AuthAction::Read {
+                    let auth_ok = if let Some(dl) = deadline {
+                        let now = self.lanes.clock.now();
+                        if now >= dl {
                             let dto = ucc_contracts::ExecuteActionResponseDto {
                                 contract_version: ucc_contracts::CONTRACT_VERSION,
                                 correlation_id: 0,
@@ -4073,15 +4084,33 @@ macro_rules! impl_uccd_methods {
                             return serde_json::to_string(&dto)
                                 .unwrap_or_else(|_| "{}".to_string());
                         }
+                        let rem = dl.saturating_duration_since(now);
+                        match tokio::time::timeout(
+                            rem,
+                            self.authorizer.check_auth(conn, sender, auth_action),
+                        )
+                        .await
+                        {
+                            Ok(ok) => ok,
+                            Err(_) => {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                        }
+                    } else {
+                        self.authorizer.check_auth(conn, sender, auth_action).await
+                    };
+                    if !auth_ok {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::AuthDenied,
+                            "Polkit authorization denied for ExecuteActionJSON",
+                        ));
                     }
-                } else {
-                    self.authorizer.check_auth(conn, sender, auth_action).await
-                };
-                if !auth_ok {
-                    return reject_json(ucc_contracts::ActionError::non_retryable(
-                        ucc_contracts::ActionErrorCode::AuthDenied,
-                        "Polkit authorization denied for ExecuteActionJSON",
-                    ));
                 }
                 if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
                     let dto = ucc_contracts::ExecuteActionResponseDto {
@@ -4118,18 +4147,7 @@ macro_rules! impl_uccd_methods {
                         "Failed to resolve D-Bus caller Unix UID for ExecuteActionJSON",
                     ));
                 };
-                let acquires_session_bound = matches!(
-                    &parsed.payload,
-                    ucc_contracts::ActionPayload::Core(
-                        ucc_contracts::CoreCommand::AcquireLease {
-                            scope: ucc_contracts::LeaseScope::SessionBound,
-                            ..
-                        } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
-                    )
-                ) || parsed
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound);
+                let acquires_session_bound = acquires_session_bound(&parsed);
                 if acquires_session_bound {
                     let liveness_timeout = match deadline {
                         Some(dl) => {

@@ -296,6 +296,28 @@ impl PlaybackControl {
             .clone()
     }
 
+    /// Synchronizes cooperative pause/stop signal flags with `phase`:
+    /// - `Paused` => `PlaybackSignal::Pause` (`paused = true`, `stopped = false`)
+    /// - `Stopped` => `PlaybackSignal::Stop` (`stopped = true`, `paused = false`)
+    /// - `Idle` | `Playing` | `Completed` | `Failed` => `PlaybackSignal::Continue` (`reset_signals()`)
+    pub fn sync_with_phase(&self, phase: PlaybackPhase) {
+        match phase {
+            PlaybackPhase::Paused => {
+                self.inner.paused.store(true, Ordering::Release);
+                self.inner.stopped.store(false, Ordering::Release);
+            }
+            PlaybackPhase::Stopped => {
+                self.stop();
+            }
+            PlaybackPhase::Idle
+            | PlaybackPhase::Playing
+            | PlaybackPhase::Completed
+            | PlaybackPhase::Failed => {
+                self.reset_signals();
+            }
+        }
+    }
+
     /// Publishes an updated unified [`OperationStatus`].
     pub fn set_status(&self, status: OperationStatus) {
         *self
@@ -303,6 +325,18 @@ impl PlaybackControl {
             .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+    }
+
+    /// Publishes an updated unified [`OperationStatus`] and synchronizes cooperative
+    /// pause/stop signal flags with `status.phase`.
+    pub fn set_status_synced(&self, status: OperationStatus) {
+        let mut guard = self
+            .inner
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.sync_with_phase(status.phase);
+        *guard = status;
     }
 }
 
@@ -379,8 +413,16 @@ impl PlaybackClock {
         self.control.status()
     }
 
+    pub fn sync_with_phase(&self, phase: PlaybackPhase) {
+        self.control.sync_with_phase(phase);
+    }
+
     pub fn set_status(&self, status: OperationStatus) {
         self.control.set_status(status);
+    }
+
+    pub fn set_status_synced(&self, status: OperationStatus) {
+        self.control.set_status_synced(status);
     }
 
     /// Publishes `status`, runs the deterministic step hook (if any), and returns the cooperative signal.
@@ -862,7 +904,7 @@ impl StandSession {
         if steps == 0 {
             let mut failed = clock.status();
             failed.mark_failed();
-            clock.set_status(failed);
+            clock.set_status_synced(failed);
             return Err(StandUiError::InvalidActionParameter(
                 "play steps must be >= 1".to_owned(),
             ));
@@ -870,7 +912,7 @@ impl StandSession {
         if steps > MAX_PLAY_BURST_STEPS {
             let mut failed = clock.status();
             failed.mark_failed();
-            clock.set_status(failed);
+            clock.set_status_synced(failed);
             return Err(StandUiError::InvalidActionParameter(format!(
                 "play steps {steps} exceeds maximum burst ({MAX_PLAY_BURST_STEPS})"
             )));
@@ -878,7 +920,7 @@ impl StandSession {
         if let Err(err) = self.ensure_frame_capacity_for_steps(steps) {
             let mut failed = clock.status();
             failed.mark_failed();
-            clock.set_status(failed);
+            clock.set_status_synced(failed);
             return Err(err);
         }
 
@@ -896,19 +938,19 @@ impl StandSession {
             PlaybackSignal::Continue => {}
             PlaybackSignal::Pause => {
                 status.mark_paused();
-                clock.set_status(status.clone());
+                clock.set_status_synced(status.clone());
                 return Ok(status);
             }
             PlaybackSignal::Stop => {
                 status.mark_stopped();
-                clock.set_status(status.clone());
+                clock.set_status_synced(status.clone());
                 return Ok(status);
             }
         }
 
         for step_idx in 1..=steps {
             if let Err(err) = self.step_forward() {
-                clock.set_status(OperationStatus::failed(0));
+                clock.set_status_synced(OperationStatus::failed(0));
                 let branch = self
                     .branches
                     .get_mut(&self.active_branch)
@@ -925,19 +967,19 @@ impl StandSession {
                 PlaybackSignal::Continue => {}
                 PlaybackSignal::Pause => {
                     status.mark_paused();
-                    clock.set_status(status.clone());
+                    clock.set_status_synced(status.clone());
                     return Ok(status);
                 }
                 PlaybackSignal::Stop => {
                     status.mark_stopped();
-                    clock.set_status(status.clone());
+                    clock.set_status_synced(status.clone());
                     return Ok(status);
                 }
             }
         }
 
         status.mark_completed(steps as u64);
-        clock.set_status(status.clone());
+        clock.set_status_synced(status.clone());
         Ok(status)
     }
 
@@ -1286,5 +1328,44 @@ mod tests {
             "expected InvalidFaultRule for oversized custom resource label, got: {err:?}"
         );
         assert_eq!(session.inspector_view().pending_faults, 1);
+    }
+
+    #[test]
+    fn play_steps_failed_transitions_clear_stale_pause_and_stop_signals() {
+        let mut session = StandSession::new(77, "failed-signal-sync").with_limits(2, 4);
+        let mut clock = PlaybackClock::new();
+        let control = clock.control();
+
+        // 1. steps == 0 from Stopped clears Stop flag.
+        clock.set_status_synced(OperationStatus::stopped(0));
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+        assert!(session.play_steps(0, &mut clock).is_err());
+        assert_eq!(clock.status().phase, PlaybackPhase::Failed);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+        assert!(!control.is_paused());
+        assert!(!control.is_stopped());
+
+        // 2. steps > MAX_PLAY_BURST_STEPS from Paused clears Pause flag.
+        clock.set_status_synced(OperationStatus::paused(0));
+        assert_eq!(control.signal(), PlaybackSignal::Pause);
+        assert!(session
+            .play_steps(MAX_PLAY_BURST_STEPS + 1, &mut clock)
+            .is_err());
+        assert_eq!(clock.status().phase, PlaybackPhase::Failed);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+        assert!(!control.is_paused());
+        assert!(!control.is_stopped());
+
+        // 3. Frame limit exceeded from Stopped clears Stop flag.
+        clock.set_status_synced(OperationStatus::stopped(0));
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+        assert!(matches!(
+            session.play_steps(5, &mut clock),
+            Err(StandUiError::FrameLimitExceeded { .. })
+        ));
+        assert_eq!(clock.status().phase, PlaybackPhase::Failed);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+        assert!(!control.is_paused());
+        assert!(!control.is_stopped());
     }
 }

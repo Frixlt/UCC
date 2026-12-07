@@ -114,11 +114,15 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
     {
       const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, "IsWaterCoolerEnabled", {}, [this, gen]( std::optional<QVariant> value ) {
-        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
-          setWaterCoolerEnabled( value->toBool() );
+        {
+          const bool wcEnabled = value->toBool();
+          setWaterCoolerEnabled( wcEnabled );
+          emit waterCoolerEnableSynced( wcEnabled );
+        }
         else
           updateWaterCoolerStatus();
       } );
@@ -146,11 +150,15 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
     {
       const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
-          setWaterCoolerEnabled( value->toBool() );
+        {
+          const bool wcEnabled = value->toBool();
+          setWaterCoolerEnabled( wcEnabled );
+          emit waterCoolerEnableSynced( wcEnabled );
+        }
         else
           updateWaterCoolerStatus();
       } );
@@ -424,7 +432,7 @@ void DashboardTab::setupUI()
   m_waterCoolerCard = water;
   m_waterCoolerCard->setVisible(m_waterCoolerSupported);layout->addWidget(m_waterCoolerCard);
   if (m_systemMonitor)
-    layout->addWidget(new HardwareTab(m_systemMonitor,body));
+    layout->addWidget(new HardwareTab(m_systemMonitor,body,m_uccdClient));
   layout->addStretch();
 }
 
@@ -1042,6 +1050,8 @@ void DashboardTab::setWaterCoolerEnabled( bool enabled )
 void DashboardTab::setWaterCoolerEnableBusy( bool busy )
 {
   m_wcEnableBusy = busy;
+  if ( busy )
+    m_waterCoolerEnableOp.invalidateReads();
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled(
       !readOnlyPreview && ( !m_uccdClient || m_uccdClient->isConnected() ) && !m_wcEnableBusy );
@@ -1106,11 +1116,15 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
     updateWaterCoolerPolling();
     const quint64 gen = m_waterCoolerEnableOp.beginRead();
     readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-      if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
+      if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
            ( m_uccdClient && !m_uccdClient->isConnected() ) )
         return;
       if ( value )
-        setWaterCoolerEnabled( value->toBool() );
+      {
+        const bool wcEnabled = value->toBool();
+        setWaterCoolerEnabled( wcEnabled );
+        emit waterCoolerEnableSynced( wcEnabled );
+      }
       else
         updateWaterCoolerStatus();
     } );

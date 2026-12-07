@@ -50,8 +50,6 @@ void GuiAudit::sessionAgentRelaysOnlyNotificationEvents() {
       const QString sibling=QCoreApplication::applicationDirPath()+"/ucc-session-agent";
       if(QFile::exists(sibling)) {
         agentPath=sibling;
-      } else {
-        agentPath=QStandardPaths::findExecutable("ucc-session-agent");
       }
     }
     if(agentPath.isEmpty() || !QFile::exists(agentPath)) {

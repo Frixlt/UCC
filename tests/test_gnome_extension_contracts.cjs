@@ -282,12 +282,170 @@ async function gnome_client_reads_realRpm_key_from_fan_data() {
     );
 }
 
+// F-42: GNOME extension must treat uccd as the sole source of profiles and must
+// not read, parse (@ByteArray), or monitor legacy ~/.config/uccrc.
+async function f42_extension_does_not_read_or_monitor_uccrc() {
+    const extSource = fs.readFileSync(path.join(REPO_ROOT, 'ucc-gnome/extension.js'), 'utf8');
+    assert.ok(
+        !/uccrc/i.test(extSource),
+        'F-42: ucc-gnome/extension.js must not reference ~/.config/uccrc',
+    );
+    assert.ok(
+        !/ByteArray/.test(extSource),
+        'F-42: ucc-gnome/extension.js must not parse legacy QSettings @ByteArray payloads',
+    );
+
+    const Indicator = loadExtensionIndicator();
+    const client = {
+        connected: true,
+        getDefaultProfilesJSON: async () => JSON.stringify([{id: 'default', name: 'Balanced'}]),
+        getCustomProfilesJSON: async () => '[]',
+        getActiveProfileJSON: async () => JSON.stringify({id: 'default', name: 'Balanced', fan: {fanProfile: 'Balanced'}}),
+        getFanProfileNames: async () => JSON.stringify([{id: 'Balanced', name: 'Balanced'}]),
+        getCustomFanProfiles: async () => '[]',
+        getCustomKeyboardProfiles: async () => '[]',
+    };
+    const ui = makeIndicator(Indicator, client);
+    ui._state = {
+        profileIds: [],
+        profileNames: [],
+        fanProfileIds: [],
+        fanProfileNames: [],
+        keyboardProfileIds: [],
+        keyboardProfileNames: [],
+        keyboardProfilesData: [],
+    };
+    ui._rebuildProfileButtons = () => {};
+    ui._rebuildFanProfileButtons = () => {};
+    ui._rebuildKeyboardProfileButtons = () => {};
+    ui._updateWaterCoolerControlsEnabled = () => {};
+
+    await ui._loadProfiles();
+
+    assert.deepEqual(
+        Array.from(ui._state.profileIds),
+        ['default'],
+        'F-42: _loadProfiles must populate profiles solely from uccd without uccrc ghost entries',
+    );
+    assert.deepEqual(Array.from(ui._state.fanProfileIds), ['Balanced']);
+    assert.deepEqual(Array.from(ui._state.keyboardProfileIds), []);
+}
+
+// F-42: UccdClient read timeout must be >= 10000 ms (12000 ms) to accommodate
+// uccd's UID + Polkit auth budget, and must honor UCCD_DBUS_SERVICE / UCCD_DBUS_SESSION.
+async function f42_gnome_client_read_timeout_and_env_overrides() {
+    const clientSource = fs.readFileSync(path.join(REPO_ROOT, 'ucc-gnome/uccdClient.js'), 'utf8')
+        .replace(/^import .*;\n/gm, '')
+        .replace('export class UccdClient', 'class UccdClient');
+
+    function instantiateWithEnv(envMap) {
+        const busGetCalls = [];
+        const watchCalls = [];
+        const dbusCalls = [];
+        const fakeBus = {
+            call(busName, objPath, iface, method, params, replyType, flags, timeoutMs, _cancellable, cb) {
+                dbusCalls.push({busName, objPath, iface, method, flags, timeoutMs});
+                cb(fakeBus, {ok: true});
+            },
+            call_finish() {
+                return {
+                    n_children: () => 1,
+                    get_child_value: () => ({recursiveUnpack: () => '{"id":"ok"}'}),
+                };
+            },
+        };
+        const context = vm.createContext({
+            Gio: {
+                BusType: {SYSTEM: 1, SESSION: 2},
+                BusNameWatcherFlags: {NONE: 0},
+                DBusCallFlags: {NONE: 0, NO_AUTO_START: 1},
+                Cancellable: class {
+                    cancel() {this._cancelled = true;}
+                    is_cancelled() {return Boolean(this._cancelled);}
+                },
+                bus_get(busType, _cancellable, cb) {
+                    busGetCalls.push(busType);
+                    cb(null, fakeBus);
+                },
+                bus_get_finish(res) {return res;},
+                bus_watch_name_on_connection(_bus, busName, _flags, appeared) {
+                    watchCalls.push(busName);
+                    appeared();
+                    return 1;
+                },
+                bus_unwatch_name() {},
+            },
+            GLib: {
+                getenv(name) {return Object.prototype.hasOwnProperty.call(envMap, name) ? envMap[name] : null;},
+                Variant: class {
+                    constructor(sig, val) {this.sig = sig; this.val = val;}
+                },
+            },
+        });
+        vm.runInContext(clientSource + '\nglobalThis.UccdClient = UccdClient;', context);
+        const client = new context.UccdClient();
+        return {client, busGetCalls, watchCalls, dbusCalls, BusType: context.Gio.BusType};
+    }
+
+    // Default: com.uniwill.uccd on SYSTEM bus, read timeout >= 10000 ms (12000 ms)
+    {
+        const {client, busGetCalls, watchCalls, dbusCalls, BusType} = instantiateWithEnv({});
+        client.watch(() => {});
+        await client.getActiveProfileJSON();
+        await client.setActiveProfile('balanced');
+        assert.deepEqual(busGetCalls, [BusType.SYSTEM]);
+        assert.deepEqual(watchCalls, ['com.uniwill.uccd']);
+        assert.equal(dbusCalls[0].busName, 'com.uniwill.uccd');
+        assert.ok(
+            dbusCalls[0].timeoutMs >= 10000,
+            `F-42: read timeout must be >= 10000 ms (got ${dbusCalls[0].timeoutMs})`,
+        );
+        assert.equal(dbusCalls[0].timeoutMs, 12000);
+        assert.equal(dbusCalls[1].timeoutMs, 35000);
+    }
+
+    // Custom UCCD_DBUS_SERVICE defaults to SESSION bus when UCCD_DBUS_SESSION is unset
+    {
+        const {client, busGetCalls, watchCalls, dbusCalls, BusType} = instantiateWithEnv({
+            UCCD_DBUS_SERVICE: ' org.test.uccd.custom ',
+        });
+        client.watch(() => {});
+        await client.getActiveProfileJSON();
+        assert.deepEqual(busGetCalls, [BusType.SESSION]);
+        assert.deepEqual(watchCalls, ['org.test.uccd.custom']);
+        assert.equal(dbusCalls[0].busName, 'org.test.uccd.custom');
+    }
+
+    // Explicit UCCD_DBUS_SESSION=0 keeps SYSTEM bus even with custom UCCD_DBUS_SERVICE
+    {
+        const {client, busGetCalls, watchCalls, BusType} = instantiateWithEnv({
+            UCCD_DBUS_SERVICE: 'org.test.uccd.sys',
+            UCCD_DBUS_SESSION: '0',
+        });
+        client.watch(() => {});
+        assert.deepEqual(busGetCalls, [BusType.SYSTEM]);
+        assert.deepEqual(watchCalls, ['org.test.uccd.sys']);
+    }
+
+    // Explicit UCCD_DBUS_SESSION=1 uses SESSION bus with default com.uniwill.uccd
+    {
+        const {client, busGetCalls, watchCalls, BusType} = instantiateWithEnv({
+            UCCD_DBUS_SESSION: '1',
+        });
+        client.watch(() => {});
+        assert.deepEqual(busGetCalls, [BusType.SESSION]);
+        assert.deepEqual(watchCalls, ['com.uniwill.uccd']);
+    }
+}
+
 async function main() {
     const tests = [
         n23_display_brightness_minus_one_disables_slider_instead_of_minus_one_percent,
         n24_apply_keyboard_profile_injects_keyboardProfileId_and_awaits_result,
         n25_fan_rpm_does_not_fabricate_pct_times_60,
         gnome_client_reads_realRpm_key_from_fan_data,
+        f42_extension_does_not_read_or_monitor_uccrc,
+        f42_gnome_client_read_timeout_and_env_overrides,
     ];
     let failed = 0;
     for (const fn of tests) {
@@ -313,4 +471,6 @@ module.exports = {
     n24_apply_keyboard_profile_injects_keyboardProfileId_and_awaits_result,
     n25_fan_rpm_does_not_fabricate_pct_times_60,
     gnome_client_reads_realRpm_key_from_fan_data,
+    f42_extension_does_not_read_or_monitor_uccrc,
+    f42_gnome_client_read_timeout_and_env_overrides,
 };

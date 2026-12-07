@@ -86,72 +86,6 @@ function mapPowerState(raw) {
     return raw ?? '—';
 }
 
-/**
- * Unwrap a QSettings @ByteArray()-encoded INI value.
- *
- * Qt's QSettings (IniFormat) stores QByteArray values as:
- * key="@ByteArray(payload)"
- * with all inner quotes and backslashes escaped (\" and \\).
- *
- * GLib.KeyFile.get_value() returns the raw line value, so we must:
- * 1. Strip the surrounding double-quotes
- * 2. Unescape QSettings::IniFormat sequences (\xNN, \\, \", \n, \r, \t, \0)
- * 3. Strip the @ByteArray(...) wrapper
- * before JSON.parse() can consume the payload.
- */
-function unwrapQByteArray(raw) {
-    if (!raw) return raw;
-    let val = raw;
-    // 1. Strip surrounding double-quotes added by QSettings IniFormat
-    if (val.startsWith('"') && val.endsWith('"'))
-        val = val.slice(1, -1);
-    // 2. Unescape QSettings::IniFormat sequences (\xNN, \\, \", \n, \r, \t, \0)
-    //    Collect raw bytes so multi-byte UTF-8 sequences (e.g. Cyrillic) decode intact.
-    const bytes = [];
-    const encoder = new TextEncoder();
-    for (let i = 0; i < val.length; i++) {
-        if (val[i] === '\\' && i + 1 < val.length) {
-            const next = val[i + 1];
-            if (next === 'x' && i + 3 < val.length && /^[0-9a-fA-F]{2}$/.test(val.slice(i + 2, i + 4))) {
-                bytes.push(parseInt(val.slice(i + 2, i + 4), 16));
-                i += 3;
-                continue;
-            }
-            switch (next) {
-                case '\\': bytes.push(0x5c); i++; continue;
-                case '"':  bytes.push(0x22); i++; continue;
-                case 'n':  bytes.push(0x0a); i++; continue;
-                case 'r':  bytes.push(0x0d); i++; continue;
-                case 't':  bytes.push(0x09); i++; continue;
-                case '0':  bytes.push(0x00); i++; continue;
-                default: {
-                    const cp = val.codePointAt(i + 1);
-                    if (cp < 0x80) {
-                        bytes.push(cp);
-                    } else {
-                        for (const b of encoder.encode(String.fromCodePoint(cp)))
-                            bytes.push(b);
-                    }
-                    i += cp > 0xffff ? 2 : 1;
-                    continue;
-                }
-            }
-        }
-        const cp = val.codePointAt(i);
-        if (cp < 0x80) {
-            bytes.push(cp);
-        } else {
-            for (const b of encoder.encode(String.fromCodePoint(cp)))
-                bytes.push(b);
-            if (cp > 0xffff) i++;
-        }
-    }
-    val = new TextDecoder('utf-8').decode(Uint8Array.from(bytes));
-    // 3. Strip @ByteArray(...) wrapper
-    const m = val.match(/^@ByteArray\((.*)\)$/s);
-    return m ? m[1] : val;
-}
-
 // Indicator
 
 const UccIndicator = GObject.registerClass(
@@ -242,8 +176,6 @@ class UccIndicator extends PanelMenu.Button {
         this._client.watch(connected => {
             if (this._destroyed) return;
             this._connectionGeneration++;
-            this._uccrcCancellable?.cancel();
-            this._uccrcCancellable = null;
             this._pendingReads.clear();
             this._inFlightWrites?.clear();
             this._slowPollQueued = false;
@@ -268,11 +200,6 @@ class UccIndicator extends PanelMenu.Button {
             }
         });
 
-        // Watch ~/.config/uccrc for changes (so we pick up edits from the GUI)
-        this._uccrcPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
-        this._uccrcMonitor = null;
-        this._uccrcCancellable = null;
-        this._startUccrcMonitor();
         this.connect('destroy', () => this._cleanup());
     }
 
@@ -1132,20 +1059,14 @@ class UccIndicator extends PanelMenu.Button {
         const startProfileSeq = this._profileReqSeq ?? 0;
         const startFanProfileSeq = this._fanProfileReqSeq ?? 0;
         const startKbProfileSeq = this._kbProfileReqSeq ?? 0;
-        return this._readState('profiles', () => {
-            this._uccrcCancellable?.cancel();
-            const cancellable = new Gio.Cancellable();
-            this._uccrcCancellable = cancellable;
-            return Promise.all([
-                this._client.getDefaultProfilesJSON(),
-                this._client.getCustomProfilesJSON(),
-                this._client.getActiveProfileJSON(),
-                this._client.getFanProfileNames(),
-                this._client.getCustomFanProfiles(),
-                this._client.getCustomKeyboardProfiles(),
-                this._readUccrcAsync(cancellable),
-            ]);
-        }, ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust, uccrcContents]) => {
+        return this._readState('profiles', () => Promise.all([
+            this._client.getDefaultProfilesJSON(),
+            this._client.getCustomProfilesJSON(),
+            this._client.getActiveProfileJSON(),
+            this._client.getFanProfileNames(),
+            this._client.getCustomFanProfiles(),
+            this._client.getCustomKeyboardProfiles(),
+        ]), ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust]) => {
             const hasProfiles = rawDef !== null && rawCust !== null;
             const hasFans = fpRaw !== null && rawFanCust !== null;
             const hasKb = rawKbCust !== null;
@@ -1155,19 +1076,6 @@ class UccIndicator extends PanelMenu.Button {
             }
             this._profilesLoaded = hasProfiles && hasFans && hasKb;
             const s = this._state;
-
-            // Parse uccrc once - QSettings (IniFormat) wraps byte arrays with
-            // @ByteArray(...) which GLib.KeyFile returns verbatim.
-            // We must use get_value() (raw) instead of get_string() because
-            // GLib cannot interpret the @ByteArray encoding.
-            let uccrcKf = null;
-            if (uccrcContents && uccrcContents.length > 0) {
-                try {
-                    const kf = new GLib.KeyFile();
-                    kf.load_from_bytes(new GLib.Bytes(uccrcContents), GLib.KeyFileFlags.NONE);
-                    uccrcKf = kf;
-                } catch { /* ignore malformed uccrc */ }
-            }
 
             const prevProfileIds = s.profileIds;
             const prevProfileNames = s.profileNames;
@@ -1196,18 +1104,6 @@ class UccIndicator extends PanelMenu.Button {
                             }
                         }
                     } catch { /* ignore */ }
-                }
-                if (uccrcKf) {
-                    try {
-                        const cp = unwrapQByteArray(uccrcKf.get_value('General', 'customProfiles'));
-                        if (cp) {
-                            for (const p of JSON.parse(cp)) {
-                                if (p.id && !ids.includes(p.id)) {
-                                    ids.push(p.id); names.push(p.name ?? p.id);
-                                }
-                            }
-                        }
-                    } catch { /* ignore parse errors */ }
                 }
                 s.profileNames = names;
                 s.profileIds = ids;
@@ -1254,18 +1150,6 @@ class UccIndicator extends PanelMenu.Button {
                         }
                     } catch { /* ignore */ }
                 }
-                if (uccrcKf) {
-                    try {
-                        const cfp = unwrapQByteArray(uccrcKf.get_value('General', 'customFanProfiles'));
-                        if (cfp) {
-                            for (const p of JSON.parse(cfp)) {
-                                if (p.id && !fanIds.includes(p.id)) {
-                                    fanIds.push(p.id); fanNames.push(p.name ?? p.id);
-                                }
-                            }
-                        }
-                    } catch { /* ignore */ }
-                }
                 s.fanProfileNames = fanNames;
                 s.fanProfileIds = fanIds;
             }
@@ -1280,20 +1164,6 @@ class UccIndicator extends PanelMenu.Button {
                                 kbIds.push(p.id);
                                 kbNames.push(p.name ?? p.id);
                                 kbData.push(p);
-                            }
-                        }
-                    } catch { /* ignore */ }
-                }
-                if (uccrcKf) {
-                    try {
-                        const ckp = unwrapQByteArray(uccrcKf.get_value('General', 'customKeyboardProfiles'));
-                        if (ckp) {
-                            for (const p of JSON.parse(ckp)) {
-                                if (p.id && !kbIds.includes(p.id)) {
-                                    kbIds.push(p.id);
-                                    kbNames.push(p.name ?? p.id);
-                                    kbData.push(p);
-                                }
                             }
                         }
                     } catch { /* ignore */ }
@@ -1710,113 +1580,10 @@ class UccIndicator extends PanelMenu.Button {
         }
     }
 
-    // uccrc file monitor
-
-    _startUccrcMonitor() {
-        try {
-            const file = Gio.File.new_for_path(this._uccrcPath);
-            // Monitor the parent directory - some editors replace the file
-            // (delete + create) which breaks a direct file monitor
-            const parent = file.get_parent();
-            if (!parent) return;
-
-            this._uccrcMonitor = parent.monitor_directory(
-                Gio.FileMonitorFlags.WATCH_MOVES, null);
-
-            this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, otherFile, eventType) => {
-                if (this._destroyed) return;
-                // React to CREATED / CHANGED / CHANGES_DONE_HINT / DELETED / atomic rename/move for uccrc
-                const isTarget = changedFile?.get_basename() === 'uccrc' ||
-                    otherFile?.get_basename() === 'uccrc';
-                if (!isTarget) return;
-                if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
-                    eventType !== Gio.FileMonitorEvent.CREATED &&
-                    eventType !== Gio.FileMonitorEvent.CHANGED &&
-                    eventType !== Gio.FileMonitorEvent.DELETED &&
-                    eventType !== Gio.FileMonitorEvent.RENAMED &&
-                    eventType !== Gio.FileMonitorEvent.MOVED_IN &&
-                    eventType !== Gio.FileMonitorEvent.MOVED_OUT &&
-                    eventType !== Gio.FileMonitorEvent.MOVED) return;
-
-                // Debounce: delay reload slightly (some editors do delete + create)
-                if (this._uccrcReloadId) {
-                    GLib.source_remove(this._uccrcReloadId);
-                }
-                this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-                    this._uccrcReloadId = 0;
-                    if (this._destroyed) return GLib.SOURCE_REMOVE;
-                    this._profilesLoaded = false;
-                    if (!this.menu?.isOpen) {
-                        return GLib.SOURCE_REMOVE;
-                    }
-                    if (this._pendingReads.has('profiles')) {
-                        if (this._client.connected) {
-                            this._profilesReloadQueued = true;
-                        }
-                        return GLib.SOURCE_REMOVE;
-                    }
-                    console.log('[UCC] uccrc changed, reloading profiles…');
-                    this._loadProfiles();
-                    return GLib.SOURCE_REMOVE;
-                });
-            });
-        } catch (e) {
-            console.error('[UCC] Failed to start uccrc monitor:', e);
-        }
-    }
-
-    _stopUccrcMonitor() {
-        if (this._uccrcReloadId) {
-            GLib.source_remove(this._uccrcReloadId);
-            this._uccrcReloadId = 0;
-        }
-        if (this._uccrcMonitor) {
-            if (this._uccrcMonitorChangedId) {
-                this._uccrcMonitor.disconnect(this._uccrcMonitorChangedId);
-                this._uccrcMonitorChangedId = 0;
-            }
-            this._uccrcMonitor.cancel();
-            this._uccrcMonitor = null;
-        }
-    }
-
-    _readUccrcAsync(cancellable) {
-        const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
-        const file = Gio.File.new_for_path(uccrc);
-        return new Promise(resolve => {
-            try {
-                file.load_contents_async(cancellable, (src, res) => {
-                    if (this._uccrcCancellable === cancellable) this._uccrcCancellable = null;
-                    try {
-                        const [ok, contents] = src.load_contents_finish(res);
-                        resolve(ok && contents && contents.length > 0 ? contents : null);
-                    } catch (e) {
-                        if (e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) ||
-                            e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                            resolve(null);
-                            return;
-                        }
-                        console.warn('[UCC] Failed to read uccrc:', e);
-                        resolve(null);
-                    }
-                });
-            } catch (e) {
-                if (this._uccrcCancellable === cancellable) this._uccrcCancellable = null;
-                if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) &&
-                    !e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                    console.warn('[UCC] Failed to start uccrc read:', e);
-                }
-                resolve(null);
-            }
-        });
-    }
-
     _cleanup() {
         if (this._destroyed) return;
         this._destroyed = true;
         this._connectionGeneration++;
-        this._uccrcCancellable?.cancel();
-        this._uccrcCancellable = null;
         this._pendingReads.clear();
         this._inFlightWrites?.clear();
         this._slowPollQueued = false;
@@ -1826,7 +1593,6 @@ class UccIndicator extends PanelMenu.Button {
             this._menuOpenChangedId = 0;
         }
         this._stopTimers();
-        this._stopUccrcMonitor();
         this._client?.destroy();
         const activeTab = this._contentBin?.get_child?.() ?? null;
         if (this._tabs) {

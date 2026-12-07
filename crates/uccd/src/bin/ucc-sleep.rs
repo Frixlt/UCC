@@ -12,7 +12,10 @@ mod unix_impl {
     use std::sync::Arc;
     use std::time::Duration;
     use ucc_config::{is_read_only_preview, ConfigManager};
-    use ucc_dbus::{DBUS_INTERFACE, DBUS_PATH};
+    use ucc_dbus::{
+        DBUS_INTERFACE, DBUS_INTERFACE_ALT, DBUS_PATH, DBUS_PATH_ALT, DBUS_SERVICE,
+        DBUS_SERVICE_ALT,
+    };
     use ucc_hardware::traits::Clock;
     use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
     use uccd::{
@@ -20,7 +23,42 @@ mod unix_impl {
         SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
     };
 
-    const DBUS_SERVICE_NAME: &str = "com.uniwill.uccd";
+    fn parse_env_bool(raw: &str) -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn resolve_dbus_targets(
+        service_env: Option<&str>,
+        session_env: Option<&str>,
+    ) -> (bool, Vec<(String, &'static str, &'static str)>) {
+        let custom_service = service_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let use_session = session_env
+            .and_then(parse_env_bool)
+            .unwrap_or(custom_service.is_some());
+        let targets = match custom_service {
+            Some(svc) if svc == DBUS_SERVICE_ALT => vec![
+                (svc.clone(), DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
+                (svc, DBUS_PATH, DBUS_INTERFACE),
+            ],
+            Some(svc) => vec![(svc, DBUS_PATH, DBUS_INTERFACE)],
+            None => vec![
+                (DBUS_SERVICE.to_string(), DBUS_PATH, DBUS_INTERFACE),
+                (
+                    DBUS_SERVICE_ALT.to_string(),
+                    DBUS_PATH_ALT,
+                    DBUS_INTERFACE_ALT,
+                ),
+            ],
+        };
+        (use_session, targets)
+    }
     const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
 
     fn systemctl_bin() -> String {
@@ -162,25 +200,64 @@ mod unix_impl {
                 .name("ucc-sleep-dbus".to_string())
                 .spawn(move || {
                     let res = (|| -> Result<SleepState, String> {
-                        let conn = zbus::blocking::Connection::system()
-                            .map_err(|e| format!("Cannot connect to system D-Bus: {e}"))?;
-                        let proxy =
-                            zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
-                                .destination(DBUS_SERVICE_NAME)
-                                .map_err(|e| format!("Invalid D-Bus destination: {e}"))?
-                                .path(DBUS_PATH)
-                                .map_err(|e| format!("Invalid D-Bus path: {e}"))?
-                                .interface(DBUS_INTERFACE)
-                                .map_err(|e| format!("Invalid D-Bus interface: {e}"))?
-                                .cache_properties(zbus::proxy::CacheProperties::No)
-                                .build()
-                                .map_err(|e| format!("Cannot build uccd D-Bus proxy: {e}"))?;
-                        let policy_json: String = proxy
-                            .call("GetPowerPolicyJSON", &())
-                            .map_err(|e| format!("Cannot capture GetPowerPolicyJSON: {e}"))?;
-                        let cooler_enabled: bool = proxy
-                            .call("IsWaterCoolerEnabled", &())
-                            .map_err(|e| format!("Cannot capture IsWaterCoolerEnabled: {e}"))?;
+                        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
+                        let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
+                        let (use_session, targets) =
+                            resolve_dbus_targets(service_env.as_deref(), session_env.as_deref());
+                        let conn = if use_session {
+                            zbus::blocking::Connection::session()
+                                .map_err(|e| format!("Cannot connect to session D-Bus: {e}"))?
+                        } else {
+                            zbus::blocking::Connection::system()
+                                .map_err(|e| format!("Cannot connect to system D-Bus: {e}"))?
+                        };
+                        let mut last_err =
+                            "No D-Bus target candidates available for uccd".to_string();
+                        let mut captured: Option<(String, bool)> = None;
+                        for (service, path, iface) in targets {
+                            let proxy =
+                                match zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(
+                                    &conn,
+                                )
+                                .destination(service.as_str())
+                                .map_err(|e| format!("Invalid D-Bus destination: {e}"))
+                                .and_then(|b| {
+                                    b.path(path).map_err(|e| format!("Invalid D-Bus path: {e}"))
+                                })
+                                .and_then(|b| {
+                                    b.interface(iface)
+                                        .map_err(|e| format!("Invalid D-Bus interface: {e}"))
+                                })
+                                .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                                .and_then(|b| {
+                                    b.build()
+                                        .map_err(|e| format!("Cannot build uccd D-Bus proxy: {e}"))
+                                }) {
+                                    Ok(p) => p,
+                                    Err(err) => {
+                                        last_err = err;
+                                        continue;
+                                    }
+                                };
+                            let policy_json: String = match proxy.call("GetPowerPolicyJSON", &()) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    last_err = format!("Cannot capture GetPowerPolicyJSON: {e}");
+                                    continue;
+                                }
+                            };
+                            let cooler_enabled: bool = match proxy.call("IsWaterCoolerEnabled", &())
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    last_err = format!("Cannot capture IsWaterCoolerEnabled: {e}");
+                                    continue;
+                                }
+                            };
+                            captured = Some((policy_json, cooler_enabled));
+                            break;
+                        }
+                        let (policy_json, cooler_enabled) = captured.ok_or(last_err)?;
                         let parsed: serde_json::Value = serde_json::from_str(&policy_json)
                             .map_err(|e| format!("Invalid GetPowerPolicyJSON: {e}"))?;
                         let manual_mode = parsed

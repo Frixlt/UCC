@@ -49,7 +49,7 @@ const RUNTIME_BINARIES: [(&str, &str); 7] = [
     ("ucc-import-check", "lib/ucc"),
 ];
 
-const USAGE: &str = "Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions [dir]|manpages [dir]|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|semantic-check [--inventory-only]|help>";
+const USAGE: &str = "Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions [dir]|manpages [dir]|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|wiring-check [--enforce]|semantic-check [--inventory-only]|help>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SemanticCheckArgs {
@@ -77,6 +77,34 @@ fn parse_semantic_check_args(args: &[String]) -> Result<SemanticCheckArgs, Strin
         }
     }
     Ok(SemanticCheckArgs { inventory_only })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WiringCheckArgs {
+    enforce: bool,
+}
+
+fn parse_wiring_check_args(args: &[String]) -> Result<WiringCheckArgs, String> {
+    let mut enforce = false;
+    for arg in args {
+        match arg.as_str() {
+            "--enforce" => {
+                if enforce {
+                    return Err("Duplicate --enforce flag".to_string());
+                }
+                enforce = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown wiring-check flag: {other}"));
+            }
+            other => {
+                return Err(format!(
+                    "wiring-check received unexpected argument '{other}'"
+                ));
+            }
+        }
+    }
+    Ok(WiringCheckArgs { enforce })
 }
 
 struct ReleaseTransactionOutcome {
@@ -526,6 +554,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "wiring-check" => {
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parsed = parse_wiring_check_args(&rest)?;
+            let root = repo_root();
+            let report = xtask::phase3_check::run_wiring_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if parsed.enforce && !report.passed {
+                return Err(format!(
+                    "wiring-check --enforce failed (status={}): {}",
+                    report.status,
+                    report.blockers.join("; ")
+                )
+                .into());
+            }
+        }
         "semantic-check" => {
             let rest: Vec<String> = args
                 .map(|s| {
@@ -542,6 +594,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let root_inventory = arch_check::load_workspace_inventory(&root.join("Cargo.toml"))?;
             let tools_inventory = xtask::phase3_check::load_tools_workspace_inventory(&root)?;
             let clippy_result = if parsed.inventory_only {
+                eprintln!(
+                    "warning: semantic-check running with --inventory-only; Clippy `sim-mode-a` check skipped"
+                );
                 Ok(())
             } else {
                 let target_dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -1126,6 +1181,7 @@ fn push_purl_percent_encoded(out: &mut String, raw: &str) {
     }
 }
 
+#[cfg(test)]
 fn generate_sbom_json_from_lock(lock_raw: &str, app_version: &str) -> String {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
@@ -1199,12 +1255,297 @@ fn generate_sbom_json_from_lock(lock_raw: &str, app_version: &str) -> String {
     out
 }
 
+fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
+    let mut comps = Vec::new();
+    let mut in_find_qt6 = false;
+    let mut saw_components_kw = false;
+    for raw_line in cmake_raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_find_qt6 {
+            if let Some(idx) = line.find("find_package(") {
+                let after = &line[idx + "find_package(".len()..];
+                if after.split_whitespace().next() == Some("Qt6") {
+                    in_find_qt6 = true;
+                    saw_components_kw = false;
+                    let tokens = after.trim_end_matches(')');
+                    for tok in tokens.split_whitespace().skip(1) {
+                        if tok == "COMPONENTS" {
+                            saw_components_kw = true;
+                            continue;
+                        }
+                        if saw_components_kw && tok != "REQUIRED" && tok != "OPTIONAL_COMPONENTS" {
+                            let clean = tok.trim_end_matches(')');
+                            if !clean.is_empty() && !comps.iter().any(|c| c == clean) {
+                                comps.push(clean.to_string());
+                            }
+                        }
+                    }
+                    if line.contains(')') {
+                        in_find_qt6 = false;
+                        saw_components_kw = false;
+                    }
+                }
+            }
+        } else {
+            let ends = line.contains(')');
+            let slice = line.split(')').next().unwrap_or("");
+            for tok in slice.split_whitespace() {
+                if tok == "COMPONENTS" {
+                    saw_components_kw = true;
+                    continue;
+                }
+                if saw_components_kw
+                    && tok != "REQUIRED"
+                    && tok != "OPTIONAL_COMPONENTS"
+                    && !tok.is_empty()
+                    && !comps.iter().any(|c| c == tok)
+                {
+                    comps.push(tok.to_string());
+                }
+            }
+            if ends {
+                in_find_qt6 = false;
+                saw_components_kw = false;
+            }
+        }
+    }
+    comps
+}
+
+fn parse_kbuild_module_name(kbuild_raw: &str) -> Option<String> {
+    for raw_line in kbuild_raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("obj-m") {
+            if let Some(rhs) = rest.split_once('=').map(|(_, v)| v.trim()) {
+                let first = rhs.split_whitespace().next()?;
+                return Some(first.trim_end_matches(".o").to_string());
+            }
+        }
+    }
+    None
+}
+
+fn generate_sbom_json_with_contours(
+    root_lock_raw: &str,
+    tools_lock_raw: Option<&str>,
+    cmake_raw: Option<&str>,
+    kbuild_raw: Option<&str>,
+    app_version: &str,
+) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct SbomCargoEntry<'a> {
+        pkg: LockPkg<'a>,
+        scope: &'static str,
+    }
+
+    type SbomPkgKey<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'static str,
+    );
+    let mut seen_exact: BTreeSet<SbomPkgKey<'_>> = BTreeSet::new();
+    let mut cargo_entries: Vec<SbomCargoEntry<'_>> = Vec::new();
+    let mut nv_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+
+    for pkg in parse_cargo_lock_packages(root_lock_raw) {
+        if seen_exact.insert((
+            pkg.name,
+            pkg.version,
+            pkg.source,
+            pkg.checksum,
+            "rust-root-workspace",
+        )) {
+            *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
+            cargo_entries.push(SbomCargoEntry {
+                pkg,
+                scope: "rust-root-workspace",
+            });
+        }
+    }
+
+    let mut contours: Vec<&'static str> = vec!["rust-root-workspace"];
+    if let Some(tools_raw) = tools_lock_raw {
+        contours.push("tools-workspace");
+        for pkg in parse_cargo_lock_packages(tools_raw) {
+            if seen_exact.insert((
+                pkg.name,
+                pkg.version,
+                pkg.source,
+                pkg.checksum,
+                "tools-workspace",
+            )) {
+                *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
+                cargo_entries.push(SbomCargoEntry {
+                    pkg,
+                    scope: "tools-workspace",
+                });
+            }
+        }
+    }
+
+    let qt6_components = cmake_raw
+        .map(parse_cmake_qt6_components)
+        .unwrap_or_default();
+    let has_cmake_gui = cmake_raw.is_some();
+    if has_cmake_gui {
+        contours.push("qt6-cpp-gui");
+    }
+
+    let kernel_mod = kbuild_raw.and_then(parse_kbuild_module_name);
+    let has_kernel_mod = kbuild_raw.is_some();
+    if has_kernel_mod {
+        contours.push("kernel-module");
+    }
+
+    let mut used_purls: BTreeSet<String> = BTreeSet::new();
+    let mut components: Vec<serde_json::Value> =
+        Vec::with_capacity(cargo_entries.len() + qt6_components.len() + 2);
+
+    for entry in &cargo_entries {
+        let pkg = &entry.pkg;
+        let mut purl = String::from("pkg:cargo/");
+        push_purl_percent_encoded(&mut purl, pkg.name);
+        purl.push('@');
+        push_purl_percent_encoded(&mut purl, pkg.version);
+        if nv_counts
+            .get(&(pkg.name, pkg.version))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            purl.push_str("?source=");
+            push_purl_percent_encoded(&mut purl, pkg.source.unwrap_or("path"));
+            if entry.scope != "rust-root-workspace" {
+                purl.push_str("&scope=");
+                push_purl_percent_encoded(&mut purl, entry.scope);
+            }
+            if used_purls.contains(&purl) {
+                let mut instance = 2usize;
+                loop {
+                    let candidate = format!("{purl}&instance={instance}");
+                    if !used_purls.contains(&candidate) {
+                        purl = candidate;
+                        break;
+                    }
+                    instance += 1;
+                }
+            }
+        } else if entry.scope != "rust-root-workspace" {
+            purl.push_str("?scope=");
+            push_purl_percent_encoded(&mut purl, entry.scope);
+        }
+        used_purls.insert(purl.clone());
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_string(), serde_json::json!("library"));
+        obj.insert("name".to_string(), serde_json::json!(pkg.name));
+        obj.insert("version".to_string(), serde_json::json!(pkg.version));
+        obj.insert("purl".to_string(), serde_json::json!(purl));
+        if let Some(source) = pkg.source {
+            obj.insert("description".to_string(), serde_json::json!(source));
+        }
+        if let Some(checksum) = pkg.checksum {
+            obj.insert(
+                "hashes".to_string(),
+                serde_json::json!([{"alg": "SHA-256", "content": checksum}]),
+            );
+        }
+        obj.insert(
+            "properties".to_string(),
+            serde_json::json!([{"name": "ucc:scope", "value": entry.scope}]),
+        );
+        components.push(serde_json::Value::Object(obj));
+    }
+
+    if has_cmake_gui {
+        let mut gui_purl = String::from("pkg:generic/ucc-gui@");
+        push_purl_percent_encoded(&mut gui_purl, app_version);
+        components.push(serde_json::json!({
+            "type": "application",
+            "name": "ucc-gui",
+            "version": app_version,
+            "purl": gui_purl,
+            "description": "Qt6 C++ desktop GUI (CMakeLists.txt)",
+            "properties": [
+                {"name": "ucc:scope", "value": "qt6-cpp-gui"},
+                {"name": "ucc:build-system", "value": "CMakeLists.txt"}
+            ]
+        }));
+        for qt_comp in &qt6_components {
+            let mut qt_purl = String::from("pkg:generic/Qt6-");
+            push_purl_percent_encoded(&mut qt_purl, qt_comp);
+            qt_purl.push_str("@6");
+            components.push(serde_json::json!({
+                "type": "library",
+                "name": format!("Qt6::{qt_comp}"),
+                "version": "6",
+                "purl": qt_purl,
+                "description": "Qt6 C++ component declared in CMakeLists.txt",
+                "properties": [
+                    {"name": "ucc:scope", "value": "qt6-cpp-gui"}
+                ]
+            }));
+        }
+    }
+
+    if has_kernel_mod {
+        let obj_name = kernel_mod.as_deref().unwrap_or("uwcc_rs");
+        let mut k_purl = String::from("pkg:generic/uwcc-rs@");
+        push_purl_percent_encoded(&mut k_purl, app_version);
+        components.push(serde_json::json!({
+            "type": "library",
+            "name": "uwcc-rs",
+            "version": app_version,
+            "purl": k_purl,
+            "description": format!("Rust-for-Linux out-of-tree kernel module ({obj_name}.ko via kernel/uwcc-rs/Kbuild)"),
+            "properties": [
+                {"name": "ucc:scope", "value": "kernel-module"},
+                {"name": "ucc:kbuild", "value": "kernel/uwcc-rs/Kbuild"}
+            ]
+        }));
+    }
+
+    let doc = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "metadata": {
+            "component": {
+                "type": "application",
+                "name": "ucc-rusted",
+                "version": app_version,
+                "properties": [
+                    {"name": "ucc:coverage-contours", "value": contours.join(",")}
+                ]
+            }
+        },
+        "components": components
+    });
+    let mut rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
+    rendered.push('\n');
+    rendered
+}
+
 pub fn generate_sbom_json(
     root: &Path,
     app_version: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
-    Ok(generate_sbom_json_from_lock(&lock_raw, app_version))
+    let tools_lock_raw = fs::read_to_string(root.join("tools/Cargo.lock")).ok();
+    let cmake_raw = fs::read_to_string(root.join("CMakeLists.txt")).ok();
+    let kbuild_raw = fs::read_to_string(root.join("kernel/uwcc-rs/Kbuild")).ok();
+    Ok(generate_sbom_json_with_contours(
+        &lock_raw,
+        tools_lock_raw.as_deref(),
+        cmake_raw.as_deref(),
+        kbuild_raw.as_deref(),
+        app_version,
+    ))
 }
 
 fn current_git_short_sha(root: &Path) -> String {
@@ -1247,14 +1588,8 @@ fn stage_release_metadata(
     let doc_dir = dest.join("share/doc/ucc");
     fs::create_dir_all(&doc_dir)?;
 
-    let mut manifest = format!(
-        "{{\n  \"package\": \"ucc-rusted\",\n  \"version\": \"{}\",\n  \"commit\": \"{}\",\n  \"binaries\": [\n",
-        json_escape(&version),
-        json_escape(&commit)
-    );
-    let computed;
-    let entries: &[BinaryDigest] = match precomputed_hashes {
-        Some(entries) => entries,
+    let mut all_entries: Vec<BinaryDigest> = match precomputed_hashes {
+        Some(entries) => entries.to_vec(),
         None => {
             let hashed: Vec<io::Result<BinaryDigest>> = std::thread::scope(|s| {
                 let handles: Vec<_> = RUNTIME_BINARIES
@@ -1277,12 +1612,36 @@ fn stage_release_metadata(
                     })
                     .collect()
             });
-            computed = hashed.into_iter().collect::<io::Result<Vec<_>>>()?;
-            &computed
+            hashed.into_iter().collect::<io::Result<Vec<_>>>()?
         }
     };
-    for (idx, (rel, byte_len, digest)) in entries.iter().enumerate() {
-        let comma = if idx + 1 < entries.len() { "," } else { "" };
+
+    // F-24: Optionally include `bin/ucc-gui` when present in the staged dist tree.
+    let gui_rel = format!("bin/{}", bin_filename("ucc-gui"));
+    let mut includes_gui = all_entries.iter().any(|(p, _, _)| p == &gui_rel);
+    if !includes_gui {
+        let gui_path = dest.join(&gui_rel);
+        if gui_path.exists() {
+            let (file, _) = xtask::open_regular_file_nonblock(&gui_path)?;
+            let (byte_len, digest) = sha256_reader(file)?;
+            all_entries.push((gui_rel, byte_len, digest));
+            includes_gui = true;
+        }
+    }
+    let artifacts_scope = if includes_gui {
+        "rust-runtime+qt6-gui"
+    } else {
+        "rust-runtime-only"
+    };
+
+    let mut manifest = format!(
+        "{{\n  \"package\": \"ucc-rusted\",\n  \"version\": \"{}\",\n  \"commit\": \"{}\",\n  \"artifacts_scope\": \"{}\",\n  \"binaries\": [\n",
+        json_escape(&version),
+        json_escape(&commit),
+        artifacts_scope
+    );
+    for (idx, (rel, byte_len, digest)) in all_entries.iter().enumerate() {
+        let comma = if idx + 1 < all_entries.len() { "," } else { "" };
         manifest.push_str(&format!(
             "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
             json_escape(rel),
@@ -3592,5 +3951,104 @@ mod tests {
         let checked = check_versions_in_root(root).unwrap();
         assert_eq!(checked.len(), 10);
         assert!(checked.iter().all(|(_, ver)| ver == "1.1.0"));
+    }
+
+    #[test]
+    fn f48_sbom_covers_root_tools_qt6_gui_and_kernel_contours() {
+        let sbom_str = generate_sbom_json(&repo_root(), "1.1.3").unwrap();
+        let sbom: serde_json::Value =
+            serde_json::from_str(&sbom_str).expect("SBOM must be valid JSON");
+        assert_eq!(sbom["bomFormat"], "CycloneDX");
+        assert_eq!(sbom["specVersion"], "1.5");
+
+        let meta_props = sbom["metadata"]["component"]["properties"]
+            .as_array()
+            .expect("metadata.component.properties");
+        let contours = meta_props
+            .iter()
+            .find(|p| p["name"] == "ucc:coverage-contours")
+            .and_then(|p| p["value"].as_str())
+            .expect("ucc:coverage-contours property");
+        assert!(
+            contours.contains("rust-root-workspace"),
+            "contours={contours}"
+        );
+        assert!(contours.contains("tools-workspace"), "contours={contours}");
+        assert!(contours.contains("qt6-cpp-gui"), "contours={contours}");
+        assert!(contours.contains("kernel-module"), "contours={contours}");
+
+        let comps = sbom["components"].as_array().expect("components array");
+        let has_scope = |scope: &str| {
+            comps.iter().any(|c| {
+                c["properties"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p["name"] == "ucc:scope" && p["value"] == scope)
+                })
+            })
+        };
+        assert!(
+            has_scope("rust-root-workspace"),
+            "missing rust-root-workspace components"
+        );
+        assert!(
+            has_scope("tools-workspace"),
+            "missing tools-workspace components"
+        );
+        assert!(has_scope("qt6-cpp-gui"), "missing qt6-cpp-gui components");
+        assert!(
+            has_scope("kernel-module"),
+            "missing kernel-module component"
+        );
+        assert!(comps.iter().any(|c| c["name"] == "ucc-gui"));
+        assert!(comps.iter().any(|c| c["name"] == "Qt6::Widgets"));
+        assert!(comps.iter().any(|c| c["name"] == "uwcc-rs"));
+    }
+
+    #[test]
+    fn f24_release_manifest_includes_artifacts_scope_and_optional_ucc_gui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bins = tmp.path().join("bins");
+        let dest = tmp.path().join("dist-with-gui");
+        fs::create_dir_all(&bins).unwrap();
+        for (name, _) in RUNTIME_BINARIES {
+            let f = bins.join(bin_filename(name));
+            fs::write(&f, format!("bin:{name}")).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        install_runtime(&dest, &bins).unwrap();
+        // Stage optional ucc-gui binary
+        let gui_bin = dest.join("bin").join(bin_filename("ucc-gui"));
+        fs::write(&gui_bin, b"fake-qt6-gui-binary").unwrap();
+        stage_dist_assets(&dest, None).unwrap();
+
+        let manifest_raw =
+            fs::read_to_string(dest.join("share/doc/ucc/RELEASE_MANIFEST.json")).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_raw).expect("RELEASE_MANIFEST.json must be valid JSON");
+        assert_eq!(manifest["artifacts_scope"], "rust-runtime+qt6-gui");
+        let binaries = manifest["binaries"].as_array().expect("binaries array");
+        assert!(
+            binaries
+                .iter()
+                .any(|b| b["path"] == format!("bin/{}", bin_filename("ucc-gui"))),
+            "expected optional ucc-gui in RELEASE_MANIFEST.json: {binaries:?}"
+        );
+    }
+
+    #[test]
+    fn f30_parse_wiring_check_args_handles_enforce_flag() {
+        assert_eq!(
+            parse_wiring_check_args(&[]).unwrap(),
+            WiringCheckArgs { enforce: false }
+        );
+        assert_eq!(
+            parse_wiring_check_args(&["--enforce".to_string()]).unwrap(),
+            WiringCheckArgs { enforce: true }
+        );
+        assert!(
+            parse_wiring_check_args(&["--enforce".to_string(), "--enforce".to_string()]).is_err()
+        );
+        assert!(parse_wiring_check_args(&["--unknown".to_string()]).is_err());
     }
 }

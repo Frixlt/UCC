@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import yaml
 
 
 def resolve_repo_root() -> Path:
@@ -516,6 +517,151 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             flake_nix,
             'flake.nix devShell must not require retired KDE extra-cmake-modules',
         )
+
+
+
+class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
+    def _load_workflow(self, name: str) -> tuple[str, dict]:
+        wf_path = SOURCE / '.github/workflows' / name
+        self.assertTrue(wf_path.is_file(), f'Expected workflow file to exist: {wf_path}')
+        raw = wf_path.read_text(encoding='utf-8')
+        parsed = yaml.safe_load(raw)
+        self.assertIsInstance(parsed, dict, f'{name} must parse to a YAML mapping')
+        return raw, parsed
+
+    def test_all_ci_workflows_parse_as_valid_yaml_including_formal_and_assurance(self):
+        workflows_dir = SOURCE / '.github/workflows'
+        workflow_files = sorted(
+            list(workflows_dir.glob('*.yml')) + list(workflows_dir.glob('*.yaml'))
+        )
+        names = {wf.name for wf in workflow_files}
+        for required in ('release.yml', 'build.yml', 'formal-and-assurance.yml'):
+            self.assertIn(required, names, f'Missing expected workflow {required}')
+
+        for wf in workflow_files:
+            with self.subTest(workflow=wf.name):
+                parsed = yaml.safe_load(wf.read_text(encoding='utf-8'))
+                self.assertIsInstance(parsed, dict, f'{wf.name} must parse to a YAML mapping')
+                self.assertIn('jobs', parsed, f'{wf.name} must define top-level jobs')
+                self.assertIsInstance(parsed['jobs'], dict, f'{wf.name} jobs must be a mapping')
+                self.assertTrue(parsed['jobs'], f'{wf.name} must define at least one job')
+
+    def test_release_workflow_enforces_expected_revision_gates_and_manifest_contracts(self):
+        raw, parsed = self._load_workflow('release.yml')
+        jobs = parsed['jobs']
+
+        for required_job in (
+            'verify',
+            'dist',
+            'gui-and-ctest',
+            'rust-msrv',
+            'windows-msvc-check',
+            'publish',
+            'arch-packages',
+            'publish-arch-repo',
+        ):
+            self.assertIn(required_job, jobs, f'release.yml must define job {required_job!r}')
+
+        publish_needs = jobs['publish'].get('needs', [])
+        if isinstance(publish_needs, str):
+            publish_needs = [publish_needs]
+        for dep in ('dist', 'gui-and-ctest', 'rust-msrv', 'windows-msvc-check'):
+            self.assertIn(
+                dep,
+                publish_needs,
+                f'release.yml publish job must depend on {dep!r}, got needs={publish_needs!r}',
+            )
+
+        self.assertNotIn(
+            '--skip-makepkg-check',
+            raw,
+            'release.yml must not pass --skip-makepkg-check in arch-packages (F-26)',
+        )
+
+        # Verify all 3 check_arch_docs.py invocations pass --expected-revision.
+        arch_doc_calls = [
+            line.strip()
+            for line in raw.splitlines()
+            if 'scripts/check_arch_docs.py' in line and not line.lstrip().startswith('#')
+        ]
+        self.assertGreaterEqual(
+            len(arch_doc_calls),
+            3,
+            f'Expected at least 3 scripts/check_arch_docs.py invocations in release.yml, got {len(arch_doc_calls)}',
+        )
+        for call in arch_doc_calls:
+            self.assertIn(
+                '--expected-revision',
+                call,
+                f'release.yml check_arch_docs.py invocation missing --expected-revision (F-23): {call}',
+            )
+
+        verify_text = yaml.safe_dump(jobs['verify'])
+        self.assertIn(
+            'semantic-check',
+            verify_text,
+            'release.yml verify job must invoke xtask semantic-check',
+        )
+
+        gui_text = yaml.safe_dump(jobs['gui-and-ctest'])
+        self.assertIn('scripts/check_gui_ldd.sh', gui_text, 'release.yml gui-and-ctest must invoke check_gui_ldd.sh')
+        self.assertIn('ctest', gui_text, 'release.yml gui-and-ctest must invoke ctest')
+        self.assertIn('UCC_READ_ONLY_PREVIEW=ON', gui_text, 'release.yml gui-and-ctest must build preview mode')
+        self.assertIn('UCC_STRICT_TEST_DEPS=ON', gui_text, 'release.yml gui-and-ctest must enable UCC_STRICT_TEST_DEPS')
+
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'])
+        self.assertIn('1.89.0', msrv_text, 'release.yml rust-msrv must target MSRV 1.89.0')
+        self.assertIn('cargo clippy', msrv_text, 'release.yml rust-msrv must run cargo clippy')
+
+        win_text = yaml.safe_dump(jobs['windows-msvc-check'])
+        self.assertIn('windows-2022', win_text, 'release.yml windows-msvc-check must run on windows-2022')
+        self.assertIn('x86_64-pc-windows-msvc', win_text, 'release.yml windows-msvc-check must verify Windows MSVC host')
+
+        dist_text = yaml.safe_dump(jobs['dist'])
+        self.assertIn('verify-suite-counts.json', dist_text, 'release.yml dist must produce verify-suite-counts.json (F-50)')
+        self.assertIn('suite_report_path', dist_text, 'release.yml dist must set suite_report_path in candidate-manifest.json (F-50)')
+        self.assertIn('tested_source_tree_sha', dist_text, 'release.yml dist must filter evidence by tested_source_tree_sha/release_revision')
+        self.assertIn('ucc-binaries-', dist_text, 'release.yml dist must archive staged release binaries (F-24)')
+
+        arch_text = yaml.safe_dump(jobs['arch-packages'])
+        self.assertIn('arch-packages-manifest.sha256', arch_text, 'release.yml arch-packages must generate arch-packages-manifest.sha256')
+
+    def test_build_workflow_msrv_runs_clippy_and_rust_primary_forbids_e6_skip(self):
+        _, parsed = self._load_workflow('build.yml')
+        jobs = parsed['jobs']
+
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'])
+        self.assertIn(
+            'cargo clippy',
+            msrv_text,
+            'build.yml rust-msrv job installs clippy and must invoke cargo clippy (F-53)',
+        )
+
+        primary_text = yaml.safe_dump(jobs['rust-primary'])
+        self.assertNotIn(
+            'UCC_ALLOW_SKIP_E6_VERIFY',
+            primary_text,
+            'build.yml rust-primary job must never set UCC_ALLOW_SKIP_E6_VERIFY=1 (F-58)',
+        )
+
+    def test_formal_and_assurance_workflow_defines_required_jobs_and_triggers(self):
+        _, parsed = self._load_workflow('formal-and-assurance.yml')
+        # PyYAML 1.1 loads bare `on:` key as boolean True.
+        triggers = parsed.get('on') if 'on' in parsed else parsed.get(True)
+        self.assertIsInstance(triggers, dict, 'formal-and-assurance.yml must define mapping under on:')
+        self.assertIn('schedule', triggers, 'formal-and-assurance.yml must have nightly schedule trigger')
+        self.assertIn('workflow_dispatch', triggers, 'formal-and-assurance.yml must have workflow_dispatch trigger')
+
+        jobs = parsed['jobs']
+        for required_job in (
+            'tla-model-check',
+            'cargo-mutants',
+            'sanitizers',
+            'perf-benchmarks',
+            'driver-in-vm-check',
+        ):
+            self.assertIn(required_job, jobs, f'formal-and-assurance.yml must define job {required_job!r}')
+
 
 if __name__ == '__main__':
     unittest.main()

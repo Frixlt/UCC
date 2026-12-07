@@ -16,16 +16,12 @@
 
 #include "HardwareTab.hpp"
 #include "AsyncRead.hpp"
-#include "DbusConstants.hpp"
 #include "FluentTheme.hpp"
 #include "FluentToggle.hpp"
 #include "PreviewMode.hpp"
 #include "SystemMonitor.hpp"
+#include "UccdClient.hpp"
 
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
 #include <QHBoxLayout>
 #include <QMainWindow>
 #include <QStatusBar>
@@ -34,9 +30,11 @@
 namespace ucc
 {
 
-HardwareTab::HardwareTab( SystemMonitor *systemMonitor, QWidget *parent )
+HardwareTab::HardwareTab( SystemMonitor *systemMonitor, QWidget *parent, UccdClient *client )
   : QWidget( parent )
   , m_systemMonitor( systemMonitor )
+  , m_uccdClient( client )
+  , m_daemonConnected( client && client->isConnected() )
 {
   setupUI();
   connectSignals();
@@ -94,62 +92,26 @@ void HardwareTab::connectSignals()
              this, &HardwareTab::onFnLockUpdated );
   }
 
-  m_serviceWatcher = new QDBusServiceWatcher(
-      dbusService(),
-      QDBusConnection::systemBus(),
-      QDBusServiceWatcher::WatchForRegistration
-        | QDBusServiceWatcher::WatchForUnregistration
-        | QDBusServiceWatcher::WatchForOwnerChange,
-      this );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]( const QString & ) {
-    m_ownerProbeOp.reset();
-    m_daemonConnected = true;
-    refreshCapabilities();
-  } );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]( const QString & ) {
-    m_ownerProbeOp.reset();
-    handleDaemonDisconnected();
-  } );
-  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
-           [this]( const QString &, const QString &oldOwner, const QString &newOwner ) {
-    m_ownerProbeOp.reset();
-    if ( newOwner.isEmpty() )
-    {
-      handleDaemonDisconnected();
-    }
-    else if ( !oldOwner.isEmpty() && oldOwner != newOwner )
-    {
-      m_daemonConnected = true;
-      m_pendingBrightnessTarget.reset();
-      m_pendingWebcamTarget.reset();
-      m_pendingFnLockTarget.reset();
-      refreshCapabilities();
-    }
-  } );
-  m_daemonConnected = false;
-  auto bus = QDBusConnection::systemBus();
-  if ( bus.isConnected() )
+  if ( m_uccdClient )
   {
-    auto msg = QDBusMessage::createMethodCall(
-        QStringLiteral( "org.freedesktop.DBus" ),
-        QStringLiteral( "/org/freedesktop/DBus" ),
-        QStringLiteral( "org.freedesktop.DBus" ),
-        QStringLiteral( "NameHasOwner" ) );
-    msg << dbusService();
-    const quint64 probeGen = m_ownerProbeOp.beginRead();
-    auto *watcher = new QDBusPendingCallWatcher( bus.asyncCall( msg, 1500 ), this );
-    connect( watcher, &QDBusPendingCallWatcher::finished, this, [this, probeGen]( QDBusPendingCallWatcher *w ) {
-      const QDBusPendingReply< bool > reply = *w;
-      w->deleteLater();
-      if ( !m_ownerProbeOp.isCurrentRead( probeGen ) )
-        return;
-      if ( reply.isValid() && reply.value() && !m_daemonConnected )
-      {
-        m_daemonConnected = true;
-        refreshCapabilities();
-      }
-    } );
+    connect( m_uccdClient, &UccdClient::connectionStatusChanged,
+             this, &HardwareTab::onConnectionStatusChanged );
   }
+}
+
+void HardwareTab::onConnectionStatusChanged( bool connected )
+{
+  if ( !connected )
+  {
+    handleDaemonDisconnected();
+    return;
+  }
+
+  m_daemonConnected = true;
+  m_pendingBrightnessTarget.reset();
+  m_pendingWebcamTarget.reset();
+  m_pendingFnLockTarget.reset();
+  refreshCapabilities();
 }
 
 void HardwareTab::initializeFromMonitor()
@@ -180,7 +142,6 @@ void HardwareTab::initializeFromMonitor()
 void HardwareTab::handleDaemonDisconnected()
 {
   m_daemonConnected = false;
-  m_ownerProbeOp.reset();
   m_capsOp.reset();
   m_webcamSWAvailable = false;
   m_fnLockSupported = false;

@@ -139,6 +139,7 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     target_include_directories(test_gui_audit PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
     target_link_libraries(test_gui_audit PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     add_dependencies(test_gui_audit ucc-gui)
+    set(_ucc_session_agent_bin "")
     if(NOT "${UCC_SESSION_AGENT_BIN}" STREQUAL "")
       cmake_path(ABSOLUTE_PATH UCC_SESSION_AGENT_BIN BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_session_agent_bin)
       if(NOT EXISTS "${_ucc_session_agent_bin}" OR IS_DIRECTORY "${_ucc_session_agent_bin}")
@@ -150,19 +151,46 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
           message(FATAL_ERROR "UCC_SESSION_AGENT_BIN is not executable: ${_ucc_session_agent_bin}")
         endif()
       endif()
-      set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")
-      add_custom_command(
-        OUTPUT "${_ucc_staged_session_agent}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-          "${_ucc_session_agent_bin}"
-          "${_ucc_staged_session_agent}"
-        DEPENDS "${_ucc_session_agent_bin}"
-        COMMENT "Staging prebuilt ucc-session-agent for test_gui_audit"
-        VERBATIM
+    else()
+      # Auto-discover a freshly built ucc-session-agent strictly within the
+      # repository build tree (target/release, then target/debug). Never search $PATH.
+      foreach(_ucc_agent_candidate IN ITEMS
+        "${CMAKE_SOURCE_DIR}/target/release/ucc-session-agent"
+        "${CMAKE_SOURCE_DIR}/target/debug/ucc-session-agent"
       )
-      add_custom_target(stage_ucc_session_agent DEPENDS "${_ucc_staged_session_agent}")
-      add_dependencies(test_gui_audit stage_ucc_session_agent)
+        if(EXISTS "${_ucc_agent_candidate}" AND NOT IS_DIRECTORY "${_ucc_agent_candidate}")
+          if(UNIX)
+            execute_process(COMMAND test -x "${_ucc_agent_candidate}" RESULT_VARIABLE _ucc_agent_exec_rc)
+            if(NOT _ucc_agent_exec_rc STREQUAL "0")
+              continue()
+            endif()
+          endif()
+          set(_ucc_session_agent_bin "${_ucc_agent_candidate}")
+          break()
+        endif()
+      endforeach()
+    endif()
+
+    if(NOT "${_ucc_session_agent_bin}" STREQUAL "")
+      set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")
+      file(REAL_PATH "${_ucc_session_agent_bin}" _ucc_session_agent_bin_real)
+      file(REAL_PATH "${_ucc_staged_session_agent}" _ucc_staged_session_agent_real BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+      if("${_ucc_session_agent_bin_real}" STREQUAL "${_ucc_staged_session_agent_real}")
+        message(STATUS "ucc-session-agent is already at staged path: ${_ucc_staged_session_agent_real}")
+      else()
+        add_custom_command(
+          OUTPUT "${_ucc_staged_session_agent}"
+          COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+          COMMAND ${CMAKE_COMMAND} -E copy
+            "${_ucc_session_agent_bin}"
+            "${_ucc_staged_session_agent}"
+          DEPENDS "${_ucc_session_agent_bin}"
+          COMMENT "Staging prebuilt ucc-session-agent for test_gui_audit"
+          VERBATIM
+        )
+        add_custom_target(stage_ucc_session_agent DEPENDS "${_ucc_staged_session_agent}")
+        add_dependencies(test_gui_audit stage_ucc_session_agent)
+      endif()
     elseif(UCC_STRICT_TEST_DEPS)
       message(FATAL_ERROR "UCC_STRICT_TEST_DEPS=ON requires -DUCC_SESSION_AGENT_BIN=<path> for test_gui_audit (sessionAgentRelaysOnlyNotificationEvents)")
     else()

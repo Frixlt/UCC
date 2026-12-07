@@ -661,7 +661,7 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
             let mut stopped = clock.status();
             stopped.mark_stopped();
-            clock.set_status(stopped.clone());
+            clock.set_status_synced(stopped.clone());
             return Ok(TuiRunSummary {
                 commands_processed: 0,
                 playing: stopped.playing,
@@ -696,10 +696,9 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
         match render_res {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-                clock.stop();
                 let mut stopped = clock.status();
                 stopped.mark_stopped();
-                clock.set_status(stopped);
+                clock.set_status_synced(stopped);
                 break;
             }
             Err(err) => return Err(err),
@@ -707,17 +706,16 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
 
         let line = match read_bounded_tui_line(&mut input)? {
             None => {
-                clock.stop();
                 let mut stopped = clock.status();
                 stopped.mark_stopped();
-                clock.set_status(stopped);
+                clock.set_status_synced(stopped);
                 break;
             }
             Some(Err(TuiLineError::TooLong)) => {
                 commands_processed += 1;
                 let mut failed = clock.status();
                 failed.mark_failed();
-                clock.set_status(failed);
+                clock.set_status_synced(failed);
                 status_msg = format!("ERR: command exceeds {MAX_TUI_LINE_BYTES} bytes");
                 continue;
             }
@@ -725,7 +723,7 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                 commands_processed += 1;
                 let mut failed = clock.status();
                 failed.mark_failed();
-                clock.set_status(failed);
+                clock.set_status_synced(failed);
                 status_msg = "ERR: invalid UTF-8 input".to_string();
                 continue;
             }
@@ -747,25 +745,21 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                 }
             },
             Some(TuiAction::Pause) => {
-                clock.reset_signals();
-                clock.pause();
                 let mut paused = clock.status();
                 paused.mark_paused();
-                clock.set_status(paused);
+                clock.set_status_synced(paused);
                 status_msg = format!("OK (step={})", session.current_step());
             }
             Some(TuiAction::Stop) => {
-                clock.stop();
                 let mut stopped = clock.status();
                 stopped.mark_stopped();
-                clock.set_status(stopped);
+                clock.set_status_synced(stopped);
                 status_msg = format!("OK (step={})", session.current_step());
             }
             Some(TuiAction::Quit) => {
-                clock.stop();
                 let mut stopped = clock.status();
                 stopped.mark_stopped();
-                clock.set_status(stopped);
+                clock.set_status_synced(stopped);
                 break;
             }
             Some(action) => {
@@ -780,41 +774,35 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                         let mut st = clock.status();
                         match next_phase {
                             Some(PlaybackPhase::Completed) => {
-                                clock.reset_signals();
                                 st.mark_completed(1);
                             }
                             Some(PlaybackPhase::Paused) => {
-                                clock.reset_signals();
-                                clock.pause();
                                 st.mark_paused();
                             }
                             Some(PlaybackPhase::Idle) => {
-                                clock.reset_signals();
                                 st = OperationStatus::idle();
                             }
                             _ => {
                                 if st.phase == PlaybackPhase::Failed {
-                                    clock.reset_signals();
                                     st.mark_idle();
                                 } else {
                                     st.playing = false;
                                 }
                             }
                         }
-                        clock.set_status(st);
+                        clock.set_status_synced(st);
                         status_msg = format!("OK (step={})", session.current_step());
                     }
                     Ok(false) => {
-                        clock.stop();
                         let mut stopped = clock.status();
                         stopped.mark_stopped();
-                        clock.set_status(stopped);
+                        clock.set_status_synced(stopped);
                         break;
                     }
                     Err(err) => {
                         let mut failed = clock.status();
                         failed.mark_failed();
-                        clock.set_status(failed);
+                        clock.set_status_synced(failed);
                         status_msg = format!("ERR: {err}");
                     }
                 }
@@ -1476,10 +1464,100 @@ mod tests {
             )
         );
         assert_eq!(writer.snapshots[9].3.phase, PlaybackPhase::Failed);
+        assert_eq!(writer.snapshots[9].0, PlaybackSignal::Continue);
+        assert!(!writer.snapshots[9].1);
+        assert!(!writer.snapshots[9].2);
         assert_eq!(writer.snapshots[10].0, PlaybackSignal::Continue);
         assert!(!writer.snapshots[10].1);
         assert!(!writer.snapshots[10].2);
         assert_eq!(writer.snapshots[10].3.phase, PlaybackPhase::Idle);
         assert!(!writer.snapshots[10].3.playing);
+    }
+
+    #[test]
+    fn tui_early_broken_pipe_sets_stop_signal_and_line_errors_clear_signals() {
+        use crate::session::{PlaybackControl, PlaybackSignal};
+
+        struct ImmediateBrokenPipe;
+        impl Write for ImmediateBrokenPipe {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut session = StandSession::new(91, "tui-early-broken-pipe");
+        let mut clock = PlaybackClock::new();
+        let ctrl = clock.control();
+        let summary = run_interactive_tui_with_clock(
+            &mut session,
+            std::io::Cursor::new(b""),
+            ImmediateBrokenPipe,
+            80,
+            true,
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(summary.operation_status.phase, PlaybackPhase::Stopped);
+        assert_eq!(ctrl.signal(), PlaybackSignal::Stop);
+        assert!(ctrl.is_stopped());
+        assert!(!ctrl.is_paused());
+
+        // Line errors (TooLong / InvalidUtf8) from Stopped/Paused clear stale control flags.
+        let mut bad_input = Vec::new();
+        bad_input.extend_from_slice(b"stop\n");
+        bad_input.extend_from_slice(&vec![b'x'; MAX_TUI_LINE_BYTES + 16]);
+        bad_input.push(b'\n');
+        bad_input.extend_from_slice(b"pause\n");
+        bad_input.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+
+        struct SignalCaptureWriter {
+            ctrl: PlaybackControl,
+            captured: Vec<(PlaybackPhase, PlaybackSignal)>,
+        }
+        impl Write for SignalCaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.captured
+                    .push((self.ctrl.status().phase, self.ctrl.signal()));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut clock2 = PlaybackClock::new();
+        let mut writer = SignalCaptureWriter {
+            ctrl: clock2.control(),
+            captured: Vec::new(),
+        };
+        let _ = run_interactive_tui_with_clock(
+            &mut session,
+            std::io::Cursor::new(bad_input),
+            &mut writer,
+            80,
+            false,
+            &mut clock2,
+        )
+        .unwrap();
+        // Snapshots: [0]=Idle, [1]=Stopped, [2]=Failed(TooLong), [3]=Paused, [4]=Failed(InvalidUtf8)
+        assert_eq!(
+            writer.captured[1],
+            (PlaybackPhase::Stopped, PlaybackSignal::Stop)
+        );
+        assert_eq!(
+            writer.captured[2],
+            (PlaybackPhase::Failed, PlaybackSignal::Continue)
+        );
+        assert_eq!(
+            writer.captured[3],
+            (PlaybackPhase::Paused, PlaybackSignal::Pause)
+        );
+        assert_eq!(
+            writer.captured[4],
+            (PlaybackPhase::Failed, PlaybackSignal::Continue)
+        );
     }
 }

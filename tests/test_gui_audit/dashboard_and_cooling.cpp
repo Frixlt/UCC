@@ -74,6 +74,25 @@ void GuiAudit::displayingManualControlsMustNotStopCooling() {
     QVERIFY2(stats().value("writes").toArray().isEmpty(),"Loading connected manual controls must not send Off or 0% commands");
     tab.setWaterCoolerEnabled(false);
     QVERIFY2(stats().value("writes").toArray().isEmpty(),"Reflecting disabled state must not send hardware commands");
+    // F-18: RGBState::Temperature UI item stays available, but D-Bus mode maps to Static (0), never 4.
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Static), 0);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Breathe), 1);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Colorful), 2);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::BreatheColor), 3);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Temperature), static_cast<int>(ucc::RGBState::Static));
+    QComboBox *ledCombo = nullptr;
+    for (auto *combo : tab.findChildren<QComboBox *>()) {
+      if (combo->findText(QStringLiteral("Temperature")) >= 0) { ledCombo = combo; break; }
+    }
+    QVERIFY(ledCombo != nullptr);
+    const int tempIdx = ledCombo->findText(QStringLiteral("Temperature"));
+    QVERIFY(tempIdx >= 0);
+    QCOMPARE(ledCombo->itemData(tempIdx).toInt(), static_cast<int>(ucc::RGBState::Temperature));
+#ifndef UCC_READ_ONLY_PREVIEW
+    ledCombo->setCurrentIndex(tempIdx);
+    QTRY_VERIFY_WITH_TIMEOUT(stats().value("writes").toArray().contains(QStringLiteral("SetWaterCoolerLEDColor")), 2000);
+    QCOMPARE(ledCombo->currentIndex(), tempIdx);
+#endif
   }
 void GuiAudit::waterPollingIsAsyncAndPreservesValuesOnFailure() {
     ucc::FanControlTab tab(client.get(),profiles.get(),true);
@@ -132,4 +151,17 @@ void GuiAudit::dashboardShowsDriverFailureAndClearsAfterRecovery() {
     window.findChild<ucc::DashboardTab*>()->refreshDriverHealth();
     QTRY_VERIFY(banner->isHidden());
     QVERIFY(stats()["writes"].toArray().isEmpty());
+#ifndef UCC_READ_ONLY_PREVIEW
+    // F-40: ApplyProfile must not send a redundant EnableWaterCooler(false) when WC enable state is unchanged.
+    auto *nav = window.findChild<QListWidget *>("navigation");
+    if (nav) nav->setCurrentRow(1);
+    auto *names = window.findChild<QComboBox *>("profileName");
+    QVERIFY(names != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(names->count() > 0, 3000);
+    QVERIFY(QMetaObject::invokeMethod(&window, "onApplyClicked", Qt::DirectConnection));
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains(QStringLiteral("ApplyProfile")), 2500);
+    QCoreApplication::processEvents();
+    QVERIFY2(!stats()["writes"].toArray().contains(QStringLiteral("EnableWaterCooler")),
+             "ApplyProfile must not trigger redundant EnableWaterCooler when target state matches current state");
+#endif
   }

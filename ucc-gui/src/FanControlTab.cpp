@@ -629,6 +629,15 @@ bool FanControlTab::isWaterCoolerEnabled() const
   return m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : true;
 }
 
+int FanControlTab::dbusLedModeForState( RGBState state )
+{
+  const int raw = static_cast< int >( state );
+  if ( state == RGBState::Temperature || raw < static_cast< int >( RGBState::Static )
+       || raw > static_cast< int >( RGBState::BreatheColor ) )
+    return static_cast< int >( RGBState::Static );
+  return raw;
+}
+
 // Water cooler hardware slots
 
 void FanControlTab::onWaterCoolerEnableToggled( bool enabled )
@@ -937,7 +946,7 @@ void FanControlTab::onLEDOnOffChanged( bool enabled )
       ? static_cast< RGBState >( m_ledModeCombo->currentData().toInt() )
       : RGBState::Static;
     m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-      { m_currentRed, m_currentGreen, m_currentBlue, static_cast< int >( mode ) }, this, std::move( onDone ) );
+      { m_currentRed, m_currentGreen, m_currentBlue, dbusLedModeForState( mode ) }, this, std::move( onDone ) );
   }
   else
   {
@@ -974,7 +983,7 @@ void FanControlTab::onLEDModeChanged( int index )
   updateColorButtonState();
   RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-    { m_currentRed, m_currentGreen, m_currentBlue, static_cast< int >( mode ) }, this,
+    { m_currentRed, m_currentGreen, m_currentBlue, dbusLedModeForState( mode ) }, this,
     [this, index, prevIndex, gen]( bool ok, const QString & ) {
       if ( !m_wcLedOp.isCurrent( gen ) ) return;
       m_wcLedOp.finish( gen );
@@ -1011,7 +1020,7 @@ void FanControlTab::onColorPickerClicked()
     : RGBState::Static;
   if ( m_ledOnOffCheckBox && m_ledOnOffCheckBox->isChecked() && m_uccdClient )
   {
-    const int modeInt = static_cast< int >( mode );
+    const int modeInt = dbusLedModeForState( mode );
     const quint64 gen = m_wcLedOp.begin();
     updateColorButtonState();
     readUccdAsync( this, QStringLiteral( "GetWaterCoolerConnected" ), {},
