@@ -532,13 +532,18 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
     """Resolve a commit SHA to its canonical lowercase 40-char object ID if possible."""
     if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
         return sha.lower()
-    proc = subprocess.run(
-        ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"git executable not found while resolving commit {sha}: {exc}"
+        ) from exc
     if proc.returncode == 0:
         resolved = proc.stdout.strip().lower()
         if re.fullmatch(r"[0-9a-f]{40}", resolved):
@@ -569,6 +574,35 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
 
         repo_dir = str(Path(args.repo_root).resolve())
+        try:
+            shallow_proc = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "--is-shallow-repository"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"git executable not found while checking repository {repo_dir}: {exc}"
+            ) from exc
+
+        if shallow_proc.returncode != 0:
+            err_detail = (
+                shallow_proc.stderr.strip() or f"exit status {shallow_proc.returncode}"
+            )
+            raise ValueError(
+                f"Invalid git repository for --repo-root ({repo_dir}): {err_detail}"
+            )
+
+        is_shallow = shallow_proc.stdout.strip().lower() == "true"
+        if is_shallow:
+            print(
+                f"warning: repository at {repo_dir} is shallow; git ancestry checks "
+                "may be incomplete and fall back to timestamp/run_number",
+                file=sys.stderr,
+            )
+
         norm_cand_sha = _resolve_commit_sha(repo_dir, args.commit_sha)
         norm_prev_sha = _resolve_commit_sha(repo_dir, prev_sha) if prev_sha else ""
         resolved_commit_sha = norm_cand_sha
@@ -582,37 +616,72 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             and re.fullmatch(r"[0-9a-f]{7,40}", norm_cand_sha)
             and re.fullmatch(r"[0-9a-f]{7,40}", norm_prev_sha)
         ):
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo_dir,
-                    "merge-base",
-                    "--is-ancestor",
-                    norm_cand_sha,
-                    norm_prev_sha,
-                ],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            existing_is_descendant = proc.returncode == 0
-            if not existing_is_descendant:
-                proc_cand = subprocess.run(
+            try:
+                proc = subprocess.run(
                     [
                         "git",
                         "-C",
                         repo_dir,
                         "merge-base",
                         "--is-ancestor",
-                        norm_prev_sha,
                         norm_cand_sha,
+                        norm_prev_sha,
                     ],
                     check=False,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
                 )
-                candidate_is_descendant = proc_cand.returncode == 0
+            except FileNotFoundError as exc:
+                raise ValueError(
+                    f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                ) from exc
+
+            if proc.returncode == 0:
+                existing_is_descendant = True
+            elif proc.returncode > 1:
+                err_detail = proc.stderr.strip() or f"exit status {proc.returncode}"
+                print(
+                    f"warning: git merge-base --is-ancestor {norm_cand_sha[:12]} {norm_prev_sha[:12]} "
+                    f"exited with status {proc.returncode} ({err_detail}); "
+                    "falling back to timestamp/run_number comparison",
+                    file=sys.stderr,
+                )
+
+            if not existing_is_descendant and proc.returncode <= 1:
+                try:
+                    proc_cand = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            repo_dir,
+                            "merge-base",
+                            "--is-ancestor",
+                            norm_prev_sha,
+                            norm_cand_sha,
+                        ],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                except FileNotFoundError as exc:
+                    raise ValueError(
+                        f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                    ) from exc
+
+                if proc_cand.returncode == 0:
+                    candidate_is_descendant = True
+                elif proc_cand.returncode > 1:
+                    err_detail = (
+                        proc_cand.stderr.strip() or f"exit status {proc_cand.returncode}"
+                    )
+                    print(
+                        f"warning: git merge-base --is-ancestor {norm_prev_sha[:12]} {norm_cand_sha[:12]} "
+                        f"exited with status {proc_cand.returncode} ({err_detail}); "
+                        "falling back to timestamp/run_number comparison",
+                        file=sys.stderr,
+                    )
 
     stale, reason = is_stale_publish(
         effective_meta,
@@ -668,6 +737,18 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise ValueError(f"Refusing to publish invalid D-Bus stats: {dbus}")
     if spdx.total <= 0 or not (0 <= spdx.covered <= spdx.total):
         raise ValueError(f"Refusing to publish invalid SPDX stats: {spdx}")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", args.commit_sha):
+        raise ValueError(
+            f"Invalid --commit-sha {args.commit_sha!r}: expected 7-40 hex characters."
+        )
+    if args.commit_timestamp <= 0:
+        raise ValueError(
+            f"Invalid --commit-timestamp {args.commit_timestamp!r}: expected positive integer."
+        )
+    if args.run_number < 0:
+        raise ValueError(
+            f"Invalid --run-number {args.run_number!r}: expected non-negative integer."
+        )
 
     out_dir = Path(args.out_dir)
     _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest))
@@ -747,7 +828,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

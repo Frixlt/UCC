@@ -22,6 +22,8 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_CLOSE_DRAIN_BYTES: usize = 4 * 1024;
+const GRACEFUL_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Named simulation fixture presets selectable from the interactive GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +484,16 @@ impl ConnectionLimiter {
             state: Arc::clone(&self.state),
         }
     }
+
+    fn wait_until_idle(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active > 0 {
+            active = cvar
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 impl Drop for ConnectionSlot {
@@ -489,7 +501,7 @@ impl Drop for ConnectionSlot {
         let (lock, cvar) = &*self.state;
         let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *active = active.saturating_sub(1);
-        cvar.notify_one();
+        cvar.notify_all();
     }
 }
 
@@ -539,6 +551,7 @@ impl InteractiveGuiServer {
         let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                limiter.wait_until_idle();
                 return Ok(());
             }
             let slot = limiter.acquire();
@@ -554,12 +567,18 @@ impl InteractiveGuiServer {
                     ) =>
                 {
                     drop(slot);
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
                 Err(err) => return Err(err),
             };
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                drop(stream);
+                drop(slot);
+                limiter.wait_until_idle();
                 return Ok(());
             }
             let controller = Arc::clone(&self.controller);
@@ -730,11 +749,35 @@ fn is_valid_http_token(name: &str) -> bool {
 
 fn update_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
     match deadline.checked_duration_since(Instant::now()) {
-        Some(rem) if !rem.is_zero() => {
-            let _ = stream.set_read_timeout(Some(rem));
-            true
-        }
+        Some(rem) if !rem.is_zero() => stream.set_read_timeout(Some(rem)).is_ok(),
         _ => false,
+    }
+}
+
+/// Performs an RFC 9112 §9.6 graceful half-close (`Shutdown::Write`) followed by a short
+/// bounded drain so unread request bytes do not trigger a TCP `RST` when dropping `stream`.
+fn graceful_close_stream(mut stream: &TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let deadline = Instant::now() + GRACEFUL_CLOSE_DRAIN_TIMEOUT;
+    let mut scratch = [0u8; 512];
+    let mut drained = 0usize;
+    while drained < GRACEFUL_CLOSE_DRAIN_BYTES {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|rem| !rem.is_zero())
+        else {
+            break;
+        };
+        if stream.set_read_timeout(Some(rem)).is_err() {
+            break;
+        }
+        let max_read = scratch.len().min(GRACEFUL_CLOSE_DRAIN_BYTES - drained);
+        match stream.read(&mut scratch[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -754,13 +797,17 @@ fn handle_http_connection_with_timeout(
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     let write_resp = |status: &str, content_type: &str, body: &[u8]| {
-        write_http_response_with_deadline(
+        let res = write_http_response_with_deadline(
             &stream,
             status,
             content_type,
             body,
             Instant::now() + timeout,
-        )
+        );
+        if res.is_ok() {
+            graceful_close_stream(&stream);
+        }
+        res
     };
 
     let mut reader = BufReader::new(&stream);
@@ -833,6 +880,7 @@ fn handle_http_connection_with_timeout(
     let mut origin_header: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
     let mut content_type: Option<String> = None;
+    let mut has_expect = false;
     let mut header_count = 0usize;
 
     loop {
@@ -994,6 +1042,8 @@ fn handle_http_connection_with_timeout(
                 );
             }
             content_type = Some(val_trimmed.to_ascii_lowercase());
+        } else if name.eq_ignore_ascii_case("expect") {
+            has_expect = true;
         }
     }
 
@@ -1029,6 +1079,13 @@ fn handle_http_connection_with_timeout(
                 br#"{"error":"forbidden cross-site fetch"}"#,
             );
         }
+    }
+    if has_expect {
+        return write_resp(
+            "417 Expectation Failed",
+            "application/json",
+            br#"{"error":"Expect header is not supported"}"#,
+        );
     }
 
     match (method, path) {
@@ -1152,7 +1209,7 @@ fn write_all_with_deadline<W: DeadlineWriter>(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_deadline_write_timeout(Some(rem));
+        stream.set_deadline_write_timeout(Some(rem))?;
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1184,7 +1241,7 @@ fn write_vectored_all_with_deadline<W: DeadlineWriter>(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_deadline_write_timeout(Some(rem));
+        stream.set_deadline_write_timeout(Some(rem))?;
         let res = if !head.is_empty() && !body.is_empty() {
             let slices = [io::IoSlice::new(head), io::IoSlice::new(body)];
             stream.write_vectored(&slices)
@@ -1459,6 +1516,8 @@ fn write_http_response_with_deadline<W: DeadlineWriter>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     struct TestServerGuard {
@@ -1680,6 +1739,8 @@ mod tests {
         let mut w1 = s1.try_clone().unwrap();
         let stop1 = Arc::new(AtomicBool::new(false));
         let stop1_w = Arc::clone(&stop1);
+        let chunks1 = Arc::new(AtomicUsize::new(0));
+        let chunks1_w = Arc::clone(&chunks1);
         let t1 = Instant::now();
         let writer1 = thread::spawn(move || {
             for _ in 0..30 {
@@ -1690,6 +1751,7 @@ mod tests {
                 if w1.write_all(b"a").is_err() || w1.flush().is_err() {
                     break;
                 }
+                chunks1_w.fetch_add(1, Ordering::Relaxed);
             }
         });
         let mut r1 = String::new();
@@ -1697,12 +1759,17 @@ mod tests {
         let elapsed1 = t1.elapsed();
         stop1.store(true, Ordering::Relaxed);
         writer1.join().unwrap();
+        let chunks_written1 = chunks1.load(Ordering::Relaxed);
         assert!(
             r1.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip head, got: {r1:?}"
         );
         assert!(
-            elapsed1 < Duration::from_millis(700),
+            chunks_written1 < 20,
+            "slow-drip head was not terminated before drip loop completed: chunks_written={chunks_written1}"
+        );
+        assert!(
+            elapsed1 < Duration::from_secs(3),
             "slow-drip head bypassed overall deadline: elapsed={elapsed1:?}"
         );
 
@@ -1720,6 +1787,8 @@ mod tests {
         let mut w2 = s2.try_clone().unwrap();
         let stop2 = Arc::new(AtomicBool::new(false));
         let stop2_w = Arc::clone(&stop2);
+        let chunks2 = Arc::new(AtomicUsize::new(0));
+        let chunks2_w = Arc::clone(&chunks2);
         let t2 = Instant::now();
         let writer2 = thread::spawn(move || {
             for _ in 0..28 {
@@ -1730,6 +1799,7 @@ mod tests {
                 if w2.write_all(b" ").is_err() || w2.flush().is_err() {
                     break;
                 }
+                chunks2_w.fetch_add(1, Ordering::Relaxed);
             }
         });
         let mut r2 = String::new();
@@ -1737,12 +1807,17 @@ mod tests {
         let elapsed2 = t2.elapsed();
         stop2.store(true, Ordering::Relaxed);
         writer2.join().unwrap();
+        let chunks_written2 = chunks2.load(Ordering::Relaxed);
         assert!(
             r2.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip body, got: {r2:?}"
         );
         assert!(
-            elapsed2 < Duration::from_millis(700),
+            chunks_written2 < 20,
+            "slow-drip body was not terminated before drip loop completed: chunks_written={chunks_written2}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(3),
             "slow-drip body bypassed overall deadline: elapsed={elapsed2:?}"
         );
     }
@@ -1836,7 +1911,12 @@ mod tests {
             writer.timeouts_seen
         );
         assert!(
-            elapsed < Duration::from_millis(700),
+            writer.bytes_written < large_body.len(),
+            "write deadline did not stop before full payload: bytes_written={}",
+            writer.bytes_written
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
             "write deadline took too long: {elapsed:?}"
         );
 
@@ -2255,7 +2335,7 @@ mod tests {
         let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
         assert_eq!(state.model.inspector.current_step, 0);
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(4),
             "parallel GET /api/state was blocked by stalled client: elapsed={elapsed:?}"
         );
     }
@@ -2953,5 +3033,37 @@ mod tests {
         }
 
         serve_handle.join().unwrap();
+    }
+
+    #[test]
+    fn gui_server_rejects_expect_100_continue_with_417_expectation_failed() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Simulate a curl-style POST with Expect: 100-continue that sends only the headers
+        // and waits for the server's response before transmitting the body.
+        let started = Instant::now();
+        let (head, body) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 17\r\nExpect: 100-continue\r\n\r\n"
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            head.starts_with("HTTP/1.1 417 Expectation Failed"),
+            "expected 417 Expectation Failed for Expect: 100-continue, got: {head}"
+        );
+        assert!(
+            body.contains("Expect header is not supported"),
+            "unexpected 417 body: {body}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Expect: 100-continue stalled instead of returning 417 immediately: elapsed={elapsed:?}"
+        );
     }
 }

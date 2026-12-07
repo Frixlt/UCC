@@ -351,9 +351,13 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
+    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+      exit 1
+    fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_main=$((copied_main + 1))
   done
 
@@ -362,9 +366,13 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
+    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+      exit 1
+    fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_dkms=$((copied_dkms + 1))
   done
   shopt -u nullglob

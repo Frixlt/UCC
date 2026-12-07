@@ -2845,9 +2845,9 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
     }
 }
 
-/// Collects all `.rs` files recursively under `dir`, skipping only `skip_dir` when provided.
-/// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
-/// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
+/// Collects all `.rs` files recursively under `dir`, rejecting symlinks and skipping only
+/// `skip_dir` when provided (including any `tests/` subdirectories so Phase 2 gates cannot
+/// be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`).
 pub(crate) fn collect_all_rs_files(
     dir: &Path,
     skip_dir: Option<&Path>,
@@ -3502,6 +3502,7 @@ fn preprocess_rust_source_impl(
     let mut pending_angle = 0usize;
     let mut in_pipe_params = false;
     let mut pending_in_pipe = false;
+    let mut pending_semi_terminated = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
     let mut cfg_test_is_inner = false;
@@ -3997,6 +3998,7 @@ fn preprocess_rust_source_impl(
                 if is_cfg_test {
                     if is_inner_attr {
                         pending_cfg_test = false;
+                        pending_semi_terminated = false;
                         in_cfg_test = true;
                         cfg_test_is_inner = true;
                         if brace_depth == 0 {
@@ -4013,6 +4015,7 @@ fn preprocess_rust_source_impl(
                         pending_bracket = bracket_depth_code;
                         pending_angle = angle_depth;
                         pending_in_pipe = in_pipe_params;
+                        pending_semi_terminated = false;
                     }
                     push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
                 } else if !needs_norm {
@@ -4067,10 +4070,25 @@ fn preprocess_rust_source_impl(
         if !b.is_ascii_whitespace() {
             last_two_code_bytes = (last_two_code_bytes.1, b);
         }
+        if b == b'='
+            && strip_cfg_test
+            && pending_cfg_test
+            && !in_cfg_test
+            && brace_depth == pending_depth
+            && paren_depth == pending_paren
+            && bracket_depth_code == pending_bracket
+            && angle_depth == pending_angle
+            && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+            && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+        {
+            pending_semi_terminated = true;
+        }
+
         if b == b'{' {
             if strip_cfg_test
                 && pending_cfg_test
                 && !in_cfg_test
+                && !pending_semi_terminated
                 && brace_depth == pending_depth
                 && paren_depth == pending_paren
                 && bracket_depth_code == pending_bracket
@@ -4087,7 +4105,7 @@ fn preprocess_rust_source_impl(
             push_byte_both(
                 &mut out_unmasked,
                 &mut out_masked,
-                if strip_cfg_test && in_cfg_test {
+                if strip_cfg_test && (in_cfg_test || pending_cfg_test) {
                     b' '
                 } else {
                     b
@@ -4098,9 +4116,11 @@ fn preprocess_rust_source_impl(
         }
 
         if b == b'}' {
-            let was_in_cfg = strip_cfg_test && in_cfg_test;
+            let was_in_cfg = strip_cfg_test
+                && (in_cfg_test || (pending_cfg_test && brace_depth > pending_depth));
             if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
                 pending_cfg_test = false;
+                pending_semi_terminated = false;
             }
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
@@ -4157,6 +4177,7 @@ fn preprocess_rust_source_impl(
                         pending_bracket = bracket_depth_code;
                         pending_angle = angle_depth;
                         pending_in_pipe = in_pipe_params;
+                        pending_semi_terminated = false;
                     }
                 }
             }
@@ -4182,6 +4203,7 @@ fn preprocess_rust_source_impl(
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            pending_semi_terminated = false;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -4200,6 +4222,7 @@ fn preprocess_rust_source_impl(
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            pending_semi_terminated = false;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -4298,6 +4321,7 @@ fn preprocess_rust_source_impl(
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            pending_semi_terminated = false;
             angle_depth = angle_depth.saturating_sub(1);
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -4314,6 +4338,7 @@ fn preprocess_rust_source_impl(
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            pending_semi_terminated = false;
             in_pipe_params = false;
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -4432,6 +4457,7 @@ fn preprocess_rust_source_impl(
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            pending_semi_terminated = false;
             push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
             i += 1;
             continue;
@@ -4821,9 +4847,19 @@ pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &
     None
 }
 
+fn is_dep_table_key(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies"
+            | "dev-dependencies"
+            | "dev_dependencies"
+            | "build-dependencies"
+            | "build_dependencies"
+    )
+}
+
 fn key_segments_reference_deps(segs: &[String]) -> bool {
-    segs.iter()
-        .any(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
+    segs.iter().any(|s| is_dep_table_key(s))
 }
 
 fn check_no_symlinks_and_collect_rs_files(
@@ -5366,9 +5402,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 }
             }
             // If section is `[dependencies.<dep>]`, enforce strict allowlist on `<dep>`.
-            if let Some(dep_idx) = segs.iter().position(|s| {
-                s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
-            }) {
+            if let Some(dep_idx) = segs.iter().position(|s| is_dep_table_key(s)) {
                 if let Some(dep_name) = segs.get(dep_idx + 1) {
                     if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                         violations.push(format!(
@@ -5413,7 +5447,9 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 
         if toml_inline_has_key(&line, "dependencies")
             || toml_inline_has_key(&line, "dev-dependencies")
+            || toml_inline_has_key(&line, "dev_dependencies")
             || toml_inline_has_key(&line, "build-dependencies")
+            || toml_inline_has_key(&line, "build_dependencies")
         {
             violations.push(format!(
                 "{}:{}: inline dependency table `{}` is forbidden (use explicit `[dependencies]` entries)",
@@ -5443,9 +5479,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         // and `[dependencies.serde]`).
         let mut full_segs = current_section_segs.clone();
         full_segs.extend(lhs_segs.iter().cloned());
-        if let Some(dep_idx) = full_segs.iter().position(|s| {
-            s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
-        }) {
+        if let Some(dep_idx) = full_segs.iter().position(|s| is_dep_table_key(s)) {
             if let Some(dep_name) = full_segs.get(dep_idx + 1) {
                 if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                     violations.push(format!(
@@ -10873,6 +10907,345 @@ fn b() {
         assert_eq!(
             count, 2,
             "count_workspace_crates must canonicalize duplicates and subtract excluded crates"
+        );
+    }
+
+    #[test]
+    fn round11_dep_table_underscore_and_inline_variants_rejected() {
+        for (label, manifest) in [
+            (
+                "[dev_dependencies]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[dev_dependencies]\nevil = \"1.0\"\n",
+            ),
+            (
+                "[build_dependencies]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[build_dependencies]\nevil = \"1.0\"\n",
+            ),
+            (
+                "[dev_dependencies.evil]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[dev_dependencies.evil]\nversion = \"1.0\"\n",
+            ),
+            (
+                "[build_dependencies.evil]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[build_dependencies.evil]\nversion = \"1.0\"\n",
+            ),
+            (
+                "inline dev_dependencies",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\ntarget.'cfg(unix)' = { dev_dependencies = { evil = \"1.0\" } }\n",
+            ),
+            (
+                "inline build_dependencies",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\ntarget.'cfg(unix)' = { build_dependencies = { evil = \"1.0\" } }\n",
+            ),
+        ] {
+            let violations = check_safety_contract_manifest_content(manifest);
+            assert!(
+                !violations.is_empty(),
+                "expected `{label}` to be rejected: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_cfg_test_const_multi_block_initializer_stays_masked() {
+        let src = r#"#[cfg(test)]
+const X: usize = { 1 } + { std::time::Instant::now(); 2 };
+
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/const_init.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![5],
+            "multi-block #[cfg(test)] const initializer must stay masked until `;` while prod() stays flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_validation_gen_zero_diff_fail_paths() {
+        let empty = TempDir::new().unwrap();
+        let report = check_validation_gen_zero_diff(empty.path());
+        assert!(
+            !report.passed,
+            "missing files must fail check_validation_gen_zero_diff"
+        );
+        let err = report.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("Missing"),
+            "expected Missing error for empty repo, got: {report:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let outside_gen = outside.path().join("validation_gen.rs");
+            fs::write(&outside_gen, "// outside\n").unwrap();
+            write_file(
+                tmp.path(),
+                "tools/Cargo.toml",
+                "[workspace]\nmembers = []\n",
+            );
+            write_file(
+                tmp.path(),
+                SPEC_GEN_MANIFEST_REL_PATH,
+                "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+            );
+            let gen_path = tmp.path().join(VALIDATION_GEN_REL_PATH);
+            fs::create_dir_all(gen_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_gen, &gen_path).unwrap();
+
+            let sym_report = check_validation_gen_zero_diff(tmp.path());
+            assert!(
+                !sym_report.passed,
+                "symlinked validation_gen.rs must fail check_validation_gen_zero_diff"
+            );
+            let sym_err = sym_report.error.as_deref().unwrap_or("");
+            assert!(
+                sym_err.contains("symlink"),
+                "expected symlink error, got: {sym_report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_kernel_validation_bounds_and_tighten_paths() {
+        // Direct unit test of tighten_bounds_from_safety_contract.
+        let mut bounds = KernelSafetyBounds::default();
+        let mut extracted = ExtractedContractBounds::default();
+        let mut violations = Vec::new();
+        let tight_contract = r#"
+pub const MAX_PWUP_LEVEL: u8 = 5;
+pub const MAX_PWBT_EIGHTH_WATTS: u16 = 2000;
+pub const MAX_PWDB_EIGHTH_WATTS: u16 = 600;
+pub const MAX_FAN_DUTY_RAW: u8 = 180;
+pub const SPEC: Deadman = Deadman { deadman_min_ms: 6_000, deadman_max_ms: 25_000 };
+"#;
+        tighten_bounds_from_safety_contract(
+            "tools/ucc-safety-contract/src/lib.rs",
+            tight_contract,
+            &mut bounds,
+            &mut extracted,
+            &mut violations,
+        );
+        assert!(
+            violations.is_empty(),
+            "unexpected violations: {violations:?}"
+        );
+        assert!(extracted.saw_deadman_min && extracted.saw_deadman_max);
+        assert_eq!(bounds.max_pwup_level, 5);
+        assert_eq!(bounds.max_pwbt_eighth_watts, 2000);
+        assert_eq!(bounds.max_pwdb_eighth_watts, 600);
+        assert_eq!(bounds.max_fan_duty_raw, 180);
+        assert_eq!(bounds.min_deadman_ms, 6_000);
+        assert_eq!(bounds.max_deadman_ms, 25_000);
+
+        // Relaxed contract values must never loosen already-tighter bounds.
+        let relaxed_contract = r#"
+pub const MAX_FAN_DUTY_RAW: u8 = 250;
+pub const MIN_DEADMAN_MS: u32 = 1_000;
+pub const MAX_DEADMAN_MS: u32 = 60_000;
+"#;
+        tighten_bounds_from_safety_contract(
+            "tools/ucc-safety-contract/src/lib.rs",
+            relaxed_contract,
+            &mut bounds,
+            &mut extracted,
+            &mut violations,
+        );
+        assert_eq!(bounds.max_fan_duty_raw, 180);
+        assert_eq!(bounds.min_deadman_ms, 6_000);
+        assert_eq!(bounds.max_deadman_ms, 25_000);
+
+        // Fixture tests for check_kernel_validation_bounds pass & fail paths.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let live_val = fs::read_to_string(repo_root.join(KERNEL_VALIDATION_REL_PATH))
+            .expect("read live validation.rs");
+        let live_gen = fs::read_to_string(repo_root.join(VALIDATION_GEN_REL_PATH))
+            .expect("read live validation_gen.rs");
+
+        // Pass path.
+        let tmp_ok = TempDir::new().unwrap();
+        write_file(tmp_ok.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_ok.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_ok.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\n",
+        );
+        let ok_report = check_kernel_validation_bounds(tmp_ok.path());
+        assert!(
+            ok_report.passed,
+            "valid fixture must pass check_kernel_validation_bounds: {ok_report:?}"
+        );
+
+        // Fail path: missing deadman_min_ms / deadman_max_ms.
+        let tmp_missing_dm = TempDir::new().unwrap();
+        write_file(tmp_missing_dm.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_missing_dm.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_missing_dm.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MAX_FAN_DUTY_RAW: u8 = 200;\n",
+        );
+        let missing_dm = check_kernel_validation_bounds(tmp_missing_dm.path());
+        assert!(
+            !missing_dm.passed
+                && missing_dm
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("deadman_min_ms"))
+                && missing_dm
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("deadman_max_ms")),
+            "missing deadman_min_ms/deadman_max_ms must be rejected: {missing_dm:?}"
+        );
+
+        // Fail path: contract tightens MAX_FAN_DUTY_RAW below validation_gen.rs value.
+        let tmp_tight = TempDir::new().unwrap();
+        write_file(tmp_tight.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_tight.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_tight.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\npub const MAX_FAN_DUTY_RAW: u8 = 150;\n",
+        );
+        let tight_report = check_kernel_validation_bounds(tmp_tight.path());
+        assert!(
+            !tight_report.passed,
+            "tightened contract bound exceeded by validation must fail: {tight_report:?}"
+        );
+    }
+
+    #[test]
+    fn round11_run_arch_check_and_phase2_check_fixture_repos() {
+        // run_arch_check pass fixture.
+        let tmp_pass = TempDir::new().unwrap();
+        for rel in CLOCK_HYGIENE_TARGETS {
+            write_file(
+                tmp_pass.path(),
+                &format!("{rel}/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+        }
+        write_file(
+            tmp_pass.path(),
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"ucc-core\"\nversion = \"0.1.0\"\n",
+        );
+        let pass_report = run_arch_check(tmp_pass.path());
+        assert!(
+            pass_report.passed
+                && pass_report.clock_hygiene.passed
+                && pass_report.no_sim_deps_in_prod_lock.passed,
+            "clean fixture must pass run_arch_check: {pass_report:?}"
+        );
+
+        // run_arch_check fail fixture (clock violation + forbidden sim dep).
+        let tmp_fail = TempDir::new().unwrap();
+        for rel in CLOCK_HYGIENE_TARGETS {
+            write_file(
+                tmp_fail.path(),
+                &format!("{rel}/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+        }
+        write_file(
+            tmp_fail.path(),
+            "crates/uccd/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }\n",
+        );
+        write_file(
+            tmp_fail.path(),
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"proptest\"\nversion = \"1.0.0\"\n",
+        );
+        let fail_report = run_arch_check(tmp_fail.path());
+        assert!(
+            !fail_report.passed
+                && !fail_report.clock_hygiene.passed
+                && !fail_report.no_sim_deps_in_prod_lock.passed,
+            "dirty fixture must fail run_arch_check: {fail_report:?}"
+        );
+
+        // run_phase2_check fail-closed fixture.
+        let tmp_p2 = TempDir::new().unwrap();
+        let p2_report = run_phase2_check(tmp_p2.path());
+        assert!(
+            !p2_report.passed
+                && !p2_report.safety_contract_isolation.passed
+                && !p2_report.safety_contract_citations.passed
+                && !p2_report.validation_gen_zero_diff.passed
+                && !p2_report.kernel_validation_bounds.passed,
+            "empty fixture must fail closed on all 4 gates in run_phase2_check: {p2_report:?}"
+        );
+    }
+
+    #[test]
+    fn round11_live_repo_arch_check_invariants() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("resolve repo root from CARGO_MANIFEST_DIR");
+
+        let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
+        assert!(
+            lock_report.passed,
+            "live repo Cargo.lock must contain zero sim/UI deps: {lock_report:?}"
+        );
+
+        let iso_report = check_safety_contract_isolation(repo_root);
+        assert!(
+            iso_report.passed,
+            "live repo safety contract epistemic isolation must pass: {iso_report:?}"
+        );
+
+        let cit_report = check_safety_contract_citations(repo_root);
+        assert!(
+            cit_report.passed,
+            "live repo safety contract citations must pass: {cit_report:?}"
+        );
+
+        let bounds_report = check_kernel_validation_bounds(repo_root);
+        assert!(
+            bounds_report.passed,
+            "live repo kernel validation bounds must pass: {bounds_report:?}"
+        );
+
+        let baseline_report = run_baseline_check(repo_root);
+        assert!(
+            baseline_report.passed,
+            "live repo baseline check must pass: {baseline_report:?}"
+        );
+
+        // Note: `crates/ucc-hardware/src/traits.rs` (outside xtask ownership zone)
+        // currently has 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`.
+        // Assert zero I/O errors and zero violations anywhere outside `traits.rs` so any
+        // new live-repo `CLOCK_HYGIENE` regression fails tests immediately.
+        let clock_report = check_clock_hygiene(repo_root);
+        assert!(
+            clock_report.error.is_none() && clock_report.files_scanned > 0,
+            "live repo CLOCK_HYGIENE scan must succeed without I/O errors: {clock_report:?}"
+        );
+        let non_traits_violations: Vec<_> = clock_report
+            .violations
+            .iter()
+            .filter(|v| v.file != REAL_CLOCK_TRAITS_REL_PATH)
+            .collect();
+        assert!(
+            non_traits_violations.is_empty(),
+            "live repo must have zero CLOCK_HYGIENE violations outside `{REAL_CLOCK_TRAITS_REL_PATH}`: {non_traits_violations:?}"
         );
     }
 }

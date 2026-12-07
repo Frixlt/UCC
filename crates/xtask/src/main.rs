@@ -49,6 +49,51 @@ const RUNTIME_BINARIES: [(&str, &str); 7] = [
     ("ucc-import-check", "lib/ucc"),
 ];
 
+const USAGE: &str = "Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions [dir]|manpages [dir]|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|help>";
+
+fn is_help_command(task: &str) -> bool {
+    matches!(task, "help" | "--help" | "-h")
+}
+
+/// Parses strictly positional arguments for subcommands that accept no flags.
+/// Rejects arguments starting with `-` (unless preceded by `--`), rejects fewer than
+/// `min_args`, and rejects unexpected trailing arguments beyond `max_args`.
+fn parse_positional_args(
+    subcommand: &str,
+    args: impl IntoIterator<Item = OsString>,
+    min_args: usize,
+    max_args: usize,
+) -> Result<Vec<OsString>, String> {
+    let mut positionals = Vec::new();
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            let lossy = arg.to_string_lossy();
+            if lossy.starts_with('-') {
+                return Err(format!("{subcommand} does not accept option '{lossy}'"));
+            }
+        }
+        if positionals.len() >= max_args {
+            return Err(format!(
+                "{subcommand} received unexpected trailing argument '{}'",
+                arg.to_string_lossy()
+            ));
+        }
+        positionals.push(arg);
+    }
+    if positionals.len() < min_args {
+        return Err(format!(
+            "{subcommand} requires at least {min_args} argument(s), got {}",
+            positionals.len()
+        ));
+    }
+    Ok(positionals)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let task = args
@@ -56,14 +101,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "help".to_string());
 
+    if is_help_command(task.as_str()) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
     match task.as_str() {
         "dist" => {
+            let pos = parse_positional_args("dist", args, 0, 2)?;
+            let mut pos_iter = pos.into_iter();
             let target = cargo_target_dir();
-            let dest = args
+            let dest = pos_iter
                 .next()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| target.join("dist"));
-            let bins = args.next().map(PathBuf::from).unwrap_or_else(|| {
+            let bins = pos_iter.next().map(PathBuf::from).unwrap_or_else(|| {
                 let release = target.join("release");
                 if release.join(bin_filename("uccd")).is_file() {
                     release
@@ -76,16 +128,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Distribution assets staged in {}", dest.display());
         }
         "install-runtime" => {
-            let dest = args
+            let pos = parse_positional_args("install-runtime", args, 2, 2)?;
+            let mut pos_iter = pos.into_iter();
+            let dest = pos_iter
                 .next()
                 .ok_or("install-runtime requires a destination")?;
-            let bins = args
+            let bins = pos_iter
                 .next()
                 .ok_or("install-runtime requires a binary directory")?;
             install_runtime(Path::new(&dest), Path::new(&bins))?;
             stage_cli_assets(Path::new(&dest))?;
         }
         "dist-cli" | "assets" => {
+            parse_positional_args(task.as_str(), args, 0, 0)?;
             let target = cargo_target_dir();
             let completions_dir = target.join("completions");
             let man_dir = target.join("man");
@@ -98,7 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "completions" => {
-            let out_dir = args
+            let pos = parse_positional_args("completions", args, 0, 1)?;
+            let out_dir = pos
+                .into_iter()
                 .next()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cargo_target_dir().join("completions"));
@@ -106,7 +163,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Shell completions generated in {}", out_dir.display());
         }
         "manpages" => {
-            let out_dir = args
+            let pos = parse_positional_args("manpages", args, 0, 1)?;
+            let out_dir = pos
+                .into_iter()
                 .next()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cargo_target_dir().join("man"));
@@ -114,10 +173,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Man pages generated in {}", out_dir.display());
         }
         "build-fixtures" | "fixtures" => {
+            parse_positional_args(task.as_str(), args, 0, 0)?;
             let base = build_fixtures()?;
             println!("Test fixtures compiled to {}", base.display());
         }
         "check-versions" => {
+            parse_positional_args("check-versions", args, 0, 0)?;
             let root = repo_root();
             let versions = check_versions_in_root(&root)?;
             for (file, ver) in &versions {
@@ -309,6 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "parser-check" => {
+            parse_positional_args("parser-check", args, 0, 0)?;
             let root = repo_root();
             let versions = check_versions_in_root(&root)?;
             let sbom = generate_sbom_json(&root, &versions[0].1)?;
@@ -316,6 +378,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         "arch-check" => {
+            parse_positional_args("arch-check", args, 0, 0)?;
             let root = repo_root();
             let report = arch_check::run_arch_check(&root);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -331,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "baseline-check" => {
+            parse_positional_args("baseline-check", args, 0, 0)?;
             let root = repo_root();
             let report = arch_check::run_baseline_check(&root);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -341,6 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "phase2-check" => {
+            parse_positional_args("phase2-check", args, 0, 0)?;
             let root = repo_root();
             let report = arch_check::run_phase2_check(&root);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -351,6 +416,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "phase3-check" => {
+            parse_positional_args("phase3-check", args, 0, 0)?;
             let root = repo_root();
             let report = xtask::phase3_check::run_phase3_check(&root);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -361,7 +427,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check>");
+            eprintln!("{USAGE}");
             std::process::exit(1);
         }
     }
@@ -3008,5 +3074,101 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err, "Duplicate --capabilities flag");
+    }
+
+    #[test]
+    fn parse_positional_args_rejects_flags_and_trailing_args_and_honors_double_dash() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // dist: 0..=2 positional args
+        assert_eq!(
+            parse_positional_args("dist", os(&[]), 0, 2).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            parse_positional_args("dist", os(&["out", "bins"]), 0, 2).unwrap(),
+            os(&["out", "bins"])
+        );
+        assert!(parse_positional_args("dist", os(&["--unknown"]), 0, 2)
+            .unwrap_err()
+            .contains("does not accept option"));
+        assert!(
+            parse_positional_args("dist", os(&["out", "bins", "extra"]), 0, 2)
+                .unwrap_err()
+                .contains("unexpected trailing argument")
+        );
+        // Leading dash allowed after `--`
+        assert_eq!(
+            parse_positional_args("dist", os(&["--", "-weird-dir", "-bins"]), 0, 2).unwrap(),
+            os(&["-weird-dir", "-bins"])
+        );
+
+        // install-runtime: exactly 2 positional args
+        assert!(
+            parse_positional_args("install-runtime", os(&["only-one"]), 2, 2)
+                .unwrap_err()
+                .contains("requires at least 2")
+        );
+        assert!(
+            parse_positional_args("install-runtime", os(&["-dest", "bins"]), 2, 2)
+                .unwrap_err()
+                .contains("does not accept option")
+        );
+        assert_eq!(
+            parse_positional_args("install-runtime", os(&["--", "-dest", "bins"]), 2, 2).unwrap(),
+            os(&["-dest", "bins"])
+        );
+        assert!(
+            parse_positional_args("install-runtime", os(&["dest", "bins", "extra"]), 2, 2)
+                .unwrap_err()
+                .contains("unexpected trailing argument")
+        );
+
+        // completions & manpages: 0..=1 positional args
+        for sub in ["completions", "manpages"] {
+            assert_eq!(parse_positional_args(sub, os(&[]), 0, 1).unwrap().len(), 0);
+            assert_eq!(
+                parse_positional_args(sub, os(&["--", "-out"]), 0, 1).unwrap(),
+                os(&["-out"])
+            );
+            assert!(parse_positional_args(sub, os(&["-v"]), 0, 1)
+                .unwrap_err()
+                .contains("does not accept option"));
+            assert!(parse_positional_args(sub, os(&["a", "b"]), 0, 1)
+                .unwrap_err()
+                .contains("unexpected trailing argument"));
+        }
+
+        // Zero-argument subcommands
+        for sub in [
+            "check-versions",
+            "parser-check",
+            "arch-check",
+            "baseline-check",
+            "phase2-check",
+            "phase3-check",
+            "build-fixtures",
+            "dist-cli",
+        ] {
+            assert_eq!(parse_positional_args(sub, os(&[]), 0, 0).unwrap().len(), 0);
+            assert!(parse_positional_args(sub, os(&["--foo"]), 0, 0)
+                .unwrap_err()
+                .contains("does not accept option"));
+            assert!(parse_positional_args(sub, os(&["extra"]), 0, 0)
+                .unwrap_err()
+                .contains("unexpected trailing argument"));
+            assert!(parse_positional_args(sub, os(&["--", "extra"]), 0, 0)
+                .unwrap_err()
+                .contains("unexpected trailing argument"));
+        }
+    }
+
+    #[test]
+    fn help_flags_are_recognized_for_zero_exit() {
+        assert!(is_help_command("help"));
+        assert!(is_help_command("--help"));
+        assert!(is_help_command("-h"));
+        assert!(!is_help_command("dist"));
+        assert!(!is_help_command("--version"));
     }
 }

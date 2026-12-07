@@ -1504,7 +1504,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
 
     let err = rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
+        .expect("verify_bundle timed out instead of rejecting FIFO in preflight metadata check")
         .expect_err("FIFO input must be rejected");
     verify_handle.join().unwrap();
     assert!(
@@ -1588,6 +1588,39 @@ fn release_compute_file_sha256_rejects_fifo_without_blocking() {
     assert!(
         err.contains("not a regular file"),
         "expected non-regular file rejection for FIFO tarball, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_regular_file_nonblock_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("direct.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_clone = fifo_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(xtask::open_regular_file_nonblock(&fifo_clone));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open_regular_file_nonblock blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO must be rejected as non-regular file");
+    handle.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "expected non-regular file rejection from open_regular_file_nonblock, got: {err}"
     );
 }
 

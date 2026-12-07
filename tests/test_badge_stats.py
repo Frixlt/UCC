@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -1292,6 +1295,314 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                     ),
                     1,
                 )
+
+
+    def test_check_freshness_shallow_clone_warns_and_falls_back(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+        }
+        clean_env.update(
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            origin_repo = tmp_dir / "origin"
+            origin_repo.mkdir()
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "config", "user.name", "UCC Test"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "config",
+                    "user.email",
+                    "ucc-test@example.invalid",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            (origin_repo / "file.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "parent",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            parent_sha = subprocess.check_output(
+                ["git", "-C", str(origin_repo), "rev-parse", "HEAD"],
+                text=True,
+                env=clean_env,
+            ).strip()
+
+            (origin_repo / "file.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "head",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(origin_repo), "rev-parse", "HEAD"],
+                text=True,
+                env=clean_env,
+            ).strip()
+
+            shallow_repo = tmp_dir / "shallow"
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "-q",
+                    "--no-local",
+                    "--depth=1",
+                    str(origin_repo),
+                    str(shallow_repo),
+                ],
+                check=True,
+                env=clean_env,
+            )
+            is_shallow = subprocess.check_output(
+                ["git", "-C", str(shallow_repo), "rev-parse", "--is-shallow-repository"],
+                text=True,
+                env=clean_env,
+            ).strip()
+            self.assertEqual(is_shallow, "true")
+
+            meta_path = tmp_dir / "meta.json"
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "commit_sha": parent_sha,
+                        "commit_timestamp": 1700000100,
+                        "run_number": 10,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(shallow_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000200",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stderr_text = stderr_buf.getvalue()
+            self.assertIn("shallow", stderr_text.lower())
+            self.assertIn("merge-base", stderr_text)
+            self.assertIn("128", stderr_text)
+
+            # Invalid non-git --repo-root should exit 1 cleanly.
+            not_a_repo = tmp_dir / "not_a_repo"
+            not_a_repo.mkdir()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                bad_rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(not_a_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000200",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(bad_rc, 1)
+            self.assertIn("error:", err_buf.getvalue())
+
+    def test_write_json_cleans_up_tmp_file_on_replace_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            target = tmp_dir / "badge.json"
+            with mock.patch.object(
+                badge_stats.os,
+                "replace",
+                side_effect=OSError("simulated replace failure"),
+            ):
+                with self.assertRaises(OSError):
+                    badge_stats._write_json(target, {"schemaVersion": 1})
+            self.assertFalse(target.exists())
+            self.assertEqual(list(tmp_dir.glob(".*.tmp")), [])
+
+    def test_cli_exits_cleanly_on_missing_input_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing = tmp_dir / "does-not-exist"
+            cases = [
+                ["parse-rust", "--log", str(missing / "rust.log")],
+                ["parse-ctest", "--junit", str(missing / "ctest.xml")],
+                ["scan-repo", "--repo-root", str(missing)],
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(missing / "rust.json"),
+                    "--ctest-stats",
+                    str(missing / "ctest.json"),
+                    "--repo-stats",
+                    str(missing / "repo.json"),
+                    "--out-dir",
+                    str(tmp_dir / "out"),
+                    "--commit-sha",
+                    "1111111111111111111111111111111111111111",
+                    "--commit-timestamp",
+                    "1700000500",
+                    "--run-id",
+                    "1",
+                    "--run-number",
+                    "1",
+                ],
+            ]
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(argv)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+
+    def test_cmd_generate_rejects_invalid_metadata_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rust_path = tmp_dir / "rust.json"
+            ctest_path = tmp_dir / "ctest.json"
+            repo_path = tmp_dir / "repo.json"
+            rust_path.write_text(
+                json.dumps({"passed": 100, "failed": 0, "ignored": 0, "suites": 2}),
+                encoding="utf-8",
+            )
+            ctest_path.write_text(
+                json.dumps({"passed": 10, "failed": 0, "skipped": 0, "total": 10}),
+                encoding="utf-8",
+            )
+            repo_path.write_text(
+                json.dumps(
+                    {
+                        "dbus": {"methods": 10, "signals": 2},
+                        "spdx": {"covered": 5, "total": 5},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            invalid_cases = [
+                ("bad-sha-nonhex", "zzzzzzzzzz", "1700000500", "1"),
+                ("bad-sha-short", "123456", "1700000500", "1"),
+                ("bad-sha-long", "a" * 41, "1700000500", "1"),
+                ("bad-ts-zero", "abcdef1", "0", "1"),
+                ("bad-ts-negative", "abcdef1", "-5", "1"),
+                ("bad-run-negative", "abcdef1", "1700000500", "-1"),
+            ]
+            for label, sha, ts, run_num in invalid_cases:
+                with self.subTest(case=label):
+                    out_dir = tmp_dir / f"out-{label}"
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(
+                            [
+                                "generate",
+                                "--rust-stats",
+                                str(rust_path),
+                                "--ctest-stats",
+                                str(ctest_path),
+                                "--repo-stats",
+                                str(repo_path),
+                                "--out-dir",
+                                str(out_dir),
+                                "--commit-sha",
+                                sha,
+                                "--commit-timestamp",
+                                ts,
+                                "--run-id",
+                                "42",
+                                "--run-number",
+                                run_num,
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+                    self.assertFalse(out_dir.exists())
+
+            # Boundary valid values (7-char hex SHA, timestamp=1, run_number=0)
+            ok_dir = tmp_dir / "out-valid"
+            rc = badge_stats.main(
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(rust_path),
+                    "--ctest-stats",
+                    str(ctest_path),
+                    "--repo-stats",
+                    str(repo_path),
+                    "--out-dir",
+                    str(ok_dir),
+                    "--commit-sha",
+                    "AbCdEf1",
+                    "--commit-timestamp",
+                    "1",
+                    "--run-id",
+                    "42",
+                    "--run-number",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((ok_dir / "meta.json").is_file())
 
 
 if __name__ == "__main__":

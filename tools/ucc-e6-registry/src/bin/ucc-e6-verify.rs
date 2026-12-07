@@ -138,6 +138,17 @@ fn read_seed_secret(
         if !meta.is_file() {
             return Err(format!("{file_flag} `{path}` must be a regular file"));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "refusing to read {file_flag} `{path}` with group/world permissions (mode {:04o}; expected 0600 or stricter)",
+                    mode & 0o7777
+                ));
+            }
+        }
         let mut buf = Zeroizing::new([0u8; MAX_SEED_FILE_BYTES + 1]);
         let mut len = 0usize;
         while len < buf.len() {
@@ -353,6 +364,15 @@ mod tests {
         out
     }
 
+    fn write_seed_file(path: &Path, contents: impl AsRef<[u8]>) {
+        fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn parse_flags_handles_valid_unknown_missing_and_duplicate() {
         let allowed = ["--ed25519-pk", "--mldsa87-pk"];
@@ -386,7 +406,7 @@ mod tests {
         let dir = TempDirGuard::new("ucc_e6_cli_seed_test");
 
         let seed_file = dir.path().join("ed.seed");
-        fs::write(&seed_file, format!("{}\n", "22".repeat(SEED_LEN))).unwrap();
+        write_seed_file(&seed_file, format!("{}\n", "22".repeat(SEED_LEN)));
 
         let env_var = "UCC_E6_TEST_SEED_SECRET_HEX";
         let env_guard = EnvVarGuard::new(env_var);
@@ -409,7 +429,7 @@ mod tests {
         assert_eq!(*from_env, [0x11u8; SEED_LEN]);
 
         // Invalid hex in file reports the file flag as source.
-        fs::write(&seed_file, "zzzz").unwrap();
+        write_seed_file(&seed_file, "zzzz");
         let err_file_hex = read_seed_secret(&flags, "--ed25519-seed-file", env_var)
             .expect_err("invalid hex in file must fail");
         assert!(
@@ -456,8 +476,8 @@ mod tests {
 
         let ed_seed_path = dir.path().join("ed25519.seed");
         let ml_seed_path = dir.path().join("mldsa87.seed");
-        fs::write(&ed_seed_path, "31".repeat(SEED_LEN)).unwrap();
-        fs::write(&ml_seed_path, "c1".repeat(SEED_LEN)).unwrap();
+        write_seed_file(&ed_seed_path, "31".repeat(SEED_LEN));
+        write_seed_file(&ml_seed_path, "c1".repeat(SEED_LEN));
 
         let payload = b"UCC v1.2.0 release-evidence payload";
         let sign_args = vec![
@@ -681,13 +701,13 @@ mod tests {
         // Exactly MAX_SEED_FILE_BYTES with whitespace padding around valid hex succeeds.
         let valid_hex = "55".repeat(SEED_LEN);
         let pad_len = MAX_SEED_FILE_BYTES - valid_hex.len();
-        fs::write(&seed_file, format!("{valid_hex}{}", " ".repeat(pad_len))).unwrap();
+        write_seed_file(&seed_file, format!("{valid_hex}{}", " ".repeat(pad_len)));
         let exact = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
             .expect("seed file at exact MAX_SEED_FILE_BYTES must succeed");
         assert_eq!(*exact, [0x55u8; SEED_LEN]);
 
         // MAX_SEED_FILE_BYTES + 1 bytes is rejected fail-closed.
-        fs::write(&seed_file, vec![b'a'; MAX_SEED_FILE_BYTES + 1]).unwrap();
+        write_seed_file(&seed_file, vec![b'a'; MAX_SEED_FILE_BYTES + 1]);
         let err_oversized = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
             .expect_err("oversized seed file must fail");
         assert!(
@@ -697,7 +717,7 @@ mod tests {
         );
 
         // Non-UTF-8 seed file is rejected fail-closed.
-        fs::write(&seed_file, [0xffu8, 0xfe, 0x00]).unwrap();
+        write_seed_file(&seed_file, [0xffu8, 0xfe, 0x00]);
         let err_utf8 = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
             .expect_err("non-UTF-8 seed file must fail");
         assert!(
@@ -711,8 +731,8 @@ mod tests {
         let dir = TempDirGuard::new("ucc_e6_cli_domain_guard");
         let ed_seed_path = dir.path().join("ed25519.seed");
         let ml_seed_path = dir.path().join("mldsa87.seed");
-        fs::write(&ed_seed_path, "61".repeat(SEED_LEN)).unwrap();
-        fs::write(&ml_seed_path, "e1".repeat(SEED_LEN)).unwrap();
+        write_seed_file(&ed_seed_path, "61".repeat(SEED_LEN));
+        write_seed_file(&ml_seed_path, "e1".repeat(SEED_LEN));
 
         let sign_args = vec![
             "ucc-e6-verify".to_string(),
@@ -844,7 +864,7 @@ mod tests {
         #[cfg(unix)]
         {
             let target = dir.path().join("real.seed");
-            fs::write(&target, "77".repeat(SEED_LEN)).unwrap();
+            write_seed_file(&target, "77".repeat(SEED_LEN));
             let link = dir.path().join("link.seed");
             std::os::unix::fs::symlink(&target, &link).unwrap();
 
@@ -876,9 +896,10 @@ mod tests {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         };
-        if !status.success() {
-            return;
-        }
+        assert!(
+            status.success(),
+            "mkfifo for seed FIFO path must succeed (status: {status})"
+        );
 
         let mut flags = BTreeMap::new();
         flags.insert(
@@ -896,5 +917,33 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(5),
             "FIFO rejection must complete without blocking"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_seed_secret_rejects_group_or_world_accessible_seed_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("ucc_e6_cli_seed_perms");
+        let seed_file = dir.path().join("world_readable.seed");
+        fs::write(&seed_file, "88".repeat(SEED_LEN)).unwrap();
+        fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            "--ed25519-seed-file".to_string(),
+            seed_file.to_string_lossy().into_owned(),
+        );
+        let err = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect_err("0644 seed file must be rejected");
+        assert!(
+            err.contains("group/world permissions") && err.contains("--ed25519-seed-file"),
+            "unexpected permissions error: {err}"
+        );
+
+        fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let ok = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect("0600 seed file must succeed");
+        assert_eq!(*ok, [0x88u8; SEED_LEN]);
     }
 }

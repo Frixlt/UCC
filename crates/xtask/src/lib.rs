@@ -447,7 +447,33 @@ where
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    sync_parent_dir(path)?;
     Ok(out)
+}
+
+/// Flushes the parent directory of `path` on Unix after an atomic rename so directory entries are
+/// durable across crashes. Ignores `EINVAL` (`InvalidInput`) and `EROFS` (`ReadOnlyFilesystem`)
+/// for virtual filesystems that do not support directory `fsync`.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = fs::File::open(parent)?;
+        if let Err(err) = dir.sync_all() {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Atomically writes `data` to `path` via [`atomic_write_with`].

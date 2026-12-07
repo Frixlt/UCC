@@ -24,6 +24,7 @@ _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
 _IN_PLACE_HUNK_RE = re.compile(r"^@@ -([1-9][0-9]*) \+\1 @@(?: .*)?$")
 _INDEX_HEADER_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+ (100644|100755)$")
+_HEX_OID_RE = re.compile(r"^[0-9a-f]+$")
 _FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 _GIT_TIMEOUT_SEC = 30
 
@@ -67,7 +68,7 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
     raw_lines = [line for line in raw_diff_lines if line.strip()]
     if len(raw_lines) != len(changed_paths):
         return False
-    raw_paths: set[str] = set()
+    raw_modes: dict[str, str] = {}
     for raw_line in raw_lines:
         if not raw_line.startswith(":"):
             return False
@@ -77,10 +78,17 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             return False
         old_mode = parts[0][1:]
         new_mode = parts[1]
-        if parts[4] != "M" or old_mode not in {"100644", "100755"} or old_mode != new_mode:
+        if (
+            parts[4] != "M"
+            or old_mode not in {"100644", "100755"}
+            or old_mode != new_mode
+            or not _HEX_OID_RE.match(parts[2])
+            or not _HEX_OID_RE.match(parts[3])
+            or path_part in raw_modes
+        ):
             return False
-        raw_paths.add(path_part)
-    if raw_paths != set(changed_paths):
+        raw_modes[path_part] = old_mode
+    if set(raw_modes) != set(changed_paths):
         return False
 
     # Group +/- lines per file section, requiring `diff --git a/<p> b/<p>`,
@@ -118,7 +126,13 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             section = sections[current_idx]
             section_path = str(section[0])
             if line.startswith("index "):
-                if section[1] or section[2] or not _INDEX_HEADER_RE.match(line):
+                index_match = _INDEX_HEADER_RE.match(line)
+                if (
+                    section[1]
+                    or section[2]
+                    or index_match is None
+                    or index_match.group(1) != raw_modes.get(section_path)
+                ):
                     return False
                 section[1] = True
                 continue

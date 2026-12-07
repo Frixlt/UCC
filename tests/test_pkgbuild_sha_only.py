@@ -240,6 +240,81 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             )
         )
 
+    def test_rejects_malformed_raw_diff_oids(self) -> None:
+        unified = _make_unified(f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'")
+        for old_oid, new_oid in (
+            ("AAAAAAA", "2222222"),
+            ("1111111", "BBBBBBB"),
+            ("ggggggg", "2222222"),
+            ("1111111", "zzzzzzz"),
+            ("1111111.", "2222222"),
+            ("1111111", "2222222.."),
+        ):
+            with self.subTest(old_oid=old_oid, new_oid=new_oid):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        f":100644 100644 {old_oid} {new_oid} M\tPKGBUILD\n",
+                        unified,
+                    )
+                )
+
+    def test_rejects_mismatched_index_header_mode(self) -> None:
+        unified_644 = _make_unified(f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'")
+        unified_755 = unified_644.replace(" 100644\n", " 100755\n", 1)
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                unified_755,
+            )
+        )
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100755 100755 1111111 2222222 M\tPKGBUILD\n",
+                unified_644,
+            )
+        )
+        # Dual-file diff with distinct modes: matching modes pass, swapped mode fails.
+        name_status = "M\tPKGBUILD\nM\tkernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+        raw_diff = (
+            ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
+            ":100755 100755 3333333 4444444 M\tkernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+        )
+        dual_matching = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -31 +31 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+            "diff --git a/kernel/uwcc-rs/packaging/arch/PKGBUILD b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "index 3333333..4444444 100755\n"
+            "--- a/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "+++ b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "@@ -22 +22 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        self.assertTrue(is_pkgbuild_sha_only_diff(name_status, raw_diff, dual_matching))
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                name_status,
+                raw_diff,
+                dual_matching.replace("3333333..4444444 100755", "3333333..4444444 100644"),
+            )
+        )
+        # Unified section for an allowlisted path absent from raw_diff must return False, not KeyError.
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                dual_matching,
+            )
+        )
+
     def test_rejects_symlink_mode_in_raw_diff(self) -> None:
         self.assertFalse(
             is_pkgbuild_sha_only_diff(

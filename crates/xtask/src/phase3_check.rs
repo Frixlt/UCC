@@ -617,6 +617,10 @@ fn check_uccd_facade_struct_with_aliases(
                     j += 2;
                     continue;
                 }
+                if b == b'<' && j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                    j += 2;
+                    continue;
+                }
                 if angle == 0 && paren == 0 && bracket == 0 && is_ident_start(b) {
                     if let Some((kw, kw_end)) = read_ident(bytes, j) {
                         let kw_prev_is_ident = j > 0 && is_ident_continue(bytes[j - 1]);
@@ -628,8 +632,8 @@ fn check_uccd_facade_struct_with_aliases(
                     }
                 }
                 match b {
-                    b'<' => angle += 1,
-                    b'>' => angle = angle.saturating_sub(1),
+                    b'<' if paren == 0 && bracket == 0 => angle += 1,
+                    b'>' if paren == 0 && bracket == 0 => angle = angle.saturating_sub(1),
                     b'(' => {
                         if !in_where && angle == 0 && paren == 0 && bracket == 0 {
                             // Tuple struct `struct UccdFacade(...)`
@@ -1193,27 +1197,51 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 if let Some(inline_body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                     for entry in split_toml_top_level_commas(inline_body) {
                         if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let ev = ev.trim();
                             let e_segs = split_toml_key_segments(ek);
-                            if e_segs.len() == 1 {
-                                match e_segs[0].as_str() {
-                                    "disallowed_types" | "disallowed-types" => {
-                                        if toml_lint_inline_has_negative_priority(ev) {
-                                            violations.push(
-                                                "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
-                                                    .to_string(),
-                                            );
-                                        }
-                                        if toml_lint_value_is_deny(ev) {
-                                            has_deny = true;
-                                        }
+                            let e_refs: Vec<&str> = e_segs.iter().map(String::as_str).collect();
+                            match e_refs.as_slice() {
+                                ["disallowed_types" | "disallowed-types"] => {
+                                    if toml_lint_inline_has_negative_priority(ev) {
+                                        violations.push(
+                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
+                                                .to_string(),
+                                        );
                                     }
-                                    group @ ("all" | "style") if !toml_lint_value_is_deny(ev) => {
-                                        violations.push(format!(
-                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
-                                        ));
+                                    if toml_lint_value_is_deny(ev) {
+                                        has_deny = true;
                                     }
-                                    _ => {}
                                 }
+                                ["disallowed_types" | "disallowed-types", "level"] => {
+                                    if parse_toml_string_literal(ev).is_some_and(|val| {
+                                        matches!(val.as_str(), "deny" | "forbid")
+                                    }) {
+                                        has_deny = true;
+                                    }
+                                }
+                                ["disallowed_types" | "disallowed-types", "priority"] => {
+                                    if parse_toml_i64(ev).is_some_and(|p| p < 0) {
+                                        violations.push(
+                                            "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                [group @ ("all" | "style")] if !toml_lint_value_is_deny(ev) => {
+                                    violations.push(format!(
+                                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
+                                    ));
+                                }
+                                [group @ ("all" | "style"), "level"]
+                                    if !parse_toml_string_literal(ev).is_some_and(|val| {
+                                        matches!(val.as_str(), "deny" | "forbid")
+                                    }) =>
+                                {
+                                    violations.push(format!(
+                                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1223,15 +1251,27 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 if let Some(inline_body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                     for entry in split_toml_top_level_commas(inline_body) {
                         if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let ev = ev.trim();
                             let e_segs = split_toml_key_segments(ek);
-                            if e_segs.len() == 1
-                                && e_segs[0] == "warnings"
-                                && !toml_lint_value_is_deny(ev)
-                            {
-                                violations.push(
-                                    "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
-                                        .to_string(),
-                                );
+                            let e_refs: Vec<&str> = e_segs.iter().map(String::as_str).collect();
+                            match e_refs.as_slice() {
+                                ["warnings"] if !toml_lint_value_is_deny(ev) => {
+                                    violations.push(
+                                        "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
+                                            .to_string(),
+                                    );
+                                }
+                                ["warnings", "level"]
+                                    if !parse_toml_string_literal(ev).is_some_and(|val| {
+                                        matches!(val.as_str(), "deny" | "forbid")
+                                    }) =>
+                                {
+                                    violations.push(
+                                        "tools/Cargo.toml: `[workspace.lints.rust]` `warnings` must not override `disallowed_types` with a non-deny level"
+                                            .to_string(),
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1875,10 +1915,13 @@ fn resolve_workspace_member_dirs(
         if rel_member.is_empty() {
             continue;
         }
-        if Path::new(rel_member).components().any(|c| {
+        let normalized = rel_member.replace('\\', "/");
+        if Path::new(&normalized).components().any(|c| {
             matches!(
                 c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
             )
         }) {
             violations.push(format!(
@@ -1886,7 +1929,7 @@ fn resolve_workspace_member_dirs(
             ));
             continue;
         }
-        let segments: Vec<&str> = rel_member.split('/').filter(|s| !s.is_empty()).collect();
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         let mut matched = Vec::new();
         if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
             violations.push(format!("tools/Cargo.toml: {err}"));
@@ -3805,6 +3848,204 @@ path = "sub/escape.rs"
         assert!(
             ok_violations.is_empty(),
             "non-negative priority and deny group must be accepted: {ok_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_workspace_lints_inline_table_dotted_keys() {
+        for (label, toml, expected_substr) in [
+            (
+                "clippy inline all.level = allow",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed_types.level = \"deny\", all.level = \"allow\" }\n",
+                "`all` must not override",
+            ),
+            (
+                "clippy inline style.level = warn",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed-types.level = \"deny\", style.level = \"warn\" }\n",
+                "`style` must not override",
+            ),
+            (
+                "clippy inline disallowed_types.priority = -1",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed_types.level = \"deny\", disallowed_types.priority = -1 }\n",
+                "negative `priority`",
+            ),
+            (
+                "clippy inline disallowed-types.priority = -2",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed-types.level = \"deny\", disallowed-types.priority = -2 }\n",
+                "negative `priority`",
+            ),
+            (
+                "rust inline warnings.level = allow",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed_types.level = \"deny\" }\nrust = { warnings.level = \"allow\" }\n",
+                "`warnings` must not override",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("Cargo.toml"), toml).unwrap();
+            let mut violations = Vec::new();
+            check_tools_workspace_cargo_toml(tmp.path(), &mut violations);
+            assert!(
+                violations.iter().any(|v| v.contains(expected_substr)),
+                "expected `{label}` to contain `{expected_substr}`, got: {violations:?}"
+            );
+        }
+
+        let tmp_ok = TempDir::new().unwrap();
+        fs::write(
+            tmp_ok.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\n[workspace.lints]\nclippy = { disallowed-types.level = \"deny\", disallowed-types.priority = 0, all.level = \"deny\" }\nrust = { warnings.level = \"deny\" }\n",
+        )
+        .unwrap();
+        let mut ok_violations = Vec::new();
+        check_tools_workspace_cargo_toml(tmp_ok.path(), &mut ok_violations);
+        assert!(
+            ok_violations.is_empty(),
+            "valid 2-segment dotted inline lints must be accepted: {ok_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_facade_const_generic_where_bracket_comparison() {
+        let bad_src = r#"
+pub struct UccdFacade<const N: usize>
+where
+    [(); 1 < 2]:,
+{
+    pub lock: std::sync::Mutex<u32>,
+}
+"#;
+        let bad = check_uccd_facade_struct("crates/uccd/src/facade.rs", bad_src)
+            .expect("UccdFacade with const generic where [(); 1 < 2]: must be parsed");
+        assert!(
+            bad.iter().any(|v| v.contains("forbidden business lock")),
+            "expected Mutex violation inside UccdFacade body: {bad:?}"
+        );
+
+        let ok_src = r#"
+pub struct UccdFacade<const N: usize>
+where
+    [(); 1 < 2]:,
+    [(); (1 << 2) <= 8]:,
+{
+    pub count: usize,
+}
+"#;
+        let ok = check_uccd_facade_struct("crates/uccd/src/facade.rs", ok_src)
+            .expect("clean UccdFacade with where comparisons must be parsed");
+        assert!(ok.is_empty(), "expected clean UccdFacade to pass: {ok:?}");
+    }
+
+    #[test]
+    fn round11_daemon_core_loc_prod_lock_and_traceability_fixtures() {
+        // 1. check_daemon_core_loc: 800 passes, 801 fails.
+        let tmp_800 = TempDir::new().unwrap();
+        let core_dir_800 = tmp_800.path().join("crates/ucc-daemon-core/src");
+        fs::create_dir_all(&core_dir_800).unwrap();
+        let body_800: String = (0..800)
+            .map(|i| format!("pub const C{i}: usize = {i};\n"))
+            .collect();
+        fs::write(core_dir_800.join("lib.rs"), &body_800).unwrap();
+        let rep_800 = check_daemon_core_loc(tmp_800.path());
+        assert!(
+            rep_800.passed && rep_800.items_checked == 1 && rep_800.violations.is_empty(),
+            "800 non-test LOC must pass: {rep_800:?}"
+        );
+
+        let tmp_801 = TempDir::new().unwrap();
+        let core_dir_801 = tmp_801.path().join("crates/ucc-daemon-core/src");
+        fs::create_dir_all(&core_dir_801).unwrap();
+        let body_801: String = (0..801)
+            .map(|i| format!("pub const C{i}: usize = {i};\n"))
+            .collect();
+        fs::write(core_dir_801.join("lib.rs"), &body_801).unwrap();
+        let rep_801 = check_daemon_core_loc(tmp_801.path());
+        assert!(
+            !rep_801.passed
+                && rep_801
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("801 non-test LOC")),
+            "801 non-test LOC must fail: {rep_801:?}"
+        );
+
+        // 2. check_prod_lock_no_sim_or_ui_deps: missing Cargo.lock & forbidden crate.
+        let tmp_no_lock = TempDir::new().unwrap();
+        let rep_no_lock = check_prod_lock_no_sim_or_ui_deps(tmp_no_lock.path());
+        assert!(
+            !rep_no_lock.passed && !rep_no_lock.violations.is_empty(),
+            "missing Cargo.lock must fail: {rep_no_lock:?}"
+        );
+
+        let tmp_bad_lock = TempDir::new().unwrap();
+        fs::write(
+            tmp_bad_lock.path().join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"eframe\"\nversion = \"0.28.0\"\n",
+        )
+        .unwrap();
+        let rep_bad_lock = check_prod_lock_no_sim_or_ui_deps(tmp_bad_lock.path());
+        assert!(
+            !rep_bad_lock.passed && rep_bad_lock.violations.iter().any(|v| v.contains("eframe")),
+            "forbidden crate in Cargo.lock must fail: {rep_bad_lock:?}"
+        );
+
+        // 3. check_requirements_traceability_present: missing file & symlink.
+        let tmp_no_trace = TempDir::new().unwrap();
+        let rep_no_trace = check_requirements_traceability_present(tmp_no_trace.path());
+        assert!(
+            !rep_no_trace.passed
+                && rep_no_trace
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("file missing")),
+            "missing REQUIREMENTS_TRACEABILITY.toml must fail: {rep_no_trace:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp_sym = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let outside_toml = outside.path().join("REQUIREMENTS_TRACEABILITY.toml");
+            fs::write(&outside_toml, "schema_version = \"1.2.0\"\n").unwrap();
+            let arch_dir = tmp_sym.path().join("docs/architecture");
+            fs::create_dir_all(&arch_dir).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_toml,
+                arch_dir.join("REQUIREMENTS_TRACEABILITY.toml"),
+            )
+            .unwrap();
+            let rep_sym = check_requirements_traceability_present(tmp_sym.path());
+            assert!(
+                !rep_sym.passed && rep_sym.violations.iter().any(|v| v.contains("symlink")),
+                "symlinked REQUIREMENTS_TRACEABILITY.toml must fail: {rep_sym:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_resolve_workspace_member_dirs_backslash_and_escape() {
+        let tmp = TempDir::new().unwrap();
+        let sub_crate = tmp.path().join("sub/crate_a");
+        fs::create_dir_all(&sub_crate).unwrap();
+        fs::write(
+            sub_crate.join("Cargo.toml"),
+            "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let mut violations = Vec::new();
+        let dirs = resolve_workspace_member_dirs(
+            tmp.path(),
+            &[r"..\outside".to_string(), r"sub\crate_a".to_string()],
+            &mut violations,
+        );
+        assert!(
+            violations.iter().any(|v| v.contains("escapes `tools/`")),
+            "backslash parent traversal must be rejected: {violations:?}"
+        );
+        assert_eq!(
+            dirs,
+            vec![sub_crate],
+            "backslash-separated subdir member must normalize and resolve"
         );
     }
 }

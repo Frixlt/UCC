@@ -244,6 +244,7 @@ _IASL_COMMENT_RE = re.compile(
     rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])\'|//[^\r\n]*|/\*.*?\*/',
     re.DOTALL,
 )
+_IASL_BLOCK_COMMENT_RE = re.compile(rb"/\*.*?\*/", re.DOTALL)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -310,12 +311,34 @@ _PNG_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
 )
 
 
+CONTRACT_HEADING_RE = re.compile(r"^##\s+(C\d{2})\b", flags=re.MULTILINE)
+ROADMAP_GATE_HEADING_RE = re.compile(r"^##\s+(G-[A-Z0-9-]+)\s*$", flags=re.MULTILINE)
+
+
+def _find_duplicate_tokens(tokens: list[str]) -> list[str]:
+    seen: set[str] = set()
+    dups: list[str] = []
+    for token in tokens:
+        if token in seen and token not in dups:
+            dups.append(token)
+        seen.add(token)
+    return dups
+
+
 def parse_contract_ids(contracts_text: str) -> set[str]:
-    return set(re.findall(r"^##\s+(C\d{2})\b", contracts_text, flags=re.MULTILINE))
+    return set(CONTRACT_HEADING_RE.findall(contracts_text))
+
+
+def find_duplicate_contract_ids(contracts_text: str) -> list[str]:
+    return _find_duplicate_tokens(CONTRACT_HEADING_RE.findall(contracts_text))
 
 
 def parse_roadmap_gates(roadmap_text: str) -> set[str]:
-    return set(re.findall(r"^##\s+(G-[A-Z0-9-]+)\s*$", roadmap_text, flags=re.MULTILINE))
+    return set(ROADMAP_GATE_HEADING_RE.findall(roadmap_text))
+
+
+def find_duplicate_roadmap_gates(roadmap_text: str) -> list[str]:
+    return _find_duplicate_tokens(ROADMAP_GATE_HEADING_RE.findall(roadmap_text))
 
 
 def parse_versioned_manifests_count(xtask_text: str) -> int:
@@ -1231,6 +1254,22 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
             lambda m: m.group(0) if m.group(0)[:1] in (b'"', b"'") else b" ",
             asl_raw,
         )
+        if b"/*" in asl_raw and (
+            (
+                b"definitionblock" in asl_raw
+                and not _has_asl_definition_block(asl_raw, asl_stripped)
+            )
+            or (
+                b"operationregion" in asl_raw
+                and not _has_asl_operation_region_ec(asl_raw, asl_stripped)
+            )
+        ):
+            asl_block_stripped = _IASL_BLOCK_COMMENT_RE.sub(b" ", asl_raw)
+            if (
+                _DEFINITION_BLOCK_LOWER_RE.search(asl_block_stripped) is not None
+                or _OPERATION_REGION_EC_LOWER_RE.search(asl_block_stripped) is not None
+            ):
+                asl_stripped = asl_stripped + b"\n" + asl_block_stripped
         return asl_raw, asl_stripped
     return asl_raw, asl_raw
 
@@ -2369,6 +2408,8 @@ def check_firmware_leak_guard(
             png_sig = b"\x89PNG\r\n\x1a\n"
             png_pos = data.find(png_sig, len(png_sig) if outer_png_validated else 0)
             if png_pos != -1:
+                if outer_png_validated:
+                    png_pos = 0
                 png_meta_budget = [0]
                 while png_pos != -1:
                     png_meta_err = _scan_png_compressed_metadata_for_leaks(
@@ -2396,6 +2437,15 @@ def check_firmware_leak_guard(
     return errors
 
 
+def _read_utf8_text(path: Path, rel: str, errors: list[str]) -> str | None:
+    """Read a UTF-8 text file, appending a diagnostic error and returning None on failure."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"Failed to read UTF-8 text `{rel}`: {exc}")
+        return None
+
+
 def check_repo_consistency(
     repo_root: Path,
     *,
@@ -2420,8 +2470,9 @@ def check_repo_consistency(
         return errors
 
     plan_path = repo_root / PLAN_REL
-    plan_text = plan_path.read_text(encoding="utf-8")
-    errors.extend(check_dod_arithmetic(plan_text))
+    plan_text = _read_utf8_text(plan_path, PLAN_REL, errors)
+    if plan_text is not None:
+        errors.extend(check_dod_arithmetic(plan_text))
     v11_architecture_docs = (
         "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
         "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
@@ -2434,56 +2485,77 @@ def check_repo_consistency(
         if not extra_path.is_file():
             errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
         else:
-            extra_text = extra_path.read_text(encoding="utf-8")
-            v11_texts[extra_rel] = extra_text
-            for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
-                if phrase in extra_text:
-                    errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
+            extra_text = _read_utf8_text(extra_path, extra_rel, errors)
+            if extra_text is not None:
+                v11_texts[extra_rel] = extra_text
+                for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
+                    if phrase in extra_text:
+                        errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
 
     # 1. Check WriteState completeness & transition closure
-    try:
-        variants = parse_writestate_variants(plan_text)
-    except ValueError as exc:
-        errors.append(str(exc))
-        variants = set()
+    if plan_text is not None:
+        try:
+            variants = parse_writestate_variants(plan_text)
+        except ValueError as exc:
+            errors.append(str(exc))
+            variants = set()
 
-    required_variants = {
-        "NotStarted",
-        "Dispatched",
-        "ConfirmedApplied",
-        "ConfirmedNotApplied",
-        "OutcomeUnknown",
-        "Superseded",
-        "CompensationPending",
-        "Compensated",
-        "CompensationUnknown",
-        "CompensationFailed",
-        "CompensationConflict",
-    }
-    missing_variants = sorted(required_variants - variants)
-    if missing_variants:
-        errors.append(f"WriteState missing required variants: {', '.join(missing_variants)}")
+        required_variants = {
+            "NotStarted",
+            "Dispatched",
+            "ConfirmedApplied",
+            "ConfirmedNotApplied",
+            "OutcomeUnknown",
+            "Superseded",
+            "CompensationPending",
+            "Compensated",
+            "CompensationUnknown",
+            "CompensationFailed",
+            "CompensationConflict",
+        }
+        missing_variants = sorted(required_variants - variants)
+        if missing_variants:
+            errors.append(f"WriteState missing required variants: {', '.join(missing_variants)}")
 
-    if variants:
-        errors.extend(check_transition_closure(plan_text, variants))
+        if variants:
+            errors.extend(check_transition_closure(plan_text, variants))
 
     # 2. Parse authoritative contracts (C01..C13) & roadmap gates (G-*)
-    valid_contracts = parse_contract_ids((repo_root / CONTRACTS_REL).read_text(encoding="utf-8"))
-    valid_gates = parse_roadmap_gates((repo_root / ROADMAP_REL).read_text(encoding="utf-8"))
-    if len(valid_contracts) < 13:
-        errors.append(f"{CONTRACTS_REL}: expected >= 13 contracts (C01..C13), found {len(valid_contracts)}.")
-    if len(valid_gates) < 20:
-        errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
+    contracts_text = _read_utf8_text(repo_root / CONTRACTS_REL, CONTRACTS_REL, errors)
+    roadmap_text = _read_utf8_text(repo_root / ROADMAP_REL, ROADMAP_REL, errors)
+    valid_contracts: set[str] = set()
+    valid_gates: set[str] = set()
+    if contracts_text is not None:
+        valid_contracts = parse_contract_ids(contracts_text)
+        dup_contracts = find_duplicate_contract_ids(contracts_text)
+        if dup_contracts:
+            errors.append(
+                f"{CONTRACTS_REL}: duplicate contract heading(s): {', '.join(dup_contracts)}."
+            )
+        if len(valid_contracts) < 13:
+            errors.append(f"{CONTRACTS_REL}: expected >= 13 contracts (C01..C13), found {len(valid_contracts)}.")
+    if roadmap_text is not None:
+        valid_gates = parse_roadmap_gates(roadmap_text)
+        dup_gates = find_duplicate_roadmap_gates(roadmap_text)
+        if dup_gates:
+            errors.append(
+                f"{ROADMAP_REL}: duplicate roadmap gate heading(s): {', '.join(dup_gates)}."
+            )
+        if len(valid_gates) < 20:
+            errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
 
     # 3. Validate REQUIREMENTS_TRACEABILITY.toml graph
     toml_data: dict | None = None
-    try:
-        toml_data = tomllib.loads((repo_root / TRACEABILITY_REL).read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
+    traceability_text = _read_utf8_text(repo_root / TRACEABILITY_REL, TRACEABILITY_REL, errors)
+    if traceability_text is not None:
+        try:
+            toml_data = tomllib.loads(traceability_text)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
 
     if toml_data is not None:
-        errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
+        if contracts_text is not None and roadmap_text is not None:
+            errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
         if mode == "design":
             reqs = toml_data.get("requirement")
             has_evidence_refs = False
@@ -2530,15 +2602,23 @@ def check_repo_consistency(
                                 req_rel = req.get("release")
                                 if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
                                     continue
-                                evidence = req.get("evidence")
-                                if not isinstance(evidence, list):
-                                    continue
                                 req_is_verified = (
                                     req.get("status") == "verified"
                                     or req.get("evidence_status") == "verified"
                                 )
+                                evidence = req.get("evidence")
+                                if not isinstance(evidence, list) or not evidence:
+                                    if req_is_verified:
+                                        errors.append(
+                                            f"Design evidence check `{req_id}`: verified requirement must declare a non-empty `evidence` list."
+                                        )
+                                    continue
                                 for item in evidence:
-                                    if not isinstance(item, str):
+                                    if not isinstance(item, str) or not item.strip():
+                                        if req_is_verified:
+                                            errors.append(
+                                                f"Design evidence check `{req_id}`: evidence entries must be non-empty strings."
+                                            )
                                         continue
                                     item_stripped = item.strip()
                                     ev_rel = _extract_signed_evidence_rel(item_stripped)
@@ -2573,11 +2653,14 @@ def check_repo_consistency(
                                     )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
-    migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")
-    errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
-    errors.extend(_check_gate_references_text(migration_text, valid_gates, MIGRATION_REL))
-    for v11_rel, v11_text in v11_texts.items():
-        errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
+    migration_text = _read_utf8_text(repo_root / MIGRATION_REL, MIGRATION_REL, errors)
+    if roadmap_text is not None:
+        if plan_text is not None:
+            errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
+        if migration_text is not None:
+            errors.extend(_check_gate_references_text(migration_text, valid_gates, MIGRATION_REL))
+        for v11_rel, v11_text in v11_texts.items():
+            errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus_rel = "crates/ucc-dbus/src/interface.rs"
@@ -2585,52 +2668,58 @@ def check_repo_consistency(
     if not dbus_path.is_file():
         errors.append(f"Missing {dbus_rel} required for live D-Bus parity check.")
     else:
-        try:
-            dbus = badge_stats.parse_dbus_interface(dbus_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            errors.append(f"Failed to parse {dbus_rel}: {exc}")
-            dbus = None
+        dbus = None
+        dbus_text = _read_utf8_text(dbus_path, dbus_rel, errors)
+        if dbus_text is not None:
+            try:
+                dbus = badge_stats.parse_dbus_interface(dbus_text)
+            except ValueError as exc:
+                errors.append(f"Failed to parse {dbus_rel}: {exc}")
 
         if dbus is not None:
             expected_dbus = f"{dbus.methods} D-Bus методов + {dbus.signals} сигналов"
-            if re.search(rf"(?<!\d){re.escape(expected_dbus)}", plan_text) is None:
+            if plan_text is not None and re.search(rf"(?<!\d){re.escape(expected_dbus)}", plan_text) is None:
                 errors.append(f"Master Plan missing exact live D-Bus count `{expected_dbus}`.")
 
-            m16_text = (repo_root / M16_REL).read_text(encoding="utf-8")
+            m16_text = _read_utf8_text(repo_root / M16_REL, M16_REL, errors)
             expected_m16_dbus = f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов"
-            if re.search(rf"(?<!\d){re.escape(expected_m16_dbus)}", m16_text) is None:
+            if m16_text is not None and re.search(rf"(?<!\d){re.escape(expected_m16_dbus)}", m16_text) is None:
                 errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
 
-            if re.search(rf"(?<!\d){re.escape(expected_dbus)}", migration_text) is None:
+            if migration_text is not None and re.search(rf"(?<!\d){re.escape(expected_dbus)}", migration_text) is None:
                 errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
     # 6. Check dynamic VERSIONED_MANIFESTS count parity in AGENTS.md, Master Plan & Migration Plan
+    agents_read_attempted = False
     agents_text: str | None = None
     xtask_path = repo_root / XTASK_MAIN_REL
     if not xtask_path.is_file():
         errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
     else:
-        try:
-            manifest_count = parse_versioned_manifests_count(xtask_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            errors.append(str(exc))
-            manifest_count = None
+        manifest_count = None
+        xtask_text = _read_utf8_text(xtask_path, XTASK_MAIN_REL, errors)
+        if xtask_text is not None:
+            try:
+                manifest_count = parse_versioned_manifests_count(xtask_text)
+            except ValueError as exc:
+                errors.append(str(exc))
 
         if manifest_count is not None:
-            agents_text = (repo_root / AGENTS_REL).read_text(encoding="utf-8")
+            agents_read_attempted = True
+            agents_text = _read_utf8_text(repo_root / AGENTS_REL, AGENTS_REL, errors)
             expected_agents = f"syncs all {manifest_count} manifests"
-            if expected_agents not in agents_text:
+            if agents_text is not None and expected_agents not in agents_text:
                 errors.append(
                     f"AGENTS.md missing `{expected_agents}` (live VERSIONED_MANIFESTS count: {manifest_count})."
                 )
-            if (
+            if plan_text is not None and (
                 re.search(rf"(?<!\d){re.escape(f'{manifest_count} версионируемых манифестов')}", plan_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'{manifest_count} манифестов')}", plan_text) is None
             ):
                 errors.append(
                     f"Master Plan missing `{manifest_count} манифестов` reference (live VERSIONED_MANIFESTS count: {manifest_count})."
                 )
-            if (
+            if migration_text is not None and (
                 re.search(rf"(?<!\d){re.escape(f'{manifest_count} версионируемых манифестов')}", migration_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'{manifest_count} манифестов')}", migration_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'`{manifest_count}` манифестов')}", migration_text) is None
@@ -2643,8 +2732,8 @@ def check_repo_consistency(
     if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
         errors.append(f"Old versioned plan file still exists: docs/architecture/{OLD_PLAN_NAME}")
 
-    cached_scan_texts: dict[str, str] = {MIGRATION_REL: migration_text}
-    if agents_text is not None:
+    cached_scan_texts: dict[str, str | None] = {MIGRATION_REL: migration_text}
+    if agents_read_attempted:
         cached_scan_texts[AGENTS_REL] = agents_text
 
     scan_rels = (
@@ -2662,8 +2751,8 @@ def check_repo_consistency(
             path = repo_root / rel
             if not path.is_file():
                 continue
-            scan_text = path.read_text(encoding="utf-8")
-        if OLD_PLAN_NAME in scan_text:
+            scan_text = _read_utf8_text(path, rel, errors)
+        if scan_text is not None and OLD_PLAN_NAME in scan_text:
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {Path(rel)}")
 
     # 8. Firmware/AML Leak-Guard (B5 / C07) over git-tracked files

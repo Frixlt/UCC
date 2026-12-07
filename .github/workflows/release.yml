@@ -350,8 +350,9 @@ jobs:
             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
             git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          HEAD_SHA="$(git rev-parse HEAD)"
 
-          PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number,isCrossRepository,headRefOid --jq "[.[] | select(.isCrossRepository == false and .headRefOid == \"${HEAD_SHA}\")][0].number // empty")"
           if [ -n "$PR_NUM" ]; then
             echo "Updated existing PR #${PR_NUM} for ${BRANCH}"
           else
@@ -360,14 +361,14 @@ jobs:
               --head "$BRANCH" \
               --title "chore(pkgbuild): update _release_sha256 for v${VERSION}" \
               --body "Automated update of \`_release_sha256\` in \`PKGBUILD\` and \`kernel/uwcc-rs/packaging/arch/PKGBUILD\` to match published \`ucc-${VERSION}.tar.gz\` (\`${SHA256}\`)."; then
-              PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+              PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number,isCrossRepository,headRefOid --jq "[.[] | select(.isCrossRepository == false and .headRefOid == \"${HEAD_SHA}\")][0].number // empty")"
             else
               echo "::warning::Could not create PR automatically (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Branch ${BRANCH} was pushed; open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
             fi
           fi
 
           if [ -n "$PR_NUM" ]; then
-            if ! gh pr merge "$PR_NUM" --auto --squash --delete-branch; then
+            if ! gh pr merge "$PR_NUM" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA"; then
               echo "::warning::Could not enable auto-merge on PR #${PR_NUM}; verify 'Allow auto-merge' is enabled in repository settings."
             fi
           fi

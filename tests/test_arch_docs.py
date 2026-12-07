@@ -488,9 +488,9 @@ BLOCKED
     def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
+            if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
+                self.fail("UCC_E6_VERIFY_BIN set but binary not found")
             if os.environ.get("CI"):
-                if os.environ.get("UCC_E6_VERIFY_BIN"):
-                    self.fail("UCC_E6_VERIFY_BIN set in CI but binary not found")
                 if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
                     self.fail(
                         "ucc-e6-verify binary not found in CI "
@@ -3270,19 +3270,18 @@ UNBLOCKED only here
             shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
-            stand_block_old = (
-                'id = "STAND.DRIVER"\n'
-            )
+            stand_block_old = 'id = "STAND.DRIVER"\n'
             self.assertIn(stand_block_old, toml_text)
             head, tail = toml_text.split(stand_block_old, 1)
-            tail = tail.replace('status = "open"', 'status = "verified"', 1)
-            tail = tail.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
-            tail = tail.replace(
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            block = block.replace('status = "open"', 'status = "verified"', 1)
+            block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            block = block.replace(
                 "evidence:evidence/STAND.DRIVER.evidence.json",
                 "evidence:evidence/STAND.DRIVER.json",
                 1,
             )
-            toml_path.write_text(head + stand_block_old + tail, encoding="utf-8")
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
             errs_design_suffix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
                 any("must end with `.evidence.json`" in e for e in errs_design_suffix),
@@ -3633,18 +3632,191 @@ UNBLOCKED only here
             stand_block_old = 'id = "STAND.DRIVER"\n'
             self.assertIn(stand_block_old, toml_text)
             head, tail = toml_text.split(stand_block_old, 1)
-            tail = tail.replace('status = "open"', 'status = "verified"', 1)
-            tail = tail.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
-            tail = tail.replace(
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            block = block.replace('status = "open"', 'status = "verified"', 1)
+            block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            block = block.replace(
                 "evidence:evidence/STAND.DRIVER.evidence.json",
                 "evidence/STAND.DRIVER.json",
                 1,
             )
-            toml_path.write_text(head + stand_block_old + tail, encoding="utf-8")
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
             errs_no_prefix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
                 any("must end with `.evidence.json`" in e and "STAND.DRIVER" in e for e in errs_no_prefix),
                 errs_no_prefix,
+            )
+
+
+    def test_round11_audit_regressions(self) -> None:
+        """Round 11 audit regressions:
+        (1) mode="design" verified requirement rejects missing, non-list, empty, non-string, or blank evidence;
+        (2) outer >= 64 KiB PNG and embedded PNG share a single cumulative LEAK_GUARD_MAX_BINARY_BYTES metadata budget;
+        (3) _read_utf8_text catches (OSError, UnicodeDecodeError) and check_repo_consistency reports diagnostic errors;
+        (4) _normalize_asl_bytes secondary /* ... */ strip defeats unpaired-quote suppression;
+        (5) duplicate ## Cxx headings in ARCHITECTURE_CONTRACTS.md and ## G-* headings in FINAL_ROADMAP.md are reported.
+        """
+        # (1) Design-mode verified requirement with empty / non-list / non-string / blank evidence
+        evidence_mutations = (
+            ("empty_list", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "evidence = []", "non-empty `evidence` list"),
+            ("non_list", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', 'evidence = "evidence/STAND.DRIVER.evidence.json"', "non-empty `evidence` list"),
+            ("missing_key", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "", "non-empty `evidence` list"),
+            ("blank_entry", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', 'evidence = ["   "]', "non-empty strings"),
+            ("non_string_entry", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "evidence = [123]", "non-empty strings"),
+        )
+        for case_name, old_ev, new_ev, expected_substr in evidence_mutations:
+            with self.subTest(design_evidence=case_name), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / f"design_{case_name}"
+                _copy_minimal_repo_fixture(copy_root)
+                shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+                toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+                toml_text = toml_path.read_text(encoding="utf-8")
+                stand_block_old = 'id = "STAND.DRIVER"\n'
+                self.assertIn(stand_block_old, toml_text)
+                head, tail = toml_text.split(stand_block_old, 1)
+                block, sep, rest = tail.partition("\n[[requirement]]")
+                self.assertIn(old_ev, block)
+                block = block.replace('status = "open"', 'status = "verified"', 1)
+                block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+                block = block.replace(old_ev, new_ev, 1)
+                toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
+                errs = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any(
+                        "Design evidence check" in e and "STAND.DRIVER" in e and expected_substr in e
+                        for e in errs
+                    ),
+                    (case_name, errs),
+                )
+
+        # (2) Outer >= 64 KiB PNG + embedded PNG share cumulative LEAK_GUARD_MAX_BINARY_BYTES metadata budget
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        inner_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(b"A" * (40 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        ihdr_256 = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)
+        raw_256 = (b"\x00" + (b"\x11\x22\x33" * 256)) * 256
+        idat_256 = zlib.compress(raw_256, level=0)
+        outer_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_256)
+            + _png_chunk(b"tEXt", b"pad\x00" + (b"B" * (30 * 1024)))
+            + _png_chunk(b"tEXt", b"embed\x00" + inner_png)
+            + _png_chunk(b"IDAT", idat_256)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertGreaterEqual(len(outer_png), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        # Outer PNG alone is valid (< 64 KiB metadata) and inner PNG alone is < 64 KiB metadata
+        self.assertTrue(check_arch_docs._is_valid_png_structure(outer_png, check_acpi=False))
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(inner_png))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/shared_budget.png").write_bytes(outer_png)
+            errs_png = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["assets/shared_budget.png"],
+            )
+            self.assertTrue(
+                any("shared_budget.png" in e and "metadata" in e for e in errs_png),
+                errs_png,
+            )
+
+        # (3) _read_utf8_text handles OSError and UnicodeDecodeError gracefully in check_repo_consistency
+        with tempfile.TemporaryDirectory() as td:
+            helper_errs: list[str] = []
+            self.assertIsNone(
+                check_arch_docs._read_utf8_text(Path(td) / "missing.md", "missing.md", helper_errs)
+            )
+            self.assertTrue(any("missing.md" in e for e in helper_errs), helper_errs)
+
+            copy_root = Path(td) / "bad_utf8_repo"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / check_arch_docs.PLAN_REL).write_bytes(b"\xff\xfe\xfd")
+            (copy_root / check_arch_docs.CONTRACTS_REL).write_bytes(b"\xff\xfe\xfd")
+            (copy_root / "README.md").write_bytes(b"\xff\xfe\xfd")
+            errs_utf8 = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and check_arch_docs.PLAN_REL in e for e in errs_utf8),
+                errs_utf8,
+            )
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and check_arch_docs.CONTRACTS_REL in e for e in errs_utf8),
+                errs_utf8,
+            )
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and "README.md" in e for e in errs_utf8),
+                errs_utf8,
+            )
+
+        # (4) _normalize_asl_bytes secondary block-comment strip defeats unpaired-quote suppression
+        unpaired_def = b'"unpaired ' + b"Definition" + b'Block/*comment*/("dsdt.aml", 2, "OEM", "TBL", 1)\n'
+        unpaired_ec = b'"unpaired ' + b"Operation" + b'Region/*comment*/(EC0, EmbeddedControl, 0x00, 0xFF)\n'
+        cleanroom_mixed = (
+            b"Operation" + b"Region (EC0, EmbeddedControl, 0x00, 0xFF)\n"
+            + unpaired_def
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_definition_block(*check_arch_docs._normalize_asl_bytes(unpaired_def))
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_operation_region_ec(*check_arch_docs._normalize_asl_bytes(unpaired_ec))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "unpaired_def.txt").write_bytes(unpaired_def)
+            (repo / "unpaired_ec.txt").write_bytes(unpaired_ec)
+            (repo / "tools/cleanroom-stubs").mkdir(parents=True)
+            (repo / "tools/cleanroom-stubs/mixed.dsl").write_bytes(cleanroom_mixed)
+            errs_asl = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[
+                    "unpaired_def.txt",
+                    "unpaired_ec.txt",
+                    "tools/cleanroom-stubs/mixed.dsl",
+                ],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "unpaired_def.txt" in e for e in errs_asl),
+                errs_asl,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "unpaired_ec.txt" in e for e in errs_asl),
+                errs_asl,
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "tools/cleanroom-stubs/mixed.dsl" in e for e in errs_asl),
+                errs_asl,
+            )
+
+        # (5) Duplicate ## Cxx headings in ARCHITECTURE_CONTRACTS.md and ## G-* headings in FINAL_ROADMAP.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "dup_headings"
+            _copy_minimal_repo_fixture(copy_root)
+            contracts_path = copy_root / check_arch_docs.CONTRACTS_REL
+            contracts_path.write_text(
+                contracts_path.read_text(encoding="utf-8") + "\n## C01 Duplicate Contract\n",
+                encoding="utf-8",
+            )
+            roadmap_path = copy_root / check_arch_docs.ROADMAP_REL
+            first_gate = sorted(self._LIVE_GATES)[0]
+            roadmap_path.write_text(
+                roadmap_path.read_text(encoding="utf-8") + f"\n## {first_gate}\n",
+                encoding="utf-8",
+            )
+            errs_dup = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("duplicate contract heading" in e and "C01" in e for e in errs_dup),
+                errs_dup,
+            )
+            self.assertTrue(
+                any("duplicate roadmap gate heading" in e and first_gate in e for e in errs_dup),
+                errs_dup,
             )
 
 

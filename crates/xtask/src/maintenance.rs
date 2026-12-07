@@ -291,6 +291,12 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to replace {}: {e}", path.display()));
     }
+    crate::sync_parent_dir(path).map_err(|e| {
+        format!(
+            "Failed to sync parent directory for {}: {e}",
+            path.display()
+        )
+    })?;
     #[cfg(not(unix))]
     let _ = mode;
     Ok(())
@@ -471,7 +477,7 @@ fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<Strin
     Ok(digest)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn current_euid_is_root() -> bool {
     fs::read_to_string("/proc/self/status")
         .ok()
@@ -482,6 +488,18 @@ pub fn current_euid_is_root() -> bool {
                 .and_then(|line| line.split_whitespace().nth(2))
                 .and_then(|uid| uid.parse::<u32>().ok())
         })
+        == Some(0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn current_euid_is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
         == Some(0)
 }
 
@@ -1053,295 +1071,304 @@ pub fn prepare_deployment(
         }
     }
 
-    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
-    let bundle = fs::canonicalize(&args.output_dir)
-        .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
-
     let (capabilities, brightness) = discover_sysfs_keyboard(&args.sysfs_leds)?;
-    write_private_file(
-        &bundle.join("capabilities.json"),
-        &(serde_json::to_string_pretty(&capabilities).unwrap() + "\n"),
-        0o600,
-    )?;
 
-    let snapshot = bundle.join("source");
-    create_private_dir(&snapshot, "mkdir source failed")?;
+    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
+    let stage_result: Result<Value, String> = (|| {
+        let bundle = fs::canonicalize(&args.output_dir)
+            .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
 
-    let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
-        .into_iter()
-        .map(|k| args.data_dir.join(format!("{k}.json")))
-        .collect();
-    let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
+        write_private_file(
+            &bundle.join("capabilities.json"),
+            &(serde_json::to_string_pretty(&capabilities).unwrap() + "\n"),
+            0o600,
+        )?;
 
-    let snap_data = snapshot.join("Data");
-    create_private_dir(&snap_data, "mkdir Data failed")?;
+        let snapshot = bundle.join("source");
+        create_private_dir(&snapshot, "mkdir source failed")?;
 
-    let snap_tcc = snapshot.join("tcc");
-    create_private_dir(&snap_tcc, "mkdir tcc failed")?;
+        let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
+            .into_iter()
+            .map(|k| args.data_dir.join(format!("{k}.json")))
+            .collect();
+        let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
 
-    let snap_asar = snapshot.join("app.asar");
+        let snap_data = snapshot.join("Data");
+        create_private_dir(&snap_data, "mkdir Data failed")?;
 
-    let mut fingerprints = Vec::new();
-    let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
-        let resolved = fs::canonicalize(origin)
-            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
-        fingerprints.push(json!({
-            "path": resolved.display().to_string(),
-            "sha256": digest,
-        }));
-        Ok(())
-    };
-    for origin in &data_origins {
-        copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
-    }
-    for origin in &tcc_origins {
-        copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
-    }
-    copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
+        let snap_tcc = snapshot.join("tcc");
+        create_private_dir(&snap_tcc, "mkdir tcc failed")?;
 
-    let import_dir = bundle.join("import");
-    let report = run_import_offline(&ImportOfflineArgs {
-        data_dir: snap_data,
-        output_dir: import_dir.clone(),
-        capabilities: bundle.join("capabilities.json"),
-        settings: None,
-        tcc_dir: Some(snap_tcc),
-        tcc_archive: Some(snap_asar),
-        brightness: Some(brightness),
-    })?;
-    write_private_file(
-        &bundle.join("migration.log"),
-        &(serde_json::to_string_pretty(&report).unwrap() + "\n"),
-        0o600,
-    )?;
+        let snap_asar = snapshot.join("app.asar");
 
-    if report
-        .get("unresolvedProfiles")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return Err("Some original profiles remain unresolved".to_string());
-    }
+        let mut fingerprints = Vec::new();
+        let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
+            let resolved = fs::canonicalize(origin)
+                .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
+            let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
+            fingerprints.push(json!({
+                "path": resolved.display().to_string(),
+                "sha256": digest,
+            }));
+            Ok(())
+        };
+        for origin in &data_origins {
+            copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
+        }
+        for origin in &tcc_origins {
+            copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
+        }
+        copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
 
-    let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("target"));
-    let rust_release_dir = rust_target_dir.join("release");
-    let cpp_import_check = args.build_dir.join("bin/ucc-import-check");
-    let import_check_bin = if cpp_import_check.is_file() {
-        cpp_import_check
-    } else if rust_release_dir.join("ucc-import-check").is_file() {
-        rust_release_dir.join("ucc-import-check")
-    } else if rust_target_dir.join("debug/ucc-import-check").is_file() {
-        rust_target_dir.join("debug/ucc-import-check")
-    } else {
-        rust_release_dir.join("ucc-import-check")
-    };
-    let import_check_str = import_check_bin.display().to_string();
-    let import_settings_str = import_dir.join("settings").display().to_string();
-    let caps_path_str = bundle.join("capabilities.json").display().to_string();
-    run_checked(
-        runner,
-        &import_check_str,
-        &[&import_settings_str, &caps_path_str],
-        &[],
-    )?;
+        let import_dir = bundle.join("import");
+        let report = run_import_offline(&ImportOfflineArgs {
+            data_dir: snap_data,
+            output_dir: import_dir.clone(),
+            capabilities: bundle.join("capabilities.json"),
+            settings: None,
+            tcc_dir: Some(snap_tcc),
+            tcc_archive: Some(snap_asar),
+            brightness: Some(brightness),
+        })?;
+        write_private_file(
+            &bundle.join("migration.log"),
+            &(serde_json::to_string_pretty(&report).unwrap() + "\n"),
+            0o600,
+        )?;
 
-    let stage = bundle.join("stage");
-    let build_str = args.build_dir.display().to_string();
-    let stage_str = stage.display().to_string();
-    let install_out = run_checked(
-        runner,
-        "cmake",
-        &["--install", &build_str],
-        &[("DESTDIR", &stage_str)],
-    )?;
-    let xtask_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed resolving current xtask executable: {e}"))?;
-    let xtask_exe_str = xtask_exe.display().to_string();
-    let stage_usr_str = stage.join("usr").display().to_string();
-    let rust_bin_str = rust_release_dir.display().to_string();
-    let runtime_out = run_checked(
-        runner,
-        &xtask_exe_str,
-        &["install-runtime", &stage_usr_str, &rust_bin_str],
-        &[],
-    )?;
-    write_private_file(
-        &bundle.join("install.log"),
-        &format!(
-            "{}{}{}{}",
-            install_out.stdout, install_out.stderr, runtime_out.stdout, runtime_out.stderr
-        ),
-        0o600,
-    )?;
+        if report
+            .get("unresolvedProfiles")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return Err("Some original profiles remain unresolved".to_string());
+        }
 
-    let etc_ucc = stage.join("etc/ucc");
-    fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
-    set_path_mode(&etc_ucc, 0o755)?;
-    let staged_settings = etc_ucc.join("settings");
-    copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
-        .map_err(|e| format!("Copy settings failed: {e}"))?;
+        let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_root.join("target"));
+        let rust_release_dir = rust_target_dir.join("release");
+        let cpp_import_check = args.build_dir.join("bin/ucc-import-check");
+        let import_check_bin = if cpp_import_check.is_file() {
+            cpp_import_check
+        } else if rust_release_dir.join("ucc-import-check").is_file() {
+            rust_release_dir.join("ucc-import-check")
+        } else if rust_target_dir.join("debug/ucc-import-check").is_file() {
+            rust_target_dir.join("debug/ucc-import-check")
+        } else {
+            rust_release_dir.join("ucc-import-check")
+        };
+        let import_check_str = import_check_bin.display().to_string();
+        let import_settings_str = import_dir.join("settings").display().to_string();
+        let caps_path_str = bundle.join("capabilities.json").display().to_string();
+        run_checked(
+            runner,
+            &import_check_str,
+            &[&import_settings_str, &caps_path_str],
+            &[],
+        )?;
 
-    let repo_str = repo_root.display().to_string();
-    let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
+        let stage = bundle.join("stage");
+        let build_str = args.build_dir.display().to_string();
+        let stage_str = stage.display().to_string();
+        let install_out = run_checked(
+            runner,
+            "cmake",
+            &["--install", &build_str],
+            &[("DESTDIR", &stage_str)],
+        )?;
+        let xtask_exe = std::env::current_exe()
+            .map_err(|e| format!("Failed resolving current xtask executable: {e}"))?;
+        let xtask_exe_str = xtask_exe.display().to_string();
+        let stage_usr_str = stage.join("usr").display().to_string();
+        let rust_bin_str = rust_release_dir.display().to_string();
+        let runtime_out = run_checked(
+            runner,
+            &xtask_exe_str,
+            &["install-runtime", &stage_usr_str, &rust_bin_str],
+            &[],
+        )?;
+        write_private_file(
+            &bundle.join("install.log"),
+            &format!(
+                "{}{}{}{}",
+                install_out.stdout, install_out.stderr, runtime_out.stdout, runtime_out.stderr
+            ),
+            0o600,
+        )?;
+
+        let etc_ucc = stage.join("etc/ucc");
+        fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
+        set_path_mode(&etc_ucc, 0o755)?;
+        let staged_settings = etc_ucc.join("settings");
+        copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
+            .map_err(|e| format!("Copy settings failed: {e}"))?;
+
+        let repo_str = repo_root.display().to_string();
+        let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
+            .stdout
+            .trim()
+            .to_string();
+        let revision = run_checked(
+            runner,
+            "git",
+            &["-C", &repo_str, "rev-list", "--count", "HEAD"],
+            &[],
+        )?
         .stdout
         .trim()
         .to_string();
-    let revision = run_checked(
-        runner,
-        "git",
-        &["-C", &repo_str, "rev-list", "--count", "HEAD"],
-        &[],
-    )?
-    .stdout
-    .trim()
-    .to_string();
-    let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
-        .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
-    let base_version = parse_cmake_version(&cmake_lists)?;
-    let commit_prefix: String = commit.chars().take(8).collect();
-    let pkgbuild_content = fs::read_to_string(repo_root.join("PKGBUILD"))
-        .map_err(|e| format!("Failed reading PKGBUILD: {e}"))?;
-    let epoch = parse_pkgbuild_epoch(&pkgbuild_content)?;
-    let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
-    let epoch_prefix = if epoch == "0" {
-        String::new()
-    } else {
-        format!("{epoch}:")
-    };
-    let full_pkgver = format!("{epoch_prefix}{version}");
+        let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
+            .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
+        let base_version = parse_cmake_version(&cmake_lists)?;
+        let commit_prefix: String = commit.chars().take(8).collect();
+        let pkgbuild_content = fs::read_to_string(repo_root.join("PKGBUILD"))
+            .map_err(|e| format!("Failed reading PKGBUILD: {e}"))?;
+        let epoch = parse_pkgbuild_epoch(&pkgbuild_content)?;
+        let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
+        let epoch_prefix = if epoch == "0" {
+            String::new()
+        } else {
+            format!("{epoch}:")
+        };
+        let full_pkgver = format!("{epoch_prefix}{version}");
 
-    let mut metadata = vec![
-        format!("pkgname = {PACKAGE_NAME}"),
-        format!("pkgbase = {PACKAGE_NAME}"),
-        format!("pkgver = {full_pkgver}"),
-        "pkgdesc = ucc-rusted system control center for Uniwill/Clevo/TUXEDO laptops".to_string(),
-        format!("builddate = {}", unix_secs_now()),
-        "packager = Local ucc-rusted build".to_string(),
-        format!("size = {}", dir_files_total_size(&stage)?),
-        "arch = x86_64".to_string(),
-        "license = GPL-3.0-or-later".to_string(),
-        "backup = etc/ucc/settings".to_string(),
-    ];
-    for autostart_rel in [
-        "etc/xdg/autostart/ucc-desktop-tray.desktop",
-        "etc/xdg/autostart/ucc-session-agent.desktop",
-    ] {
-        if stage.join(autostart_rel).is_file() {
-            metadata.push(format!("backup = {autostart_rel}"));
+        let mut metadata = vec![
+            format!("pkgname = {PACKAGE_NAME}"),
+            format!("pkgbase = {PACKAGE_NAME}"),
+            format!("pkgver = {full_pkgver}"),
+            "pkgdesc = ucc-rusted system control center for Uniwill/Clevo/TUXEDO laptops"
+                .to_string(),
+            format!("builddate = {}", unix_secs_now()),
+            "packager = Local ucc-rusted build".to_string(),
+            format!("size = {}", dir_files_total_size(&stage)?),
+            "arch = x86_64".to_string(),
+            "license = GPL-3.0-or-later".to_string(),
+            "backup = etc/ucc/settings".to_string(),
+        ];
+        for autostart_rel in [
+            "etc/xdg/autostart/ucc-desktop-tray.desktop",
+            "etc/xdg/autostart/ucc-session-agent.desktop",
+        ] {
+            if stage.join(autostart_rel).is_file() {
+                metadata.push(format!("backup = {autostart_rel}"));
+            }
         }
+        metadata.extend([
+            format!("provides = uniwill-control-center={epoch_prefix}{base_version}"),
+            format!("provides = frixit-control-center={epoch_prefix}{base_version}"),
+            "conflict = uniwill-control-center".to_string(),
+            "conflict = uniwill-control-center-mechrevo".to_string(),
+            "conflict = frixit-control-center".to_string(),
+            "replaces = frixit-control-center".to_string(),
+        ]);
+        for dep in [
+            "qt6-base",
+            "qt6-charts",
+            "qt6-svg",
+            "systemd-libs",
+            "dbus",
+            "polkit",
+            "hicolor-icon-theme",
+            "libxcb",
+        ] {
+            metadata.push(format!("depend = {dep}"));
+        }
+        write_private_file(
+            &stage.join(".PKGINFO"),
+            &(metadata.join("\n") + "\n"),
+            0o644,
+        )?;
+        let install_script = repo_root.join("ucc.install");
+        if install_script.is_file() {
+            let install_content = fs::read_to_string(&install_script)
+                .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
+            write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
+        }
+
+        let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
+        let package_path = bundle.join(&package_name);
+        let package_str = package_path.display().to_string();
+        let mut entries: Vec<String> = fs::read_dir(&stage)
+            .map_err(|e| format!("Failed reading stage dir: {e}"))?
+            .map(|res| {
+                res.map(|e| e.file_name().to_string_lossy().into_owned())
+                    .map_err(|e| format!("Stage dir entry error: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort();
+
+        let mut tar_args: Vec<String> = vec![
+            "--create",
+            "--zstd",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--uname",
+            "root",
+            "--gname",
+            "root",
+            "--file",
+            &package_str,
+            "-C",
+            &stage_str,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        tar_args.push("--".to_string());
+        tar_args.extend(entries);
+        let tar_res = runner.run("bsdtar", &tar_args)?;
+        if tar_res.status != 0 {
+            return Err(format!("bsdtar failed: {}", tar_res.stderr));
+        }
+        set_path_mode(&package_path, 0o600)?;
+
+        let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
+        write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
+
+        copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
+            .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
+        copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
+            .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
+
+        let manifest = json!({
+            "commit": commit,
+            "version": full_pkgver,
+            "package": package_name,
+            "packageSha256": file_sha256(&package_path)?,
+            "capabilitiesSha256": file_sha256(&bundle.join("capabilities.json"))?,
+            "inputs": fingerprints,
+            "tests": {
+                "normal": normal_summary.total,
+                "preview": preview_summary.total,
+            },
+            "migration": report,
+            "testFailures": {
+                "normal": normal_summary.failed_names,
+                "preview": preview_summary.failed_names,
+            },
+            "guiAuditFailureAcceptedForLaunch": args.allow_gui_audit_failure,
+        });
+        write_private_file(
+            &bundle.join("deployment.json"),
+            &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
+            0o600,
+        )?;
+
+        Ok(json!({
+            "bundle": bundle.display().to_string(),
+            "package": package_name,
+            "tests": [normal_summary.total, preview_summary.total],
+        }))
+    })();
+    if let Err(err) = stage_result {
+        let _ = fs::remove_dir_all(&args.output_dir);
+        return Err(err);
     }
-    metadata.extend([
-        format!("provides = uniwill-control-center={epoch_prefix}{base_version}"),
-        format!("provides = frixit-control-center={epoch_prefix}{base_version}"),
-        "conflict = uniwill-control-center".to_string(),
-        "conflict = uniwill-control-center-mechrevo".to_string(),
-        "conflict = frixit-control-center".to_string(),
-        "replaces = frixit-control-center".to_string(),
-    ]);
-    for dep in [
-        "qt6-base",
-        "qt6-charts",
-        "qt6-svg",
-        "systemd-libs",
-        "dbus",
-        "polkit",
-        "hicolor-icon-theme",
-        "libxcb",
-    ] {
-        metadata.push(format!("depend = {dep}"));
-    }
-    write_private_file(
-        &stage.join(".PKGINFO"),
-        &(metadata.join("\n") + "\n"),
-        0o644,
-    )?;
-    let install_script = repo_root.join("ucc.install");
-    if install_script.is_file() {
-        let install_content = fs::read_to_string(&install_script)
-            .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
-        write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
-    }
-
-    let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
-    let package_path = bundle.join(&package_name);
-    let package_str = package_path.display().to_string();
-    let mut entries: Vec<String> = fs::read_dir(&stage)
-        .map_err(|e| format!("Failed reading stage dir: {e}"))?
-        .map(|res| {
-            res.map(|e| e.file_name().to_string_lossy().into_owned())
-                .map_err(|e| format!("Stage dir entry error: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    entries.sort();
-
-    let mut tar_args: Vec<String> = vec![
-        "--create",
-        "--zstd",
-        "--uid",
-        "0",
-        "--gid",
-        "0",
-        "--uname",
-        "root",
-        "--gname",
-        "root",
-        "--file",
-        &package_str,
-        "-C",
-        &stage_str,
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    tar_args.push("--".to_string());
-    tar_args.extend(entries);
-    let tar_res = runner.run("bsdtar", &tar_args)?;
-    if tar_res.status != 0 {
-        return Err(format!("bsdtar failed: {}", tar_res.stderr));
-    }
-    set_path_mode(&package_path, 0o600)?;
-
-    let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
-    write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
-
-    copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
-        .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
-        .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
-
-    let manifest = json!({
-        "commit": commit,
-        "version": full_pkgver,
-        "package": package_name,
-        "packageSha256": file_sha256(&package_path)?,
-        "capabilitiesSha256": file_sha256(&bundle.join("capabilities.json"))?,
-        "inputs": fingerprints,
-        "tests": {
-            "normal": normal_summary.total,
-            "preview": preview_summary.total,
-        },
-        "migration": report,
-        "testFailures": {
-            "normal": normal_summary.failed_names,
-            "preview": preview_summary.failed_names,
-        },
-        "guiAuditFailureAcceptedForLaunch": args.allow_gui_audit_failure,
-    });
-    write_private_file(
-        &bundle.join("deployment.json"),
-        &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
-        0o600,
-    )?;
-
-    Ok(json!({
-        "bundle": bundle.display().to_string(),
-        "package": package_name,
-        "tests": [normal_summary.total, preview_summary.total],
-    }))
+    stage_result
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,6 +1743,54 @@ impl<'a> DeploymentManager<'a> {
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        match fs::symlink_metadata(&deployments_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "Deployments directory is not a real directory: {}",
+                        deployments_root.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                create_private_dir(&deployments_root, "Failed creating deployments directory")?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting deployments directory {}: {e}",
+                    deployments_root.display()
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+            if canonical_root == Path::new("/") {
+                let canonical_deployments = fs::canonicalize(&deployments_root).map_err(|e| {
+                    format!(
+                        "Failed resolving deployments directory {}: {e}",
+                        deployments_root.display()
+                    )
+                })?;
+                let deployments_meta =
+                    fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments directory {}: {e}",
+                            canonical_deployments.display()
+                        )
+                    })?;
+                let deployments_mode = deployments_meta.permissions().mode() & 0o777;
+                if deployments_meta.uid() != 0 || (deployments_mode & 0o022) != 0 {
+                    return Err(format!(
+                        "Refusing untrusted deployments directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
+                        canonical_deployments.display(),
+                        deployments_meta.uid(),
+                        deployments_mode
+                    ));
+                }
+            }
+        }
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
         create_private_dir(&backup, "Failed creating backup")?;
 
@@ -2586,7 +2661,7 @@ impl<'a> DesktopTransition<'a> {
                 .join("launch.sh")
                 .display()
                 .to_string();
-            run_checked(self.runner, "bash", &[&launch_sh], &[])?;
+            run_checked(self.runner, "bash", &["--", &launch_sh], &[])?;
         }
 
         state.phase = "restored".to_string();
@@ -2680,6 +2755,17 @@ pub fn capture_gallery(
         let folder = output.join(theme);
         fs::create_dir_all(&folder)
             .map_err(|e| format!("Failed creating theme dir {}: {e}", folder.display()))?;
+        for entry in fs::read_dir(&folder)
+            .map_err(|e| format!("Failed reading theme dir {}: {e}", folder.display()))?
+        {
+            let entry = entry.map_err(|e| format!("Theme dir entry error: {e}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("png") {
+                fs::remove_file(&path).map_err(|e| {
+                    format!("Failed removing stale gallery file {}: {e}", path.display())
+                })?;
+            }
+        }
         let folder_str = folder.display().to_string();
         run_checked(
             runner,
@@ -3554,5 +3640,71 @@ mod tests {
         assert!(parse_pkgbuild_epoch("epoch=abc\n").is_err());
         assert!(parse_pkgbuild_epoch("epoch=\"1\n").is_err());
         assert!(parse_pkgbuild_epoch("epoch=\"\"\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_creates_deployments_root_with_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FirstInstallRunner;
+        impl CommandRunner for FirstInstallRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput {
+                        status: 1,
+                        stdout: String::new(),
+                        stderr: "error: package 'ucc-rusted' was not found".to_string(),
+                    });
+                }
+                Ok(CmdOutput::ok("inactive\n"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(&sysroot).unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+        let pkg_bytes = b"dummy-pkg";
+        let caps_bytes = b"{}";
+        fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+        fs::write(
+            bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": crate::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let deployments_root = sysroot.join("var/lib/ucc/deployments");
+        assert!(!deployments_root.exists());
+
+        let runner = FirstInstallRunner;
+        let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+        // `install()` creates `deployments_root` (0o700) and `backup` (0o700) before invoking
+        // package install steps; even if later post-install checks fail under the minimal runner,
+        // `deployments_root` must already exist with strict 0o700 permissions.
+        let _ = mgr.install();
+
+        let meta = fs::symlink_metadata(&deployments_root)
+            .expect("deployments_root must be created by install()");
+        assert!(meta.is_dir());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "deployments_root must have mode 0o700"
+        );
     }
 }
