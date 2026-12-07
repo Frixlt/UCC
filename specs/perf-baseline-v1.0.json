@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "status": "provisional_budget_pending_hil",
-  "baseline_commit": "fb1eaef7",
+  "baseline_commit": "a8dc4254",
   "reference_master_plan_baseline": "9164703",
   "notes": "Reference v1.2.0-dev performance budget and workspace inventory baseline updated to match all 12 workspace crates (including ucc-contracts and ucc-daemon-core), 10 versioned manifests, and 135 D-Bus methods.",
   "metrics": {
@@ -26,9 +26,9 @@
   },
   "workspace_counts": {
     "workspace_crates": 12,
-    "rust_source_files": 337,
-    "rust_loc": 244155,
-    "rust_tests": 1642,
+    "rust_source_files": 347,
+    "rust_loc": 251516,
+    "rust_tests": 1686,
     "kernel_uwcc_rs_files": 4,
     "dbus_methods": 135,
     "dbus_signals": 7,
@@ -36,16 +36,16 @@
     "crates": {
       "ucc-cli": { "rs_files": 35, "loc": 12553, "tests": 96 },
       "ucc-config": { "rs_files": 28, "loc": 14869, "tests": 165 },
-      "ucc-contracts": { "rs_files": 7, "loc": 2624, "tests": 8 },
-      "ucc-core": { "rs_files": 25, "loc": 10766, "tests": 114 },
-      "ucc-daemon-core": { "rs_files": 36, "loc": 16405, "tests": 57 },
+      "ucc-contracts": { "rs_files": 8, "loc": 2718, "tests": 10 },
+      "ucc-core": { "rs_files": 26, "loc": 11266, "tests": 118 },
+      "ucc-daemon-core": { "rs_files": 42, "loc": 20724, "tests": 75 },
       "ucc-dbus": { "rs_files": 23, "loc": 19420, "tests": 80 },
       "ucc-desktop": { "rs_files": 14, "loc": 6228, "tests": 50 },
-      "ucc-hardware": { "rs_files": 78, "loc": 52742, "tests": 355 },
-      "ucc-lighting": { "rs_files": 17, "loc": 12321, "tests": 85 },
+      "ucc-hardware": { "rs_files": 79, "loc": 53910, "tests": 362 },
+      "ucc-lighting": { "rs_files": 18, "loc": 12965, "tests": 94 },
       "ucc-session-agent": { "rs_files": 13, "loc": 7786, "tests": 55 },
       "uccd": { "rs_files": 50, "loc": 54537, "tests": 290 },
-      "xtask": { "rs_files": 11, "loc": 33904, "tests": 287 }
+      "xtask": { "rs_files": 11, "loc": 34540, "tests": 291 }
     }
   }
 }

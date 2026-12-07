@@ -84,7 +84,7 @@ jobs:
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
           # final GA tags (>= 1.2.0) enforce the hybrid ML-DSA-87 + Ed25519 release-gate check.
-          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "${{ github.sha }}"
+          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA"
       - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
           set -euo pipefail
@@ -398,7 +398,16 @@ jobs:
               if anc.returncode != 0:
                   return False
               diff = subprocess.run(
-                  ["git", "diff", "--name-only", "-z", f"{norm_ev}..{norm_head}"],
+                  [
+                      "git",
+                      "diff",
+                      "--name-only",
+                      "--no-renames",
+                      "--ignore-submodules=none",
+                      "--no-relative",
+                      "-z",
+                      f"{norm_ev}..{norm_head}",
+                  ],
                   capture_output=True,
                   text=True,
                   check=False,
@@ -420,7 +429,12 @@ jobs:
                   ev_rec = json.loads(ev_path.read_text(encoding="utf-8"))
               except Exception:
                   continue
-              ev_sha = ev_rec.get("tested_source_tree_sha") or ev_rec.get("release_revision")
+              if not isinstance(ev_rec, dict):
+                  continue
+              if "tested_source_tree_sha" in ev_rec:
+                  ev_sha = ev_rec["tested_source_tree_sha"]
+              else:
+                  ev_sha = ev_rec.get("release_revision")
               if is_evidence_revision_current(ev_sha, source_tree_sha):
                   evidence_refs.append(ev_path.as_posix())
           if not is_ga_12_plus and not evidence_refs:
@@ -512,7 +526,7 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "${{ github.sha }}" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
 
       - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -743,7 +757,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -s release-assets/candidate-manifest.json
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "${{ github.sha }}" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
           VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
           import json
           import os

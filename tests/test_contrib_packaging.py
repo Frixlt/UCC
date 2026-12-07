@@ -24,10 +24,29 @@ def resolve_repo_root() -> Path:
 SOURCE = resolve_repo_root()
 
 
+def _tempdir_supports_exec() -> bool:
+    with tempfile.TemporaryDirectory(prefix='ucc-exec-probe-') as probe_dir:
+        probe = Path(probe_dir) / 'probe.sh'
+        probe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        try:
+            res = subprocess.run([str(probe)], capture_output=True, timeout=10)
+            return res.returncode == 0
+        except OSError:
+            return False
+
+
+def _exec_temp_dir(prefix: str = 'ucc-exec-') -> tempfile.TemporaryDirectory:
+    if _tempdir_supports_exec():
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    fallback_prefix = prefix if prefix.startswith('.') else f'.tmp_exec_test_{prefix}'
+    return tempfile.TemporaryDirectory(dir=SOURCE, prefix=fallback_prefix)
+
+
 class Repro1d07126ContribTest(unittest.TestCase):
     def test_r19_run_rust_interop_preserves_orig_home_and_toolchain(self):
         script = SOURCE / 'tests/run_rust_interop_test.sh'
-        with tempfile.TemporaryDirectory() as tmp:
+        with _exec_temp_dir(prefix='ucc-r19-') as tmp:
             base = Path(tmp)
             orig_home = base / 'orig_home'
             cargo_bin_dir = orig_home / '.cargo/bin'
@@ -64,6 +83,7 @@ class Repro1d07126ContribTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(
                 proc.returncode,
@@ -379,6 +399,7 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
 
     def test_m12_7_check_gui_ldd_script_properties_and_arg_handling(self):
@@ -410,7 +431,7 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
         self.assertEqual(ok_env.returncode, 0, ok_env.stderr)
         self.assertIn('OK:', ok_env.stdout)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with _exec_temp_dir(prefix='ucc-ldd-') as tmp:
             mock_file = Path(tmp) / 'ldd.txt'
             mock_file.write_text(self.CLEAN_LDD_OUTPUT, encoding='utf-8')
             ok_file = self._run_ldd_check(['ucc-gui'], env_extra={'UCC_LDD_OUTPUT_FILE': str(mock_file)})
@@ -458,6 +479,35 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
                     f'check_gui_ldd.sh unexpectedly passed with forbidden {label}: {bad_line}',
                 )
                 self.assertIn(f'FAIL [{label}]', proc.stderr)
+
+        standalone_forbidden_cases = [
+            ('statically linked', '\tstatically linked\n'),
+            ('not a dynamic executable', '\tnot a dynamic executable\n'),
+        ]
+        for label, ldd_output in standalone_forbidden_cases:
+            with self.subTest(forbidden=label, line=ldd_output.strip()):
+                proc = self._run_ldd_check(
+                    ['ucc-gui'],
+                    env_extra={'UCC_LDD_OUTPUT': ldd_output},
+                )
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f'check_gui_ldd.sh unexpectedly passed with {label}: {ldd_output!r}',
+                )
+                self.assertIn(f'FAIL [{label}]', proc.stderr)
+
+        with self.subTest(forbidden='zero-resolved-libraries'):
+            proc = self._run_ldd_check(
+                ['ucc-gui'],
+                env_extra={'UCC_LDD_OUTPUT': '\tlinux-vdso.so.1 (0x00007fff12340000)\n'},
+            )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                'check_gui_ldd.sh unexpectedly passed with zero resolved libraries',
+            )
+            self.assertIn('no resolved dynamic library entries', proc.stderr)
 
     def test_m12_7_cmake_and_ci_wire_gui_ldd_invariants_without_kf6_leak(self):
         top_cmake_raw = (SOURCE / 'CMakeLists.txt').read_text(encoding='utf-8')
@@ -623,28 +673,28 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
                 f'release.yml check_arch_docs.py invocation missing --expected-revision (F-23): {call}',
             )
 
-        verify_text = yaml.safe_dump(jobs['verify'])
+        verify_text = yaml.safe_dump(jobs['verify'], width=4096)
         self.assertIn(
             'semantic-check',
             verify_text,
             'release.yml verify job must invoke xtask semantic-check',
         )
 
-        gui_text = yaml.safe_dump(jobs['gui-and-ctest'])
+        gui_text = yaml.safe_dump(jobs['gui-and-ctest'], width=4096)
         self.assertIn('scripts/check_gui_ldd.sh', gui_text, 'release.yml gui-and-ctest must invoke check_gui_ldd.sh')
         self.assertIn('ctest', gui_text, 'release.yml gui-and-ctest must invoke ctest')
         self.assertIn('UCC_READ_ONLY_PREVIEW=ON', gui_text, 'release.yml gui-and-ctest must build preview mode')
         self.assertIn('UCC_STRICT_TEST_DEPS=ON', gui_text, 'release.yml gui-and-ctest must enable UCC_STRICT_TEST_DEPS')
 
-        msrv_text = yaml.safe_dump(jobs['rust-msrv'])
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'], width=4096)
         self.assertIn('1.89.0', msrv_text, 'release.yml rust-msrv must target MSRV 1.89.0')
         self.assertIn('cargo clippy', msrv_text, 'release.yml rust-msrv must run cargo clippy')
 
-        win_text = yaml.safe_dump(jobs['windows-msvc-check'])
+        win_text = yaml.safe_dump(jobs['windows-msvc-check'], width=4096)
         self.assertIn('windows-2022', win_text, 'release.yml windows-msvc-check must run on windows-2022')
         self.assertIn('x86_64-pc-windows-msvc', win_text, 'release.yml windows-msvc-check must verify Windows MSVC host')
 
-        dist_text = yaml.safe_dump(jobs['dist'])
+        dist_text = yaml.safe_dump(jobs['dist'], width=4096)
         self.assertIn('verify-suite-counts.json', dist_text, 'release.yml dist must produce verify-suite-counts.json (F-50)')
         self.assertIn('suite_report_path', dist_text, 'release.yml dist must set suite_report_path in candidate-manifest.json (F-50)')
         self.assertIn('tested_source_tree_sha', dist_text, 'release.yml dist must filter evidence by tested_source_tree_sha/release_revision')
@@ -661,7 +711,7 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
             'release.yml dist must enforce zero-diff outside evidence/ and REQUIREMENTS_TRACEABILITY.toml',
         )
 
-        arch_text = yaml.safe_dump(jobs['arch-packages'])
+        arch_text = yaml.safe_dump(jobs['arch-packages'], width=4096)
         self.assertIn('arch-packages-manifest.sha256', arch_text, 'release.yml arch-packages must generate arch-packages-manifest.sha256')
 
         pub_arch_needs = jobs['publish-arch-repo'].get('needs', [])
@@ -684,14 +734,14 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         _, parsed = self._load_workflow('build.yml')
         jobs = parsed['jobs']
 
-        msrv_text = yaml.safe_dump(jobs['rust-msrv'])
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'], width=4096)
         self.assertIn(
             'cargo clippy',
             msrv_text,
             'build.yml rust-msrv job installs clippy and must invoke cargo clippy (F-53)',
         )
 
-        primary_text = yaml.safe_dump(jobs['rust-primary'])
+        primary_text = yaml.safe_dump(jobs['rust-primary'], width=4096)
         self.assertNotIn(
             'UCC_ALLOW_SKIP_E6_VERIFY',
             primary_text,
@@ -722,7 +772,7 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
             'formal-and-assurance.yml must not pass -deadlock to TLC (disables deadlock checking)',
         )
 
-        tla_text = yaml.safe_dump(jobs['tla-model-check'])
+        tla_text = yaml.safe_dump(jobs['tla-model-check'], width=4096)
         self.assertIn(
             'sha256sum -c',
             tla_text,

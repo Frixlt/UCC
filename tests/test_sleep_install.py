@@ -27,6 +27,25 @@ def _sanitized_bash_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _tempdir_supports_exec() -> bool:
+    with tempfile.TemporaryDirectory(prefix='ucc-exec-probe-') as probe_dir:
+        probe = Path(probe_dir) / 'probe.sh'
+        probe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        try:
+            res = subprocess.run([str(probe)], capture_output=True, timeout=10)
+            return res.returncode == 0
+        except OSError:
+            return False
+
+
+def _exec_temp_dir(prefix: str = 'ucc-exec-') -> tempfile.TemporaryDirectory:
+    if _tempdir_supports_exec():
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    fallback_prefix = prefix if prefix.startswith('.') else f'.tmp_exec_test_{prefix}'
+    return tempfile.TemporaryDirectory(dir=SOURCE, prefix=fallback_prefix)
+
+
 class SleepInstallTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'systemctl', 'bash', reason='systemd tools required')
@@ -440,7 +459,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
         _require_tools(self, 'sh', reason='sh required')
         postrm_text = (SOURCE / 'debian/ucc.postrm').read_text(encoding='utf-8')
         self.assertIn('/run/systemd/system', postrm_text)
-        with tempfile.TemporaryDirectory(prefix='ucc-deb-postrm-') as tmp:
+        with _exec_temp_dir(prefix='ucc-deb-postrm-') as tmp:
             root = Path(tmp)
             stub_bin = root / 'bin'
             stub_bin.mkdir()
@@ -448,10 +467,12 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             fake_systemd_dir = root / 'run/systemd/system'
 
             patched_postrm = root / 'ucc.postrm'
-            patched_postrm.write_text(
-                postrm_text.replace('/run/systemd/system', shlex.quote(str(fake_systemd_dir))),
-                encoding='utf-8',
+            patched_postrm_text = (
+                postrm_text
+                .replace('"/run/systemd/system', '"${UCC_FAKE_SYSTEMD_DIR}')
+                .replace('/run/systemd/system', '"$UCC_FAKE_SYSTEMD_DIR"')
             )
+            patched_postrm.write_text(patched_postrm_text, encoding='utf-8')
 
             systemctl_stub = stub_bin / 'systemctl'
             systemctl_stub.write_text(
@@ -468,6 +489,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             env = _sanitized_bash_env({
                 'PATH': f'{stub_bin}:/usr/bin:/bin',
                 'UCC_HOOK_LOG': str(log_file),
+                'UCC_FAKE_SYSTEMD_DIR': str(fake_systemd_dir),
             })
 
             fake_systemd_dir.mkdir(parents=True, exist_ok=True)
@@ -640,14 +662,18 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
         self.assertIn('/sys/class/hidraw', script_text)
         self.assertIn('/sys/module/uwcc_rs', script_text)
 
+        dkms_stubs = '\n'.join([
+            'udevadm() { printf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"; return 0; }',
+            'rm() { printf "rm %s\n" "$*" >> "$UCC_HOOK_LOG"; return 99; }',
+            'rmmod() { printf "rmmod %s\n" "$*" >> "$UCC_HOOK_LOG"; return 99; }',
+            'modprobe() { printf "modprobe %s\n" "$*" >> "$UCC_HOOK_LOG"; return 99; }',
+        ])
+
         with tempfile.TemporaryDirectory(prefix='ucc-dkms-hooks-') as tmp:
             root = Path(tmp)
-            stub_bin = root / 'bin'
-            stub_bin.mkdir()
             log_file = root / 'calls.log'
             fake_systemd_dir = root / 'run/systemd/system'
             fake_module_dir = root / 'sys/module/uwcc_rs'
-            fake_module_dir.mkdir(parents=True)
 
             (root / 'sys/class/hidraw/hidraw0/device').mkdir(parents=True)
             (root / 'sys/class/hidraw/hidraw0/device/uevent').write_text(
@@ -667,21 +693,8 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             )
             patched_script.write_text(patched_text, encoding='utf-8')
 
-            udevadm_stub = stub_bin / 'udevadm'
-            udevadm_stub.write_text(
-                '#!/bin/sh\nprintf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
-            )
-            udevadm_stub.chmod(0o755)
-
-            for forbidden in ('rm', 'rmmod', 'modprobe'):
-                stub = stub_bin / forbidden
-                stub.write_text(
-                    f'#!/bin/sh\nprintf "{forbidden} %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 99\n'
-                )
-                stub.chmod(0o755)
-
             env = _sanitized_bash_env({
-                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'PATH': '/usr/bin:/bin',
                 'UCC_HOOK_LOG': str(log_file),
             })
 
@@ -691,38 +704,53 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 elif fake_systemd_dir.exists():
                     fake_systemd_dir.rmdir()
 
-                for hook in ('post_install', 'post_upgrade', 'post_remove'):
-                    with self.subTest(hook=hook, systemd_active=systemd_active):
-                        log_file.write_text('')
-                        proc = subprocess.run(
-                            ['bash', '-c', f'set -e; source "$1"; {hook} 1.1.3-1 1.1.2-1', 'dkms-test', str(patched_script)],
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            check=True,
-                            timeout=30,
-                        )
-                        logged = log_file.read_text()
-                        for forbidden in ('rm ', 'rmmod ', 'modprobe '):
-                            self.assertNotIn(forbidden, logged)
-                        if systemd_active:
-                            self.assertIn('udevadm control --reload-rules', logged)
-                            self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
-                            self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw --sysname-match=hidraw0', logged)
-                            self.assertNotIn('hidraw1', logged)
-                        else:
-                            self.assertEqual(logged, '')
-                        if hook == 'post_upgrade':
-                            self.assertIn('uwcc_rs', proc.stdout)
-                        else:
-                            self.assertNotIn('uwcc_rs', proc.stdout)
+                for module_loaded in (True, False):
+                    if module_loaded:
+                        fake_module_dir.mkdir(parents=True, exist_ok=True)
+                    elif fake_module_dir.exists():
+                        fake_module_dir.rmdir()
+
+                    for hook in ('post_install', 'post_upgrade', 'post_remove'):
+                        with self.subTest(
+                            hook=hook,
+                            systemd_active=systemd_active,
+                            module_loaded=module_loaded,
+                        ):
+                            log_file.write_text('')
+                            proc = subprocess.run(
+                                [
+                                    'bash',
+                                    '-c',
+                                    f'set -e\n{dkms_stubs}\nsource "$1"\n{hook} 1.1.3-1 1.1.2-1',
+                                    'dkms-test',
+                                    str(patched_script),
+                                ],
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                                timeout=30,
+                            )
+                            logged = log_file.read_text()
+                            for forbidden in ('rm ', 'rmmod ', 'modprobe '):
+                                self.assertNotIn(forbidden, logged)
+                            if systemd_active:
+                                self.assertIn('udevadm control --reload-rules', logged)
+                                self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
+                                self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw --sysname-match=hidraw0', logged)
+                                self.assertNotIn('hidraw1', logged)
+                            else:
+                                self.assertEqual(logged, '')
+                            if hook == 'post_upgrade' and module_loaded:
+                                self.assertIn('uwcc_rs', proc.stdout)
+                            else:
+                                self.assertNotIn('uwcc_rs', proc.stdout)
 
     def test_dkms_reload_udev_targets_only_ite_hidraw_devices(self):
         dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'
+        udevadm_stub = 'udevadm() { printf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"; return 0; }'
         with tempfile.TemporaryDirectory(prefix='ucc-dkms-ite-') as tmp:
             root = Path(tmp)
-            stub_bin = root / 'bin'
-            stub_bin.mkdir()
             log_file = root / 'calls.log'
 
             (root / 'run/systemd/system').mkdir(parents=True)
@@ -736,12 +764,6 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             )
             (root / 'sys/module/uwcc_rs').mkdir(parents=True)
 
-            udevadm_stub = stub_bin / 'udevadm'
-            udevadm_stub.write_text(
-                '#!/bin/sh\nprintf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
-            )
-            udevadm_stub.chmod(0o755)
-
             patched_script = root / 'uwcc-dkms.install'
             script_text = dkms_install.read_text()
             script_text = script_text.replace('/run/systemd/system', shlex.quote(f'{root}/run/systemd/system'))
@@ -750,12 +772,18 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             patched_script.write_text(script_text)
 
             env = _sanitized_bash_env({
-                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'PATH': '/usr/bin:/bin',
                 'UCC_HOOK_LOG': str(log_file),
             })
             log_file.write_text('')
             proc = subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; post_upgrade 1.1.3-1 1.1.2-1', 'dkms-ite', str(patched_script)],
+                [
+                    'bash',
+                    '-c',
+                    f'set -e\n{udevadm_stub}\nsource "$1"\npost_upgrade 1.1.3-1 1.1.2-1',
+                    'dkms-ite',
+                    str(patched_script),
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -778,8 +806,6 @@ class PkgbuildParallelismTest(unittest.TestCase):
         return subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
 
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
-        import shlex
-
         env = {k: v for k, v in os.environ.items() if k not in {
             'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS',
             'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'BASH_ENV', 'ENV',
