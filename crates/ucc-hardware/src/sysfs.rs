@@ -342,11 +342,21 @@ impl SysfsRoot {
 
             let mut buf = [0u8; 256];
             let mut n = 0usize;
+            let mut eintr_retries = 0usize;
             while n < buf.len() {
                 match file.read(&mut buf[n..]) {
                     Ok(0) => break,
-                    Ok(read) => n += read,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(read) => {
+                        eintr_retries = 0;
+                        n += read;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                    {
+                        eintr_retries += 1;
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
             }

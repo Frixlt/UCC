@@ -75,7 +75,7 @@ pub use nvml::{
 };
 pub use platform::{
     MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError,
-    PlatformWrite, TuxedoIoBackend,
+    PlatformWrite, ThermalCycleProof, TuxedoIoBackend,
 };
 pub use sysfs::{
     format_cpu_range, parse_cpu_range, SysfsError, SysfsJournalEntry, SysfsNode, SysfsRoot,
@@ -83,9 +83,10 @@ pub use sysfs::{
 };
 pub use telemetry::*;
 pub use traits::{
-    Clock, GpuBackend, GpuTelemetry, GpuWrite, HardwareIo, HardwareIoWrite, MockClock,
-    MockGpuBackend, MockHardwareIo, MockProcessRunner, MockSysfs, ProcessExecution, ProcessOutput,
-    ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs, SysfsWrite,
+    retry_eintr_bounded, Clock, GpuBackend, GpuTelemetry, GpuWrite, HardwareIo, HardwareIoWrite,
+    MockClock, MockGpuBackend, MockHardwareIo, MockProcessRunner, MockSysfs, ProcessExecution,
+    ProcessOutput, ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs,
+    SysfsWrite, DEFAULT_MAX_EINTR_RETRIES,
 };
 #[cfg(unix)]
 pub use uwcc::LinuxUinputEmitter;

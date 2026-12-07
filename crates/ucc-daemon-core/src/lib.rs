@@ -17,6 +17,7 @@ mod executor_dispatch;
 mod executor_helpers;
 pub mod idempotency;
 pub mod journal;
+pub mod journal_guard;
 pub mod lease;
 mod lease_types;
 pub mod lifecycle;
@@ -39,6 +40,7 @@ pub use executor::{
     ActionExecutor, EdgeEmitError, EventBus, SafetyLatchSnapshot, MAX_IDEMPOTENCY_GLOBAL,
     MAX_IDEMPOTENCY_PER_PRINCIPAL,
 };
+pub use journal_guard::{ensure_parent_dir_durable, JournalTransactionGuard};
 pub use lease::{LeaseError, LeaseManager, LeaseQuotas, LeaseSnapshot};
 pub use lifecycle::{
     LifecycleCoordinator, LifecycleError, P0SafetyHardwarePort, P0TriadReport, MAX_P0_TIMEOUT,

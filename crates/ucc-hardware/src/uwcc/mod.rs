@@ -488,6 +488,7 @@ struct DeadmanLeaseState {
     claimed: bool,
     owner_generation: u64,
     next_seq: u64,
+    last_proof_cycle_seq: u64,
 }
 
 /// Native `/dev/uwcc` [`PlatformBackend`] implementation for Uniwill chassis (`0x1A`).
@@ -683,6 +684,7 @@ impl UwccBackend {
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;
+        lease.last_proof_cycle_seq = 0;
         self.deadman_claimed.store(true, Ordering::Release);
         Ok(issued_gen)
     }
@@ -2901,6 +2903,64 @@ impl PlatformBackend for UwccBackend {
     fn is_deadman_lease_claimed(&self) -> bool {
         (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0
             && self.deadman_claimed.load(Ordering::Acquire)
+    }
+
+    fn deadman_owner_generation(&self) -> Option<u64> {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            return None;
+        }
+        let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        (lease.claimed && lease.owner_generation != 0).then_some(lease.owner_generation)
+    }
+
+    fn heartbeat_deadman_with_proof(
+        &self,
+        proof: crate::platform::ThermalCycleProof,
+    ) -> Result<(), PlatformError> {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            return Ok(());
+        }
+        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if !lease.claimed || lease.owner_generation == 0 {
+            return Err(PlatformError::InvalidArgument(
+                "dead-man lease is not claimed",
+            ));
+        }
+        if proof.owner_generation() != lease.owner_generation {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof owner_generation mismatch (transferred/revoked)",
+            ));
+        }
+        if proof.cycle_seq() <= lease.last_proof_cycle_seq {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof cycle_seq already consumed or stale",
+            ));
+        }
+        if lease.next_seq == u64::MAX {
+            lease.claimed = false;
+            self.deadman_claimed.store(false, Ordering::Release);
+            return Err(PlatformError::Unavailable);
+        }
+        match self
+            .transport
+            .send_fan_heartbeat(lease.next_seq, lease.owner_generation, 0)
+        {
+            Ok(()) => {
+                lease.last_proof_cycle_seq = proof.cycle_seq();
+                if let Some(next) = lease.next_seq.checked_add(1) {
+                    lease.next_seq = next;
+                } else {
+                    lease.claimed = false;
+                    self.deadman_claimed.store(false, Ordering::Release);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                lease.claimed = false;
+                self.deadman_claimed.store(false, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {

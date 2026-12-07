@@ -169,6 +169,7 @@ impl<T> TaskSlot<T> {
 struct DomainExecutor {
     queue: Arc<(Mutex<DomainQueue>, Condvar)>,
     exited: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
     aborted_hint: AtomicBool,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -210,6 +211,7 @@ impl HardwareArbiter {
         for domain in HardwareDomain::ALL {
             let queue = Arc::new((Mutex::new(DomainQueue::new()), Condvar::new()));
             let exited = Arc::new(AtomicBool::new(false));
+            let in_flight = Arc::new(AtomicBool::new(false));
             let q_clone = Arc::clone(&queue);
             let f_clone = Arc::clone(&fence);
             let ex_clone = Arc::clone(&exited);
@@ -241,6 +243,7 @@ impl HardwareArbiter {
                 Ok(handle) => built.push(DomainExecutor {
                     queue,
                     exited,
+                    in_flight,
                     aborted_hint: AtomicBool::new(false),
                     handle: Mutex::new(Some(handle)),
                 }),
@@ -379,6 +382,15 @@ impl HardwareArbiter {
         if self.fence.shutting_down.load(Ordering::Acquire) {
             return Err(ArbiterError::WorkerStopped { domain: "ec" });
         }
+        if self.executors[HardwareDomain::Ec as usize]
+            .in_flight
+            .load(Ordering::Acquire)
+        {
+            return Err(ArbiterError::Fenced {
+                domain: "ec",
+                ownership: self.ownership(),
+            });
+        }
         let cur_epoch = self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
         let next = cur_epoch + 1;
         self.fence.p0_latch.store(false, Ordering::Release);
@@ -499,28 +511,13 @@ impl HardwareArbiter {
             .collect()
     }
 
-    /// Submits a synchronous closure to `domain`'s dedicated Single-Writer worker thread.
-    pub fn execute_sync<T, F>(
-        &self,
-        domain: HardwareDomain,
-        priority: ArbiterPriority,
-        coalesce_key: Option<String>,
-        timeout: Duration,
-        op: F,
-    ) -> Result<T, ArbiterError>
-    where
-        T: Send + 'static,
-        F: FnOnce(FencingToken) -> T + Send + 'static,
-    {
-        self.execute_sync_cow(domain, priority, coalesce_key.map(Cow::Owned), timeout, op)
-    }
-
-    pub(crate) fn execute_sync_cow<T, F>(
+    pub(super) fn execute_sync_inner<T, F>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,
         coalesce_key: Option<Cow<'static, str>>,
         timeout: Duration,
+        is_lifecycle_handoff: bool,
         op: F,
     ) -> Result<T, ArbiterError>
     where
@@ -559,6 +556,7 @@ impl HardwareArbiter {
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
         let slot_for_worker = Arc::clone(&slot);
+        let in_flight_for_worker = Arc::clone(&exec.in_flight);
         let slot_state_for_queue: Arc<dyn AbortFlag> = Arc::clone(&slot) as _;
 
         let boxed: BoxedTask = Box::new(
@@ -590,7 +588,8 @@ impl HardwareArbiter {
                         {
                             Err(ArbiterError::CancelledBeforeStart)
                         } else {
-                            match catch_unwind(AssertUnwindSafe(move || op(token))) {
+                            in_flight_for_worker.store(true, Ordering::Release);
+                            let res = match catch_unwind(AssertUnwindSafe(move || op(token))) {
                                 Ok(v) => Ok(v),
                                 Err(_) => {
                                     let _ = fence.health[dom_idx].compare_exchange(
@@ -601,7 +600,9 @@ impl HardwareArbiter {
                                     );
                                     Err(ArbiterError::TaskPanicked { domain: dom })
                                 }
-                            }
+                            };
+                            in_flight_for_worker.store(false, Ordering::Release);
+                            res
                         }
                     }
                 };
@@ -647,7 +648,7 @@ impl HardwareArbiter {
                     Vec::new()
                 };
                 let stale_p0 = if priority == ArbiterPriority::P0Safety
-                    && q.p0.len() >= self.limits.p0_limit
+                    && (is_lifecycle_handoff || q.p0.len() >= self.limits.p0_limit)
                 {
                     let stale = q.prune_stale_p0(issued_epoch);
                     if !stale.is_empty() {
@@ -675,12 +676,16 @@ impl HardwareArbiter {
                     None
                 };
 
-                let full = match priority {
-                    ArbiterPriority::P0Safety => q.p0.len() >= self.limits.p0_limit,
-                    ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
-                    ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
-                    ArbiterPriority::P3Periodic => self.limits.p3_limit == 0,
-                    ArbiterPriority::P4Telemetry => q.p4.len() >= self.limits.p4_limit,
+                let full = if is_lifecycle_handoff {
+                    false
+                } else {
+                    match priority {
+                        ArbiterPriority::P0Safety => q.p0.len() >= self.limits.p0_limit,
+                        ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
+                        ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
+                        ArbiterPriority::P3Periodic => self.limits.p3_limit == 0,
+                        ArbiterPriority::P4Telemetry => q.p4.len() >= self.limits.p4_limit,
+                    }
                 };
                 if full {
                     (
@@ -702,6 +707,21 @@ impl HardwareArbiter {
                         task: boxed_opt.take().expect("task present"),
                     };
                     match priority {
+                        ArbiterPriority::P0Safety if is_lifecycle_handoff => {
+                            if let Some(old) = q.lifecycle_handoff.replace(item) {
+                                let err = if old.issued_epoch < issued_epoch {
+                                    ArbiterError::StaleEpoch {
+                                        issued_epoch: old.issued_epoch,
+                                        current_epoch: issued_epoch,
+                                    }
+                                } else {
+                                    ArbiterError::CancelledBeforeStart
+                                };
+                                evicted = Some((old, err));
+                            } else {
+                                self.fence.p0_pending[dom_idx].fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
                         ArbiterPriority::P0Safety => {
                             self.fence.p0_pending[dom_idx].fetch_add(1, Ordering::AcqRel);
                             q.p0.push_back(item);

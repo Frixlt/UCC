@@ -408,7 +408,7 @@ impl TxJournal {
 
         // Collapse latest WriteState per (tx_id, op_id) while tracking whether an op ever
         // mutated hardware (`ConfirmedApplied` / `OutcomeUnknown`) before ending in `Superseded`.
-        let mut latest: BTreeMap<(u64, u64), (WriteState, bool, &str)> = BTreeMap::new();
+        let mut latest: BTreeMap<(u64, u64), (WriteState, bool, &str, u64)> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
             let key = (*tx_id, entry.op_id.0);
             let is_mut = matches!(
@@ -417,7 +417,16 @@ impl TxJournal {
             );
             match latest.entry(key) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
-                    let (st, mutated, res) = occ.get_mut();
+                    let (st, mutated, res, rev) = occ.get_mut();
+                    if *res != entry.resource.0.as_str() || *rev != entry.expected_resource_rev {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "immutable op identity changed for tx={} op={}: ({}, rev={}) -> ({}, rev={})",
+                                tx_id, entry.op_id.0, *res, *rev, entry.resource.0, entry.expected_resource_rev
+                            ),
+                        ));
+                    }
                     if *st != entry.state && !write_state_reachable(*st, entry.state) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -429,10 +438,14 @@ impl TxJournal {
                     }
                     *st = entry.state;
                     *mutated |= is_mut;
-                    *res = entry.resource.0.as_str();
                 }
                 std::collections::btree_map::Entry::Vacant(vac) => {
-                    vac.insert((entry.state, is_mut, entry.resource.0.as_str()));
+                    vac.insert((
+                        entry.state,
+                        is_mut,
+                        entry.resource.0.as_str(),
+                        entry.expected_resource_rev,
+                    ));
                 }
             }
         }
@@ -489,7 +502,7 @@ impl TxJournal {
                 });
             }
         };
-        for ((tx_id, op_id), (state, had_hw_mutation, resource)) in latest {
+        for ((tx_id, op_id), (state, had_hw_mutation, resource, _rev)) in latest {
             if cur_tx != Some(tx_id) {
                 if let Some(prev_tx) = cur_tx {
                     flush_tx(

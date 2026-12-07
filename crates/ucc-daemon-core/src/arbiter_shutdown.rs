@@ -7,10 +7,65 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use super::{HardwareArbiter, ShutdownState, CURRENT_WORKER_DOMAIN};
+use super::{ArbiterPriority, FencingToken, HardwareArbiter, ShutdownState, CURRENT_WORKER_DOMAIN};
 use crate::arbiter_queue::{ArbiterError, HardwareDomain, QueuedTask};
+use std::borrow::Cow;
 
 impl HardwareArbiter {
+    /// Submits a synchronous closure to `domain`'s dedicated Single-Writer worker thread.
+    pub fn execute_sync<T, F>(
+        &self,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+        coalesce_key: Option<String>,
+        timeout: Duration,
+        op: F,
+    ) -> Result<T, ArbiterError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FencingToken) -> T + Send + 'static,
+    {
+        self.execute_sync_inner(
+            domain,
+            priority,
+            coalesce_key.map(Cow::Owned),
+            timeout,
+            false,
+            op,
+        )
+    }
+
+    pub(crate) fn execute_sync_cow<T, F>(
+        &self,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+        coalesce_key: Option<Cow<'static, str>>,
+        timeout: Duration,
+        op: F,
+    ) -> Result<T, ArbiterError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FencingToken) -> T + Send + 'static,
+    {
+        self.execute_sync_inner(domain, priority, coalesce_key, timeout, false, op)
+    }
+
+    /// Executes a mandatory lifecycle safe-state handoff (`suspend` / `shutdown`) on the
+    /// dedicated `lifecycle_handoff` reserve slot (`A1-RC-001`), never blocked or starved by a
+    /// saturated ordinary `P0Safety` queue.
+    pub fn execute_lifecycle_handoff<T, F>(
+        &self,
+        domain: HardwareDomain,
+        timeout: Duration,
+        op: F,
+    ) -> Result<T, ArbiterError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FencingToken) -> T + Send + 'static,
+    {
+        self.execute_sync_inner(domain, ArbiterPriority::P0Safety, None, timeout, true, op)
+    }
+
     /// Signals all worker threads to stop in parallel, cancels in-flight tokens, drains pending
     /// waiters, and joins non-wedged workers within a shared `<= 200 ms` total budget.
     pub fn shutdown_workers(&self) {

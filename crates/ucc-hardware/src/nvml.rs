@@ -163,6 +163,7 @@ impl NvidiaPowerGuard {
         let mut file = opts.open(path).ok()?;
         let mut raw = [0u8; 256];
         let mut n = 0;
+        let mut eintr_retries = 0usize;
         while n < raw.len() {
             match file.read(&mut raw[n..]) {
                 Ok(0) => break,
@@ -175,7 +176,13 @@ impl NvidiaPowerGuard {
                         }
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    eintr_retries += 1;
+                    if eintr_retries > crate::traits::DEFAULT_MAX_EINTR_RETRIES {
+                        return None;
+                    }
+                    continue;
+                }
                 Err(_) => return None,
             }
         }

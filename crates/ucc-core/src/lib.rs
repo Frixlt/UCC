@@ -9,6 +9,7 @@
 pub mod charging;
 pub mod clock;
 pub mod cooling;
+pub use cooling::ThermalSafetyPolicy;
 pub mod cpu;
 pub mod dto;
 pub mod error;

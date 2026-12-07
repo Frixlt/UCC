@@ -262,13 +262,10 @@ pub fn try_write_uniwill_oem_mux_mode(
 
     {
         let mut file = open_write_nofollow(&path)?;
-        let written = loop {
-            match file.write(&buf) {
-                Ok(n) => break n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        };
+        let written =
+            crate::traits::retry_eintr_bounded(crate::traits::DEFAULT_MAX_EINTR_RETRIES, || {
+                file.write(&buf)
+            })?;
         if written != UNIWILL_OEM_MAGIC_EFIVAR_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,

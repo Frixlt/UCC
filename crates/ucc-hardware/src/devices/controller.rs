@@ -102,6 +102,7 @@ pub fn default_process_runner() -> ProcessRunner {
         let deadline =
             crate::traits::RealClock::monotonic_now() + std::time::Duration::from_secs(3);
         let mut poll_ms = 1u64;
+        let mut eintr_retries = 0usize;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
@@ -118,7 +119,13 @@ pub fn default_process_runner() -> ProcessRunner {
                         _ => 20,
                     };
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                {
+                    eintr_retries += 1;
+                    continue;
+                }
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();

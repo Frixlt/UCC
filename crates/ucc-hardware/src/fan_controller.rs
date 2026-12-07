@@ -42,6 +42,7 @@ pub struct FanController {
     consecutive_write_failures: u32,
     write_failsafe_active: bool,
     write_failsafe_retry_after_ms: Option<i64>,
+    thermal_cycle_seq: u64,
     write_failsafe_backoff_level: u32,
 }
 
@@ -97,6 +98,7 @@ impl FanController {
             consecutive_write_failures: 0,
             write_failsafe_active: false,
             write_failsafe_retry_after_ms: None,
+            thermal_cycle_seq: 0,
             write_failsafe_backoff_level: 0,
         }
     }
@@ -405,6 +407,16 @@ impl FanController {
             }
         } else {
             self.reset_write_failsafe();
+            if !is_cancelled() {
+                if let Some(owner_gen) = backend.deadman_owner_generation() {
+                    self.thermal_cycle_seq = self.thermal_cycle_seq.saturating_add(1);
+                    if let Some(proof) =
+                        crate::platform::ThermalCycleProof::issue(owner_gen, self.thermal_cycle_seq)
+                    {
+                        let _ = backend.heartbeat_deadman_with_proof(proof);
+                    }
+                }
+            }
         }
 
         FanTickSnapshot {

@@ -184,6 +184,9 @@ impl QueuedTask {
 }
 
 pub(crate) struct DomainQueue {
+    /// Dedicated reserve slot for lifecycle safe-state handoff (`A1-RC-001`),
+    /// never starved or rejected by a full ordinary `p0` queue.
+    pub(crate) lifecycle_handoff: Option<QueuedTask>,
     pub(crate) p0: VecDeque<QueuedTask>,
     pub(crate) p1: VecDeque<QueuedTask>,
     pub(crate) p2: VecDeque<QueuedTask>,
@@ -198,6 +201,7 @@ pub(crate) struct DomainQueue {
 impl DomainQueue {
     pub(crate) fn new() -> Self {
         Self {
+            lifecycle_handoff: None,
             p0: VecDeque::new(),
             p1: VecDeque::new(),
             p2: VecDeque::new(),
@@ -211,7 +215,12 @@ impl DomainQueue {
     }
 
     pub(crate) fn total_len(&self) -> usize {
-        self.p0.len() + self.p1.len() + self.p2.len() + self.p3.len() + self.p4.len()
+        usize::from(self.lifecycle_handoff.is_some())
+            + self.p0.len()
+            + self.p1.len()
+            + self.p2.len()
+            + self.p3.len()
+            + self.p4.len()
     }
 
     fn drain_aborted_lane(q: &mut VecDeque<QueuedTask>, aborted: &mut Vec<QueuedTask>) -> usize {
@@ -268,7 +277,9 @@ impl DomainQueue {
 
     pub(crate) fn lane_len(&self, priority: ArbiterPriority) -> usize {
         match priority {
-            ArbiterPriority::P0Safety => self.p0.len(),
+            ArbiterPriority::P0Safety => {
+                self.p0.len() + usize::from(self.lifecycle_handoff.is_some())
+            }
             ArbiterPriority::P1ProfileTx => self.p1.len(),
             ArbiterPriority::P2Interactive => self.p2.len(),
             ArbiterPriority::P3Periodic => self.p3.len(),
@@ -298,6 +309,14 @@ impl DomainQueue {
     ) {
         let mut pruned_p0 = 0usize;
         let mut aborted = Vec::new();
+        if let Some(t) = self.lifecycle_handoff.take() {
+            if t.is_aborted() {
+                pruned_p0 += 1;
+                aborted.push(t);
+            } else {
+                return (pruned_p0, aborted, Some((ArbiterPriority::P0Safety, t)));
+            }
+        }
         while let Some(t) = self.p0.pop_front() {
             if t.is_aborted() {
                 pruned_p0 += 1;
@@ -354,9 +373,18 @@ impl DomainQueue {
     /// Removes all queued tasks from every priority lane so callers can cancel and drop
     /// closures outside the queue lock. Returns `(p0_drained, taken_tasks)`.
     pub(crate) fn take_all(&mut self) -> (usize, Vec<QueuedTask>) {
-        let p0_drained = self.p0.len();
-        let total = self.p0.len() + self.p1.len() + self.p2.len() + self.p3.len() + self.p4.len();
+        let has_handoff = usize::from(self.lifecycle_handoff.is_some());
+        let p0_drained = self.p0.len() + has_handoff;
+        let total = has_handoff
+            + self.p0.len()
+            + self.p1.len()
+            + self.p2.len()
+            + self.p3.len()
+            + self.p4.len();
         let mut taken = Vec::with_capacity(total);
+        if let Some(t) = self.lifecycle_handoff.take() {
+            taken.push(t);
+        }
         for q in [
             &mut self.p0,
             &mut self.p1,

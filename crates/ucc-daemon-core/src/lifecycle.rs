@@ -10,7 +10,7 @@ use std::time::Duration;
 use thiserror::Error;
 use ucc_contracts::{LifecycleState, OwnershipState};
 
-use crate::arbiter::{ArbiterError, ArbiterPriority, HardwareArbiter, HardwareDomain};
+use crate::arbiter::{ArbiterError, HardwareArbiter, HardwareDomain};
 use crate::state::{HardwareHealth, StateStore, TransitionStatus};
 
 /// Minimum allowed P0 handoff timeout (prevents accidental `Duration::ZERO` self-poisoning).
@@ -463,10 +463,8 @@ impl LifecycleCoordinator {
     }
 
     fn execute_p0_triad<H: P0SafetyHardwarePort>(&self, hw: Arc<H>) -> P0TriadReport {
-        let res = self.arbiter.execute_sync(
+        let res = self.arbiter.execute_lifecycle_handoff(
             HardwareDomain::Ec,
-            ArbiterPriority::P0Safety,
-            None,
             self.p0_timeout,
             move |_token| {
                 let mut report = P0TriadReport {

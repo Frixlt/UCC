@@ -712,16 +712,24 @@ const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut eintr_retries = 0usize;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                eintr_retries = 0;
                 if out.len() < cap {
                     let take = n.min(cap - out.len());
                     out.extend_from_slice(&buf[..take]);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_retries < DEFAULT_MAX_EINTR_RETRIES =>
+            {
+                eintr_retries += 1;
+                continue;
+            }
             Err(_) => break,
         }
     }
@@ -741,6 +749,31 @@ fn terminate_child_tree(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Default maximum consecutive `EINTR` retries across native OS I/O seams (`A1-RC-005`).
+pub const DEFAULT_MAX_EINTR_RETRIES: usize = 16;
+
+/// Retries a fallible I/O operation on `ErrorKind::Interrupted` up to `max_retries` times
+/// (`max_retries + 1` total attempts). Fails closed with `ErrorKind::Interrupted` on exhaustion
+/// so an interrupt storm can never hang a worker thread indefinitely (`A1-RC-005`).
+pub fn retry_eintr_bounded<T, F>(max_retries: usize, mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    for attempt in 0..=max_retries {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && attempt < max_retries => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "exceeded bounded EINTR retry limit",
+    ))
 }
 
 #[cfg(unix)]
@@ -765,6 +798,7 @@ fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<
         return;
     };
     let mut buf = [0u8; 4096];
+    let mut eintr_retries = 0usize;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => {
@@ -772,12 +806,19 @@ fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<
                 break;
             }
             Ok(n) => {
+                eintr_retries = 0;
                 if out.len() < cap {
                     let take = n.min(cap - out.len());
                     out.extend_from_slice(&buf[..take]);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_retries < DEFAULT_MAX_EINTR_RETRIES =>
+            {
+                eintr_retries += 1;
+                continue;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(_) => {
                 *pipe = None;

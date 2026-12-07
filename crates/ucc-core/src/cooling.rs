@@ -178,12 +178,133 @@ impl TemporaryFanCurves {
     }
 }
 
+/// Typed thermal safety override policy decoupled from the smoothed curve regulator (`A1-RC-003`).
+///
+/// The raw emergency thermal predicate evaluates every incoming temperature sample directly,
+/// guaranteeing zero smoothing lag on sudden thermal spikes (e.g., 50 -> 90 °C on a flat-zero curve).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalSafetyPolicy {
+    pub critical_temp_c: i32,
+    pub emergency_temp_c: i32,
+    pub critical_min_speed_percent: u8,
+    pub emergency_min_speed_percent: u8,
+    pub hysteresis_deg: i32,
+}
+
+impl ThermalSafetyPolicy {
+    pub const DEFAULT: Self = Self {
+        critical_temp_c: FanControlLogic::CRITICAL_TEMPERATURE_C,
+        emergency_temp_c: FanControlLogic::OVERHEAT_TEMPERATURE_C,
+        critical_min_speed_percent: 80,
+        emergency_min_speed_percent: 100,
+        hysteresis_deg: FanControlLogic::HYSTERESIS_DEG,
+    };
+
+    /// Constructs a validated thermal safety policy (clamping/enforcing monotonic thresholds).
+    #[must_use]
+    pub const fn new(
+        critical_temp_c: i32,
+        emergency_temp_c: i32,
+        critical_min_speed_percent: u8,
+        emergency_min_speed_percent: u8,
+        hysteresis_deg: i32,
+    ) -> Self {
+        let crit_t = if critical_temp_c < 40 {
+            40
+        } else if critical_temp_c > 95 {
+            95
+        } else {
+            critical_temp_c
+        };
+        let emerg_t = if emergency_temp_c <= crit_t {
+            crit_t + 5
+        } else if emergency_temp_c > 105 {
+            105
+        } else {
+            emergency_temp_c
+        };
+        let crit_spd = if critical_min_speed_percent > 100 {
+            100
+        } else {
+            critical_min_speed_percent
+        };
+        let emerg_spd = if emergency_min_speed_percent < crit_spd {
+            crit_spd
+        } else if emergency_min_speed_percent > 100 {
+            100
+        } else {
+            emergency_min_speed_percent
+        };
+        let hyst = if hysteresis_deg < 0 {
+            0
+        } else if hysteresis_deg > 10 {
+            10
+        } else {
+            hysteresis_deg
+        };
+        Self {
+            critical_temp_c: crit_t,
+            emergency_temp_c: emerg_t,
+            critical_min_speed_percent: crit_spd,
+            emergency_min_speed_percent: emerg_spd,
+            hysteresis_deg: hyst,
+        }
+    }
+
+    /// Pure stateless raw thermal emergency predicate (decoupled from EWMA/hysteresis).
+    /// Returns `Some(floor_speed)` when `temp_c` breaches `critical_temp_c` or `emergency_temp_c`.
+    #[must_use]
+    pub const fn evaluate_raw_emergency_floor(&self, temp_c: i32) -> Option<u8> {
+        if temp_c >= self.emergency_temp_c {
+            Some(self.emergency_min_speed_percent)
+        } else if temp_c >= self.critical_temp_c {
+            Some(self.critical_min_speed_percent)
+        } else {
+            None
+        }
+    }
+
+    /// Combines the raw-sample emergency predicate and hysteresis-held effective temperature
+    /// with the smoothed regulator output.
+    #[must_use]
+    pub const fn apply_emergency_floor(
+        &self,
+        raw_temp_c: i32,
+        effective_temp_c: i32,
+        regulated_speed: i32,
+    ) -> i32 {
+        let worst = if raw_temp_c >= effective_temp_c {
+            raw_temp_c
+        } else {
+            effective_temp_c
+        };
+        match self.evaluate_raw_emergency_floor(worst) {
+            Some(floor) => {
+                let floor_i32 = floor as i32;
+                if floor_i32 > regulated_speed {
+                    floor_i32
+                } else {
+                    regulated_speed
+                }
+            }
+            None => regulated_speed,
+        }
+    }
+}
+
+impl Default for ThermalSafetyPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Per-fan controller implementing interpolation, hysteresis, EWMA speed smoothing,
-/// hardware limits, and critical thermal override.
+/// hardware limits, and decoupled raw emergency thermal override.
 #[derive(Debug, Clone)]
 pub struct FanControlLogic {
     fan_profile: FanProfile,
     logic_type: FanLogicType,
+    policy: ThermalSafetyPolicy,
     temp_filter: TemperatureFilter,
     latest_speed_percent: u8,
     smoothed_speed: Option<f64>,
@@ -200,9 +321,18 @@ impl FanControlLogic {
     pub const OVERHEAT_TEMPERATURE_C: i32 = 90;
 
     pub fn new(fan_profile: FanProfile, logic_type: FanLogicType) -> Self {
+        Self::with_policy(fan_profile, logic_type, ThermalSafetyPolicy::DEFAULT)
+    }
+
+    pub fn with_policy(
+        fan_profile: FanProfile,
+        logic_type: FanLogicType,
+        policy: ThermalSafetyPolicy,
+    ) -> Self {
         Self {
             fan_profile,
             logic_type,
+            policy,
             temp_filter: TemperatureFilter::default(),
             latest_speed_percent: 0,
             smoothed_speed: None,
@@ -210,6 +340,11 @@ impl FanControlLogic {
             fans_min_speed_hw_limit: 0,
             fans_off_available: true,
         }
+    }
+
+    #[must_use]
+    pub const fn safety_policy(&self) -> ThermalSafetyPolicy {
+        self.policy
     }
 
     pub fn set_fans_min_speed_hw_limit(&mut self, speed: i32) {
@@ -246,8 +381,9 @@ impl FanControlLogic {
                     .last_effective_temp
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
                 let base = self.apply_hw_fan_limitations(0);
-                let speed = self.apply_hw_fan_limitations(Self::manage_critical_temperature(
-                    temperature_c.max(effective_temp),
+                let speed = self.apply_hw_fan_limitations(self.policy.apply_emergency_floor(
+                    temperature_c,
+                    effective_temp,
                     base,
                 ));
                 let speed = speed.clamp(0, 100) as u8;
@@ -273,7 +409,7 @@ impl FanControlLogic {
             None => filtered_temp,
             Some(prev) if filtered_temp >= prev => filtered_temp,
             Some(prev) => {
-                let floor = filtered_temp.saturating_add(Self::HYSTERESIS_DEG);
+                let floor = filtered_temp.saturating_add(self.policy.hysteresis_deg);
                 prev.min(floor).max(filtered_temp)
             }
         };
@@ -322,16 +458,6 @@ impl FanControlLogic {
         }
     }
 
-    fn manage_critical_temperature(temp: i32, speed: i32) -> i32 {
-        if temp >= Self::OVERHEAT_TEMPERATURE_C {
-            100
-        } else if temp >= Self::CRITICAL_TEMPERATURE_C {
-            speed.max(80)
-        } else {
-            speed
-        }
-    }
-
     fn calculate_speed_percent_checked(&mut self, raw_temp: i32) -> Option<u8> {
         let filtered_temp = self.temp_filter.filtered_value();
         let effective_temp = self.apply_hysteresis(filtered_temp);
@@ -345,8 +471,9 @@ impl FanControlLogic {
         let curve_speed = self.apply_hw_fan_limitations(raw_curve_speed.clamp(0, 100));
         let mut speed = self.smooth_speed(curve_speed);
         speed = self.apply_hw_fan_limitations(speed.clamp(0, 100));
-        let critical_speed = self.apply_hw_fan_limitations(Self::manage_critical_temperature(
-            raw_temp.max(effective_temp),
+        let critical_speed = self.apply_hw_fan_limitations(self.policy.apply_emergency_floor(
+            raw_temp,
+            effective_temp,
             speed,
         ));
         if critical_speed > speed {
