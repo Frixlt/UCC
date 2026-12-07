@@ -240,7 +240,10 @@ LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
-_IASL_COMMENT_RE = re.compile(rb'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/', re.DOTALL)
+_IASL_COMMENT_RE = re.compile(
+    rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|//[^\r\n]*|/\*.*?\*/',
+    re.DOTALL,
+)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -327,7 +330,7 @@ def parse_versioned_manifests_count(xtask_text: str) -> int:
     declared = int(match.group(1))
     body_no_comments = re.sub(r"//[^\r\n]*|/\*.*?\*/", "", match.group(2), flags=re.DOTALL)
     entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", body_no_comments)
-    if declared > 0 and len(entries) != declared:
+    if declared == 0 or len(entries) != declared:
         raise ValueError(
             f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
         )
@@ -1225,7 +1228,7 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
         b"/*" in asl_raw or b"//" in asl_raw
     ):
         asl_stripped = _IASL_COMMENT_RE.sub(
-            lambda m: m.group(0) if m.group(0).startswith(b'"') else b" ",
+            lambda m: m.group(0) if m.group(0)[:1] in (b'"', b"'") else b" ",
             asl_raw,
         )
         return asl_raw, asl_stripped
@@ -1355,6 +1358,7 @@ def _is_valid_png_structure(
     *,
     max_decompressed_budget: list[int] | None = None,
     max_dimension: int | None = None,
+    metadata_budget: list[int] | None = None,
 ) -> bool:
     """Verify strict PNG structure: IHDR, fixed chunk sizes, metadata cap, CRC32, valid IDAT zlib frame, IEND at EOF."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
@@ -1369,7 +1373,7 @@ def _is_valid_png_structure(
     saw_iend = False
     total = len(data)
     width = height = bit_depth = color_type = interlace = 0
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     seen_unique_chunks: set[bytes] = set()
     idat_chunks: list[memoryview] = []
 
@@ -1484,6 +1488,8 @@ def _is_valid_png_structure(
         return False
     if max_decompressed_budget is not None:
         max_decompressed_budget[0] -= expected_raw
+    if metadata_budget is not None:
+        metadata_budget[0] = metadata_bytes
     return True
 
 
@@ -1553,18 +1559,22 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     while offset < total:
         if data[offset] != 0xFF:
             return False
+        ff_start = offset
         while offset < total and data[offset] == 0xFF:
             offset += 1
         if offset >= total:
             return False
+        ff_fill = offset - ff_start - 1
+        if ff_fill > 0:
+            table_bytes += ff_fill
+            if metadata_bytes + table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                return False
         marker = data[offset]
         offset += 1
         if marker == 0x00 or marker == 0xD8:
             return False
         if marker == 0xD9:  # EOI
             return offset == total and saw_sof and saw_sos
-        if 0xD0 <= marker <= 0xD7:  # RST0..RST7
-            continue
         if marker not in JPEG_ALLOWED_SEGMENT_MARKERS:
             return False
         if offset + 2 > total:
@@ -1711,6 +1721,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     if (total - covered_bytes) > 64:
         return False
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
+    meta_budget = [0]
     for start, end in spans:
         size = end - start
         if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
@@ -1719,6 +1730,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
                 check_acpi=False,
                 max_decompressed_budget=decomp_budget,
                 max_dimension=256,
+                metadata_budget=meta_budget,
             ):
                 return False
         else:
@@ -1896,6 +1908,7 @@ def _is_valid_jp2_structure(
     check_acpi: bool = True,
     *,
     max_decompressed_budget: list[int] | None = None,
+    metadata_budget: list[int] | None = None,
 ) -> bool:
     """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, validating allowlisted boxes, ftyp, jp2h/ihdr, and jp2c SOC+SIZ+COD+QCD+SOT..EOC."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
@@ -1913,6 +1926,8 @@ def _is_valid_jp2_structure(
     ihdr_nc = 0
     siz_width = 0
     siz_height = 0
+    siz_csiz = 0
+    non_ihdr_bytes = metadata_budget[0] if metadata_budget is not None else 0
     while offset < total:
         if offset + 8 > total:
             return False
@@ -1963,7 +1978,6 @@ def _is_valid_jp2_structure(
                 return False
             sub_off = payload_start
             saw_ihdr = False
-            non_ihdr_bytes = 0
             seen_unique_subboxes: set[bytes] = set()
             while sub_off < box_end:
                 if sub_off + 8 > box_end:
@@ -2019,6 +2033,7 @@ def _is_valid_jp2_structure(
                 return False
             siz_width = xsiz - xosiz
             siz_height = ysiz - yosiz
+            siz_csiz = csiz
             if payload_len > max(4096, siz_width * siz_height * 4):
                 return False
             cs_pos = payload_start + 4 + l_siz
@@ -2057,6 +2072,7 @@ def _is_valid_jp2_structure(
         and valid_jp2c
         and ihdr_width == siz_width
         and ihdr_height == siz_height
+        and ihdr_nc == siz_csiz
     ):
         return False
     if max_decompressed_budget is not None:
@@ -2064,6 +2080,8 @@ def _is_valid_jp2_structure(
         if jp2_est <= 0 or jp2_est > max_decompressed_budget[0]:
             return False
         max_decompressed_budget[0] -= jp2_est
+    if metadata_budget is not None:
+        metadata_budget[0] = non_ihdr_bytes
     return True
 
 
@@ -2081,6 +2099,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_image = False
     legacy_mask_bytes = 0
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
+    meta_budget = [0]
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -2101,6 +2120,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                     data[payload_start:payload_end],
                     check_acpi=False,
                     max_decompressed_budget=decomp_budget,
+                    metadata_budget=meta_budget,
                 ):
                     return False
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
@@ -2108,6 +2128,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                     data[payload_start:payload_end],
                     check_acpi=False,
                     max_decompressed_budget=decomp_budget,
+                    metadata_budget=meta_budget,
                 ):
                     return False
             else:
@@ -2120,10 +2141,12 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
             if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype] or (payload_len % 8) != 0:
                 return False
             legacy_mask_bytes += payload_len
+            meta_budget[0] += payload_len
         elif ostype in ICNS_EXACT_MASK_SIZES:
             if payload_len != ICNS_EXACT_MASK_SIZES[ostype]:
                 return False
             legacy_mask_bytes += payload_len
+            meta_budget[0] += payload_len
         elif ostype in ICNS_LEGACY_MAX_PAYLOAD:
             if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype]:
                 return False
@@ -2132,10 +2155,11 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
             ):
                 return False
             legacy_mask_bytes += payload_len
+            meta_budget[0] += payload_len
             saw_image = True
         else:
             return False
-        if legacy_mask_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+        if legacy_mask_bytes >= LEAK_GUARD_MAX_BINARY_BYTES or meta_budget[0] >= LEAK_GUARD_MAX_BINARY_BYTES:
             return False
         offset = payload_end
         elem_count += 1
@@ -2341,7 +2365,7 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
-            if len(data) < LEAK_GUARD_MAX_BINARY_BYTES:
+            if len(data) < LEAK_GUARD_MAX_BINARY_BYTES or suffix not in (".png", ".ico", ".icns"):
                 png_sig = b"\x89PNG\r\n\x1a\n"
                 png_pos = data.find(png_sig)
                 if png_pos != -1:

@@ -15,12 +15,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::gui::{build_gui_frame_model, GuiFrameModel};
-use crate::session::{StandSession, StandUiError};
+use crate::session::{StandSession, StandUiError, MAX_PLAY_BURST_STEPS};
 
 const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
-const MAX_PLAY_BURST_STEPS: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1418,7 +1417,7 @@ fn content_security_policy_header() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
         format!(
-            "default-src 'none'; script-src {}; style-src {}; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src {}; style-src {}; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'",
             inline_script_csp_hash(),
             inline_style_csp_hash()
         )
@@ -1437,7 +1436,7 @@ fn write_http_response_with_deadline<W: DeadlineWriter>(
     let csp = content_security_policy_header();
     write!(
         cur,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {csp}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {csp}\r\n\r\n",
         body.len()
     )?;
     let head_len = cur.position() as usize;
@@ -1539,10 +1538,15 @@ mod tests {
         );
         assert!(h1.starts_with("HTTP/1.1 200 OK"));
         assert!(h1.contains("X-Frame-Options: DENY"));
+        assert!(h1.contains("X-Content-Type-Options: nosniff"));
+        assert!(h1.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(h1.contains("Referrer-Policy: no-referrer"));
         assert!(h1.contains(&format!(
             "Content-Security-Policy: {}",
             content_security_policy_header()
         )));
+        assert!(h1.contains("form-action 'none'"));
+        assert!(!h1.contains("form-action 'self'"));
         assert!(!h1.contains("'unsafe-inline'"));
         assert!(h1.contains("script-src 'sha256-"));
         assert!(h1.contains("style-src 'sha256-"));
@@ -2673,6 +2677,8 @@ mod tests {
         let csp = content_security_policy_header();
         assert!(csp.contains(&format!("script-src {computed_script};")));
         assert!(csp.contains(&format!("style-src {computed_style};")));
+        assert!(csp.contains("form-action 'none';"));
+        assert!(!csp.contains("form-action 'self'"));
         assert!(!csp.contains("'unsafe-inline'"));
     }
 
@@ -2726,5 +2732,193 @@ mod tests {
                 .is_some_and(|msg| msg.contains("exceeds maximum burst")),
             "expected burst limit error message, got: {body}"
         );
+    }
+
+    fn http_request_with_eof(addr: SocketAddr, req: &str) -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
+        let _ = s.write_all(req.as_bytes());
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn http_parser_errors_and_serve_one_actions_table_driven() {
+        // (a) & (b) Table-driven 431 and 400 parser error coverage.
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        let oversized_path = "a".repeat(MAX_HTTP_HEAD_BYTES + 16);
+        let chunk_val = "v".repeat(2100);
+        let oversized_header_sum = format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad-1: {chunk_val}\r\nX-Pad-2: {chunk_val}\r\nX-Pad-3: {chunk_val}\r\nX-Pad-4: {chunk_val}\r\n\r\n"
+        );
+        let cases: [(&str, String, &str, &str); 7] = [
+            (
+                "431_oversized_request_line",
+                format!("GET /{oversized_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                "HTTP/1.1 431 Request Header Fields Too Large",
+                "request line too large",
+            ),
+            (
+                "431_oversized_header_sum",
+                oversized_header_sum,
+                "HTTP/1.1 431 Request Header Fields Too Large",
+                "request headers exceed limit",
+            ),
+            (
+                "400_unsupported_http_version",
+                format!("GET /api/state HTTP/2.0\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                "HTTP/1.1 400 Bad Request",
+                "unsupported HTTP version",
+            ),
+            (
+                "400_header_without_colon",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMalformedHeaderWithoutColon\r\n\r\n"
+                ),
+                "HTTP/1.1 400 Bad Request",
+                "malformed header syntax",
+            ),
+            (
+                "400_invalid_header_name_token",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nBad Header: value\r\n\r\n"
+                ),
+                "HTTP/1.1 400 Bad Request",
+                "invalid header name",
+            ),
+            (
+                "400_premature_eof_in_headers",
+                format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+                "HTTP/1.1 400 Bad Request",
+                "premature EOF in HTTP headers",
+            ),
+            (
+                "400_truncated_post_body",
+                format!(
+                    "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"action\":\"step\"}}"
+                ),
+                "HTTP/1.1 400 Bad Request",
+                "incomplete request body",
+            ),
+        ];
+
+        for (name, raw_req, expected_status, expected_err) in cases {
+            let (head, body) = http_request_with_eof(addr, &raw_req);
+            assert!(
+                head.starts_with(expected_status),
+                "case {name}: expected `{expected_status}`, got head: {head}"
+            );
+            assert!(
+                head.contains("Cross-Origin-Resource-Policy: same-origin"),
+                "case {name}: missing Cross-Origin-Resource-Policy header: {head}"
+            );
+            assert!(
+                head.contains("Referrer-Policy: no-referrer"),
+                "case {name}: missing Referrer-Policy header: {head}"
+            );
+            assert!(
+                body.contains(expected_err),
+                "case {name}: expected error `{expected_err}`, got body: {body}"
+            );
+        }
+        drop(guard);
+
+        // (c) InteractiveGuiServer::serve_one and HTTP actions:
+        // play -> pause -> back -> replay -> fault_clear -> profile_reset.
+        let mut session = StandSession::new(42, "serve-one-actions-test");
+        session
+            .inject_fault(
+                Some("custom:unfired_probe".to_owned()),
+                ucc_sim_runtime::FaultPoint::BeforeStart,
+                ucc_sim_runtime::FaultKind::Timeout,
+                None,
+            )
+            .unwrap();
+        session
+            .apply_adversarial_profile(ucc_sim_runtime::AdversarialProfile::WorstCaseAmbient {
+                ambient_temp_c: 42.0,
+            })
+            .unwrap();
+        assert_eq!(session.inspector_view().pending_faults, 1);
+        assert_eq!(
+            session.inspector_view().active_profiles,
+            vec!["worst_case_ambient".to_owned()]
+        );
+
+        let ctrl_one = InteractiveGuiController::from_session(session);
+        let mut server_one =
+            InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl_one).unwrap();
+        let addr_one = server_one.local_addr().unwrap();
+        let port_one = addr_one.port();
+
+        let action_cases: [(&str, &str, bool, usize, usize, usize); 6] = [
+            ("play", r#"{"action":"play","steps":2}"#, true, 2, 1, 1),
+            ("pause", r#"{"action":"pause"}"#, false, 2, 1, 1),
+            ("back", r#"{"action":"back"}"#, false, 1, 1, 1),
+            ("replay", r#"{"action":"replay"}"#, false, 0, 1, 1),
+            ("fault_clear", r#"{"action":"fault_clear"}"#, false, 0, 0, 1),
+            (
+                "profile_reset",
+                r#"{"action":"profile_reset"}"#,
+                false,
+                0,
+                0,
+                0,
+            ),
+        ];
+        let total_requests = action_cases.len();
+        let serve_handle = thread::spawn(move || {
+            for _ in 0..total_requests {
+                server_one.serve_one().unwrap();
+            }
+        });
+
+        for (
+            name,
+            payload,
+            expected_playing,
+            expected_step,
+            expected_pending_faults,
+            expected_active_profiles,
+        ) in action_cases
+        {
+            let (head, body) = http_request(
+                addr_one,
+                &format!(
+                    "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port_one}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                ),
+            );
+            assert!(
+                head.starts_with("HTTP/1.1 200 OK"),
+                "action {name}: expected 200 OK, got: {head}"
+            );
+            let st: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+            assert_eq!(st.playing, expected_playing, "action {name}: playing");
+            assert_eq!(
+                st.model.inspector.current_step, expected_step,
+                "action {name}: current_step"
+            );
+            assert_eq!(
+                st.model.inspector.pending_faults, expected_pending_faults,
+                "action {name}: pending_faults"
+            );
+            assert_eq!(
+                st.model.inspector.active_profiles.len(),
+                expected_active_profiles,
+                "action {name}: active_profiles"
+            );
+        }
+
+        serve_handle.join().unwrap();
     }
 }

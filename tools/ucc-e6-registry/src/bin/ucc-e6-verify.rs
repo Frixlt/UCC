@@ -115,6 +115,13 @@ fn read_seed_secret(
     env_var: &str,
 ) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
     if let Some(path) = flags.get(file_flag) {
+        let symlink_meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
+        if symlink_meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to follow symlink for {file_flag} `{path}`"
+            ));
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -807,5 +814,46 @@ mod tests {
         release_payload.extend_from_slice(b"body");
         reject_reserved_registry_domain(&release_payload)
             .expect("UCC-RELEASE-EVIDENCE-V3 must remain allowed");
+    }
+
+    #[test]
+    fn read_seed_secret_rejects_directory_and_symlink_paths() {
+        let dir = TempDirGuard::new("ucc_e6_cli_seed_non_regular");
+        let subdir = dir.path().join("seed_dir");
+        fs::create_dir(&subdir).unwrap();
+
+        let mut dir_flags = BTreeMap::new();
+        dir_flags.insert(
+            "--ed25519-seed-file".to_string(),
+            subdir.to_string_lossy().into_owned(),
+        );
+        let err_dir = read_seed_secret(&dir_flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect_err("directory path must be rejected");
+        assert!(
+            (err_dir.contains("must be a regular file") || err_dir.contains("failed to read"))
+                && err_dir.contains("--ed25519-seed-file"),
+            "unexpected directory seed error: {err_dir}"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.seed");
+            fs::write(&target, "77".repeat(SEED_LEN)).unwrap();
+            let link = dir.path().join("link.seed");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let mut link_flags = BTreeMap::new();
+            link_flags.insert(
+                "--ed25519-seed-file".to_string(),
+                link.to_string_lossy().into_owned(),
+            );
+            let err_symlink =
+                read_seed_secret(&link_flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+                    .expect_err("symlink path must be rejected");
+            assert!(
+                err_symlink.contains("symlink") && err_symlink.contains("--ed25519-seed-file"),
+                "unexpected symlink seed error: {err_symlink}"
+            );
+        }
     }
 }

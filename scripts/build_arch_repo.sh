@@ -93,6 +93,19 @@ if [[ -n "$VERSION" ]] && ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-
   exit 2
 fi
 
+REPO_URL="${REPO_URL%/}"
+PAGES_URL="${PAGES_URL%/}"
+KEY_BASE_URL="${KEY_BASE_URL%/}"
+for _url_var in REPO_URL PAGES_URL KEY_BASE_URL; do
+  _url_val="${!_url_var}"
+  if [[ -n "$_url_val" ]] && ! [[ "$_url_val" =~ ^https?://[^[:space:]]+$ ]]; then
+    echo "ERROR: invalid ${_url_var} '${_url_val}' (must start with http:// or https:// and contain no whitespace)" >&2
+    usage >&2
+    exit 2
+  fi
+done
+unset _url_var _url_val
+
 case "$MODE" in
   all|build-only|sign-packages|index-db|finalize-signed)
     ;;
@@ -117,9 +130,6 @@ fi
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(readlink -f "$OUT_DIR")"
 ARCH_OUT_DIR="${OUT_DIR}/arch/x86_64"
-REPO_URL="${REPO_URL%/}"
-PAGES_URL="${PAGES_URL%/}"
-KEY_BASE_URL="${KEY_BASE_URL%/}"
 
 WORK_DIR=""
 GPG_TMP=""
@@ -225,7 +235,17 @@ gpg_detach_sign() {
   if [[ -n "$PASS_FILE" ]]; then
     gpg_args+=(--passphrase-file "$PASS_FILE")
   fi
-  gpg "${gpg_args[@]}" --output "${target_file}.sig" "$target_file"
+  local dir tmp_file
+  dir="$(dirname "$target_file")"
+  tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  if ! gpg "${gpg_args[@]}" --output "$tmp_file" "$target_file"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
+  if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "${target_file}.sig"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
 }
 
 atomic_write_cmd() {
@@ -524,8 +544,7 @@ run_index_db() {
     for link_name in ucc-rusted.db ucc-rusted.files; do
       if [[ -L "$link_name" ]]; then
         target_file="$(readlink -f "$link_name")"
-        rm -f "$link_name"
-        cp "$target_file" "$link_name"
+        atomic_write_cmd "$link_name" cat "$target_file"
       fi
     done
 
@@ -806,9 +825,8 @@ run_finalize_signed() {
 
     gpg_detach_sign "ucc-rusted.db.tar.gz"
     gpg_detach_sign "ucc-rusted.files.tar.gz"
-    rm -f ucc-rusted.db.sig ucc-rusted.files.sig
-    cp "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.sig"
-    cp "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.sig"
+    atomic_write_cmd "ucc-rusted.db.sig" cat "ucc-rusted.db.tar.gz.sig"
+    atomic_write_cmd "ucc-rusted.files.sig" cat "ucc-rusted.files.tar.gz.sig"
 
     gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
     gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"

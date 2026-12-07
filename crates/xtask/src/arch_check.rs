@@ -191,6 +191,9 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut loaded_files: Vec<(String, String, Option<String>)> =
         Vec::with_capacity(rs_files.len());
     let mut alias_pairs: Vec<(String, String)> = Vec::new();
+    let mut transparent_generics: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut generic_apps: Vec<(String, String, Vec<String>)> = Vec::new();
     for path in &rs_files {
         let rel_str = path
             .strip_prefix(repo_root)
@@ -201,7 +204,12 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             Ok(content) => {
                 let preprocessed = if content.contains("type") || content.contains("use") {
                     let p = preprocess_rust_source(&content, true, true);
-                    collect_instant_alias_pairs(&p, &mut alias_pairs);
+                    collect_instant_alias_info(
+                        &p,
+                        &mut alias_pairs,
+                        &mut transparent_generics,
+                        &mut generic_apps,
+                    );
                     Some(p)
                 } else {
                     None
@@ -211,6 +219,7 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             Err(err) => io_errors.push(format!("{rel_str}: {err}")),
         }
     }
+    finalize_generic_alias_apps(&mut alias_pairs, &transparent_generics, &generic_apps);
     let global_instant_aliases = resolve_instant_aliases(&alias_pairs);
 
     let mut violations = Vec::new();
@@ -276,13 +285,23 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn line_has_clock_hygiene_marker_in_comment(line: &str) -> bool {
+    if !line.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
+        return false;
+    }
+    let raw_count = line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    let stripped = preprocess_rust_source(line, false, false);
+    let stripped_count = stripped.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    raw_count > stripped_count
+}
+
 fn has_clock_hygiene_marker(lines: &[&str], start_line: usize, end_line: usize) -> bool {
     if start_line == 0 || start_line > lines.len() {
         return false;
     }
     let last_line = end_line.clamp(start_line, lines.len());
     for line in &lines[start_line - 1..last_line] {
-        if line.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
+        if line_has_clock_hygiene_marker_in_comment(line) {
             return true;
         }
     }
@@ -294,7 +313,7 @@ fn has_clock_hygiene_marker(lines: &[&str], start_line: usize, end_line: usize) 
         if trimmed.is_empty() {
             continue;
         }
-        return trimmed.contains(CLOCK_HYGIENE_ALLOW_MARKER);
+        return line_has_clock_hygiene_marker_in_comment(trimmed);
     }
     false
 }
@@ -378,21 +397,382 @@ fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     read_ident(bytes, s)
 }
 
+enum TypeRhsTarget<'a> {
+    Simple(&'a str),
+    Applied(&'a str, Vec<&'a str>),
+}
+
+fn strip_grouping_parens(mut s: &str) -> &str {
+    s = s.trim();
+    while let Some(inner) = s
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+    {
+        let mut depth = 0usize;
+        let mut wraps_whole = true;
+        let mut has_comma = false;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_whole = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => has_comma = true,
+                _ => {}
+            }
+        }
+        if wraps_whole && depth == 0 && !has_comma {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn split_top_level_generic_args(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < len {
+        if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'<' if brace == 0 => angle += 1,
+            b'>' if brace == 0 => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    args.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+fn extract_type_param_names(header: &str) -> Vec<String> {
+    let trimmed = header.trim();
+    let Some(open) = trimmed.find('<') else {
+        return Vec::new();
+    };
+    let bytes = trimmed.as_bytes();
+    let mut i = open + 1;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut close = None;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'<' if brace == 0 => angle += 1,
+            b'>' if brace == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(close_idx) = close else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    for raw_param in split_top_level_generic_args(&trimmed[open + 1..close_idx]) {
+        let p = raw_param.trim();
+        if p.starts_with('\'') {
+            continue;
+        }
+        if let Some((first, _)) = read_rust_ident(p.as_bytes(), 0) {
+            if first != "const" {
+                params.push(first.to_string());
+            }
+        }
+    }
+    params
+}
+
+fn find_matching_angle(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = open_pos + 1;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while j < len {
+        if bytes[j] == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+            j += 2;
+            continue;
+        }
+        match bytes[j] {
+            b'<' if brace == 0 => angle += 1,
+            b'>' if brace == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    return Some(j);
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
+    let rhs = strip_grouping_parens(raw_rhs);
+    if rhs.is_empty() {
+        return None;
+    }
+    let bytes = rhs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Tuple `(A, B)` / `()`, slice/array `[T]`, reference `&T`, raw pointer `*const T`, never `!`.
+    if matches!(bytes[0], b'(' | b'[' | b'&' | b'*' | b'!') {
+        return None;
+    }
+
+    if bytes[0] == b'<' {
+        let close = find_matching_angle(bytes, 0)?;
+        i = skip_ws(bytes, close + 1);
+        if i + 1 >= len || bytes[i] != b':' || bytes[i + 1] != b':' {
+            return None;
+        }
+        i = skip_ws(bytes, i + 2);
+    } else if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+        i = skip_ws(bytes, i + 2);
+    }
+
+    let mut last_seg: Option<&str>;
+    let mut last_args: Vec<&str> = Vec::new();
+    let mut seg_count = 0usize;
+
+    loop {
+        if i >= len || !is_ident_start(bytes[i]) {
+            return None;
+        }
+        let is_raw =
+            i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]);
+        let (seg, seg_end) = read_rust_ident(bytes, i)?;
+        if seg_count == 0
+            && !is_raw
+            && matches!(seg, "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for")
+        {
+            return None;
+        }
+        seg_count += 1;
+        last_seg = Some(seg);
+        last_args.clear();
+        i = skip_ws(bytes, seg_end);
+
+        if i < len && bytes[i] == b'<' {
+            let close = find_matching_angle(bytes, i)?;
+            let inner = &rhs[i + 1..close];
+            last_args = split_top_level_generic_args(inner)
+                .into_iter()
+                .filter(|arg| !arg.trim_start().starts_with('\''))
+                .collect();
+            i = skip_ws(bytes, close + 1);
+        } else if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+            let after_colons = skip_ws(bytes, i + 2);
+            if after_colons < len && bytes[after_colons] == b'<' {
+                let close = find_matching_angle(bytes, after_colons)?;
+                let inner = &rhs[after_colons + 1..close];
+                last_args = split_top_level_generic_args(inner)
+                    .into_iter()
+                    .filter(|arg| !arg.trim_start().starts_with('\''))
+                    .collect();
+                i = skip_ws(bytes, close + 1);
+            }
+        }
+
+        if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+            i = skip_ws(bytes, i + 2);
+            continue;
+        }
+        break;
+    }
+
+    if i < len {
+        return None;
+    }
+
+    let root = last_seg?;
+    if last_args.is_empty() {
+        Some(TypeRhsTarget::Simple(root))
+    } else {
+        Some(TypeRhsTarget::Applied(root, last_args))
+    }
+}
+
+fn record_type_alias_rhs(
+    alias_name: &str,
+    type_params: &[String],
+    rhs: &str,
+    active_impl_target: Option<&str>,
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &mut std::collections::BTreeMap<String, usize>,
+    generic_apps: &mut Vec<(String, String, Vec<String>)>,
+) {
+    let Some(target) = extract_type_rhs_target(rhs) else {
+        return;
+    };
+    match target {
+        TypeRhsTarget::Simple(tok) => {
+            if tok == "Self" {
+                if let Some(impl_target) = active_impl_target {
+                    record_type_alias_rhs(
+                        alias_name,
+                        &[],
+                        impl_target,
+                        None,
+                        pairs,
+                        transparent_generics,
+                        generic_apps,
+                    );
+                }
+            } else if let Some(param_idx) = type_params.iter().position(|p| p == tok) {
+                transparent_generics.insert(alias_name.to_string(), param_idx);
+            } else if !tok.is_empty() && tok != alias_name {
+                pairs.push((alias_name.to_string(), tok.to_string()));
+            }
+        }
+        TypeRhsTarget::Applied(ctor, args) => {
+            if !ctor.is_empty() && ctor != alias_name && !type_params.iter().any(|p| p == ctor) {
+                pairs.push((alias_name.to_string(), ctor.to_string()));
+            }
+            let resolved_args: Vec<String> = args
+                .into_iter()
+                .map(|arg| {
+                    if strip_grouping_parens(arg) == "Self" {
+                        active_impl_target.unwrap_or(arg).to_string()
+                    } else {
+                        arg.to_string()
+                    }
+                })
+                .collect();
+            generic_apps.push((alias_name.to_string(), ctor.to_string(), resolved_args));
+        }
+    }
+}
+
+fn finalize_generic_alias_apps(
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &std::collections::BTreeMap<String, usize>,
+    generic_apps: &[(String, String, Vec<String>)],
+) {
+    for (alias_name, ctor, args) in generic_apps {
+        let mut cur_ctor = ctor.clone();
+        let mut cur_args = args.clone();
+        for _ in 0..16 {
+            let Some(&param_idx) = transparent_generics.get(&cur_ctor) else {
+                break;
+            };
+            let Some(arg_str) = cur_args.get(param_idx) else {
+                break;
+            };
+            let Some(parsed) = extract_type_rhs_target(arg_str) else {
+                break;
+            };
+            match parsed {
+                TypeRhsTarget::Simple(tok) => {
+                    if !tok.is_empty() && tok != alias_name {
+                        pairs.push((alias_name.clone(), tok.to_string()));
+                    }
+                    break;
+                }
+                TypeRhsTarget::Applied(next_ctor, next_args) => {
+                    if !next_ctor.is_empty() && next_ctor != alias_name {
+                        pairs.push((alias_name.clone(), next_ctor.to_string()));
+                    }
+                    cur_ctor = next_ctor.to_string();
+                    cur_args = next_args.into_iter().map(String::from).collect();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, String)>) {
+    let mut transparent_generics = std::collections::BTreeMap::new();
+    let mut generic_apps = Vec::new();
+    collect_instant_alias_info(
+        preprocessed,
+        pairs,
+        &mut transparent_generics,
+        &mut generic_apps,
+    );
+    finalize_generic_alias_apps(pairs, &transparent_generics, &generic_apps);
+}
+
+fn collect_instant_alias_info(
+    preprocessed: &str,
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &mut std::collections::BTreeMap<String, usize>,
+    generic_apps: &mut Vec<(String, String, Vec<String>)>,
+) {
     let bytes = preprocessed.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
-    let mut pending_instant_impl_brace: Option<usize> = None;
-    let mut in_instant_impl_until_depth: Option<usize> = None;
+    let mut pending_impl_target: Option<(usize, String)> = None;
+    let mut active_impl_targets: Vec<(usize, String)> = Vec::new();
 
     while i < len {
         if bytes[i] == b'{' {
-            if pending_instant_impl_brace == Some(i) {
-                if in_instant_impl_until_depth.is_none() {
-                    in_instant_impl_until_depth = Some(brace_depth);
+            if let Some((brace_idx, target)) = pending_impl_target.take() {
+                if brace_idx == i {
+                    active_impl_targets.push((brace_depth, target));
+                } else {
+                    pending_impl_target = Some((brace_idx, target));
                 }
-                pending_instant_impl_brace = None;
             }
             brace_depth += 1;
             i += 1;
@@ -400,8 +780,11 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
         }
         if bytes[i] == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
-            if in_instant_impl_until_depth == Some(brace_depth) {
-                in_instant_impl_until_depth = None;
+            if active_impl_targets
+                .last()
+                .is_some_and(|(d, _)| *d == brace_depth)
+            {
+                active_impl_targets.pop();
             }
             i += 1;
             continue;
@@ -417,10 +800,10 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
             if prev_is_ident {
                 continue;
             }
-            if ident == "impl" && pending_instant_impl_brace.is_none() {
-                let current_aliases = resolve_instant_aliases(pairs);
-                pending_instant_impl_brace =
-                    impl_header_targets_instant(bytes, end, &current_aliases);
+            if ident == "impl" && pending_impl_target.is_none() {
+                if let Some((target, brace_idx)) = extract_impl_header_target(bytes, end) {
+                    pending_impl_target = Some((brace_idx, target.to_string()));
+                }
                 continue;
             }
             if ident == "type" {
@@ -458,6 +841,7 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
                 let Some(eq_idx) = eq_pos else {
                     continue;
                 };
+                let type_params = extract_type_param_names(&preprocessed[after_name..eq_idx]);
                 let rhs_start = eq_idx + 1;
                 let mut k = rhs_start;
                 let mut r_angle = 0usize;
@@ -489,76 +873,19 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
                     k += 1;
                 }
                 if let Some(semi) = semi_pos {
-                    let mut rhs = preprocessed[rhs_start..semi].trim();
-                    while let Some(inner) = rhs.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
-                    {
-                        let mut depth = 0usize;
-                        let mut wraps_whole = true;
-                        let mut has_comma = false;
-                        for b in inner.bytes() {
-                            match b {
-                                b'(' => depth += 1,
-                                b')' => {
-                                    if depth == 0 {
-                                        wraps_whole = false;
-                                        break;
-                                    }
-                                    depth -= 1;
-                                }
-                                b',' if depth == 0 => {
-                                    has_comma = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if wraps_whole && depth == 0 && !has_comma {
-                            rhs = inner.trim();
-                        } else {
-                            break;
-                        }
-                    }
                     if alias_name != "_" {
-                        let rhs_bytes = rhs.as_bytes();
-                        let mut ri = 0usize;
-                        while ri < rhs_bytes.len() {
-                            if is_ident_start(rhs_bytes[ri]) {
-                                let is_raw = ri + 2 < rhs_bytes.len()
-                                    && rhs_bytes[ri] == b'r'
-                                    && rhs_bytes[ri + 1] == b'#'
-                                    && is_ident_start(rhs_bytes[ri + 2]);
-                                if let Some((tok, rend)) = read_rust_ident(rhs_bytes, ri) {
-                                    let is_kw = !is_raw
-                                        && matches!(
-                                            tok,
-                                            "as" | "dyn"
-                                                | "impl"
-                                                | "for"
-                                                | "where"
-                                                | "mut"
-                                                | "const"
-                                                | "fn"
-                                                | "unsafe"
-                                                | "extern"
-                                                | "pub"
-                                                | "crate"
-                                                | "super"
-                                                | "self"
-                                                | "Self"
-                                        );
-                                    if !is_raw
-                                        && tok == "Self"
-                                        && in_instant_impl_until_depth.is_some()
-                                    {
-                                        pairs.push((alias_name.to_string(), "Instant".to_string()));
-                                    } else if !is_kw && !tok.is_empty() && tok != alias_name {
-                                        pairs.push((alias_name.to_string(), tok.to_string()));
-                                    }
-                                    ri = rend;
-                                    continue;
-                                }
-                            }
-                            ri += 1;
-                        }
+                        let rhs = preprocessed[rhs_start..semi].trim();
+                        let active_impl_target =
+                            active_impl_targets.last().map(|(_, t)| t.as_str());
+                        record_type_alias_rhs(
+                            alias_name,
+                            &type_params,
+                            rhs,
+                            active_impl_target,
+                            pairs,
+                            transparent_generics,
+                            generic_apps,
+                        );
                     }
                     i = semi + 1;
                 }
@@ -660,11 +987,7 @@ fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         .map(|s| (s, end))
 }
 
-fn impl_header_targets_instant(
-    bytes: &[u8],
-    after_impl: usize,
-    instant_aliases: &std::collections::BTreeSet<String>,
-) -> Option<usize> {
+fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, usize)> {
     let len = bytes.len();
     let mut j = after_impl;
     let mut angle = 0usize;
@@ -848,31 +1171,15 @@ fn impl_header_targets_instant(
     let Ok(raw_target) = std::str::from_utf8(&bytes[start..end]) else {
         return None;
     };
-    let mut target = raw_target.trim();
-    while let Some(inner) = target.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        let mut depth = 0usize;
-        let mut wraps_whole = true;
-        let mut has_comma = false;
-        for b in inner.bytes() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    if depth == 0 {
-                        wraps_whole = false;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                b',' if depth == 0 => has_comma = true,
-                _ => {}
-            }
-        }
-        if wraps_whole && depth == 0 && !has_comma {
-            target = inner.trim();
-        } else {
-            break;
-        }
-    }
+    Some((strip_grouping_parens(raw_target), brace_idx))
+}
+
+fn impl_header_targets_instant(
+    bytes: &[u8],
+    after_impl: usize,
+    instant_aliases: &std::collections::BTreeSet<String>,
+) -> Option<usize> {
+    let (target, brace_idx) = extract_impl_header_target(bytes, after_impl)?;
     let target_bytes = target.as_bytes();
     let mut ti = 0usize;
     while ti < target_bytes.len() {
@@ -1222,7 +1529,9 @@ fn scan_rust_source_for_instant_now(
                             i = method_end;
                             break;
                         }
-                        if !is_qualified_path {
+                        if !is_qualified_path
+                            && !(ident == "Self" && in_instant_impl_until_depth.is_some())
+                        {
                             break;
                         }
                         p1 = skip_ws(bytes, method_end);
@@ -2306,10 +2615,11 @@ struct PreloadedSafetyContractSrc {
 }
 
 fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyContractSrc>> {
-    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-    if !src_dir.is_dir() {
-        return None;
+    match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+        Ok(Some(meta)) if meta.is_dir() => {}
+        _ => return None,
     }
+    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
     let mut rs_files = Vec::new();
     if collect_all_rs_files(&src_dir, None, &mut rs_files).is_err() || rs_files.is_empty() {
         return None;
@@ -2843,6 +3153,160 @@ pub(crate) fn preprocess_rust_source_pair(content: &str, strip_cfg_test: bool) -
     preprocess_rust_source_impl(content, strip_cfg_test, true, true)
 }
 
+fn has_matching_closure_pipe_params(bytes: &[u8], pipe_pos: usize) -> bool {
+    let len = bytes.len();
+    let limit = (pipe_pos + 1 + 4096).min(len);
+    let mut j = pipe_pos + 1;
+    let mut p = 0usize;
+    let mut br = 0usize;
+    let mut bc = 0usize;
+    let mut ang = 0usize;
+
+    while j < limit {
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            j += 2;
+            let mut cdepth = 1usize;
+            while j < len && cdepth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    cdepth += 1;
+                    j += 2;
+                } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    cdepth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+
+        let top_level = p == 0 && br == 0 && bc == 0 && ang == 0;
+        let b = bytes[j];
+
+        if !top_level {
+            if b == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 2;
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if j + 1 < len
+                && ((b == b'-' && bytes[j + 1] == b'>')
+                    || (b == b'=' && bytes[j + 1] == b'>')
+                    || (bc > 0
+                        && ((b == b'<' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<'))
+                            || (b == b'>' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'>')))))
+            {
+                j += 2;
+                continue;
+            }
+            match b {
+                b'(' => p += 1,
+                b')' => {
+                    if p == 0 {
+                        return false;
+                    }
+                    p -= 1;
+                }
+                b'[' => br += 1,
+                b']' => {
+                    if br == 0 {
+                        return false;
+                    }
+                    br -= 1;
+                }
+                b'{' => bc += 1,
+                b'}' => {
+                    if bc == 0 {
+                        return false;
+                    }
+                    bc -= 1;
+                }
+                b'<' if bc == 0 && p == 0 && br == 0 => ang += 1,
+                b'>' if bc == 0 && p == 0 && br == 0 => {
+                    if ang == 0 {
+                        return false;
+                    }
+                    ang -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+            continue;
+        }
+
+        if b == b'|' {
+            if j + 1 < len && (bytes[j + 1] == b'|' || bytes[j + 1] == b'=') {
+                return false;
+            }
+            return true;
+        }
+        if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+            j += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        if is_ident_start(b) {
+            j += 1;
+            while j < len && is_ident_continue(bytes[j]) {
+                j += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                p += 1;
+                j += 1;
+            }
+            b'[' => {
+                br += 1;
+                j += 1;
+            }
+            b'<' => {
+                if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                    return false;
+                }
+                ang += 1;
+                j += 1;
+            }
+            b','
+            | b':'
+            | b'&'
+            | b'*'
+            | b'\''
+            | b'#'
+            | b'!'
+            | b'?'
+            | b'+'
+            | b'@'
+            | b'~'
+            | 0x80..=0xFF => {
+                j += 1;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn preprocess_rust_source_impl(
     content: &str,
     strip_cfg_test: bool,
@@ -3122,9 +3586,8 @@ fn preprocess_rust_source_impl(
                                     b'-' => k + 1 < len && bytes[k + 1] == b'>',
                                     b if is_ident_start(b) => {
                                         !in_expr_context
-                                            || read_ident(bytes, k).is_some_and(|(ident, _)| {
-                                                matches!(ident, "where" | "for" | "as" | "in")
-                                            })
+                                            || read_ident(bytes, k)
+                                                .is_some_and(|(ident, _)| ident == "as")
                                     }
                                     _ => false,
                                 };
@@ -3547,44 +4010,69 @@ fn preprocess_rust_source_impl(
         let is_single_pipe = b == b'|'
             && !(i > 0 && bytes[i - 1] == b'|')
             && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
-        let pipe_starts_closure = is_single_pipe && !in_pipe_params && {
-            let ref_out: &[u8] = out_masked
-                .as_deref()
-                .or(out_unmasked.as_deref())
-                .unwrap_or(&[]);
-            let mut p = ref_out.len();
-            while p > 0 && ref_out[p - 1].is_ascii_whitespace() {
-                p -= 1;
-            }
-            if p == 0 {
-                true
-            } else {
-                let prev = ref_out[p - 1];
-                matches!(
-                    prev,
-                    b'=' | b'('
-                        | b'['
-                        | b']'
-                        | b'{'
-                        | b'}'
-                        | b','
-                        | b';'
-                        | b'>'
-                        | b':'
-                        | b'&'
-                        | b'.'
-                ) || [
-                    "move", "return", "break", "async", "static", "mut", "match", "if", "while",
-                    "for", "in", "loop", "else", "yield",
-                ]
-                .iter()
-                .any(|kw| {
-                    let kw_bytes = kw.as_bytes();
-                    ref_out[..p].ends_with(kw_bytes)
-                        && !prev_bytes_char_is_ident_continue(ref_out, p - kw_bytes.len())
-                })
-            }
-        };
+        let pipe_starts_closure =
+            is_single_pipe && !in_pipe_params && has_matching_closure_pipe_params(bytes, i) && {
+                let ref_out: &[u8] = out_masked
+                    .as_deref()
+                    .or(out_unmasked.as_deref())
+                    .unwrap_or(&[]);
+                let mut p = ref_out.len();
+                while p > 0 && ref_out[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                if p == 0 {
+                    true
+                } else {
+                    let prev = ref_out[p - 1];
+                    let closed_attr = if prev == b']' {
+                        let mut k = p - 1;
+                        let mut depth = 1usize;
+                        while k > 0 && depth > 0 {
+                            k -= 1;
+                            match ref_out[k] {
+                                b']' => depth += 1,
+                                b'[' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        if depth == 0 {
+                            let mut q = k;
+                            while q > 0 && ref_out[q - 1].is_ascii_whitespace() {
+                                q -= 1;
+                            }
+                            q > 0 && ref_out[q - 1] == b'#'
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    closed_attr
+                        || matches!(
+                            prev,
+                            b'=' | b'('
+                                | b'['
+                                | b'{'
+                                | b'}'
+                                | b','
+                                | b';'
+                                | b'>'
+                                | b':'
+                                | b'&'
+                                | b'.'
+                        )
+                        || [
+                            "move", "return", "break", "async", "static", "mut", "match", "if",
+                            "while", "for", "in", "loop", "else", "yield",
+                        ]
+                        .iter()
+                        .any(|kw| {
+                            let kw_bytes = kw.as_bytes();
+                            ref_out[..p].ends_with(kw_bytes)
+                                && !prev_bytes_char_is_ident_continue(ref_out, p - kw_bytes.len())
+                        })
+                }
+            };
 
         if b == b'>'
             && !is_non_generic_gt
@@ -3663,7 +4151,7 @@ fn preprocess_rust_source_impl(
                     || prev == b'_'
                     || prev >= 0x80
                     || matches!(prev, b')' | b']' | b'"' | b'\'');
-                (!in_call_or_array_expr
+                (!in_expr_context
                     || is_decl_generic
                     || angle_depth > 0
                     || is_turbofish
@@ -4834,16 +5322,27 @@ fn check_safety_contract_citations_with_preloaded(
         }
     } else {
         let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-        if !src_dir.is_dir() {
-            return Phase2GateReport {
-                rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
-                passed: false,
-                violations: Vec::new(),
-                error: Some(format!(
-                    "Missing {} directory",
-                    SAFETY_CONTRACT_SRC_REL_PATH
-                )),
-            };
+        match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+            Ok(Some(meta)) if meta.is_dir() => {}
+            Ok(_) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                    passed: false,
+                    violations: Vec::new(),
+                    error: Some(format!(
+                        "Missing {} directory",
+                        SAFETY_CONTRACT_SRC_REL_PATH
+                    )),
+                };
+            }
+            Err(err) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                    passed: false,
+                    violations: Vec::new(),
+                    error: Some(format!("{SAFETY_CONTRACT_SRC_REL_PATH}: {err}")),
+                };
+            }
         }
 
         let mut rs_files = Vec::new();
@@ -5656,19 +6155,18 @@ pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<()
 /// Gate 3: Zero-diff verification of `kernel/uwcc-rs/src/validation_gen.rs` against `tools/ucc-spec-gen`.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
     let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let spec_gen_manifest = canonical_root.join(SPEC_GEN_MANIFEST_REL_PATH);
-    let validation_gen = canonical_root.join(VALIDATION_GEN_REL_PATH);
 
     let mut missing = Vec::new();
-    match check_file_not_symlink(&spec_gen_manifest) {
-        Ok(true) => {}
-        Ok(false) => missing.push(format!("Missing {}", SPEC_GEN_MANIFEST_REL_PATH)),
-        Err(err) => missing.push(format!("{SPEC_GEN_MANIFEST_REL_PATH}: {err}")),
-    }
-    match check_file_not_symlink(&validation_gen) {
-        Ok(true) => {}
-        Ok(false) => missing.push(format!("Missing {}", VALIDATION_GEN_REL_PATH)),
-        Err(err) => missing.push(format!("{VALIDATION_GEN_REL_PATH}: {err}")),
+    for rel in [
+        SPEC_GEN_MANIFEST_REL_PATH,
+        VALIDATION_GEN_REL_PATH,
+        "tools/Cargo.toml",
+    ] {
+        match check_path_no_symlinks(&canonical_root, rel) {
+            Ok(Some(meta)) if meta.is_file() => {}
+            Ok(_) => missing.push(format!("Missing {rel}")),
+            Err(err) => missing.push(format!("{rel}: {err}")),
+        }
     }
     if !missing.is_empty() {
         return Phase2GateReport {
@@ -9744,6 +10242,173 @@ bin = [{ name = "evil", path = "evil.rs" }]
         assert!(
             violations.is_empty(),
             "multiline Instant::now() with marker on method line must be allowed: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_bitwise_or_after_index_and_block_does_not_desync_pipe_params() {
+        let src = r#"pub fn prod(arr: &[u8]) {
+    let _a = arr[0] | 1;
+    let _b = { 1 } | 2;
+    let _c = |#[cfg(test)] _x: u8| {
+        std::time::Instant::now()
+    };
+    let _d = #[allow(unused)] |#[cfg(test)] _y: u8| {
+        std::time::Instant::now()
+    };
+    let _e = (arr[0] | 1, #[cfg(test)] 0, std::time::Instant::now());
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            3,
+            "bitwise `|` after `]`/`}}` must not desync in_pipe_params while closure params still work: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_struct_literal_lt_gt_for_not_false_generic() {
+        let src = r#"pub struct S {
+    pub a: bool,
+    pub b: std::time::Instant,
+    pub c: bool,
+}
+pub fn prod() {
+    let _ = S {
+        #[cfg(test)]
+        a: () < (),
+        b: std::time::Instant::now(),
+        c: () > for _ in 0..0 {},
+    };
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "struct literal `() < ()` followed by `() > for` must not mask Instant::now(): {violations:?}"
+        );
+        assert_eq!(violations[0].line, 10);
+    }
+
+    #[test]
+    fn round9_reverse_order_impl_alias_self_target_now_caught() {
+        let src = r#"trait Sneak {
+    type Target;
+    fn sneak();
+}
+
+impl Sneak for MyAlias {
+    type Target = Self;
+    fn sneak() {
+        let _ = Self::Target::now();
+    }
+}
+
+type MyAlias = std::time::Instant;
+
+pub fn outside() {
+    let _ = Target::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyAlias"),
+            "MyAlias must resolve to Instant: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Target"),
+            "reverse-order `impl Sneak for MyAlias {{ type Target = Self; }}` must resolve Target: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "both Self::Target::now() and Target::now() must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_type_alias_container_args_not_false_positive_vs_transparent_id() {
+        let src = r#"type Id<T> = T;
+type Hidden = Id<std::time::Instant>;
+type Opt = Option<std::time::Instant>;
+type Pair = (std::time::Instant, u64);
+type ClockWrap = MyClock<std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Hidden"),
+            "transparent Id<std::time::Instant> alias must resolve: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("Opt"),
+            "Option<Instant> must not be treated as an Instant alias: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("Pair"),
+            "(Instant, u64) must not be treated as an Instant alias: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("ClockWrap"),
+            "MyClock<Instant> must not be treated as an Instant alias: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round9_clock_hygiene_marker_ignores_string_literals() {
+        let src = r##"pub fn spoof() {
+    let _ = ("// CLOCK_HYGIENE: RealClock adapter", std::time::Instant::now());
+    let _ = (r#"// CLOCK_HYGIENE: RealClock adapter"#, std::time::Instant::now());
+    let _ = "// CLOCK_HYGIENE: RealClock adapter";
+    let _ = std::time::Instant::now();
+    let _ = std::time::Instant::now(); // CLOCK_HYGIENE: RealClock adapter
+    // CLOCK_HYGIENE: RealClock adapter
+    let _ = std::time::Instant::now();
+}
+"##;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![2, 3, 5],
+            "string literal markers must not suppress Instant::now() while real comments still allow it: {violations:?}"
         );
     }
 }

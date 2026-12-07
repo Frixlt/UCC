@@ -65,12 +65,15 @@ def _jp2_codestream(
     *,
     xsiz: int = 16,
     ysiz: int = 16,
-    l_siz: int = 41,
+    csiz: int = 3,
+    l_siz: int | None = None,
     include_cod: bool = True,
     include_qcd: bool = True,
     include_sot: bool = True,
 ) -> bytes:
     """Build a minimal JPEG 2000 codestream with SOC + SIZ + COD + QCD + SOT + optional payload + EOC."""
+    if l_siz is None:
+        l_siz = 38 + 3 * csiz
     siz_body = struct.pack(
         ">HHIIIIIIIIH",
         l_siz,
@@ -83,10 +86,12 @@ def _jp2_codestream(
         ysiz,   # YTsiz
         0,      # XTOsiz
         0,      # YTOsiz
-        1,      # Csiz
-    ) + b"\x07\x01\x01"
+        csiz,   # Csiz
+    ) + (b"\x07\x01\x01" * csiz)
     if len(siz_body) < l_siz:
         siz_body += b"\x00" * (l_siz - len(siz_body))
+    else:
+        siz_body = siz_body[:l_siz]
     markers = b""
     if include_cod:
         markers += b"\xff\x52" + struct.pack(">H", 12) + (b"\x00" * 10)
@@ -3328,6 +3333,180 @@ UNBLOCKED only here
         with self.assertRaises(ValueError):
             check_arch_docs.parse_versioned_manifests_count(xtask_all_commented)
 
+
+    def test_r9_cumulative_meta_budget_jpeg_rst_fill_asl_quotes_embedded_png_manifest_zero_and_jp2_csiz(self) -> None:
+        # 1. [P0] Cumulative metadata_budget across multi-entry >= 64 KiB .ico and .icns (PNG, JP2, legacy masks)
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+
+        def make_png_with_text(text_len: int) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_1x1)
+                + _png_chunk(b"tEXt", b"k\x00" + (b"A" * text_len))
+                + _png_chunk(b"IDAT", idat_1x1)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        png_40k = make_png_with_text(40000)
+        self.assertTrue(check_arch_docs._is_valid_png_structure(png_40k))
+
+        # Multi-entry >= 64 KiB ICO with two 40 KiB-metadata PNGs (80 KiB cumulative >= 64 KiB) rejected
+        dir_end = 6 + 2 * 16
+        ico_cum = (
+            struct.pack("<HHH", 0, 1, 2)
+            + struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(png_40k), dir_end)
+            + struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(png_40k), dir_end + len(png_40k))
+            + png_40k
+            + png_40k
+        )
+        self.assertGreaterEqual(len(ico_cum), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertFalse(check_arch_docs._is_valid_ico_structure(ico_cum))
+
+        # Multi-entry >= 64 KiB ICNS with two 40 KiB-metadata PNGs rejected
+        e_png1 = b"ic07" + struct.pack(">I", 8 + len(png_40k)) + png_40k
+        e_png2 = b"ic08" + struct.pack(">I", 8 + len(png_40k)) + png_40k
+        icns_png_cum = b"icns" + struct.pack(">I", 8 + len(e_png1) + len(e_png2)) + e_png1 + e_png2
+        self.assertGreaterEqual(len(icns_png_cum), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_png_cum))
+
+        # Multi-entry >= 64 KiB ICNS with two 40 KiB-non-ihdr JP2s rejected
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        jp2_ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        res_40k = struct.pack(">I", 8 + 40000) + b"res " + (b"\x00" * 40000)
+        jp2h_40k = struct.pack(">I", 8 + len(jp2_ihdr) + len(res_40k)) + b"jp2h" + jp2_ihdr + res_40k
+        cs_ok = _jp2_codestream(xsiz=16, ysiz=16, csiz=3)
+        jp2c_ok = struct.pack(">I", 8 + len(cs_ok)) + b"jp2c" + cs_ok
+        jp2_40k = jp2_sig + ftyp + jp2h_40k + jp2c_ok
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_40k))
+        e_jp2_1 = b"ic07" + struct.pack(">I", 8 + len(jp2_40k)) + jp2_40k
+        e_jp2_2 = b"ic08" + struct.pack(">I", 8 + len(jp2_40k)) + jp2_40k
+        icns_jp2_cum = b"icns" + struct.pack(">I", 8 + len(e_jp2_1) + len(e_jp2_2)) + e_jp2_1 + e_jp2_2
+        self.assertGreaterEqual(len(icns_jp2_cum), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_jp2_cum))
+
+        # Multi-entry >= 64 KiB ICNS combining 50 KiB PNG metadata + 16 KiB t8mk legacy mask rejected in both orders
+        png_50k = make_png_with_text(50000)
+        e_png50 = b"ic09" + struct.pack(">I", 8 + len(png_50k)) + png_50k
+        e_mask16 = b"t8mk" + struct.pack(">I", 8 + 16384) + (b"\x00" * 16384)
+        icns_png_then_mask = b"icns" + struct.pack(">I", 8 + len(e_png50) + len(e_mask16)) + e_png50 + e_mask16
+        icns_mask_then_png = b"icns" + struct.pack(">I", 8 + len(e_mask16) + len(e_png50)) + e_mask16 + e_png50
+        self.assertGreaterEqual(len(icns_png_then_mask), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_png_then_mask))
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_mask_then_png))
+
+        # 2. [P1] External JPEG RST0..RST7 and unbounded 0xFF fill bytes rejected; in-scan RST & small fill pass
+        jpg_ext_rst_before = b"\xff\xd8\xff\xd0" + _jpeg_sof0(1, 1, 1) + _jpeg_sos(1) + b"\x11\xff\xd9"
+        jpg_ext_rst_after_dnl = (
+            b"\xff\xd8" + _jpeg_sof0(1, 1, 1) + _jpeg_sos(1) + b"\x11\xff\xdc\x00\x04\x00\x01\xff\xd7\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_ext_rst_before))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_ext_rst_after_dnl))
+        jpg_in_scan_rst = b"\xff\xd8" + _jpeg_sof0(1, 1, 1) + _jpeg_sos(1) + b"\x11\xff\xd0\x22\xff\xd9"
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(jpg_in_scan_rst))
+
+        jpg_ff_spam = (
+            b"\xff\xd8"
+            + (b"\xff" * check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+            + _jpeg_sof0(1, 1, 1)
+            + _jpeg_sos(1)
+            + b"\x11\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_ff_spam))
+        jpg_small_fill = b"\xff\xd8\xff\xff\xff" + _jpeg_sof0(1, 1, 1) + _jpeg_sos(1) + b"\x11\xff\xd9"
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(jpg_small_fill))
+
+        # 3. [P1] Unpaired " and '"' before commented ASL detected
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "unpaired_quote_def.txt").write_text(
+                'unmatched = "\nDefinition' + 'Block /* obf */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}\n',
+                encoding="utf-8",
+            )
+            (repo / "unpaired_quote_ec.txt").write_text(
+                'unmatched = "\nOperation' + 'Region (/* ) */ EC0, EmbeddedControl, 0x00, 0x100)\n',
+                encoding="utf-8",
+            )
+            (repo / "char_quote_def.txt").write_text(
+                'c = \'"\'; Definition' + 'Block /* obf */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}\n',
+                encoding="utf-8",
+            )
+            (repo / "char_quote_ec.txt").write_text(
+                'c = \'"\'; Operation' + 'Region (/* ) */ EC0, EmbeddedControl, 0x00, 0x100)\n',
+                encoding="utf-8",
+            )
+            errs_q = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[
+                    "unpaired_quote_def.txt",
+                    "unpaired_quote_ec.txt",
+                    "char_quote_def.txt",
+                    "char_quote_ec.txt",
+                ],
+            )
+            self.assertTrue(any("DefinitionBlock" in e and "unpaired_quote_def.txt" in e for e in errs_q), errs_q)
+            self.assertTrue(any("EmbeddedControl" in e and "unpaired_quote_ec.txt" in e for e in errs_q), errs_q)
+            self.assertTrue(any("DefinitionBlock" in e and "char_quote_def.txt" in e for e in errs_q), errs_q)
+            self.assertTrue(any("EmbeddedControl" in e and "char_quote_ec.txt" in e for e in errs_q), errs_q)
+
+        # 4. [P2] Embedded PNG zTXt ASL leak inside >= 64 KiB .jpg and .webp detected
+        asl_secret = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}'
+        ztxt_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(asl_secret))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        # Valid >= 64 KiB JPEG (256x256) with embedded PNG inside APP1 segment
+        app1_png = b"\xff\xe1" + struct.pack(">H", 2 + len(ztxt_png)) + ztxt_png
+        big_jpg = (
+            b"\xff\xd8"
+            + app1_png
+            + _jpeg_sof0(height=256, width=256, nf=1)
+            + _jpeg_sos(ns=1)
+            + (b"\x11" * 70000)
+            + b"\xff\xd9"
+        )
+        self.assertGreaterEqual(len(big_jpg), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(big_jpg, check_acpi=False))
+
+        # Valid >= 64 KiB WebP (256x256 VP8) with embedded PNG inside EXIF chunk
+        exif_payload = ztxt_png + (b"\x00" if len(ztxt_png) & 1 else b"")
+        exif_chunk = b"EXIF" + struct.pack("<I", len(ztxt_png)) + exif_payload
+        vp8_256 = b"\x10\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 256, 256) + (b"\x22" * 70000)
+        vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_256)) + vp8_256
+        webp_body = b"WEBP" + exif_chunk + vp8_chunk
+        big_webp = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+        self.assertGreaterEqual(len(big_webp), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_webp_structure(big_webp, check_acpi=False))
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/big_embed.jpg").write_bytes(big_jpg)
+            (repo / "assets/big_embed.webp").write_bytes(big_webp)
+            errs_embed = check_arch_docs.check_firmware_leak_guard(
+                repo, tracked_files=["assets/big_embed.jpg", "assets/big_embed.webp"]
+            )
+            self.assertTrue(any("zTXt" in e and "big_embed.jpg" in e for e in errs_embed), errs_embed)
+            self.assertTrue(any("zTXt" in e and "big_embed.webp" in e for e in errs_embed), errs_embed)
+
+        # 5. [P3] declared == 0 in parse_versioned_manifests_count raises ValueError
+        xtask_zero = """
+        const VERSIONED_MANIFESTS: [ManifestKind; 0] = [];
+        """
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_versioned_manifests_count(xtask_zero)
+
+        # 6. [P3] JP2 ihdr_nc != siz_csiz rejected; matching ihdr_nc == siz_csiz accepted
+        jp2h_nc3 = struct.pack(">I", 8 + len(jp2_ihdr)) + b"jp2h" + jp2_ihdr
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_nc3 + jp2c_ok))
+        for bad_csiz in (1, 4):
+            bad_cs = _jp2_codestream(xsiz=16, ysiz=16, csiz=bad_csiz)
+            bad_jp2c = struct.pack(">I", 8 + len(bad_cs)) + b"jp2c" + bad_cs
+            self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_nc3 + bad_jp2c))
 
 if __name__ == "__main__":
     unittest.main()

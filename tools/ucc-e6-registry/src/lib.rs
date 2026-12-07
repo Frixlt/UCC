@@ -29,17 +29,18 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
     VerifyingKey as Ed25519VerifyingKey,
 };
 use ml_dsa::{
-    EncodedVerifyingKey as MlDsaEncodedVerifyingKey, Keypair as MlDsaKeypair, MlDsa87,
-    Seed as MlDsaSeed, Signature as MlDsaSignature, SigningKey as MlDsaSigningKey,
-    VerifyingKey as MlDsaVerifyingKey,
+    EncodedVerifyingKey as MlDsaEncodedVerifyingKey, Keypair as _, MlDsa87, Seed as MlDsaSeed,
+    Signature as MlDsaSignature, SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -931,12 +932,13 @@ impl DurableTrustFloor {
         Ok(())
     }
 
-    /// Atomically persists the floor to `path` under both an in-process mutex and an OS-level
-    /// exclusive sidecar file lock (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
+    /// Atomically persists the floor to `path` under both a per-path in-process mutex and an
+    /// OS-level exclusive sidecar file lock (`create_new` + `write` + `sync_all` + `rename` +
+    /// parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
+        type PathLockMap = Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SAVE_LOCKS: OnceLock<PathLockMap> = OnceLock::new();
         self.validate_fields()?;
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
@@ -963,6 +965,15 @@ impl DurableTrustFloor {
         lock_name.push(file_name);
         lock_name.push(".lock");
         let lock_path = parent.join(lock_name);
+        let path_lock = {
+            let table = SAVE_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+            let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(lock_path.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _save_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(meta) = fs::symlink_metadata(&lock_path) {
             if meta.file_type().is_symlink() {
                 return Err(RegistryError::IoError {
@@ -1004,12 +1015,16 @@ impl DurableTrustFloor {
             reason: format!("failed to lock {}: {e}", lock_path.display()),
         })?;
         self.ensure_monotonic_over_existing(path)?;
-        let mut created: Option<(std::path::PathBuf, fs::File)> = None;
-        for _ in 0..16 {
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
             let mut tmp_name = OsString::from(".");
             tmp_name.push(file_name);
-            tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+            tmp_name.push(format!(".tmp.{}.{nanos}.{seq}", std::process::id()));
             let candidate = parent.join(tmp_name);
             match OpenOptions::new()
                 .write(true)

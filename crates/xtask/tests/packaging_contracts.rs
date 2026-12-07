@@ -693,6 +693,7 @@ fn t_m11_8_research_probes_excluded_from_runtime_and_attribution_preserved() {
 
     for packaging_file in [
         "CMakeLists.txt",
+        "libucc-dbus/CMakeLists.txt",
         "PKGBUILD",
         "ucc.spec",
         "package.nix",
@@ -895,7 +896,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
             "check-versions output missing matching '{manifest}: {workspace_version}' (got {reported:?}):\n{stdout}"
         );
     }
-    let summary = format!("All 9 versioned manifests match {workspace_version}");
+    let summary = format!("All 10 versioned manifests match {workspace_version}");
     assert!(
         stdout.contains(&summary),
         "check-versions summary missing '{summary}':\n{stdout}"

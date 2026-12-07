@@ -21,6 +21,12 @@ pub const DEFAULT_MAX_BRANCHES: usize = 64;
 /// Maximum allowed length (in Unicode scalar values) of a Time-Travel branch name.
 const MAX_BRANCH_NAME_CHARS: usize = 128;
 
+/// Maximum allowed length (in Unicode scalar values) of a fault target resource label.
+const MAX_RESOURCE_LABEL_CHARS: usize = 128;
+
+/// Maximum number of simulation steps allowed in a single interactive Play burst.
+pub(crate) const MAX_PLAY_BURST_STEPS: usize = 64;
+
 const fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
@@ -622,6 +628,11 @@ impl StandSession {
             ));
         }
         if let Some(ref res) = target_resource {
+            if res.chars().count() > MAX_RESOURCE_LABEL_CHARS {
+                return Err(StandUiError::InvalidFaultRule(format!(
+                    "target resource exceeds maximum length ({MAX_RESOURCE_LABEL_CHARS} chars)"
+                )));
+            }
             if res.trim().is_empty()
                 || res
                     .chars()
@@ -825,5 +836,37 @@ mod tests {
             session.runtime().snapshot().digest_sha256_hex(),
             rewound_sha
         );
+    }
+
+    #[test]
+    fn inject_fault_rejects_oversized_custom_resource_label() {
+        let mut session = StandSession::new(84, "inject-fault-resource-cap");
+        let at_limit = format!("custom:{}", "a".repeat(MAX_RESOURCE_LABEL_CHARS - 7));
+        assert_eq!(at_limit.chars().count(), MAX_RESOURCE_LABEL_CHARS);
+        session
+            .inject_fault(
+                Some(at_limit),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(session.inspector_view().pending_faults, 1);
+
+        let over_limit = format!("custom:{}", "a".repeat(MAX_RESOURCE_LABEL_CHARS - 6));
+        assert_eq!(over_limit.chars().count(), MAX_RESOURCE_LABEL_CHARS + 1);
+        let err = session
+            .inject_fault(
+                Some(over_limit),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StandUiError::InvalidFaultRule(_)),
+            "expected InvalidFaultRule for oversized custom resource label, got: {err:?}"
+        );
+        assert_eq!(session.inspector_view().pending_faults, 1);
     }
 }

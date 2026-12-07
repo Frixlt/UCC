@@ -1282,6 +1282,7 @@ pub fn prepare_deployment(
     .into_iter()
     .map(String::from)
     .collect();
+    tar_args.push("--".to_string());
     tar_args.extend(entries);
     let tar_res = runner.run("bsdtar", &tar_args)?;
     if tar_res.status != 0 {
@@ -2239,14 +2240,11 @@ impl<'a> DesktopTransition<'a> {
         Ok(target)
     }
 
-    pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
-        let mut origins = Vec::with_capacity(DESKTOP_FILES.len());
-        for relative in DESKTOP_FILES {
-            origins.push((relative, self.resolve_safe_home_path(relative, "quiesce")?));
-        }
-
-        create_private_dir(&self.directory, "Failed creating state dir")?;
-
+    fn prepare_quiesce_state(
+        &self,
+        source: &Path,
+        origins: Vec<(&str, PathBuf)>,
+    ) -> Result<DesktopTransitionState, String> {
         let resolved_source = fs::canonicalize(source)
             .unwrap_or_else(|_| source.to_path_buf())
             .display()
@@ -2307,13 +2305,31 @@ impl<'a> DesktopTransition<'a> {
             source: resolved_source,
             phase: "quiesced".to_string(),
             files,
-            old_units: old_units.clone(),
+            old_units,
         };
         self.save(&state)?;
+        Ok(state)
+    }
 
-        if !old_units.is_empty() {
+    pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
+        let mut origins = Vec::with_capacity(DESKTOP_FILES.len());
+        for relative in DESKTOP_FILES {
+            origins.push((relative, self.resolve_safe_home_path(relative, "quiesce")?));
+        }
+
+        create_private_dir(&self.directory, "Failed creating state dir")?;
+
+        let state = match self.prepare_quiesce_state(source, origins) {
+            Ok(state) => state,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&self.directory);
+                return Err(err);
+            }
+        };
+
+        if !state.old_units.is_empty() {
             let mut stop_args: Vec<&str> = vec!["--user", "stop"];
-            stop_args.extend(old_units.iter().map(String::as_str));
+            stop_args.extend(state.old_units.iter().map(String::as_str));
             run_checked(self.runner, "systemctl", &stop_args, &[])?;
         }
         Ok(state)
@@ -2599,7 +2615,10 @@ fn read_build_version(version_h: &Path) -> Result<String, String> {
             }
         }
     }
-    Ok(text.trim().to_string())
+    Err(format!(
+        "Missing #define UCC_VERSION_FULL in {}",
+        version_h.display()
+    ))
 }
 
 pub fn capture_gallery(

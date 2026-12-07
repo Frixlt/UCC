@@ -41,6 +41,9 @@ pub fn parse_release_args(args: &[String]) -> Result<ReleaseArgs, String> {
                 dry_run = true;
             }
             "--tarball" => {
+                if tarball.is_some() {
+                    return Err(format!("Duplicate --tarball flag\n{usage}"));
+                }
                 i += 1;
                 let path = args
                     .get(i)
@@ -51,6 +54,9 @@ pub fn parse_release_args(args: &[String]) -> Result<ReleaseArgs, String> {
                 tarball = Some(PathBuf::from(path));
             }
             "--sha256" => {
+                if sha256.is_some() {
+                    return Err(format!("Duplicate --sha256 flag\n{usage}"));
+                }
                 i += 1;
                 let digest = args.get(i).ok_or_else(|| {
                     format!("--sha256 requires a 64-character hex digest\n{usage}")
@@ -672,5 +678,34 @@ prepare() {
         let updated = rewrite_pkgbuild_sha256(&content, SAMPLE_HASH_A).unwrap();
         assert_ne!(updated, content);
         assert!(updated.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
+    }
+
+    #[test]
+    fn parse_release_args_rejects_duplicate_tarball_and_sha256_flags() {
+        let dup_tarball = parse_release_args(&[
+            "1.0.0".to_string(),
+            "--tarball".to_string(),
+            "a.tar.gz".to_string(),
+            "--tarball".to_string(),
+            "b.tar.gz".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            dup_tarball.contains("Duplicate --tarball flag"),
+            "expected duplicate --tarball error, got: {dup_tarball}"
+        );
+
+        let dup_sha256 = parse_release_args(&[
+            "1.0.0".to_string(),
+            "--sha256".to_string(),
+            SAMPLE_HASH_A.to_string(),
+            "--sha256".to_string(),
+            SAMPLE_HASH_B.to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            dup_sha256.contains("Duplicate --sha256 flag"),
+            "expected duplicate --sha256 error, got: {dup_sha256}"
+        );
     }
 }

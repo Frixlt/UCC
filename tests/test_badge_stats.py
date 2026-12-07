@@ -8,6 +8,7 @@ import functools
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,16 @@ test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
             )
 
+    def test_rejects_failed_status_even_with_zero_failed_count(self) -> None:
+        log = "test result: FAILED. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        with self.assertRaisesRegex(ValueError, "reported failures"):
+            badge_stats.parse_rust_test_log(log)
+
+        stats = badge_stats.parse_rust_test_log(log, require_passing=False)
+        self.assertEqual(stats.passed, 5)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.suites, 1)
+
 
 class CTestJunitParserTests(unittest.TestCase):
     def test_parses_single_testsuite_with_skipped(self) -> None:
@@ -109,6 +120,37 @@ class CTestJunitParserTests(unittest.TestCase):
             badge_stats.parse_ctest_junit("<not-xml")
         with self.assertRaises(ValueError):
             badge_stats.parse_ctest_junit("<testsuite name='empty' tests='0'/>")
+        with self.assertRaisesRegex(ValueError, "Unexpected JUnit XML root element"):
+            badge_stats.parse_ctest_junit("<results><testcase name='t1'/></results>")
+
+    def test_error_element_and_all_skipped_suite(self) -> None:
+        error_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="err" tests="2">
+  <testcase name="t1" status="run"/>
+  <testcase name="t2" status="run"><error message="segfault"/></testcase>
+</testsuite>
+"""
+        with self.assertRaisesRegex(ValueError, "reported failures"):
+            badge_stats.parse_ctest_junit(error_xml)
+        err_stats = badge_stats.parse_ctest_junit(error_xml, require_passing=False)
+        self.assertEqual(err_stats.passed, 1)
+        self.assertEqual(err_stats.failed, 1)
+        self.assertEqual(err_stats.skipped, 0)
+        self.assertEqual(err_stats.total, 2)
+
+        all_skipped_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="skipped_only" tests="2">
+  <testcase name="t1" status="notrun"><skipped/></testcase>
+  <testcase name="t2" status="disabled"/>
+</testsuite>
+"""
+        with self.assertRaisesRegex(ValueError, "0 passed tests"):
+            badge_stats.parse_ctest_junit(all_skipped_xml)
+        skipped_stats = badge_stats.parse_ctest_junit(all_skipped_xml, require_passing=False)
+        self.assertEqual(skipped_stats.passed, 0)
+        self.assertEqual(skipped_stats.failed, 0)
+        self.assertEqual(skipped_stats.skipped, 2)
+        self.assertEqual(skipped_stats.total, 2)
 
 
 class DbusAndSpdxTests(unittest.TestCase):
@@ -331,6 +373,53 @@ class DbusAndSpdxTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 badge_stats.scan_spdx_coverage(non_git, require_full=False)
 
+    def test_scan_spdx_coverage_late_header_and_zero_eligible_files(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+        }
+        clean_env.update(
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            late_repo = Path(tmp) / "late_repo"
+            late_repo.mkdir()
+            subprocess.run(["git", "-C", str(late_repo), "init", "-q"], check=True, env=clean_env)
+            (late_repo / "line10.py").write_text(
+                "\n" * 9 + "# SPDX-License-Identifier: GPL-3.0-or-later\n",
+                encoding="utf-8",
+            )
+            (late_repo / "line11.py").write_text(
+                "\n" * 10 + "# SPDX-License-Identifier: GPL-3.0-or-later\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(late_repo), "add", "line10.py", "line11.py"],
+                check=True,
+                env=clean_env,
+            )
+            with self.assertRaisesRegex(ValueError, "line11.py"):
+                badge_stats.scan_spdx_coverage(late_repo, require_full=True)
+            stats = badge_stats.scan_spdx_coverage(late_repo, require_full=False)
+            self.assertEqual(stats.total, 2)
+            self.assertEqual(stats.covered, 1)
+            self.assertEqual(stats.missing, ("line11.py",))
+
+            empty_repo = Path(tmp) / "empty_repo"
+            empty_repo.mkdir()
+            subprocess.run(["git", "-C", str(empty_repo), "init", "-q"], check=True, env=clean_env)
+            (empty_repo / "README.md").write_text("# docs only\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(empty_repo), "add", "README.md"],
+                check=True,
+                env=clean_env,
+            )
+            with self.assertRaisesRegex(ValueError, "No eligible source files"):
+                badge_stats.scan_spdx_coverage(empty_repo, require_full=False)
+
     def test_live_repo_dbus_and_spdx(self) -> None:
         if (REPO_ROOT / ".git").exists():
             rc, _raw, data = _cached_live_scan_repo()
@@ -401,6 +490,53 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
 
         empty = badge_stats.SpdxStats(covered=0, total=0, missing=())
         self.assertEqual(empty.formatted_percent, "0.0%")
+
+    def test_red_badge_colors_and_json_file_mode_0644(self) -> None:
+        rust_fail_badge = badge_stats.build_tests_badge(
+            badge_stats.RustTestStats(passed=10, failed=1, ignored=0, suites=1),
+            badge_stats.CTestStats(passed=5, failed=0, skipped=0, total=5),
+        )
+        self.assertEqual(rust_fail_badge["color"], "red")
+
+        ctest_fail_badge = badge_stats.build_tests_badge(
+            badge_stats.RustTestStats(passed=10, failed=0, ignored=0, suites=1),
+            badge_stats.CTestStats(passed=4, failed=1, skipped=0, total=5),
+        )
+        self.assertEqual(ctest_fail_badge["color"], "red")
+
+        low_spdx_badge = badge_stats.build_spdx_badge(
+            badge_stats.SpdxStats(covered=9, total=10, missing=("a.rs",))
+        )
+        self.assertEqual(low_spdx_badge["message"], "90.0%")
+        self.assertEqual(low_spdx_badge["color"], "red")
+
+        zero_spdx_badge = badge_stats.build_spdx_badge(
+            badge_stats.SpdxStats(covered=0, total=0, missing=())
+        )
+        self.assertEqual(zero_spdx_badge["color"], "red")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "badge.json"
+            badge_stats._write_json(json_path, low_spdx_badge)
+            self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o644)
+
+    def test_check_freshness_cli_missing_existing_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_meta = Path(tmp) / "does-not-exist.json"
+            rc = badge_stats.main(
+                [
+                    "check-freshness",
+                    "--existing-meta",
+                    str(missing_meta),
+                    "--commit-sha",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "--commit-timestamp",
+                    "1700000500",
+                    "--run-number",
+                    "1",
+                ]
+            )
+            self.assertEqual(rc, 0)
 
     def test_staleness_guard_blocks_older_runs_and_commits(self) -> None:
         existing = {
@@ -796,6 +932,9 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 ),
                 0,
             )
+
+            for name in ("tests.json", "dbus.json", "spdx.json", "meta.json"):
+                self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o644)
 
             tests_payload = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
             self.assertEqual(tests_payload["message"], "1194 Rust · 25 CTest")

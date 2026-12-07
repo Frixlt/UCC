@@ -70,6 +70,7 @@ class SleepInstallTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
         violation = self.root / '.systemctl-guard-violation'
         self.assertFalse(
@@ -163,6 +164,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
             self.assertTrue(preserved.is_file())
             self.assertEqual(preserved.read_text(), original)
@@ -173,6 +175,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
@@ -181,12 +184,12 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             # A later daemon write must not be replaced with the old saved copy.
             settings.write_text('{"profiles":{"new":{}}}')
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True)
+                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertEqual(settings.read_text(), '{"profiles":{"new":{}}}')
             # Deleting a configuration intentionally must not resurrect stale data.
             settings.unlink()
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
-                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True)
+                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertFalse(settings.exists())
 
     def test_restore_from_preserved_settings_without_pacsave(self):
@@ -202,6 +205,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
             self.assertTrue(preserved.is_file())
             self.assertTrue(pending.is_file())
@@ -210,6 +214,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
@@ -233,6 +238,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
 
             self.assertEqual(settings.read_text(), '{"state":"recovered"}\n')
@@ -256,6 +262,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
 
             self.assertEqual(settings.read_text(), '{"live":true}\n')
@@ -281,6 +288,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
                  'test', str(SOURCE / 'ucc.install'), str(root)],
                 check=True,
+                timeout=30,
             )
 
             self.assertFalse(os.path.lexists(etc_dir / 'settings'))
@@ -318,6 +326,7 @@ class PkgbuildParallelismTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
         out_lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         self.assertEqual(len(out_lines), len(cases))
@@ -341,7 +350,7 @@ class PkgbuildParallelismTest(unittest.TestCase):
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
         clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
-        expected = subprocess.check_output(['nproc'], env=clean_env, text=True).strip()
+        expected = subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
         cases = [
             {},
             {'MAKEFLAGS': '-j'},

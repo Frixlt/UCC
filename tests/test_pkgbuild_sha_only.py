@@ -187,6 +187,59 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertFalse(is_pkgbuild_sha_only_diff("M\tPKGBUILD\n", raw, unified))
 
+    def test_rejects_duplicate_and_malformed_index_headers(self) -> None:
+        raw = ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
+        duplicate_index = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "index 1111111..2222222 100644\n"
+            "index 3333333..4444444 100644\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        self.assertFalse(is_pkgbuild_sha_only_diff("M\tPKGBUILD\n", raw, duplicate_index))
+
+        for bad_index in (
+            "index 1111111..2222222",
+            "index 1111111..2222222 120000",
+            "index 1111111..2222222 100644 extra",
+            "index 1111111.2222222 100644",
+            "index GGGGGGG..2222222 100644",
+            "index AAAAAAA..2222222 100644",
+            "index ..2222222 100644",
+            "index ",
+        ):
+            with self.subTest(index_line=bad_index):
+                unified = (
+                    "diff --git a/PKGBUILD b/PKGBUILD\n"
+                    f"{bad_index}\n"
+                    "--- a/PKGBUILD\n"
+                    "+++ b/PKGBUILD\n"
+                    "@@ -28 +28 @@\n"
+                    f"-_release_sha256='{SHA_A}'\n"
+                    f"+_release_sha256='{SHA_B}'\n"
+                )
+                self.assertFalse(is_pkgbuild_sha_only_diff("M\tPKGBUILD\n", raw, unified))
+
+        valid_exec_unified = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "index 1111111..2222222 100755\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        self.assertTrue(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100755 100755 1111111 2222222 M\tPKGBUILD\n",
+                valid_exec_unified,
+            )
+        )
+
     def test_rejects_symlink_mode_in_raw_diff(self) -> None:
         self.assertFalse(
             is_pkgbuild_sha_only_diff(
@@ -766,6 +819,65 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertEqual(stdout.getvalue(), "pkgbuild_sha_only=true\n")
 
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo, base_ref="--all"))
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo, head_ref="--all"))
+
+    def test_dkms_pkgbuild_sha_only_merge_commit_returns_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            dkms_pkgbuild = repo / "kernel/uwcc-rs/packaging/arch/PKGBUILD"
+            dkms_pkgbuild.parent.mkdir(parents=True)
+            dkms_pkgbuild.write_text(
+                f"pkgname=uwcc-dkms\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-dkms-sha")
+            dkms_pkgbuild.write_text(
+                f"pkgname=uwcc-dkms\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            self._git(repo, "commit", "-m", "chore(pkgbuild): update dkms _release_sha256")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-dkms-sha", "-m", "merge pr-dkms-sha")
+            self.assertTrue(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_pkgbuild_and_readme_merge_commit_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            readme = repo / "README.md"
+            readme.write_text("hello\n", encoding="utf-8")
+            self._git(repo, "add", "PKGBUILD", "README.md")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-pkgbuild-readme")
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            readme.write_text("hello world\n", encoding="utf-8")
+            self._git(repo, "add", "PKGBUILD", "README.md")
+            self._git(repo, "commit", "-m", "update sha and README")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-pkgbuild-readme", "-m", "merge pr-pkgbuild-readme")
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
 
 
 if __name__ == "__main__":

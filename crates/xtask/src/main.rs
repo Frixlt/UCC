@@ -1340,13 +1340,27 @@ fn format_with_preserved_comment(line: &str, code: &str, replacement: String) ->
 
 fn is_rpm_spec_section_boundary(line: &str) -> bool {
     let trimmed = line.trim_start();
-    ["%package", "%description", "%prep", "%changelog"]
-        .iter()
-        .any(|section| {
-            trimmed
-                .strip_prefix(section)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        })
+    [
+        "%package",
+        "%description",
+        "%prep",
+        "%build",
+        "%install",
+        "%check",
+        "%files",
+        "%pre",
+        "%post",
+        "%preun",
+        "%postun",
+        "%clean",
+        "%changelog",
+    ]
+    .iter()
+    .any(|section| {
+        trimmed
+            .strip_prefix(section)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
@@ -1781,22 +1795,27 @@ fn rewrite_manifest_version(
                 .map(|cur| cur != new_version)
                 .unwrap_or(true);
             let rpm_ver = format_tilde_version(new_version);
-            let mut found_ver = false;
-            for line in &mut lines {
+            let mut ver_idx: Option<usize> = None;
+            let mut found_dist_ver = false;
+            for (idx, line) in lines.iter_mut().enumerate() {
                 if is_rpm_spec_section_boundary(line) {
                     break;
                 }
                 if line.starts_with("Version:") {
                     *line = format!("Version:        {rpm_ver}");
-                    found_ver = true;
+                    ver_idx = Some(idx);
                 } else if line.starts_with("%global dist_version ") {
                     *line = format!("%global dist_version {new_version}");
+                    found_dist_ver = true;
                 } else if line.starts_with("Release:") && version_changed {
                     *line = "Release:        1%{?dist}".to_string();
                 }
             }
-            if !found_ver {
+            let Some(ver_idx) = ver_idx else {
                 return Err("Could not update Version: in ucc.spec".to_string());
+            };
+            if !found_dist_ver && new_version.contains('-') {
+                lines.insert(ver_idx, format!("%global dist_version {new_version}"));
             }
         }
         ManifestKind::PackageNix => {
@@ -2711,5 +2730,62 @@ mod tests {
             "exact duplicate must be deduplicated and distinct sources disambiguated"
         );
         assert!(sbom.contains("pkg:cargo/dup@1.0.0?source="));
+    }
+
+    #[test]
+    fn rpm_spec_inserts_dist_version_for_prerelease_and_respects_all_section_boundaries() {
+        let spec_no_dist_ver = concat!(
+            "Name:           ucc\n",
+            "Version:        1.2.0\n",
+            "Release:        2%{?dist}\n",
+            "%build\n",
+            "Version:        9.9.9\n",
+        );
+        let rewritten_pre =
+            rewrite_manifest_version(ManifestKind::RpmSpec, spec_no_dist_ver, "1.3.0-rc-1")
+                .unwrap();
+        assert!(rewritten_pre.contains(
+            "Name:           ucc\n%global dist_version 1.3.0-rc-1\nVersion:        1.3.0~rc.1\nRelease:        1%{?dist}\n"
+        ));
+        assert!(rewritten_pre.contains("%build\nVersion:        9.9.9\n"));
+        assert_eq!(
+            parse_manifest_version(ManifestKind::RpmSpec, &rewritten_pre).unwrap(),
+            "1.3.0-rc-1"
+        );
+
+        let rewritten_stable =
+            rewrite_manifest_version(ManifestKind::RpmSpec, spec_no_dist_ver, "1.3.0").unwrap();
+        assert!(!rewritten_stable.contains("%global dist_version"));
+        assert_eq!(
+            parse_manifest_version(ManifestKind::RpmSpec, &rewritten_stable).unwrap(),
+            "1.3.0"
+        );
+
+        for section in [
+            "%package",
+            "%description",
+            "%prep",
+            "%build",
+            "%install",
+            "%check",
+            "%files",
+            "%pre",
+            "%post",
+            "%preun",
+            "%postun",
+            "%clean",
+            "%changelog",
+        ] {
+            assert!(
+                is_rpm_spec_section_boundary(section),
+                "expected section boundary for {section}"
+            );
+            assert!(
+                is_rpm_spec_section_boundary(&format!("  {section} subpkg")),
+                "expected indented section boundary for {section}"
+            );
+        }
+        assert!(!is_rpm_spec_section_boundary("%global dist_version 1.3.0"));
+        assert!(!is_rpm_spec_section_boundary("%build_id"));
     }
 }

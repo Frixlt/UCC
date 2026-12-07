@@ -23,6 +23,7 @@ _DIFF_GIT_HEADER_TO_PATH: dict[str, str] = {
 _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
 _IN_PLACE_HUNK_RE = re.compile(r"^@@ -([1-9][0-9]*) \+\1 @@(?: .*)?$")
+_INDEX_HEADER_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+ (100644|100755)$")
 _FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 _GIT_TIMEOUT_SEC = 30
 
@@ -95,8 +96,8 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             if path is None or path in section_paths:
                 return False
             section_paths.add(path)
-            # [path, has_minus_header, has_plus_header, hunk_count, change_lines]
-            sections.append([path, False, False, 0, []])
+            # [path, has_index, has_minus_header, has_plus_header, hunk_count, change_lines]
+            sections.append([path, False, False, False, 0, []])
             current_idx = len(sections) - 1
             in_hunk = False
             continue
@@ -106,9 +107,9 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             if not _IN_PLACE_HUNK_RE.match(line):
                 return False
             section = sections[current_idx]
-            if not (section[1] and section[2]):
+            if not (section[2] and section[3]):
                 return False
-            section[3] = int(section[3]) + 1
+            section[4] = int(section[4]) + 1
             in_hunk = True
             continue
         if not in_hunk:
@@ -116,20 +117,23 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
                 return False
             section = sections[current_idx]
             section_path = str(section[0])
-            if line.startswith("index ") and not section[1]:
-                continue
-            if line == f"--- a/{section_path}" and not section[1]:
+            if line.startswith("index "):
+                if section[1] or section[2] or not _INDEX_HEADER_RE.match(line):
+                    return False
                 section[1] = True
                 continue
-            if line == f"+++ b/{section_path}" and section[1] and not section[2]:
+            if line == f"--- a/{section_path}" and not section[2]:
                 section[2] = True
+                continue
+            if line == f"+++ b/{section_path}" and section[2] and not section[3]:
+                section[3] = True
                 continue
             return False
         if line.startswith("\\"):
             return False
         if line.startswith(("+", "-")):
             assert current_idx is not None
-            change_lines = sections[current_idx][4]
+            change_lines = sections[current_idx][5]
             assert isinstance(change_lines, list)
             change_lines.append(line)
         else:
@@ -139,10 +143,10 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
         return False
 
     for section in sections:
-        has_minus = bool(section[1])
-        has_plus = bool(section[2])
-        hunk_count = int(section[3])
-        change_lines = section[4]
+        has_minus = bool(section[2])
+        has_plus = bool(section[3])
+        hunk_count = int(section[4])
+        change_lines = section[5]
         assert isinstance(change_lines, list)
         if not (has_minus and has_plus) or hunk_count != 1 or len(change_lines) != 2:
             return False

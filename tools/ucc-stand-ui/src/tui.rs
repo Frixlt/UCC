@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Read, Write};
 
-use crate::session::{StandSession, StandUiError};
+use crate::session::{StandSession, StandUiError, MAX_PLAY_BURST_STEPS};
 
 /// Interactive keyboard/command actions supported by the Stand TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub fn parse_tui_command(line: &str) -> Option<TuiAction> {
                 }
                 arg.parse::<usize>()
                     .ok()
-                    .filter(|&n| n > 0 && n <= 64)
+                    .filter(|&n| n > 0 && n <= MAX_PLAY_BURST_STEPS)
                     .map(TuiAction::Play)
             }
         },
@@ -89,6 +89,16 @@ pub fn apply_tui_action(
             Ok(true)
         }
         TuiAction::Play(steps) => {
+            if steps == 0 {
+                return Err(StandUiError::InvalidActionParameter(
+                    "play steps must be >= 1".to_owned(),
+                ));
+            }
+            if steps > MAX_PLAY_BURST_STEPS {
+                return Err(StandUiError::InvalidActionParameter(format!(
+                    "play steps {steps} exceeds maximum burst ({MAX_PLAY_BURST_STEPS})"
+                )));
+            }
             session.run_steps(steps)?;
             Ok(true)
         }
@@ -1026,5 +1036,23 @@ mod tests {
                 display_width(line)
             );
         }
+    }
+
+    #[test]
+    fn apply_tui_action_rejects_out_of_range_play_burst_steps() {
+        let mut session = StandSession::new(10, "tui-play-burst-bounds");
+        let err_zero = apply_tui_action(&mut session, TuiAction::Play(0)).unwrap_err();
+        assert!(
+            matches!(err_zero, StandUiError::InvalidActionParameter(_)),
+            "expected InvalidActionParameter for Play(0), got: {err_zero:?}"
+        );
+        let err_over =
+            apply_tui_action(&mut session, TuiAction::Play(MAX_PLAY_BURST_STEPS + 1)).unwrap_err();
+        assert!(
+            matches!(err_over, StandUiError::InvalidActionParameter(_)),
+            "expected InvalidActionParameter for Play(65), got: {err_over:?}"
+        );
+        assert_eq!(session.current_step(), 0);
+        assert_eq!(session.active_frames().len(), 1);
     }
 }

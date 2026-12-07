@@ -556,6 +556,7 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
             tmp_path = Path(fh.name)
             fh.write(serialized)
             fh.flush()
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:
