@@ -2100,14 +2100,24 @@ impl FourWayOracle {
         source: SafetySource,
     ) -> InvariantOutcome {
         if let Some(cfg) = trace.extended.thermal_causality {
+            let limits = self.contract.limits();
             let raw_floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
-            let floor_c = if raw_floor_c == 0.0 { 0.0 } else { raw_floor_c };
+            let contract_floor_c =
+                limits.thermal_ambient_min_c - limits.thermal_ambient_max_tolerance_c;
+            let floor_c = {
+                let eff = raw_floor_c.max(contract_floor_c);
+                if eff == 0.0 { 0.0 } else { eff }
+            };
+            let effective_max_slew = cfg.max_slew_c_per_s.min(limits.thermal_max_slew_c_per_s);
             if !cfg.ambient_temp_c.is_finite()
                 || !cfg.ambient_tolerance_c.is_finite()
                 || !cfg.max_slew_c_per_s.is_finite()
+                || !raw_floor_c.is_finite()
                 || !floor_c.is_finite()
+                || !effective_max_slew.is_finite()
                 || cfg.ambient_tolerance_c < 0.0
                 || cfg.max_slew_c_per_s <= 0.0
+                || effective_max_slew <= 0.0
             {
                 return InvariantOutcome::violation(
                     INV_HW_THERMAL_PHYSICAL_CAUSALITY,
@@ -2170,14 +2180,14 @@ impl FourWayOracle {
                                     let dt_s =
                                         (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
                                     let slew = (t - prev_t).abs() / dt_s;
-                                    if !slew.is_finite() || slew > cfg.max_slew_c_per_s {
+                                    if !slew.is_finite() || slew > effective_max_slew {
                                         return Some(InvariantOutcome::violation(
                                         INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                                         domain,
                                         source,
                                         format!(
                                             "{label} |dT/dt| = {slew:.2} C/s exceeded physical causality ceiling {:.2} C/s",
-                                            cfg.max_slew_c_per_s
+                                            effective_max_slew
                                         ),
                                         Some(sample.timestamp_ns),
                                     ));

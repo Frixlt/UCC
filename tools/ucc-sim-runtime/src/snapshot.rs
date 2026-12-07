@@ -161,6 +161,18 @@ impl WorldSnapshot {
             .params
             .validate()
             .map_err(|e| format!("invalid plant_state.params in WorldSnapshot: {e}"))?;
+        if !self.hardware_state.cpu_temp_c.is_finite()
+            || !self.hardware_state.ambient_temp_c.is_finite()
+            || !self.hardware_state.r_th_base.is_finite()
+            || self.hardware_state.r_th_base <= 0.0
+            || !self.hardware_state.c_th.is_finite()
+            || self.hardware_state.c_th <= 0.0
+        {
+            return Err("invalid hardware_state thermal values in WorldSnapshot".to_owned());
+        }
+        if !self.oracle_state.observed_max_temp_c.is_finite() {
+            return Err("invalid oracle_state.observed_max_temp_c in WorldSnapshot".to_owned());
+        }
         if !plant.cpu_temp_c.is_finite()
             || !plant.gpu_temp_c.is_finite()
             || !plant.heatsink_temp_c.is_finite()
@@ -175,6 +187,39 @@ impl WorldSnapshot {
             || plant.pump_duty_pct > 100
         {
             return Err("invalid plant_state runtime values in WorldSnapshot".to_owned());
+        }
+        for (key, profile) in &plant.active_profiles {
+            if key != profile.kind_key() {
+                return Err(format!(
+                    "mismatched plant_state.active_profiles key '{key}' for profile '{}'",
+                    profile.kind_key()
+                ));
+            }
+            let valid = match profile {
+                crate::plant::AdversarialProfile::Nominal
+                | crate::plant::AdversarialProfile::FanStuckZero
+                | crate::plant::AdversarialProfile::PumpFailure => true,
+                crate::plant::AdversarialProfile::WorstCaseAmbient { ambient_temp_c } => {
+                    ambient_temp_c.is_finite()
+                }
+                crate::plant::AdversarialProfile::DustCloggedHeatsink {
+                    resistance_multiplier,
+                } => resistance_multiplier.is_finite() && *resistance_multiplier >= 1.0,
+                crate::plant::AdversarialProfile::SuddenLoadStep {
+                    cpu_power_w,
+                    gpu_power_w,
+                } => {
+                    cpu_power_w.is_finite()
+                        && *cpu_power_w >= 0.0
+                        && gpu_power_w.is_finite()
+                        && *gpu_power_w >= 0.0
+                }
+            };
+            if !valid {
+                return Err(format!(
+                    "invalid plant_state.active_profiles entry '{key}' in WorldSnapshot"
+                ));
+            }
         }
         Ok(())
     }

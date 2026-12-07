@@ -376,6 +376,7 @@ impl SimRuntime {
                 v
             })?;
         self.ports.set_cpu_temp(out.cpu_temp_c);
+        self.ports.hardware.ambient_temp_c = canonicalize_f64(self.plant.ambient_temp_c);
         let peak_temp_c = out.peak_cpu_temp_c.max(out.peak_gpu_temp_c);
         if peak_temp_c > self.oracle.observed_max_temp_c {
             self.oracle.observed_max_temp_c = canonicalize_f64(peak_temp_c);

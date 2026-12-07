@@ -460,6 +460,18 @@ const fn default_battery_min_hysteresis_pct() -> u8 {
     5
 }
 
+const fn default_thermal_ambient_min_c() -> f64 {
+    -20.0
+}
+
+const fn default_thermal_ambient_max_tolerance_c() -> f64 {
+    20.0
+}
+
+const fn default_thermal_max_slew_c_per_s() -> f64 {
+    25_000.0
+}
+
 /// Physical, boardview, and public-spec safety thresholds independent of external specs (B6).
 ///
 /// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
@@ -531,6 +543,27 @@ pub struct SafetyLimits {
     /// Minimum required hysteresis gap between battery charge start and end percentages (F-22).
     #[serde(default = "default_battery_min_hysteresis_pct")]
     pub battery_min_hysteresis_pct: u8,
+    /// Independent lower bound for physical ambient intake temperature in degrees Celsius (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_ambient_min_c",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_ambient_min_c: f64,
+    /// Independent upper bound for ambient tolerance margin in degrees Celsius (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_ambient_max_tolerance_c",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_ambient_max_tolerance_c: f64,
+    /// Independent upper bound for physical temperature slew rate in C/s (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_max_slew_c_per_s",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_max_slew_c_per_s: f64,
 }
 
 impl Default for SafetyLimits {
@@ -553,6 +586,9 @@ impl Default for SafetyLimits {
             battery_end_min_pct: default_battery_end_min_pct(),
             battery_end_max_pct: default_battery_end_max_pct(),
             battery_min_hysteresis_pct: default_battery_min_hysteresis_pct(),
+            thermal_ambient_min_c: default_thermal_ambient_min_c(),
+            thermal_ambient_max_tolerance_c: default_thermal_ambient_max_tolerance_c(),
+            thermal_max_slew_c_per_s: default_thermal_max_slew_c_per_s(),
         }
     }
 }
@@ -687,6 +723,18 @@ impl SafetyLimits {
         {
             return Err(CatalogValidationError::InvalidLimits {
                 reason: "battery_start_max_pct + battery_min_hysteresis_pct must not exceed battery_end_max_pct"
+                    .to_owned(),
+            });
+        }
+        if !self.thermal_ambient_min_c.is_finite()
+            || !self.thermal_ambient_max_tolerance_c.is_finite()
+            || !self.thermal_max_slew_c_per_s.is_finite()
+            || self.thermal_ambient_min_c >= self.cpu_temp_max_c
+            || self.thermal_ambient_max_tolerance_c < 0.0
+            || self.thermal_max_slew_c_per_s <= 0.0
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "thermal causality limits must be finite with ambient_min < cpu_temp_max, tolerance >= 0, max_slew > 0"
                     .to_owned(),
             });
         }

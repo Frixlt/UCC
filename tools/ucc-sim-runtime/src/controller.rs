@@ -39,6 +39,7 @@ pub enum WriteState {
 
 /// A single journaled write entry in a profile transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalEntry {
     pub op_id: u64,
     pub resource: ResourceKey,
@@ -154,6 +155,7 @@ pub struct ResumeReconcileReport {
 
 /// Serializable state of M16 controllers stored in `WorldSnapshot::controller_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControllerState {
     pub next_tx_id: u64,
     pub health: ControllerHealth,

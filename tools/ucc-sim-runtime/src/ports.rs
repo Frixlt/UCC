@@ -151,6 +151,7 @@ pub struct AuthToken {
 
 /// Typed hardware mutation command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectCommand {
     pub tx_id: u64,
     pub resource: ResourceKey,
@@ -227,6 +228,7 @@ pub enum CasOutcome {
 
 /// A single simulated hardware resource slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceSlot {
     pub value: ResourceValue,
     pub rev: u64,
@@ -238,6 +240,7 @@ pub struct ResourceSlot {
 
 /// Serializable hardware state stored in `WorldSnapshot::hardware_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HardwareState {
     pub resources: BTreeMap<ResourceKey, ResourceSlot>,
     #[serde(
@@ -347,6 +350,7 @@ impl Default for HardwareState {
 
 /// In-flight operation record tracked in `ExecutionState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingOp {
     pub op_id: u64,
     pub command: EffectCommand,
@@ -357,6 +361,7 @@ pub struct PendingOp {
 
 /// Serializable execution port state stored in `WorldSnapshot::execution_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionState {
     pub lifecycle: LifecycleState,
     pub ownership: OwnershipState,
@@ -367,6 +372,7 @@ pub struct ExecutionState {
 
 /// A durable journal record stored in `PersistenceState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DurableJournalRecord {
     pub seq: u64,
     pub tx_id: u64,
@@ -380,6 +386,7 @@ pub struct DurableJournalRecord {
 
 /// Serializable persistence state stored in `WorldSnapshot::persistence_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersistenceState {
     pub records: Vec<DurableJournalRecord>,
     pub journal_corrupted: bool,
@@ -1071,14 +1078,22 @@ impl SimExecutionPorts {
         if let Some(mode_slot) = self.hardware.resources.get(&ResourceKey::FanMode) {
             if matches!(&mode_slot.value, ResourceValue::Text(mode) if mode == "auto") {
                 let t = self.hardware.cpu_temp_c;
-                if !t.is_finite() || t >= 85.0 {
-                    return 100;
+                let auto_duty = if !t.is_finite() || t >= 85.0 {
+                    100
+                } else if t <= 50.0 {
+                    30
+                } else {
+                    let duty = 30.0 + ((t - 50.0) / 35.0) * 70.0;
+                    duty.round().clamp(30.0, 100.0) as u8
+                };
+                if let Some(fan_slot) = self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
+                    if fan_slot.thermal_override_active {
+                        if let ResourceValue::Int(v) = fan_slot.value {
+                            return auto_duty.max(v.clamp(0, 100) as u8);
+                        }
+                    }
                 }
-                if t <= 50.0 {
-                    return 30;
-                }
-                let duty = 30.0 + ((t - 50.0) / 35.0) * 70.0;
-                return duty.round().clamp(30.0, 100.0) as u8;
+                return auto_duty;
             }
         }
         match self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
