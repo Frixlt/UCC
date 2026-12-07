@@ -2,6 +2,7 @@
 """Check upgrade decisions against systemctl's real offline unit-file handling."""
 from pathlib import Path
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -554,6 +555,10 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 self.assertIn('macro:systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service', logged)
                 self.assertIn('macro:systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service', logged)
                 self.assertNotIn('rm ', logged)
+                if count == '1':
+                    self.assertNotIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
+                elif os.path.isdir('/run/systemd/system'):
+                    self.assertIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
 
             # %postun on upgrade/rollback ($1=1): must NOT reload dbus as uninstall
             postun_script = f'set -e\n{macro_stubs}\n{_rewrite_macros(postun_body)}\n'
@@ -671,9 +676,9 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
 
             patched_script = root / 'uwcc-dkms.install'
             script_text = dkms_install.read_text()
-            script_text = script_text.replace('/run/systemd/system', f'{root}/run/systemd/system')
-            script_text = script_text.replace('/sys/class/hidraw', f'{root}/sys/class/hidraw')
-            script_text = script_text.replace('/sys/module/uwcc_rs', f'{root}/sys/module/uwcc_rs')
+            script_text = script_text.replace('/run/systemd/system', shlex.quote(f'{root}/run/systemd/system'))
+            script_text = script_text.replace('/sys/class/hidraw', f'{shlex.quote(str(root))}/sys/class/hidraw')
+            script_text = script_text.replace('/sys/module/uwcc_rs', shlex.quote(f'{root}/sys/module/uwcc_rs'))
             patched_script.write_text(script_text)
 
             env = _sanitized_bash_env({

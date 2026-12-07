@@ -145,6 +145,9 @@ fi
 %systemd_user_post ucc-desktop-tray.service ucc-session-agent.service
 
 %preun
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+  systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+fi
 %systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service
 %systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service
 

@@ -249,8 +249,30 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         "release.yml verify job must fetch full git history (fetch-depth: 0) for release-gate commit ancestry verification"
     );
     assert!(
-        !dist_block.contains("fetch-depth: 0"),
-        "release.yml downstream jobs (dist/publish/arch-packages) should stay shallow"
+        dist_only.contains("fetch-depth: 0"),
+        "release.yml dist job must fetch full git history (fetch-depth: 0) for candidate-manifest GA git-ancestry verification"
+    );
+    let publish_marker = "
+  publish:
+";
+    let arch_marker = "
+  arch-packages:
+";
+    let publish_start = dist_block
+        .find(publish_marker)
+        .expect("release.yml must define publish job");
+    let arch_start = dist_block
+        .find(arch_marker)
+        .expect("release.yml must define arch-packages job");
+    let publish_only = &dist_block[publish_start..arch_start];
+    let arch_block = &dist_block[arch_start..];
+    assert!(
+        publish_only.contains("fetch-depth: 0"),
+        "release.yml publish job must fetch full git history (fetch-depth: 0) for pre-publish GA git-ancestry verification"
+    );
+    assert!(
+        !arch_block.contains("fetch-depth: 0"),
+        "release.yml arch-packages/publish-arch-pages jobs should stay shallow"
     );
     let win_check = filter_hash_comment_lines(
         &fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
@@ -758,8 +780,9 @@ fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels
 
 /// A4-RC-004: CI must build and stage `ucc-session-agent` on the exact same SHA alongside
 /// `interop_daemon` and `ucc-import-check`, pass `-DUCC_SESSION_AGENT_BIN=` to CMake, and
-/// `tests/CMakeLists.txt` must stage it via POST_BUILD or fail with FATAL_ERROR under
-/// `UCC_STRICT_TEST_DEPS` when missing.
+/// `tests/CMakeLists.txt` must normalize, validate, and stage it via an OUTPUT/DEPENDS custom
+/// target (`stage_ucc_session_agent`) or fail with FATAL_ERROR under `UCC_STRICT_TEST_DEPS`
+/// when missing.
 #[test]
 fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
     let root = workspace_root();
@@ -831,9 +854,29 @@ fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
         "tests/CMakeLists.txt must define UCC_SESSION_AGENT_BIN cache variable"
     );
     assert!(
-        tests_cmake.contains("add_custom_command(TARGET test_gui_audit POST_BUILD")
-            && tests_cmake.contains("$<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"),
-        "tests/CMakeLists.txt must stage UCC_SESSION_AGENT_BIN via POST_BUILD to $<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"
+        tests_cmake.contains(
+            r#"cmake_path(ABSOLUTE_PATH UCC_SESSION_AGENT_BIN BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_session_agent_bin)"#
+        ) && tests_cmake.contains(r#"NOT EXISTS "${_ucc_session_agent_bin}""#)
+            && tests_cmake.contains(r#"COMMAND test -x "${_ucc_session_agent_bin}""#),
+        "tests/CMakeLists.txt must normalize UCC_SESSION_AGENT_BIN with cmake_path(ABSOLUTE_PATH ...) and validate ${{_ucc_session_agent_bin}}"
+    );
+    assert!(
+        tests_cmake.contains(r#"if(NOT _ucc_agent_exec_rc STREQUAL "0")"#)
+            && !tests_cmake.contains("if(NOT _ucc_agent_exec_rc EQUAL 0)"),
+        "tests/CMakeLists.txt must compare _ucc_agent_exec_rc with STREQUAL \"0\" so spawn errors do not coerce to 0"
+    );
+    assert!(
+        !tests_cmake.contains("add_custom_command(TARGET test_gui_audit POST_BUILD")
+            && tests_cmake.contains(
+                r#"set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")"#
+            )
+            && tests_cmake.contains(r#"OUTPUT "${_ucc_staged_session_agent}""#)
+            && tests_cmake.contains(r#"DEPENDS "${_ucc_session_agent_bin}""#)
+            && tests_cmake.contains(
+                r#"add_custom_target(stage_ucc_session_agent DEPENDS "${_ucc_staged_session_agent}")"#
+            )
+            && tests_cmake.contains("add_dependencies(test_gui_audit stage_ucc_session_agent)"),
+        "tests/CMakeLists.txt must stage ${{_ucc_session_agent_bin}} via an OUTPUT/DEPENDS custom command attached through stage_ucc_session_agent"
     );
     assert!(
         tests_cmake.contains("elseif(UCC_STRICT_TEST_DEPS)")

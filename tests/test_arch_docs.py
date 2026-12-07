@@ -5037,6 +5037,25 @@ UNBLOCKED only here
                     fail_errs,
                 )
 
+            # Negative control 5c (R6): required_suites with passed == 0
+            with self.subTest("required_suites_passed_zero"):
+                mut = copy.deepcopy(base_manifest)
+                mut["required_suites"][0]["passed"] = 0
+                mut_path = art_dir / "mut_passed_zero.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                pass_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("`passed` must be an integer > 0" in e for e in pass_errs),
+                    pass_errs,
+                )
+
             # Negative control 6: CLI flag guards
             with self.subTest("cli_rejects_candidate_manifest_in_design_mode"):
                 err_buf = io.StringIO()
@@ -5281,6 +5300,169 @@ UNBLOCKED only here
                     trust_anchors_path=anchors_path,
                 )
                 self.assertEqual(v2_errs, [], f"2.0.0 manifest should accept 1.2.0 reused component evidence: {v2_errs}")
+
+            # Negative control 12 (R6): consistent tested_source_tree_sha mutation and component_digest
+            # mutation/deletion without re-signing MUST fail hybrid signature verification.
+            with self.subTest("consistent_tested_source_tree_sha_and_component_digest_fail_signature"):
+                new_source_sha = "e" * 40
+                mut_sha_manifest = copy.deepcopy(base_manifest)
+                mut_sha_manifest["source_tree_sha"] = new_source_sha
+                mut_sha_manifest["evidence_refs"] = ["evidence/STAND.TIER2.evidence.json"]
+                mut_sha_path = art_dir / "mut_consistent_tested_sha.json"
+                mut_sha_path.write_text(json.dumps(mut_sha_manifest, indent=2), encoding="utf-8")
+
+                ev_post_path = root / "evidence" / "STAND.TIER2.evidence.json"
+                try:
+                    tampered_post = copy.deepcopy(ev_post)
+                    tampered_post["tested_source_tree_sha"] = new_source_sha
+                    ev_post_path.write_text(json.dumps(tampered_post, indent=2), encoding="utf-8")
+                    tested_sha_sig_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        mut_sha_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertTrue(
+                        any(
+                            "signature verification failed" in e and "STAND.TIER2" in e
+                            for e in tested_sha_sig_errs
+                        ),
+                        tested_sha_sig_errs,
+                    )
+                finally:
+                    ev_post_path.write_text(json.dumps(ev_post, indent=2), encoding="utf-8")
+
+                ev_comp = build_signed_evidence(
+                    req_id="M16.COMP",
+                    release_revision=source_tree_sha,
+                    art_path="ucc-1.2.0.tar.gz",
+                    art_bytes=tarball_bytes,
+                    target_triple=target_triple,
+                    component_digest=tarball_sha,
+                )
+                ev_comp_path = root / "evidence" / "M16.COMP.evidence.json"
+                mut_comp_manifest = copy.deepcopy(base_manifest)
+                mut_comp_manifest["evidence_refs"] = ["evidence/M16.COMP.evidence.json"]
+                mut_comp_path = art_dir / "mut_comp_digest_sig.json"
+                mut_comp_path.write_text(json.dumps(mut_comp_manifest, indent=2), encoding="utf-8")
+                try:
+                    ev_comp_path.write_text(json.dumps(ev_comp, indent=2), encoding="utf-8")
+                    comp_ok_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        mut_comp_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertEqual(comp_ok_errs, [], f"Baseline signed component_digest evidence should pass: {comp_ok_errs}")
+
+                    tampered_comp_mut = copy.deepcopy(ev_comp)
+                    tampered_comp_mut["component_digest"] = "1" * 64
+                    ev_comp_path.write_text(json.dumps(tampered_comp_mut, indent=2), encoding="utf-8")
+                    comp_mut_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        mut_comp_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertTrue(
+                        any(
+                            "signature verification failed" in e and "M16.COMP" in e
+                            for e in comp_mut_errs
+                        ),
+                        comp_mut_errs,
+                    )
+
+                    tampered_comp_del = copy.deepcopy(ev_comp)
+                    del tampered_comp_del["component_digest"]
+                    ev_comp_path.write_text(json.dumps(tampered_comp_del, indent=2), encoding="utf-8")
+                    comp_del_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        mut_comp_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertTrue(
+                        any(
+                            "signature verification failed" in e and "M16.COMP" in e
+                            for e in comp_del_errs
+                        ),
+                        comp_del_errs,
+                    )
+                finally:
+                    if ev_comp_path.exists():
+                        ev_comp_path.unlink()
+
+            # Negative control 13 (R6): reverse RELEASE_ORDER rejection
+            # 1.2.0 manifest rejects 2.0.0 reused component (rank 2 > rank 1), and
+            # 2.0.0 manifest rejects 1.2.0 direct evidence_refs entry.
+            with self.subTest("reverse_release_order_rejection"):
+                ev_reused_v2 = build_signed_evidence(
+                    req_id="STAND.DRIVER.V2",
+                    release_revision=reused_source_sha,
+                    art_path="evidence/artifacts/uwcc_driver_report.json",
+                    art_bytes=reused_driver_bytes,
+                    target_triple=target_triple,
+                    component_digest=reused_digest,
+                    target_release="2.0.0",
+                    workflow="local-driver-in-vm-attestation",
+                )
+                ev_reused_v2_path = root / "evidence" / "STAND.DRIVER.V2.evidence.json"
+                ev_reused_v2_path.write_text(json.dumps(ev_reused_v2, indent=2), encoding="utf-8")
+
+                mut_v12_reused_v2 = copy.deepcopy(base_manifest)
+                mut_v12_reused_v2["reused_components"][0]["evidence_ref"] = (
+                    "evidence/STAND.DRIVER.V2.evidence.json"
+                )
+                mut_v12_reused_v2_path = art_dir / "mut_v12_reused_v2.json"
+                mut_v12_reused_v2_path.write_text(
+                    json.dumps(mut_v12_reused_v2, indent=2), encoding="utf-8"
+                )
+                rev_reused_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_v12_reused_v2_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any(
+                        "target_release" in e and "2.0.0" in e and "1.2.0" in e
+                        for e in rev_reused_errs
+                    ),
+                    rev_reused_errs,
+                )
+
+                mut_v2_direct_v12 = copy.deepcopy(base_manifest)
+                mut_v2_direct_v12["release_version"] = "2.0.0"
+                mut_v2_direct_v12["evidence_refs"] = ["evidence/M16.CORE.evidence.json"]
+                mut_v2_direct_v12_path = art_dir / "mut_v2_direct_v12.json"
+                mut_v2_direct_v12_path.write_text(
+                    json.dumps(mut_v2_direct_v12, indent=2), encoding="utf-8"
+                )
+                rev_direct_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_v2_direct_v12_path,
+                    artifacts_dir=art_dir,
+                    release_version="2.0.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any(
+                        "target_release" in e and "1.2.0" in e and "2.0.0" in e
+                        for e in rev_direct_errs
+                    ),
+                    rev_direct_errs,
+                )
 
 
 if __name__ == "__main__":

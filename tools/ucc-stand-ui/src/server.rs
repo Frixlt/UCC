@@ -179,6 +179,7 @@ impl InteractiveGuiController {
         let res: Result<(), StandUiError> = (|| match req {
             GuiActionRequest::Step => {
                 self.session.step_forward()?;
+                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 st.mark_completed(1);
                 self.playback_clock.set_status(st);
@@ -186,6 +187,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::Back => {
                 self.session.step_back()?;
+                self.playback_clock.reset_signals();
                 self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
@@ -197,6 +199,7 @@ impl InteractiveGuiController {
                 Ok(())
             }
             GuiActionRequest::Pause => {
+                self.playback_clock.reset_signals();
                 self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
@@ -218,6 +221,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::Seek { step } => {
                 self.session.seek_to_step(step)?;
+                self.playback_clock.reset_signals();
                 self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
@@ -226,6 +230,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::Branch { name } => {
                 self.session.create_branch(name)?;
+                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 if st.phase == PlaybackPhase::Failed {
                     st.mark_idle();
@@ -237,6 +242,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::Switch { name } => {
                 self.session.switch_branch(&name)?;
+                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 if st.phase == PlaybackPhase::Failed {
                     st.mark_idle();
@@ -248,6 +254,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::FaultClear => {
                 self.session.clear_faults();
+                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 if st.phase == PlaybackPhase::Failed {
                     st.mark_idle();
@@ -259,6 +266,7 @@ impl InteractiveGuiController {
             }
             GuiActionRequest::ProfileReset => {
                 self.session.reset_profiles();
+                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 if st.phase == PlaybackPhase::Failed {
                     st.mark_idle();
@@ -349,6 +357,7 @@ let actionQueue = Promise.resolve();
 let inFlightActions = 0;
 function setActionButtonsDisabled(disabled) {
   document.querySelectorAll('.bar button').forEach((btn) => {
+    if (btn.id === 'btnPause' || btn.id === 'btnStop') return;
     btn.disabled = disabled;
   });
 }
@@ -495,8 +504,8 @@ document.getElementById('btnLoadFixture').addEventListener('click', () => {
   if (f !== 'custom') act({action:'select_fixture',fixture:f});
 });
 document.getElementById('btnPlay').addEventListener('click', () => act({action:'play',steps:5}));
-document.getElementById('btnPause').addEventListener('click', () => act({action:'pause'}));
-document.getElementById('btnStop').addEventListener('click', () => act({action:'stop'}));
+document.getElementById('btnPause').addEventListener('click', () => runAction({action:'pause'}));
+document.getElementById('btnStop').addEventListener('click', () => runAction({action:'stop'}));
 document.getElementById('btnStep').addEventListener('click', () => act({action:'step'}));
 document.getElementById('btnBack').addEventListener('click', () => act({action:'back'}));
 document.getElementById('btnReplay').addEventListener('click', () => act({action:'replay'}));
@@ -2955,6 +2964,10 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("await refresh(true);"));
         assert!(INTERACTIVE_GUI_HTML.contains("if (!name) return;"));
         assert!(INTERACTIVE_GUI_HTML.contains("refresh().finally(() => {"));
+        assert!(INTERACTIVE_GUI_HTML
+            .contains("if (btn.id === 'btnPause' || btn.id === 'btnStop') return;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("document.getElementById('btnPause').addEventListener('click', () => runAction({action:'pause'}));"));
+        assert!(INTERACTIVE_GUI_HTML.contains("document.getElementById('btnStop').addEventListener('click', () => runAction({action:'stop'}));"));
     }
 
     #[test]
@@ -2988,7 +3001,7 @@ mod tests {
         assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-WSr3f9r3lQa4+bYY9wXrtcH/FzmsombnFArgXDINjFE='"
+            "'sha256-R/sh/CELDp+r2e4AzBtuDKZzrOfQR4BEOre7k7EatDo='"
         );
 
         let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
@@ -3783,5 +3796,64 @@ Content-Length: {}
                 "step hook must observe cooperative {action_name} signal before Play finishes"
             );
         }
+    }
+
+    #[test]
+    fn stop_pause_step_keeps_playback_signal_synchronized_with_phase() {
+        use crate::session::PlaybackSignal;
+
+        let mut ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let control = ctrl.playback_control();
+
+        let st_stop = ctrl.apply(GuiActionRequest::Stop).unwrap();
+        assert_eq!(st_stop.operation_status.phase, PlaybackPhase::Stopped);
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Stopped);
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+
+        let st_pause = ctrl.apply(GuiActionRequest::Pause).unwrap();
+        assert_eq!(st_pause.operation_status.phase, PlaybackPhase::Paused);
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Paused);
+        assert_eq!(control.signal(), PlaybackSignal::Pause);
+
+        let st_step = ctrl.apply(GuiActionRequest::Step).unwrap();
+        assert_eq!(st_step.operation_status.phase, PlaybackPhase::Completed);
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Completed);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+
+        // Also verify Back and Seek clear a prior Stop signal when entering Paused,
+        // and Branch/Switch/FaultClear/ProfileReset clear prior signals.
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+        ctrl.apply(GuiActionRequest::Back).unwrap();
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Paused);
+        assert_eq!(control.signal(), PlaybackSignal::Pause);
+
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+        ctrl.apply(GuiActionRequest::Seek { step: 0 }).unwrap();
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Paused);
+        assert_eq!(control.signal(), PlaybackSignal::Pause);
+
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        ctrl.apply(GuiActionRequest::Branch {
+            name: "sync-branch".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        ctrl.apply(GuiActionRequest::Switch {
+            name: "main".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        ctrl.apply(GuiActionRequest::FaultClear).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+
+        ctrl.apply(GuiActionRequest::Stop).unwrap();
+        ctrl.apply(GuiActionRequest::ProfileReset).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
     }
 }

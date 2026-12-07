@@ -252,6 +252,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -299,18 +300,18 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ucc-e6-verify-bin
-          path: verify-artifact
+          path: ${{ runner.temp }}/verify-artifact
 
       - name: Generate and verify immutable candidate manifest
         run: |
           set -euo pipefail
-          chmod +x verify-artifact/ucc-e6-verify
-          test -x verify-artifact/ucc-e6-verify
-          test -s verify-artifact/verify-suite-counts.json
+          chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -s "$RUNNER_TEMP/verify-artifact/verify-suite-counts.json"
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           RUST_VERSION="$(rustc --version)"
-          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
           import hashlib
           import json
           import os
@@ -323,7 +324,7 @@ jobs:
           rust_version = os.environ["RUST_VERSION"]
           source_tree_sha = os.environ["GITHUB_SHA"]
           dist_dir = Path("dist")
-          verify_counts_path = Path("verify-artifact/verify-suite-counts.json")
+          verify_counts_path = Path(os.environ["RUNNER_TEMP"]) / "verify-artifact" / "verify-suite-counts.json"
 
           def sha256_file(p: Path) -> str:
               with open(p, "rb") as fh:
@@ -371,7 +372,7 @@ jobs:
               or (int(semver_match.group("major")) == 1 and int(semver_match.group("minor")) >= 2)
           )
           evidence_refs = (
-              sorted(p.as_posix() for p in Path("evidence").glob("*.evidence.json") if p.is_file())
+              sorted(p.as_posix() for p in Path("evidence").rglob("*.evidence.json") if p.is_file())
               if is_ga_12_plus
               else []
           )
@@ -430,7 +431,7 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
 
       - name: Upload release source tarball, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -461,6 +462,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Download staged release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -472,17 +474,17 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ucc-e6-verify-bin
-          path: verify-artifact
+          path: ${{ runner.temp }}/verify-artifact
 
       - name: Verify immutable candidate manifest before publication
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          chmod +x verify-artifact/ucc-e6-verify
-          test -x verify-artifact/ucc-e6-verify
+          chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -s release-assets/candidate-manifest.json
-          UCC_E6_VERIFY_BIN="verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
           VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
           import json
           import os

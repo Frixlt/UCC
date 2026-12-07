@@ -367,6 +367,11 @@ stderr: {}",
         ));
     }
     for pkg in &inventory.packages {
+        validate_workspace_member_path(
+            &inventory.workspace_root,
+            &pkg.manifest_path,
+            &format!("package `{}` manifest_path", pkg.name),
+        )?;
         if !check_file_not_symlink(&pkg.manifest_path)? {
             return Err(format!(
                 "package `{}` manifest_path does not exist or is not a file: {}",
@@ -374,6 +379,11 @@ stderr: {}",
                 pkg.manifest_path.display()
             ));
         }
+        validate_workspace_member_path(
+            &inventory.workspace_root,
+            &pkg.crate_root,
+            &format!("package `{}` crate_root", pkg.name),
+        )?;
         if !check_dir_not_symlink(&pkg.crate_root)? {
             return Err(format!(
                 "package `{}` crate_root does not exist or is not a directory: {}",
@@ -382,6 +392,11 @@ stderr: {}",
             ));
         }
         for target in &pkg.targets {
+            validate_workspace_member_path(
+                &inventory.workspace_root,
+                &target.src_path,
+                &format!("package `{}` target `{}` src_path", pkg.name, target.name),
+            )?;
             if !check_file_not_symlink(&target.src_path)? {
                 return Err(format!(
                     "package `{}` target `{}` src_path does not exist or is not a file: {}",
@@ -396,6 +411,64 @@ stderr: {}",
     Ok(inventory)
 }
 
+fn validate_workspace_member_path(
+    workspace_root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let rel = path.strip_prefix(workspace_root).map_err(|_| {
+        format!(
+            "{label} is outside workspace root {}: {}",
+            workspace_root.display(),
+            path.display()
+        )
+    })?;
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "{label} contains disallowed path traversal relative to workspace root {}: {}",
+            workspace_root.display(),
+            path.display()
+        ));
+    }
+    let rel_str = rel
+        .to_str()
+        .ok_or_else(|| format!("{label} is not valid UTF-8: {}", path.display()))?;
+    if !rel_str.is_empty() {
+        let _ = check_path_no_symlinks(workspace_root, rel_str)?;
+    }
+    Ok(())
+}
+
+fn check_existing_ancestors_no_symlinks(path: &Path, label: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{label} symlink is forbidden: {}", cur.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "symlink_metadata failed for {label} {}: {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs compiler/Clippy semantic lint enforcement (`clippy::disallowed_types` and
 /// `clippy::disallowed_methods`) against `manifest_path` using `clippy_conf_dir`
 /// (`CLIPPY_CONF_DIR`) and an isolated `CARGO_TARGET_DIR`.
@@ -406,6 +479,7 @@ pub fn run_semantic_clippy_check(
     target_dir: &Path,
 ) -> Result<(), String> {
     let _inventory = load_workspace_inventory(manifest_path)?;
+    check_existing_ancestors_no_symlinks(clippy_conf_dir, "clippy_conf_dir")?;
     if !check_dir_not_symlink(clippy_conf_dir)? {
         return Err(format!(
             "clippy config directory does not exist or is not a directory: {}",
@@ -420,6 +494,13 @@ pub fn run_semantic_clippy_check(
             clippy_conf_dir.display()
         ));
     }
+    let abs_clippy_conf_dir = fs::canonicalize(clippy_conf_dir).map_err(|err| {
+        format!(
+            "failed to canonicalize clippy_conf_dir {}: {err}",
+            clippy_conf_dir.display()
+        )
+    })?;
+    check_existing_ancestors_no_symlinks(target_dir, "target_dir")?;
     match fs::symlink_metadata(target_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -458,7 +539,7 @@ pub fn run_semantic_clippy_check(
             "-D",
             "clippy::disallowed_methods",
         ])
-        .env("CLIPPY_CONF_DIR", clippy_conf_dir)
+        .env("CLIPPY_CONF_DIR", &abs_clippy_conf_dir)
         .env("CARGO_TARGET_DIR", target_dir);
     if std::env::var_os("CARGO_INCREMENTAL").is_none() {
         cmd.env("CARGO_INCREMENTAL", "0");

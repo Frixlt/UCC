@@ -747,6 +747,7 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                 }
             },
             Some(TuiAction::Pause) => {
+                clock.reset_signals();
                 clock.pause();
                 let mut paused = clock.status();
                 paused.mark_paused();
@@ -778,8 +779,12 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                     Ok(true) => {
                         let mut st = clock.status();
                         match next_phase {
-                            Some(PlaybackPhase::Completed) => st.mark_completed(1),
+                            Some(PlaybackPhase::Completed) => {
+                                clock.reset_signals();
+                                st.mark_completed(1);
+                            }
                             Some(PlaybackPhase::Paused) => {
+                                clock.reset_signals();
                                 clock.pause();
                                 st.mark_paused();
                             }
@@ -789,6 +794,7 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
                             }
                             _ => {
                                 if st.phase == PlaybackPhase::Failed {
+                                    clock.reset_signals();
                                     st.mark_idle();
                                 } else {
                                     st.playing = false;
@@ -1321,5 +1327,159 @@ mod tests {
         );
         // Replay after Stop clears `stopped = false` and resets status to Idle.
         assert_eq!(writer.snapshots[6], (false, false, OperationStatus::idle()));
+    }
+
+    #[test]
+    fn interactive_tui_stop_pause_step_synchronizes_playback_signal() {
+        use crate::session::PlaybackSignal;
+
+        struct SignalObserverWriter {
+            buf: Vec<u8>,
+            ctrl: crate::session::PlaybackControl,
+            snapshots: Vec<(PlaybackSignal, bool, bool, OperationStatus)>,
+        }
+
+        impl io::Write for SignalObserverWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.snapshots.push((
+                    self.ctrl.signal(),
+                    self.ctrl.is_paused(),
+                    self.ctrl.is_stopped(),
+                    self.ctrl.status(),
+                ));
+                Ok(())
+            }
+        }
+
+        let mut session = StandSession::new(13, "tui-stop-pause-step-sync");
+        let mut clock = PlaybackClock::new();
+        let ctrl = clock.control();
+        let mut writer = SignalObserverWriter {
+            buf: Vec::new(),
+            ctrl: ctrl.clone(),
+            snapshots: Vec::new(),
+        };
+
+        let cmds = b"stop\npause\nstep\nstop\nback\nstop\nseek 0\nstop\nseek 99\nfault-clear\nq\n";
+        let summary = run_interactive_tui_with_clock(
+            &mut session,
+            &cmds[..],
+            &mut writer,
+            80,
+            false,
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(summary.commands_processed, 11);
+        assert_eq!(summary.final_step, 0);
+        assert!(!summary.playing);
+        assert_eq!(summary.operation_status.phase, PlaybackPhase::Stopped);
+        assert_eq!(ctrl.signal(), PlaybackSignal::Stop);
+
+        // Snapshots captured on each rendered prompt frame:
+        // [0] initial, [1] after stop, [2] after pause, [3] after step,
+        // [4] after stop, [5] after back, [6] after stop, [7] after seek 0,
+        // [8] after stop, [9] after seek 99 (failed), [10] after fault-clear (idle).
+        assert_eq!(writer.snapshots.len(), 11);
+        assert_eq!(
+            writer.snapshots[0],
+            (
+                PlaybackSignal::Continue,
+                false,
+                false,
+                OperationStatus::idle()
+            )
+        );
+        // Stop -> PlaybackSignal::Stop
+        assert_eq!(
+            writer.snapshots[1],
+            (
+                PlaybackSignal::Stop,
+                false,
+                true,
+                OperationStatus::stopped(0)
+            )
+        );
+        // Pause after Stop clears Stop flag -> PlaybackSignal::Pause
+        assert_eq!(
+            writer.snapshots[2],
+            (
+                PlaybackSignal::Pause,
+                true,
+                false,
+                OperationStatus::paused(0)
+            )
+        );
+        // StepForward after Pause clears Pause flag -> PlaybackSignal::Continue (no stop/pause signal)
+        assert_eq!(
+            writer.snapshots[3],
+            (
+                PlaybackSignal::Continue,
+                false,
+                false,
+                OperationStatus::completed(1)
+            )
+        );
+        // Stop -> PlaybackSignal::Stop
+        assert_eq!(
+            writer.snapshots[4],
+            (
+                PlaybackSignal::Stop,
+                false,
+                true,
+                OperationStatus::stopped(1)
+            )
+        );
+        // StepBack after Stop clears Stop flag -> PlaybackSignal::Pause
+        assert_eq!(
+            writer.snapshots[5],
+            (
+                PlaybackSignal::Pause,
+                true,
+                false,
+                OperationStatus::paused(1)
+            )
+        );
+        // Stop -> PlaybackSignal::Stop
+        assert_eq!(
+            writer.snapshots[6],
+            (
+                PlaybackSignal::Stop,
+                false,
+                true,
+                OperationStatus::stopped(1)
+            )
+        );
+        // Seek after Stop clears Stop flag -> PlaybackSignal::Pause
+        assert_eq!(
+            writer.snapshots[7],
+            (
+                PlaybackSignal::Pause,
+                true,
+                false,
+                OperationStatus::paused(1)
+            )
+        );
+        // Stop -> seek 99 (Failed) -> fault-clear (Idle) clears stale Stop signal
+        assert_eq!(
+            writer.snapshots[8],
+            (
+                PlaybackSignal::Stop,
+                false,
+                true,
+                OperationStatus::stopped(1)
+            )
+        );
+        assert_eq!(writer.snapshots[9].3.phase, PlaybackPhase::Failed);
+        assert_eq!(writer.snapshots[10].0, PlaybackSignal::Continue);
+        assert!(!writer.snapshots[10].1);
+        assert!(!writer.snapshots[10].2);
+        assert_eq!(writer.snapshots[10].3.phase, PlaybackPhase::Idle);
+        assert!(!writer.snapshots[10].3.playing);
     }
 }

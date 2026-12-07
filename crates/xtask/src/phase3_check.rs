@@ -1027,15 +1027,20 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     // (`crates/*/src` excluding `uccd` and `xtask`) so lock aliases defined in workspace
     // dependencies cannot hide a business lock in `UccdFacade`.
     let crates_dir = repo_root.join("crates");
-    if let Ok(Some(meta)) = check_path_no_symlinks(repo_root, "crates") {
-        if meta.is_dir() {
-            if let Ok(entries) = fs::read_dir(&crates_dir) {
+    match check_path_no_symlinks(repo_root, "crates") {
+        Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
+            Ok(entries) => {
                 let mut crate_names: Vec<String> = Vec::new();
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if name != "uccd" && name != "xtask" {
-                            crate_names.push(name.to_string());
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            if let Some(name) = entry.file_name().to_str() {
+                                if name != "uccd" && name != "xtask" {
+                                    crate_names.push(name.to_string());
+                                }
+                            }
                         }
+                        Err(err) => violations.push(format!("crates: dir entry error: {err}")),
                     }
                 }
                 crate_names.sort();
@@ -1075,7 +1080,10 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                     }
                 }
             }
-        }
+            Err(err) => violations.push(format!("crates: read_dir failed: {err}")),
+        },
+        Ok(_) => {}
+        Err(err) => violations.push(format!("crates: {err}")),
     }
 
     for (rel, cleaned) in &cleaned_files {
@@ -4929,5 +4937,43 @@ disallowed_types.priority = 0xZZ
         assert!(!report.uccd_facade_complexity.passed);
         assert!(!report.tools_workspace_hygiene.passed);
         assert!(!report.requirements_traceability_present.passed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round16_uccd_facade_complexity_fails_closed_on_crates_read_dir_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let crates_dir = tmp.path().join("crates");
+        let uccd_src = crates_dir.join("uccd/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::write(
+            uccd_src.join("facade.rs"),
+            "pub struct UccdFacade {\n    pub id: u32,\n}\n",
+        )
+        .unwrap();
+
+        // Execute-only (`0o111`) keeps `crates/uccd/src` traversable while making
+        // `fs::read_dir(crates_dir)` fail with EACCES for non-root users.
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o111)).unwrap();
+        let unreadable = fs::read_dir(&crates_dir).is_err();
+        let report = check_uccd_facade_complexity(tmp.path());
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if unreadable {
+            assert!(
+                !report.passed,
+                "unreadable crates/ dir must fail UCCD_FACADE_COMPLEXITY closed: {report:#?}"
+            );
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("crates: read_dir failed:")),
+                "expected crates read_dir failure violation, got: {:?}",
+                report.violations
+            );
+        }
     }
 }

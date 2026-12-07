@@ -1007,7 +1007,30 @@ def _verify_signed_evidence_record(
     rev = rec.get("release_revision")
     if not isinstance(rev, str) or not HEX_40_RE.match(rev):
         errs.append(f"{prefix}: invalid 40-hex `release_revision`.")
-    elif verify_revision:
+        rev_valid = False
+    else:
+        rev_valid = True
+
+    if "tested_source_tree_sha" in rec:
+        tested_sha = rec.get("tested_source_tree_sha")
+        if not isinstance(tested_sha, str) or not HEX_40_RE.match(tested_sha):
+            errs.append(f"{prefix}: invalid 40-hex `tested_source_tree_sha`.")
+        elif verify_revision:
+            if expected_revision is not None:
+                if tested_sha != expected_revision:
+                    errs.append(
+                        f"{prefix}: tested_source_tree_sha `{tested_sha}` != expected `{expected_revision}`."
+                    )
+            elif has_git:
+                if not _verify_git_commit_ancestor(repo_root, tested_sha, git_cache):
+                    errs.append(
+                        f"{prefix}: tested_source_tree_sha `{tested_sha}` is not a verified Git commit ancestor of HEAD."
+                    )
+            else:
+                errs.append(
+                    f"{prefix}: cannot verify `tested_source_tree_sha` without a Git repository or `--expected-revision`."
+                )
+    elif rev_valid and verify_revision:
         if expected_revision is not None:
             if rev != expected_revision:
                 errs.append(f"{prefix}: release_revision `{rev}` != expected `{expected_revision}`.")
@@ -1316,7 +1339,14 @@ def _verify_candidate_evidence_ref(
         )
         if not rel_ok and allow_earlier_release_line and governing_line in RELEASE_ORDER:
             target_rank = RELEASE_ORDER[governing_line]
-            if rec_rel in RELEASE_ORDER and RELEASE_ORDER[rec_rel] <= target_rank:
+            rec_line: str | None = None
+            if rec_rel in RELEASE_ORDER:
+                rec_line = rec_rel
+            elif not rec_rel.startswith("v"):
+                m_rel = SEMVER_RELEASE_RE.match(rec_rel)
+                if m_rel is not None and m_rel.group("prerelease") is None:
+                    rec_line = _governing_release_line(rec_rel)
+            if rec_line in RELEASE_ORDER and RELEASE_ORDER[rec_line] <= target_rank:
                 rel_ok = True
         if not rel_ok:
             errs.append(
@@ -1365,9 +1395,25 @@ def _verify_candidate_evidence_ref(
     if not isinstance(art_rel, str) or not art_rel.strip() or not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
         errs.append(f"{prefix}: missing valid `artifact_path` / 64-hex `artifact_sha256`.")
     else:
-        art_path = _resolve_repo_relative_file(repo_root, art_rel)
-        if art_path is None and artifacts_dir is not None:
+        matched_art: dict | None = None
+        if artifact_by_rel is not None and art_rel in artifact_by_rel:
+            matched_art = artifact_by_rel[art_rel]
+        elif artifact_by_name is not None:
+            if art_rel in artifact_by_name:
+                matched_art = artifact_by_name[art_rel]
+            else:
+                art_basename = Path(art_rel).name
+                if art_basename in artifact_by_name:
+                    matched_art = artifact_by_name[art_basename]
+
+        if matched_art is not None and artifacts_dir is not None:
             art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+            if art_path is None:
+                art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        else:
+            art_path = _resolve_repo_relative_file(repo_root, art_rel)
+            if art_path is None and artifacts_dir is not None:
+                art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
         if art_path is None:
             errs.append(f"{prefix}: artifact `{art_rel}` does not exist or escapes root.")
         else:
@@ -1398,16 +1444,6 @@ def _verify_candidate_evidence_ref(
                     f"{prefix}: evidence component_digest `{rec_comp_digest}` != reused component_digest `{expected_component_digest}`."
                 )
 
-        matched_art: dict | None = None
-        if artifact_by_rel is not None and art_rel in artifact_by_rel:
-            matched_art = artifact_by_rel[art_rel]
-        elif artifact_by_name is not None:
-            if art_rel in artifact_by_name:
-                matched_art = artifact_by_name[art_rel]
-            else:
-                art_basename = Path(art_rel).name
-                if art_basename in artifact_by_name:
-                    matched_art = artifact_by_name[art_basename]
         if matched_art is not None and matched_art.get("sha256") != art_sha:
             errs.append(
                 f"{prefix}: evidence artifact_sha256 `{art_sha}` != manifest artifact `{matched_art.get('name')}` sha256 `{matched_art.get('sha256')}`."

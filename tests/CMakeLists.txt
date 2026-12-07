@@ -140,21 +140,29 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     target_link_libraries(test_gui_audit PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     add_dependencies(test_gui_audit ucc-gui)
     if(NOT "${UCC_SESSION_AGENT_BIN}" STREQUAL "")
-      if(NOT EXISTS "${UCC_SESSION_AGENT_BIN}" OR IS_DIRECTORY "${UCC_SESSION_AGENT_BIN}")
-        message(FATAL_ERROR "UCC_SESSION_AGENT_BIN does not point to an existing executable file: ${UCC_SESSION_AGENT_BIN}")
+      cmake_path(ABSOLUTE_PATH UCC_SESSION_AGENT_BIN BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_session_agent_bin)
+      if(NOT EXISTS "${_ucc_session_agent_bin}" OR IS_DIRECTORY "${_ucc_session_agent_bin}")
+        message(FATAL_ERROR "UCC_SESSION_AGENT_BIN does not point to an existing executable file: ${_ucc_session_agent_bin}")
       endif()
       if(UNIX)
-        execute_process(COMMAND test -x "${UCC_SESSION_AGENT_BIN}" RESULT_VARIABLE _ucc_agent_exec_rc)
-        if(NOT _ucc_agent_exec_rc EQUAL 0)
-          message(FATAL_ERROR "UCC_SESSION_AGENT_BIN is not executable: ${UCC_SESSION_AGENT_BIN}")
+        execute_process(COMMAND test -x "${_ucc_session_agent_bin}" RESULT_VARIABLE _ucc_agent_exec_rc)
+        if(NOT _ucc_agent_exec_rc STREQUAL "0")
+          message(FATAL_ERROR "UCC_SESSION_AGENT_BIN is not executable: ${_ucc_session_agent_bin}")
         endif()
       endif()
-      add_custom_command(TARGET test_gui_audit POST_BUILD
+      set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")
+      add_custom_command(
+        OUTPUT "${_ucc_staged_session_agent}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-          "${UCC_SESSION_AGENT_BIN}"
-          "$<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"
+          "${_ucc_session_agent_bin}"
+          "${_ucc_staged_session_agent}"
+        DEPENDS "${_ucc_session_agent_bin}"
         COMMENT "Staging prebuilt ucc-session-agent for test_gui_audit"
+        VERBATIM
       )
+      add_custom_target(stage_ucc_session_agent DEPENDS "${_ucc_staged_session_agent}")
+      add_dependencies(test_gui_audit stage_ucc_session_agent)
     elseif(UCC_STRICT_TEST_DEPS)
       message(FATAL_ERROR "UCC_STRICT_TEST_DEPS=ON requires -DUCC_SESSION_AGENT_BIN=<path> for test_gui_audit (sessionAgentRelaysOnlyNotificationEvents)")
     else()
