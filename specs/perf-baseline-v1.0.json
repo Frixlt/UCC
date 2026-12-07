@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "status": "provisional_budget_pending_hil",
-  "baseline_commit": "23bceebb",
+  "baseline_commit": "0e1640a0",
   "reference_master_plan_baseline": "9164703",
   "notes": "Reference v1.2.0-dev performance budget and workspace inventory baseline updated to match all 12 workspace crates (including ucc-contracts and ucc-daemon-core), 10 versioned manifests, and 135 D-Bus methods.",
   "metrics": {
@@ -27,8 +27,8 @@
   "workspace_counts": {
     "workspace_crates": 12,
     "rust_source_files": 348,
-    "rust_loc": 254131,
-    "rust_tests": 1702,
+    "rust_loc": 255095,
+    "rust_tests": 1703,
     "kernel_uwcc_rs_files": 4,
     "dbus_methods": 135,
     "dbus_signals": 7,
@@ -36,8 +36,8 @@
     "crates": {
       "ucc-cli": {
         "rs_files": 35,
-        "loc": 12696,
-        "tests": 96
+        "loc": 12814,
+        "tests": 97
       },
       "ucc-config": {
         "rs_files": 28,
@@ -51,17 +51,17 @@
       },
       "ucc-core": {
         "rs_files": 26,
-        "loc": 11272,
+        "loc": 11278,
         "tests": 118
       },
       "ucc-daemon-core": {
         "rs_files": 43,
-        "loc": 22793,
+        "loc": 22910,
         "tests": 88
       },
       "ucc-dbus": {
         "rs_files": 23,
-        "loc": 19408,
+        "loc": 19454,
         "tests": 80
       },
       "ucc-desktop": {
@@ -86,7 +86,7 @@
       },
       "uccd": {
         "rs_files": 50,
-        "loc": 54675,
+        "loc": 55352,
         "tests": 290
       },
       "xtask": {
