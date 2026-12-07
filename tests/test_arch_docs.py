@@ -250,7 +250,7 @@ class ArchDocsConsistencyTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 check_arch_docs.main(["--mode", "design", "--target-release", "1.2.0"])
         self.assertEqual(ctx.exception.code, 2)
-        self.assertIn("--target-release is only valid with --mode release-gate", stderr.getvalue())
+        self.assertIn("--target-release is only valid with --mode rc-gate or --mode release-gate", stderr.getvalue())
 
     def test_dynamic_manifest_count_and_parity_enforcement(self) -> None:
         live_count = check_arch_docs.parse_versioned_manifests_count(
@@ -571,6 +571,8 @@ BLOCKED
                 json.dumps(
                     {
                         "schema_version": 3,
+                        "registry_epoch": 1,
+                        "trust_floor_epoch": 1,
                         "signers": [
                             {
                                 "key_id": "ci-release-signer-v3",
@@ -579,6 +581,8 @@ BLOCKED
                                 "ml_dsa_87_public_key_hex": ml_pub_hex,
                                 "key_fingerprint_sha256": fp_hex,
                                 "status": "active",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 1000,
                                 "allowed_workflows": [".github/workflows/build.yml"],
                             },
                             {
@@ -588,6 +592,9 @@ BLOCKED
                                 "ml_dsa_87_public_key_hex": ml_pub_hex,
                                 "key_fingerprint_sha256": fp_hex,
                                 "status": "revoked",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 1000,
+                                "revoked_at_epoch": 1,
                                 "allowed_workflows": [".github/workflows/build.yml"],
                             },
                         ],
@@ -745,7 +752,7 @@ BLOCKED
             bad_rev_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_rev="f" * 40)
             ev_first.write_text(json.dumps(bad_rev_rec), encoding="utf-8")
             errs_bad_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
-            self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_bad_git), errs_bad_git)
+            self.assertTrue(any("!= Git HEAD" in e for e in errs_bad_git), errs_bad_git)
 
             # Existing commit on an unrelated orphan branch (not an ancestor of HEAD) must also FAIL
             orig_branch = subprocess.check_output(
@@ -761,7 +768,7 @@ BLOCKED
             ev_first.write_text(json.dumps(orphan_rev_rec), encoding="utf-8")
             errs_orphan_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
             self.assertTrue(
-                any("not a verified Git commit ancestor of HEAD" in e for e in errs_orphan_git),
+                any("!= Git HEAD" in e for e in errs_orphan_git),
                 errs_orphan_git,
             )
 
@@ -1380,17 +1387,21 @@ BLOCKED
         )
 
     def test_release_gate_auto_routing_for_rc_and_ga_versions(self) -> None:
-        # Prerelease tags route to K-1 design so v1.2 RC staging can produce soak evidence.
+        # Prerelease tags >= 1.2.0-rc.* route to rc-gate (NOT design) per F-50.
         self.assertEqual(
             check_arch_docs.resolve_release_gate_routing("1.2.0-rc.1"),
-            ("design", None, True),
+            ("rc-gate", "1.2.0", True),
         )
         self.assertEqual(
             check_arch_docs.resolve_release_gate_routing("v1.2.0-rc.1"),
-            ("design", None, True),
+            ("rc-gate", "1.2.0", True),
         )
         self.assertEqual(
             check_arch_docs.resolve_release_gate_routing("2.0.0-alpha.1"),
+            ("rc-gate", "2.0.0", True),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.1.3-rc.1"),
             ("design", None, True),
         )
         # Final GA tags >= 1.2.0 must strictly enforce release-gate.
@@ -1498,6 +1509,8 @@ BLOCKED
             fp1 = check_arch_docs.compute_hybrid_key_fingerprint("11" * 32, "11" * 2592)
             dup_anchor = {
                 "schema_version": 3,
+                "registry_epoch": 1,
+                "trust_floor_epoch": 1,
                 "signers": [
                     {
                         "key_id": "k1",
@@ -1506,6 +1519,8 @@ BLOCKED
                         "ml_dsa_87_public_key_hex": "00" * 2592,
                         "key_fingerprint_sha256": fp0,
                         "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 1000,
                         "allowed_workflows": ["ci-release"],
                     },
                     {
@@ -1515,6 +1530,8 @@ BLOCKED
                         "ml_dsa_87_public_key_hex": "11" * 2592,
                         "key_fingerprint_sha256": fp1,
                         "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 1000,
                         "allowed_workflows": ["ci-release"],
                     },
                 ],
@@ -1532,10 +1549,12 @@ BLOCKED
                 "ml_dsa_87_public_key_hex": "bb" * 2592,
                 "key_fingerprint_sha256": fp2,
                 "status": "active",
+                "created_at_epoch": 1,
+                "expires_at_epoch": 1000,
                 "allowed_workflows": ["ci-release"],
             }
             anchors_path.write_text(
-                json.dumps({"schema_version": 3, "signers": [{**base_signer, "key_fingerprint_sha256": "ff" * 32}]}),
+                json.dumps({"schema_version": 3, "registry_epoch": 1, "trust_floor_epoch": 1, "signers": [{**base_signer, "key_fingerprint_sha256": "ff" * 32}]}),
                 encoding="utf-8",
             )
             _, errs = check_arch_docs._load_trust_anchors(anchors_path)
@@ -1543,7 +1562,7 @@ BLOCKED
 
             # Invalid status rejected
             anchors_path.write_text(
-                json.dumps({"schema_version": 3, "signers": [{**base_signer, "status": "bogus-status"}]}),
+                json.dumps({"schema_version": 3, "registry_epoch": 1, "trust_floor_epoch": 1, "signers": [{**base_signer, "status": "bogus-status"}]}),
                 encoding="utf-8",
             )
             _, errs = check_arch_docs._load_trust_anchors(anchors_path)
@@ -1551,7 +1570,7 @@ BLOCKED
 
             # Invalid allowed_workflows rejected
             anchors_path.write_text(
-                json.dumps({"schema_version": 3, "signers": [{**base_signer, "allowed_workflows": [123]}]}),
+                json.dumps({"schema_version": 3, "registry_epoch": 1, "trust_floor_epoch": 1, "signers": [{**base_signer, "allowed_workflows": [123]}]}),
                 encoding="utf-8",
             )
             _, errs = check_arch_docs._load_trust_anchors(anchors_path)
@@ -1959,7 +1978,7 @@ acceptance_tests = ["test_x"]
             "run",
             side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30),
         ):
-            self.assertFalse(check_arch_docs._verify_git_commit_ancestor(Path("."), "a" * 40, {}))
+            self.assertFalse(check_arch_docs._verify_git_head_revision(Path("."), "a" * 40, {}))
             with tempfile.TemporaryDirectory() as td:
                 (Path(td) / "ok.txt").write_text("hi\n", encoding="utf-8")
                 self.assertEqual(check_arch_docs._list_tracked_files(Path(td)), ["ok.txt"])
@@ -2231,7 +2250,7 @@ acceptance_tests = ["test_x"]
             ).strip()
 
             with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent/hijacked.git"}, clear=False):
-                self.assertTrue(check_arch_docs._verify_git_commit_ancestor(repo, head_sha, {}))
+                self.assertTrue(check_arch_docs._verify_git_head_revision(repo, head_sha, {}))
                 self.assertEqual(check_arch_docs._list_tracked_files(repo), ["src/ok.rs"])
 
 
@@ -2430,6 +2449,8 @@ acceptance_tests = ["test_x"]
                 json.dumps(
                     {
                         "schema_version": 3,
+                        "registry_epoch": 1,
+                        "trust_floor_epoch": 1,
                         "signers": [
                             {
                                 "key_id": "signer-v3",
@@ -2438,6 +2459,8 @@ acceptance_tests = ["test_x"]
                                 "ml_dsa_87_public_key_hex": ml_pk,
                                 "key_fingerprint_sha256": fp,
                                 "status": "active",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 1000,
                                 "allowed_workflows": [".github/workflows/build.yml"],
                             }
                         ],
@@ -2685,6 +2708,8 @@ acceptance_tests = ["test_x"]
                 json.dumps(
                     {
                         "schema_version": 3,
+                        "registry_epoch": 1,
+                        "trust_floor_epoch": 1,
                         "signers": [
                             {
                                 "key_id": "signer-ng",
@@ -2693,6 +2718,8 @@ acceptance_tests = ["test_x"]
                                 "ml_dsa_87_public_key_hex": ml_pk,
                                 "key_fingerprint_sha256": fp,
                                 "status": "active",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 1000,
                                 "allowed_workflows": ["ci.yml"],
                             }
                         ],
@@ -2982,7 +3009,7 @@ acceptance_tests = ["test_x"]
                     check_arch_docs._list_tracked_files(repo)
                 errs_git = check_arch_docs.check_firmware_leak_guard(repo)
                 self.assertTrue(any("git ls-files failed" in e for e in errs_git), errs_git)
-                self.assertFalse(check_arch_docs._verify_git_commit_ancestor(repo, "a" * 40, {}))
+                self.assertFalse(check_arch_docs._verify_git_head_revision(repo, "a" * 40, {}))
             self.assertTrue(all("-c" in c and expected_safe in c for c in seen_cmds), seen_cmds)
 
         # 3. check_transition_closure nested parens & broadened {[^}]+} set pattern
@@ -4496,7 +4523,7 @@ UNBLOCKED only here
             with self.subTest("trust_anchors_empty_signers"):
                 ta_empty = td_path / "empty_signers.json"
                 ta_empty.write_text(
-                    json.dumps({"schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION, "signers": []}),
+                    json.dumps({"schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION, "registry_epoch": 1, "trust_floor_epoch": 1, "signers": []}),
                     encoding="utf-8",
                 )
                 anchors, errs = check_arch_docs._load_trust_anchors(ta_empty)
@@ -4509,6 +4536,8 @@ UNBLOCKED only here
                     json.dumps(
                         {
                             "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                            "registry_epoch": 1,
+                            "trust_floor_epoch": 1,
                             "signers": [
                                 "not-an-object",
                                 {"key_id": "   "},
@@ -4642,6 +4671,7 @@ UNBLOCKED only here
             "toolchain",
             "artifacts",
             "required_suites",
+            "suite_report_path",
             "evidence_refs",
         ):
             self.assertIn(field, schema.get("required", []), f"Schema missing required field {field}")
@@ -4712,11 +4742,15 @@ UNBLOCKED only here
             # Write trust anchors
             anchors_doc = {
                 "schema_version": 3,
+                "registry_epoch": 1,
+                "trust_floor_epoch": 1,
                 "signers": [
                     {
                         "key_id": "ci-candidate-signer-v3",
                         "algorithm": "hybrid-ed25519-ml-dsa-87",
                         "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 1000,
                         "ed25519_public_key_hex": ed_pub_hex,
                         "ml_dsa_87_public_key_hex": ml_pub_hex,
                         "key_fingerprint_sha256": fp_hex,
@@ -4740,8 +4774,19 @@ UNBLOCKED only here
                 reused_driver_bytes
             )
 
+            suite_report_doc = {
+                "schema_version": 1,
+                "suites": [
+                    {"name": "workspace-release-tests", "passed": 120, "failed": 0, "skipped": 0},
+                    {"name": "qt6-ctest", "passed": 27, "failed": 0, "skipped": 1},
+                ],
+            }
+            suite_report_bytes = (json.dumps(suite_report_doc, indent=2) + "\n").encode("utf-8")
+            (art_dir / "verify-suite-counts.json").write_bytes(suite_report_bytes)
+
             tarball_sha = hashlib.sha256(tarball_bytes).hexdigest()
             pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+            suite_report_sha = hashlib.sha256(suite_report_bytes).hexdigest()
             reused_digest = hashlib.sha256(reused_driver_bytes).hexdigest()
 
             # 1) Direct exact-SHA signed evidence referencing tarball artifact
@@ -4808,7 +4853,15 @@ UNBLOCKED only here
                         "sha256": pkg_sha,
                         "path": "PKGBUILD",
                     },
+                    {
+                        "name": "verify-suite-counts.json",
+                        "kind": "report",
+                        "target": target_triple,
+                        "sha256": suite_report_sha,
+                        "path": "verify-suite-counts.json",
+                    },
                 ],
+                "suite_report_path": "verify-suite-counts.json",
                 "required_suites": [
                     {
                         "suite": "workspace-release-tests",
@@ -5464,6 +5517,739 @@ UNBLOCKED only here
                     rev_direct_errs,
                 )
 
+
+    def test_f23_exact_head_rejects_head_minus_one_and_outside_evidence_prefix(self) -> None:
+        # 1. _extract_signed_evidence_rel MUST require the `evidence/` prefix (F-23)
+        self.assertEqual(
+            check_arch_docs._extract_signed_evidence_rel("evidence/STAND.TIER2.evidence.json"),
+            "evidence/STAND.TIER2.evidence.json",
+        )
+        self.assertEqual(
+            check_arch_docs._extract_signed_evidence_rel("evidence:evidence/STAND.TIER2.evidence.json"),
+            "evidence/STAND.TIER2.evidence.json",
+        )
+        for bad_ev in (
+            "STAND.TIER2.evidence.json",
+            "artifacts/STAND.TIER2.evidence.json",
+            "evidence:artifacts/STAND.TIER2.evidence.json",
+            "other/REQ.evidence.json",
+        ):
+            self.assertIsNone(
+                check_arch_docs._extract_signed_evidence_rel(bad_ev),
+                f"Path outside evidence/ must be rejected: {bad_ev}",
+            )
+
+        # 2. Live evidence/STAND.DRIVER.evidence.json & STAND.TIER2.evidence.json remain valid
+        #    with updated evidence/trust_anchors.json when their exact revision is passed.
+        verifier_bin = self._resolve_ucc_e6_verify_bin()
+        live_anchors, live_ta_errs = check_arch_docs._load_trust_anchors(
+            REPO_ROOT / check_arch_docs.TRUST_ANCHORS_REL
+        )
+        self.assertEqual(live_ta_errs, [], live_ta_errs)
+        for req_id, ev_rel in (
+            ("STAND.DRIVER", "evidence/STAND.DRIVER.evidence.json"),
+            ("STAND.TIER2", "evidence/STAND.TIER2.evidence.json"),
+        ):
+            rec = json.loads((REPO_ROOT / ev_rel).read_text(encoding="utf-8"))
+            rev = rec.get("tested_source_tree_sha") or rec["release_revision"]
+            errs_live = check_arch_docs._verify_signed_evidence_record(
+                req_id=req_id,
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel=ev_rel,
+                repo_root=REPO_ROOT,
+                anchors=live_anchors,
+                expected_revision=rev,
+                has_git=True,
+                git_cache={},
+                pqc_verifier_bin=verifier_bin,
+                verify_signature=(verifier_bin is not None),
+            )
+            self.assertEqual(errs_live, [], f"Live {ev_rel} failed with explicit rev {rev}: {errs_live}")
+
+        # 3. Git repo with 2 commits (HEAD~1 and HEAD): without --expected-revision,
+        #    evidence signed on HEAD~1 MUST be rejected (no silent is-ancestor fallback),
+        #    while evidence signed on exact HEAD MUST pass.
+        ed_pk = "11" * 32
+        ml_pk = "22" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "git_head_repo"
+            ev_dir = repo / "evidence"
+            ev_dir.mkdir(parents=True)
+            art_bytes = b"exact-head-artifact\n"
+            (ev_dir / "art.log").write_bytes(art_bytes)
+            art_sha = hashlib.sha256(art_bytes).hexdigest()
+            (ev_dir / "trust_anchors.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "registry_epoch": 1,
+                        "trust_floor_epoch": 1,
+                        "signers": [
+                            {
+                                "key_id": "signer-head",
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pk,
+                                "ml_dsa_87_public_key_hex": ml_pk,
+                                "key_fingerprint_sha256": fp,
+                                "status": "active",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 1000,
+                                "allowed_workflows": ["ci.yml"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clean_env = check_arch_docs._clean_git_env()
+            subprocess.run(["git", "init", "-q", str(repo)], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], env=clean_env, check=True)
+            rev_parent = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], env=clean_env, text=True
+            ).strip()
+
+            (repo / "extra.txt").write_text("commit 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "extra.txt"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c2"], env=clean_env, check=True)
+            rev_head = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], env=clean_env, text=True
+            ).strip()
+            self.assertNotEqual(rev_parent, rev_head)
+
+            def write_ev(filename: str, rev: str) -> None:
+                (ev_dir / filename).write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "requirement_id": "M16.CORE",
+                            "target_release": "1.2.0",
+                            "workflow": "ci.yml",
+                            "status": "passed",
+                            "release_revision": rev,
+                            "artifact_path": "evidence/art.log",
+                            "artifact_sha256": art_sha,
+                            "signer_key_id": "signer-head",
+                            "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                            "ed25519_signature_hex": "33" * 64,
+                            "ml_dsa_87_signature_hex": "44" * 4627,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            write_ev("parent.evidence.json", rev_parent)
+            write_ev("head.evidence.json", rev_head)
+            (repo / "outside.evidence.json").write_text((ev_dir / "head.evidence.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+            toml_parent = {
+                "requirement": [
+                    {
+                        "id": "M16.CORE",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["evidence/parent.evidence.json"],
+                    }
+                ]
+            }
+            toml_head = {
+                "requirement": [
+                    {
+                        "id": "M16.CORE",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["evidence/head.evidence.json"],
+                    }
+                ]
+            }
+            toml_outside = {
+                "requirement": [
+                    {
+                        "id": "M16.CORE",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["outside.evidence.json"],
+                    }
+                ]
+            }
+
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                errs_parent = check_arch_docs.check_release_evidence_gate(
+                    toml_parent, "1.2.0", repo_root=repo, expected_revision=None
+                )
+                self.assertTrue(
+                    any("!= Git HEAD" in e for e in errs_parent),
+                    f"HEAD~1 without --expected-revision MUST be rejected, got: {errs_parent}",
+                )
+
+                errs_head = check_arch_docs.check_release_evidence_gate(
+                    toml_head, "1.2.0", repo_root=repo, expected_revision=None
+                )
+                self.assertEqual(errs_head, [], f"Exact HEAD without --expected-revision must pass: {errs_head}")
+
+                errs_outside = check_arch_docs.check_release_evidence_gate(
+                    toml_outside, "1.2.0", repo_root=repo, expected_revision=rev_head
+                )
+                self.assertTrue(
+                    any("unverified or non-signed evidence entry rejected" in e for e in errs_outside),
+                    f"Evidence outside evidence/ must be rejected, got: {errs_outside}",
+                )
+
+    def test_f25_trust_anchors_lifecycle_governance(self) -> None:
+        ed_pk = "aa" * 32
+        ml_pk = "bb" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        base_signer = {
+            "key_id": "signer-gov",
+            "algorithm": "hybrid-ed25519-ml-dsa-87",
+            "ed25519_public_key_hex": ed_pk,
+            "ml_dsa_87_public_key_hex": ml_pk,
+            "key_fingerprint_sha256": fp,
+            "status": "active",
+            "created_at_epoch": 1,
+            "expires_at_epoch": 100,
+            "allowed_workflows": ["ci.yml"],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            ta_path = Path(td) / "trust_anchors.json"
+
+            # Rollback: registry_epoch < trust_floor_epoch rejected fail-closed
+            with self.subTest("rollback_registry_epoch_lt_trust_floor"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": 5,
+                            "trust_floor_epoch": 6,
+                            "signers": [base_signer],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("rollback rejected" in e for e in errs), errs)
+
+            # Boolean epochs rejected (bool is subclass of int in Python)
+            with self.subTest("boolean_epoch_rejected"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": True,
+                            "trust_floor_epoch": 1,
+                            "signers": [base_signer],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("registry_epoch" in e for e in errs), errs)
+
+            # Expired key: registry_epoch > expires_at_epoch rejected
+            with self.subTest("expired_signer_rejected"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": 101,
+                            "trust_floor_epoch": 1,
+                            "signers": [base_signer],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("expired" in e for e in errs), errs)
+
+            # created_at_epoch > expires_at_epoch rejected
+            with self.subTest("created_gt_expires_rejected"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": 10,
+                            "trust_floor_epoch": 1,
+                            "signers": [{**base_signer, "created_at_epoch": 20, "expires_at_epoch": 10}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("created_at_epoch" in e and "expires_at_epoch" in e for e in errs), errs)
+
+            # Revoked signer without revoked_at_epoch rejected
+            with self.subTest("revoked_missing_revoked_at_epoch"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": 10,
+                            "trust_floor_epoch": 1,
+                            "signers": [{**base_signer, "status": "revoked"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("revoked_at_epoch" in e for e in errs), errs)
+
+            # Revoked signer with valid revoked_at_epoch loads cleanly (even if expired)
+            with self.subTest("revoked_valid_loads_and_rejects_signatures"):
+                ta_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "registry_epoch": 200,
+                            "trust_floor_epoch": 10,
+                            "signers": [{**base_signer, "status": "revoked", "revoked_at_epoch": 5}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_path)
+                self.assertEqual(errs, [], errs)
+                self.assertIn("signer-gov", anchors)
+
+    def test_f50_rc_gate_and_hashed_suite_report_binding(self) -> None:
+        verifier_bin = self._require_ucc_e6_verify_bin()
+        ed_seed = "66" * 32
+        ml_seed = "d8" * 32
+        probe = self._sign_hybrid_via_cli(verifier_bin, ed_seed, ml_seed, b"rc-probe")
+        ed_pub = probe["ed25519_public_key_hex"]
+        ml_pub = probe["ml_dsa_87_public_key_hex"]
+        fp_hex = probe["key_fingerprint_sha256"]
+        rev_sha = "1" * 40
+        target_triple = "x86_64-unknown-linux-gnu"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            _copy_minimal_repo_fixture(root)
+            art_dir = Path(td) / "dist"
+            art_dir.mkdir(parents=True)
+
+            anchors_doc = {
+                "schema_version": 3,
+                "registry_epoch": 1,
+                "trust_floor_epoch": 1,
+                "signers": [
+                    {
+                        "key_id": "rc-signer-v3",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 1000,
+                        "ed25519_public_key_hex": ed_pub,
+                        "ml_dsa_87_public_key_hex": ml_pub,
+                        "key_fingerprint_sha256": fp_hex,
+                        "allowed_workflows": [".github/workflows/release.yml"],
+                    }
+                ],
+            }
+            anchors_path = Path(td) / "rc_trust_anchors.json"
+            anchors_path.write_text(json.dumps(anchors_doc, indent=2), encoding="utf-8")
+
+            bin_bytes = b"RC-BINARY-BYTES\n"
+            (art_dir / "uccd").write_bytes(bin_bytes)
+            bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+
+            report_doc = {
+                "schema_version": 1,
+                "suites": [
+                    {"name": "workspace-tests", "passed": 50, "failed": 0, "skipped": 0},
+                ],
+            }
+            report_bytes = (json.dumps(report_doc, indent=2) + "\n").encode("utf-8")
+            (art_dir / "verify-suite-counts.json").write_bytes(report_bytes)
+            report_sha = hashlib.sha256(report_bytes).hexdigest()
+
+            ev_rec = {
+                "schema_version": 3,
+                "requirement_id": "M16.CORE",
+                "target_release": "1.2.0",
+                "workflow": ".github/workflows/release.yml",
+                "status": "passed",
+                "release_revision": rev_sha,
+                "artifact_path": "uccd",
+                "artifact_sha256": bin_sha,
+                "target_triple": target_triple,
+                "signer_key_id": "rc-signer-v3",
+                "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+            }
+            sig = self._sign_hybrid_via_cli(
+                verifier_bin, ed_seed, ml_seed, check_arch_docs.canonical_evidence_payload(ev_rec)
+            )
+            ev_rec["ed25519_signature_hex"] = sig["ed25519_signature_hex"]
+            ev_rec["ml_dsa_87_signature_hex"] = sig["ml_dsa_87_signature_hex"]
+            (root / "evidence" / "M16.CORE.evidence.json").write_text(
+                json.dumps(ev_rec, indent=2), encoding="utf-8"
+            )
+
+            rc_manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0-rc.1",
+                "source_tree_sha": rev_sha,
+                "target_triple": target_triple,
+                "features": ["default"],
+                "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "RelWithDebInfo"},
+                "artifacts": [
+                    {"name": "uccd", "kind": "binary", "target": target_triple, "sha256": bin_sha, "path": "uccd"},
+                    {
+                        "name": "verify-suite-counts.json",
+                        "kind": "report",
+                        "target": target_triple,
+                        "sha256": report_sha,
+                        "path": "verify-suite-counts.json",
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": "workspace-tests",
+                        "executable": "cargo test --workspace",
+                        "runner": "ubuntu-24.04",
+                        "passed": 50,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    }
+                ],
+                "suite_report_path": "verify-suite-counts.json",
+                "evidence_refs": ["evidence/M16.CORE.evidence.json"],
+            }
+            manifest_path = art_dir / "candidate-manifest.json"
+            manifest_path.write_text(json.dumps(rc_manifest, indent=2), encoding="utf-8")
+
+            # Positive CLI: --mode auto --release-version 1.2.0-rc.1 routes to rc-gate and passes
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc_code = check_arch_docs.main(
+                    [
+                        "--repo-root", str(root),
+                        "--mode", "auto",
+                        "--release-version", "1.2.0-rc.1",
+                        "--candidate-manifest", str(manifest_path),
+                        "--artifacts-dir", str(art_dir),
+                        "--expected-revision", rev_sha,
+                        "--trust-anchors", str(anchors_path),
+                        "--pqc-verifier", str(verifier_bin),
+                    ]
+                )
+            self.assertEqual(rc_code, 0, err_buf.getvalue())
+            self.assertIn("RC gate", out_buf.getvalue())
+
+            # Positive CLI: explicit --mode rc-gate passes
+            out_buf2, err_buf2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf2), contextlib.redirect_stderr(err_buf2):
+                rc_code2 = check_arch_docs.main(
+                    [
+                        "--repo-root", str(root),
+                        "--mode", "rc-gate",
+                        "--candidate-manifest", str(manifest_path),
+                        "--artifacts-dir", str(art_dir),
+                        "--expected-revision", rev_sha,
+                        "--trust-anchors", str(anchors_path),
+                        "--pqc-verifier", str(verifier_bin),
+                    ]
+                )
+            self.assertEqual(rc_code2, 0, err_buf2.getvalue())
+
+            # Negative: missing suite_report_path in rc-gate rejected
+            with self.subTest("rc_gate_missing_suite_report_path"):
+                mut = copy.deepcopy(rc_manifest)
+                del mut["suite_report_path"]
+                p = art_dir / "no_srp.json"
+                p.write_text(json.dumps(mut), encoding="utf-8")
+                errs = check_arch_docs.check_candidate_manifest(
+                    root, p, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
+                    expected_revision=rev_sha, verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path, gate_mode="rc-gate",
+                )
+                self.assertTrue(any("missing required `suite_report_path`" in e for e in errs), errs)
+
+            # Negative: suite counts mismatch against hashed suite report rejected
+            with self.subTest("suite_counts_mismatch_against_report"):
+                mut = copy.deepcopy(rc_manifest)
+                mut["required_suites"][0]["passed"] = 99
+                p = art_dir / "mismatch_srp.json"
+                p.write_text(json.dumps(mut), encoding="utf-8")
+                errs = check_arch_docs.check_candidate_manifest(
+                    root, p, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
+                    expected_revision=rev_sha, verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path, gate_mode="rc-gate",
+                )
+                self.assertTrue(any("counts mismatch against hashed suite report" in e for e in errs), errs)
+
+            # Negative: suite_report_path not listed in artifacts[] rejected
+            with self.subTest("suite_report_not_in_artifacts"):
+                mut = copy.deepcopy(rc_manifest)
+                mut["artifacts"] = [mut["artifacts"][0]]
+                p = art_dir / "unhashed_srp.json"
+                p.write_text(json.dumps(mut), encoding="utf-8")
+                errs = check_arch_docs.check_candidate_manifest(
+                    root, p, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
+                    expected_revision=rev_sha, verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path, gate_mode="rc-gate",
+                )
+                self.assertTrue(any("must be listed in `artifacts` with a verified SHA-256" in e for e in errs), errs)
+
+            # Negative: tampered signature in rc-gate evidence_refs rejected
+            with self.subTest("rc_gate_rejects_bad_evidence_signature"):
+                bad_ev = copy.deepcopy(ev_rec)
+                bad_ev["ed25519_signature_hex"] = "00" * 64
+                (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(bad_ev), encoding="utf-8")
+                try:
+                    errs = check_arch_docs.check_candidate_manifest(
+                        root, manifest_path, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
+                        expected_revision=rev_sha, verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path, gate_mode="rc-gate",
+                    )
+                    self.assertTrue(any("signature verification failed" in e for e in errs), errs)
+                finally:
+                    (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(ev_rec), encoding="utf-8")
+
+    def test_round17_r6_r10_and_round16_hardening_regressions(self) -> None:
+        ed_pk = "aa" * 32
+        ml_pk = "bb" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        src_sha = "a" * 40
+        post_sha = "b" * 40
+        target_triple = "x86_64-unknown-linux-gnu"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            (root / "evidence").mkdir(parents=True)
+            (root / "stage" / "share" / "doc" / "ucc").mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+
+            anchors_doc = {
+                "schema_version": 3,
+                "registry_epoch": 1,
+                "trust_floor_epoch": 1,
+                "signers": [
+                    {
+                        "key_id": "s1",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 1000,
+                        "ed25519_public_key_hex": ed_pk,
+                        "ml_dsa_87_public_key_hex": ml_pk,
+                        "key_fingerprint_sha256": fp,
+                        "allowed_workflows": ["ci.yml"],
+                    }
+                ],
+            }
+            anchors_path = root / "evidence" / "trust_anchors.json"
+            anchors_path.write_text(json.dumps(anchors_doc), encoding="utf-8")
+            anchors, a_errs = check_arch_docs._load_trust_anchors(anchors_path)
+            self.assertEqual(a_errs, [], a_errs)
+
+            root_pkg_bytes = b"ROOT-PKGBUILD\n"
+            dist_pkg_bytes = b"DIST-PKGBUILD\n"
+            nested_manifest_bytes = b"NESTED-RELEASE-MANIFEST\n"
+            top_manifest_bytes = b"TOP-RELEASE-MANIFEST\n"
+            (root / "PKGBUILD").write_bytes(root_pkg_bytes)
+            (art_dir / "PKGBUILD").write_bytes(dist_pkg_bytes)
+            (root / "stage" / "share" / "doc" / "ucc" / "RELEASE_MANIFEST.json").write_bytes(nested_manifest_bytes)
+            (art_dir / "RELEASE_MANIFEST.json").write_bytes(top_manifest_bytes)
+
+            root_pkg_sha = hashlib.sha256(root_pkg_bytes).hexdigest()
+            dist_pkg_sha = hashlib.sha256(dist_pkg_bytes).hexdigest()
+            nested_sha = hashlib.sha256(nested_manifest_bytes).hexdigest()
+            top_sha = hashlib.sha256(top_manifest_bytes).hexdigest()
+
+            def write_ev(name: str, **overrides) -> str:
+                rec = {
+                    "schema_version": 3,
+                    "requirement_id": "M16.CORE",
+                    "target_release": "1.2.0",
+                    "workflow": "ci.yml",
+                    "status": "passed",
+                    "release_revision": src_sha,
+                    "artifact_path": "PKGBUILD",
+                    "artifact_sha256": dist_pkg_sha,
+                    "target_triple": target_triple,
+                    "signer_key_id": "s1",
+                    "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                    "ed25519_signature_hex": "33" * 64,
+                    "ml_dsa_87_signature_hex": "44" * 4627,
+                }
+                rec.update(overrides)
+                rel = f"evidence/{name}.evidence.json"
+                (root / rel).write_text(json.dumps(rec), encoding="utf-8")
+                return rel
+
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                # 1. Future SemVer version (1.2.1 and 1.3.0) MUST be rejected for 1.2.0 reused component
+                for future_ver in ("1.2.1", "1.3.0"):
+                    with self.subTest(f"future_semver_rejected_{future_ver}"):
+                        ev_rel = write_ev(f"future_{future_ver}", target_release=future_ver)
+                        errs = check_arch_docs._verify_candidate_evidence_ref(
+                            label="reused",
+                            evidence_rel=ev_rel,
+                            repo_root=root,
+                            artifacts_dir=art_dir,
+                            anchors=anchors,
+                            expected_release_version="1.2.0",
+                            expected_source_tree_sha=src_sha,
+                            expected_target_triple=target_triple,
+                            allow_earlier_release_line=True,
+                        )
+                        self.assertTrue(
+                            any("target_release" in e and future_ver in e for e in errs),
+                            f"Future version {future_ver} must be rejected for 1.2.0: {errs}",
+                        )
+
+                # 2. Explicit JSON null in tested_source_tree_sha MUST be rejected in _verify_candidate_evidence_ref
+                with self.subTest("null_tested_source_tree_sha_rejected_candidate"):
+                    ev_rel = write_ev("null_tested", tested_source_tree_sha=None)
+                    errs = check_arch_docs._verify_candidate_evidence_ref(
+                        label="candidate",
+                        evidence_rel=ev_rel,
+                        repo_root=root,
+                        artifacts_dir=art_dir,
+                        anchors=anchors,
+                        expected_release_version="1.2.0",
+                        expected_source_tree_sha=src_sha,
+                        expected_target_triple=target_triple,
+                    )
+                    self.assertTrue(any("invalid 40-hex `tested_source_tree_sha`" in e for e in errs), errs)
+
+                # 3. Basename collision Path(art_rel).name MUST NOT match unrelated manifest artifact
+                with self.subTest("basename_collision_no_false_match"):
+                    ev_rel = write_ev(
+                        "nested_manifest",
+                        artifact_path="stage/share/doc/ucc/RELEASE_MANIFEST.json",
+                        artifact_sha256=nested_sha,
+                    )
+                    art_by_rel = {"RELEASE_MANIFEST.json": {"name": "RELEASE_MANIFEST.json", "sha256": top_sha}}
+                    art_by_name = {"RELEASE_MANIFEST.json": {"name": "RELEASE_MANIFEST.json", "sha256": top_sha}}
+                    errs = check_arch_docs._verify_candidate_evidence_ref(
+                        label="candidate",
+                        evidence_rel=ev_rel,
+                        repo_root=root,
+                        artifacts_dir=art_dir,
+                        anchors=anchors,
+                        expected_release_version="1.2.0",
+                        expected_source_tree_sha=src_sha,
+                        expected_target_triple=target_triple,
+                        artifact_by_rel=art_by_rel,
+                        artifact_by_name=art_by_name,
+                    )
+                    self.assertEqual(
+                        errs,
+                        [],
+                        f"Nested path must resolve to exact repo file without basename collision against dist/RELEASE_MANIFEST.json: {errs}",
+                    )
+
+                # 4. Normalized duplicate artifact paths ("PKGBUILD" vs "./PKGBUILD") rejected
+                with self.subTest("normalized_duplicate_artifact_paths"):
+                    rep_doc = {"schema_version": 1, "suites": [{"name": "s", "passed": 1, "failed": 0, "skipped": 0}]}
+                    rep_bytes = json.dumps(rep_doc).encode("utf-8")
+                    (art_dir / "rep.json").write_bytes(rep_bytes)
+                    rep_sha = hashlib.sha256(rep_bytes).hexdigest()
+                    dup_manifest = {
+                        "schema_version": 1,
+                        "release_version": "1.2.0-rc.1",
+                        "source_tree_sha": src_sha,
+                        "target_triple": target_triple,
+                        "features": [],
+                        "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                        "artifacts": [
+                            {"name": "pkg-a", "kind": "package", "target": target_triple, "sha256": dist_pkg_sha, "path": "PKGBUILD"},
+                            {"name": "pkg-b", "kind": "package", "target": target_triple, "sha256": dist_pkg_sha, "path": "./PKGBUILD"},
+                            {"name": "rep", "kind": "report", "target": target_triple, "sha256": rep_sha, "path": "rep.json"},
+                        ],
+                        "required_suites": [
+                            {"suite": "s", "executable": "cargo test", "runner": "ci", "passed": 1, "failed": 0, "skipped": 0, "skip_reasons": []}
+                        ],
+                        "suite_report_path": "rep.json",
+                        "evidence_refs": [],
+                    }
+                    dup_path = art_dir / "dup_norm.json"
+                    dup_path.write_text(json.dumps(dup_manifest), encoding="utf-8")
+                    errs = check_arch_docs.check_candidate_manifest(
+                        root, dup_path, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
+                        trust_anchors_path=anchors_path, gate_mode="rc-gate",
+                    )
+                    self.assertTrue(any("duplicate artifact path" in e and "./PKGBUILD" in e for e in errs), errs)
+
+                # 5. Round 16 coverage: tested_source_tree_sha in _verify_signed_evidence_record
+                with self.subTest("round16_signed_evidence_tested_source_tree_sha"):
+                    ev_ok = write_ev(
+                        "r16_tested_ok",
+                        release_revision=post_sha,
+                        tested_source_tree_sha=src_sha,
+                        artifact_path="PKGBUILD",
+                        artifact_sha256=root_pkg_sha,
+                    )
+                    errs_ok = check_arch_docs._verify_signed_evidence_record(
+                        req_id="M16.CORE", req_rank=1, target_release="1.2.0", target_rank=1,
+                        evidence_rel=ev_ok, repo_root=root, anchors=anchors,
+                        expected_revision=src_sha, has_git=False, git_cache={},
+                    )
+                    self.assertEqual(errs_ok, [], errs_ok)
+
+                    errs_bad = check_arch_docs._verify_signed_evidence_record(
+                        req_id="M16.CORE", req_rank=1, target_release="1.2.0", target_rank=1,
+                        evidence_rel=ev_ok, repo_root=root, anchors=anchors,
+                        expected_revision=post_sha, has_git=False, git_cache={},
+                    )
+                    self.assertTrue(any("tested_source_tree_sha" in e and "!=" in e for e in errs_bad), errs_bad)
+
+                    ev_null = write_ev(
+                        "r16_tested_null",
+                        tested_source_tree_sha=None,
+                        artifact_path="PKGBUILD",
+                        artifact_sha256=root_pkg_sha,
+                    )
+                    errs_null = check_arch_docs._verify_signed_evidence_record(
+                        req_id="M16.CORE", req_rank=1, target_release="1.2.0", target_rank=1,
+                        evidence_rel=ev_null, repo_root=root, anchors=anchors,
+                        expected_revision=src_sha, has_git=False, git_cache={},
+                    )
+                    self.assertTrue(any("invalid 40-hex `tested_source_tree_sha`" in e for e in errs_null), errs_null)
+
+                # 6. Round 16 coverage: priority root/PKGBUILD vs art_dir/PKGBUILD
+                with self.subTest("round16_root_vs_art_dir_pkgbuild_priority"):
+                    # Matched manifest artifact -> prefers art_dir/PKGBUILD
+                    ev_dist = write_ev("r16_dist_pkg", artifact_path="PKGBUILD", artifact_sha256=dist_pkg_sha)
+                    errs_dist = check_arch_docs._verify_candidate_evidence_ref(
+                        label="candidate", evidence_rel=ev_dist, repo_root=root, artifacts_dir=art_dir,
+                        anchors=anchors, expected_release_version="1.2.1", expected_source_tree_sha=src_sha,
+                        expected_target_triple=target_triple,
+                        artifact_by_rel={"PKGBUILD": {"name": "PKGBUILD", "sha256": dist_pkg_sha}},
+                        artifact_by_name={"PKGBUILD": {"name": "PKGBUILD", "sha256": dist_pkg_sha}},
+                    )
+                    self.assertEqual(errs_dist, [], errs_dist)
+
+                    # Unmatched artifact -> prefers root/PKGBUILD
+                    ev_root = write_ev("r16_root_pkg", artifact_path="PKGBUILD", artifact_sha256=root_pkg_sha)
+                    errs_root = check_arch_docs._verify_candidate_evidence_ref(
+                        label="candidate", evidence_rel=ev_root, repo_root=root, artifacts_dir=art_dir,
+                        anchors=anchors, expected_release_version="1.2.1", expected_source_tree_sha=src_sha,
+                        expected_target_triple=target_triple,
+                        artifact_by_rel={}, artifact_by_name={},
+                    )
+                    self.assertEqual(errs_root, [], errs_root)
 
 if __name__ == "__main__":
     unittest.main()

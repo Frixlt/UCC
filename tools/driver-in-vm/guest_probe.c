@@ -30,7 +30,7 @@ struct test_result {
 	char detail[512];
 };
 
-static struct test_result results[6];
+static struct test_result results[7];
 static int num_results = 0;
 
 static void record_result(const char *name, int passed, const char *detail)
@@ -560,6 +560,7 @@ static void test_deadman_c03_timeout(void)
 
 	/* Unclaimed manual fan write must fail (-EPIPE); safe auto-fan write succeeds */
 	if (ec_write_u8(fd1, 0x0751, 0x40) != -EPIPE ||
+	    ec_write_u8(fd1, 0x0787, 0x01) != -EPIPE ||
 	    ec_write_u8(fd1, 0x07C6, 0x04) != -EPIPE ||
 	    ec_write_u8(fd1, 0x1804, 120) != -EPIPE) {
 		snprintf(detail, sizeof(detail), "unclaimed manual fan write not rejected with -EPIPE");
@@ -664,7 +665,7 @@ static void test_deadman_c03_timeout(void)
 	msleep(5800);
 
 	if (ec_read_u8(fd1, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
-	    ec_read_u8(fd1, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
+	    ec_read_u8(fd1, 0x0751, &v_51) != 0 || (v_51 & 0x40U) != 0U) {
 		snprintf(detail, sizeof(detail), "timeout did not restore auto fan c6=0x%x 51=0x%x",
 			 v_c6, v_51);
 		goto fail;
@@ -732,7 +733,7 @@ static void test_deadman_sigkill_restore(void)
 		if (deadman_claim_with_retry(cfd, 1, 15000, &ctok) != 0)
 			_exit(11);
 		if (ec_write_u8(cfd, 0x07C6, 0x04) != 0 ||
-		    ec_write_u8(cfd, 0x0751, 0x80) != 0 ||
+		    ec_write_u8(cfd, 0x0751, 0xC0) != 0 ||
 		    ec_write_u8(cfd, 0x1804, 160) != 0)
 			_exit(12);
 		if (write(pfd[1], &ctok, sizeof(ctok)) != (ssize_t)sizeof(ctok))
@@ -759,7 +760,7 @@ static void test_deadman_sigkill_restore(void)
 		return;
 	}
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x04U) != 0x04U ||
-	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0x80U) {
+	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0xC0U) {
 		kill(pid, SIGKILL);
 		waitpid(pid, &status, 0);
 		close(obs_fd);
@@ -774,9 +775,11 @@ static void test_deadman_sigkill_restore(void)
 	msleep(250);
 
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
-	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
+	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0x40U) != 0U ||
+	    (v_51 & 0x80U) != 0x80U) {
 		close(obs_fd);
-		snprintf(detail, sizeof(detail), "SIGKILL did not restore auto fan c6=0x%x 51=0x%x",
+		snprintf(detail, sizeof(detail),
+			 "SIGKILL restore mismatch (expected c6&7==0, 51&0x40==0, 51&0x80==0x80) c6=0x%x 51=0x%x",
 			 v_c6, v_51);
 		record_result("deadman_sigkill_restore", 0, detail);
 		return;
@@ -858,7 +861,7 @@ static void test_pm_suspend_resume_restore(void)
 	msleep(100);
 
 	if (ec_read_u8(fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
-	    ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
+	    ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0x40U) != 0U) {
 		close(fd);
 		snprintf(detail, sizeof(detail), "PM_SUSPEND_PREPARE did not restore auto fan c6=0x%x 51=0x%x",
 			 v_c6, v_51);
@@ -885,6 +888,102 @@ static void test_pm_suspend_resume_restore(void)
 	record_result("pm_suspend_resume_restore", 1, detail);
 }
 
+static void test_f14_non_boost_and_tcc_no_deadman(void)
+{
+	int fd, obs_fd;
+	int rc_boost, rc_sw;
+	uint8_t v_51 = 0, v_86 = 0;
+	char detail[512];
+
+	/* Allow release-restore from previous test to settle cleanly. */
+	msleep(250);
+
+	fd = open(UWCC_DEVICE_PATH, O_RDWR);
+	if (fd < 0) {
+		record_result("f14_non_boost_and_tcc_no_deadman", 0, "open failed");
+		return;
+	}
+
+	/*
+	 * F-14 regression: writing non-boost 0x0751 ((val & 0x40) == 0) and
+	 * 0x0786 (TCC_OFFSET_C) without a manual-fan dead-man lease must succeed.
+	 */
+	if (ec_write_u8(fd, 0x0751, 0x80) != 0) {
+		snprintf(detail, sizeof(detail), "non-boost 0x0751=0x80 rejected without deadman");
+		goto fail;
+	}
+	if (ec_write_u8(fd, 0x0786, 0x0A) != 0) {
+		snprintf(detail, sizeof(detail), "TCC 0x0786=0x0A rejected without deadman");
+		goto fail;
+	}
+
+	/* Manual-fan writes (0x0751 BIT(6) boost, 0x0787) must still be gated. */
+	rc_boost = ec_write_u8(fd, 0x0751, 0x40);
+	rc_sw = ec_write_u8(fd, 0x0787, 0x01);
+	if ((rc_boost != -ESTALE && rc_boost != -EPIPE) ||
+	    (rc_sw != -ESTALE && rc_sw != -EPIPE)) {
+		snprintf(detail, sizeof(detail),
+			 "manual fan writes not gated without deadman boost=%d sw=%d",
+			 rc_boost, rc_sw);
+		goto fail;
+	}
+
+	/* Sleep >15s (past default dead-man timeout) without heartbeats. */
+	msleep(15500);
+
+	if (ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0x80U ||
+	    ec_read_u8(fd, 0x0786, &v_86) != 0 || v_86 != 0x0AU) {
+		snprintf(detail, sizeof(detail),
+			 "non-boost 0x0751 or TCC 0x0786 clobbered after >15s 51=0x%x 86=0x%x",
+			 v_51, v_86);
+		goto fail;
+	}
+
+	/* Teardown reset (0x0786, 0x00) must succeed without an active dead-man lease. */
+	if (ec_write_u8(fd, 0x0786, 0x00) != 0) {
+		snprintf(detail, sizeof(detail), "teardown 0x0786=0x00 failed without deadman");
+		goto fail;
+	}
+	if (ec_read_u8(fd, 0x0786, &v_86) != 0 || v_86 != 0x00U ||
+	    ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0x80U) {
+		snprintf(detail, sizeof(detail),
+			 "post-teardown readback mismatch 51=0x%x 86=0x%x", v_51, v_86);
+		goto fail;
+	}
+
+	close(fd);
+	fd = -1;
+	msleep(200);
+
+	/* Closing fd after non-manual writes must not clobber 0x0751. */
+	obs_fd = open(UWCC_DEVICE_PATH, O_RDWR);
+	if (obs_fd < 0) {
+		record_result("f14_non_boost_and_tcc_no_deadman", 0, "observer open failed");
+		return;
+	}
+	if (ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0x80U) {
+		close(obs_fd);
+		snprintf(detail, sizeof(detail), "close(fd) clobbered non-boost 0x0751=0x%x", v_51);
+		record_result("f14_non_boost_and_tcc_no_deadman", 0, detail);
+		return;
+	}
+	if (ec_write_u8(obs_fd, 0x0751, 0x00) != 0) {
+		close(obs_fd);
+		record_result("f14_non_boost_and_tcc_no_deadman", 0, "cleanup 0x0751=0x00 failed");
+		return;
+	}
+	close(obs_fd);
+
+	record_result("f14_non_boost_and_tcc_no_deadman", 1,
+		      "non_boost_0751=0x80 tcc_0786=0x0a persisted_15s=1 teardown_0786_00=1");
+	return;
+
+fail:
+	if (fd >= 0)
+		close(fd);
+	record_result("f14_non_boost_and_tcc_no_deadman", 0, detail);
+}
+
 int main(void)
 {
 	int i;
@@ -896,6 +995,7 @@ int main(void)
 	test_deadman_c03_timeout();
 	test_deadman_sigkill_restore();
 	test_pm_suspend_resume_restore();
+	test_f14_non_boost_and_tcc_no_deadman();
 
 	printf("\n===UWCC_DRIVER_VM_REPORT_BEGIN===\n");
 	printf("{\n");

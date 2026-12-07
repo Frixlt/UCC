@@ -13,6 +13,8 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use ucc_core::execution::WriteState as CoreWriteState;
+
 /// Maximum reconcile retries allowed before mandatory escalation to `SafeAuto`.
 pub const MAX_RECONCILE_ATTEMPTS: u8 = 2;
 
@@ -69,10 +71,12 @@ pub enum DeadmanState {
     Expired,
 }
 
-/// Complete finite state of `ProfileTx + Lifecycle + Ownership + Deadman`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Complete finite state of `ProfileTx + Lifecycle + Ownership + Deadman`, aligned with
+/// canonical 11-state `ucc_core::execution::WriteState` (`C04`, `F-21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsmState {
     pub tx: TxPhase,
+    pub write_state: CoreWriteState,
     pub lifecycle: LifecyclePhase,
     pub owner_gen: u8,
     pub last_seq: u8,
@@ -83,12 +87,57 @@ pub struct FsmState {
     pub reconcile_attempts: u8,
 }
 
+impl PartialOrd for FsmState {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FsmState {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.pack().cmp(&other.pack())
+    }
+}
+
+const fn encode_core_write_state(ws: CoreWriteState) -> u32 {
+    match ws {
+        CoreWriteState::NotStarted => 0,
+        CoreWriteState::Dispatched => 1,
+        CoreWriteState::ConfirmedApplied => 2,
+        CoreWriteState::ConfirmedNotApplied => 3,
+        CoreWriteState::OutcomeUnknown => 4,
+        CoreWriteState::Superseded => 5,
+        CoreWriteState::CompensationPending => 6,
+        CoreWriteState::Compensated => 7,
+        CoreWriteState::CompensationUnknown => 8,
+        CoreWriteState::CompensationFailed => 9,
+        CoreWriteState::CompensationConflict => 10,
+    }
+}
+
+const fn decode_core_write_state(code: u32) -> CoreWriteState {
+    match code {
+        0 => CoreWriteState::NotStarted,
+        1 => CoreWriteState::Dispatched,
+        2 => CoreWriteState::ConfirmedApplied,
+        3 => CoreWriteState::ConfirmedNotApplied,
+        4 => CoreWriteState::OutcomeUnknown,
+        5 => CoreWriteState::Superseded,
+        6 => CoreWriteState::CompensationPending,
+        7 => CoreWriteState::Compensated,
+        8 => CoreWriteState::CompensationUnknown,
+        9 => CoreWriteState::CompensationFailed,
+        _ => CoreWriteState::CompensationConflict,
+    }
+}
+
 impl FsmState {
-    /// Initial power-on state (`boot_id = 0`, no owner, `SafeAuto`/`Idle`, `FanMode::Auto`).
+    /// Initial power-on state (`boot_id = 0`, no owner, `Idle`/`NotStarted`, `FanMode::Auto`).
     #[must_use]
     pub const fn initial() -> Self {
         Self {
             tx: TxPhase::Idle,
+            write_state: CoreWriteState::NotStarted,
             lifecycle: LifecyclePhase::Running,
             owner_gen: 0,
             last_seq: 0,
@@ -132,6 +181,7 @@ impl FsmState {
         let fan = (self.hw_fan_mode as u32) & 0x1;
         let unc = self.tx_had_uncertain as u32;
         let rec = (self.reconcile_attempts as u32) & 0x3;
+        let ws = encode_core_write_state(self.write_state) & 0xF;
         tx | (lc << 3)
             | (og << 5)
             | (seq << 7)
@@ -140,6 +190,7 @@ impl FsmState {
             | (fan << 17)
             | (unc << 18)
             | (rec << 19)
+            | (ws << 21)
     }
 
     #[inline]
@@ -182,8 +233,10 @@ impl FsmState {
         };
         let tx_had_uncertain = ((bits >> 18) & 0x1) != 0;
         let reconcile_attempts = ((bits >> 19) & 0x3) as u8;
+        let write_state = decode_core_write_state((bits >> 21) & 0xF);
         Self {
             tx,
+            write_state,
             lifecycle,
             owner_gen,
             last_seq,
@@ -285,7 +338,7 @@ impl SafetyInvariant {
     pub const fn holds(self, s: &FsmState) -> bool {
         match self {
             Self::Inv1NoFalseRolledBack => {
-                !matches!(s.tx, TxPhase::RolledBack) || !s.tx_had_uncertain
+                !matches!(s.tx, TxPhase::RolledBack) || s.write_state.allows_rolled_back_outcome()
             }
             Self::Inv2DeadmanExpiredForcesAuto => {
                 !matches!(s.deadman, DeadmanState::Expired)
@@ -366,8 +419,13 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         if mutant != FsmMutant::OwnershipTakeoverKeepsStaleDeadman {
             n.deadman = DeadmanState::Disarmed;
             n.hw_fan_mode = FanMode::Auto;
-            if matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack) {
+            if n.tx == TxPhase::Applying {
                 n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
                 n.tx_had_uncertain = true;
             }
         }
@@ -455,6 +513,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
             n.hw_fan_mode = FanMode::Auto;
             if matches!(n.tx, TxPhase::Applied | TxPhase::Applying) {
                 n.tx = TxPhase::SafeAuto;
+                n.write_state = CoreWriteState::ConfirmedNotApplied;
                 n.tx_had_uncertain = false;
                 n.reconcile_attempts = 0;
             }
@@ -475,6 +534,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     {
         let mut n = s;
         n.tx = TxPhase::Applying;
+        n.write_state = CoreWriteState::Dispatched;
         n.tx_had_uncertain = false;
         n.reconcile_attempts = 0;
         out.push((FsmAction::BeginProfileTx, n));
@@ -488,6 +548,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     {
         let mut n = s;
         n.tx = TxPhase::Applied;
+        n.write_state = CoreWriteState::ConfirmedApplied;
         n.hw_fan_mode = FanMode::Custom;
         out.push((FsmAction::TxAckSuccess, n));
     }
@@ -496,33 +557,37 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     if s.tx == TxPhase::Applying {
         let mut n = s;
         n.tx = TxPhase::OutcomeUnknown;
+        n.write_state = CoreWriteState::OutcomeUnknown;
         n.tx_had_uncertain = true;
         out.push((FsmAction::TxTimeoutUnknown, n));
     }
 
-    // 10. TxBeginRollback
+    // 10. TxBeginRollback (C04: only retired Applied | OutcomeUnknown -> CompensationPending)
     if s.lifecycle == LifecyclePhase::Running
-        && matches!(s.tx, TxPhase::Applying | TxPhase::OutcomeUnknown)
+        && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
     {
         let mut n = s;
         n.tx = TxPhase::RollingBack;
+        n.write_state = CoreWriteState::CompensationPending;
         out.push((FsmAction::TxBeginRollback, n));
     }
 
-    // 11. TxRollbackAck
+    // 11. TxRollbackAck (C04: CompensationPending -> Compensated -> RolledBack is permitted)
     if s.tx == TxPhase::RollingBack {
         let mut n = s;
-        if n.tx_had_uncertain && mutant != FsmMutant::AllowFalseRolledBackAfterUnknown {
-            // Cannot claim clean RolledBack after OutcomeUnknown -> SafeAuto.
-            n.tx = TxPhase::SafeAuto;
-            n.tx_had_uncertain = false;
-            n.hw_fan_mode = FanMode::Auto;
-            n.reconcile_attempts = 0;
-        } else {
-            n.tx = TxPhase::RolledBack;
-            n.hw_fan_mode = FanMode::Auto;
-            n.reconcile_attempts = 0;
-        }
+        n.tx = TxPhase::RolledBack;
+        n.write_state = CoreWriteState::Compensated;
+        n.hw_fan_mode = FanMode::Auto;
+        n.reconcile_attempts = 0;
+        out.push((FsmAction::TxRollbackAck, n));
+    }
+    if mutant == FsmMutant::AllowFalseRolledBackAfterUnknown && s.tx == TxPhase::OutcomeUnknown {
+        // Mutant: falsely claims RolledBack directly from OutcomeUnknown without compensation.
+        let mut n = s;
+        n.tx = TxPhase::RolledBack;
+        n.write_state = CoreWriteState::OutcomeUnknown;
+        n.hw_fan_mode = FanMode::Auto;
+        n.reconcile_attempts = 0;
         out.push((FsmAction::TxRollbackAck, n));
     }
 
@@ -530,6 +595,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     if s.tx == TxPhase::RollingBack {
         let mut n = s;
         n.tx = TxPhase::CompensationConflict;
+        n.write_state = CoreWriteState::CompensationConflict;
         n.tx_had_uncertain = true;
         n.reconcile_attempts = 0;
         out.push((FsmAction::TxRollbackConflict, n));
@@ -562,6 +628,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     {
         let mut n = s;
         n.tx = TxPhase::SafeAuto;
+        n.write_state = CoreWriteState::ConfirmedNotApplied;
         n.tx_had_uncertain = false;
         n.hw_fan_mode = FanMode::Auto;
         n.reconcile_attempts = 0;
@@ -573,11 +640,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspending;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendBegin, n));
     }
@@ -587,11 +659,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspended;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendComplete, n));
     }
@@ -619,6 +696,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         n.last_seq = 0;
         n.hw_fan_mode = FanMode::Auto;
         n.tx = TxPhase::SafeAuto;
+        n.write_state = CoreWriteState::ConfirmedNotApplied;
         n.tx_had_uncertain = false;
         n.reconcile_attempts = 0;
         if mutant != FsmMutant::RebootKeepsStaleBootDeadman {

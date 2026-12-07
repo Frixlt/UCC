@@ -269,21 +269,26 @@ static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 	       addr == 0x1804U || addr == 0x1809U;
 }
 
-static bool uwcc_ec_reg_is_manual_fan(u16 addr)
+static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 {
-	return addr == 0x0751U || addr == 0x0786U || addr == 0x0787U ||
-	       addr == 0x07C6U || (addr >= 0x0F00U && addr <= 0x0F5FU) ||
+	if (addr == 0x0751U)
+		return (val & 0x40U) != 0U;
+	return addr == 0x0787U || addr == 0x07C6U ||
+	       (addr >= 0x0F00U && addr <= 0x0F5FU) ||
 	       addr == 0x1804U || addr == 0x1809U;
 }
 
 /*
- * Safe auto-fan reset writes (clearing manual/boost bits on 0x0751 or custom
- * curve latch on 0x07C6) remain permitted even when tripped or unclaimed (C03).
+ * Safe auto-fan reset writes (clearing manual/boost bits on 0x0751, resetting
+ * TCC offset 0x0786 to 0x00, or clearing custom curve latch on 0x07C6) remain
+ * permitted even when tripped or unclaimed (C03 / F-14).
  */
 static bool uwcc_ec_write_is_safe_fan_auto(u16 addr, u8 val)
 {
 	if (addr == 0x0751U)
 		return (val & 0xF0U) == 0U;
+	if (addr == 0x0786U)
+		return val == 0U;
 	if (addr == 0x07C6U)
 		return (val & 0x07U) == 0U;
 	return false;
@@ -511,7 +516,7 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (uwcc_ec_reg_is_manual_fan(addr)) {
+	if (uwcc_ec_write_is_manual_fan(addr, val)) {
 		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
 		if (ret) {
 			mutex_unlock(&uwcc_ec_lock);
@@ -534,11 +539,12 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 		return -ENODEV;
 
 	/*
-	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 BIT(7..4) (mask 0xF0)
-	 * per safe_fan_auto_rule to hand fan control back to EC firmware automatic mode.
+	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 BIT(6) (FAN_MODE_BOOST,
+	 * mask 0x40) via RMW to hand fan control back to EC firmware automatic
+	 * mode without clobbering non-manual performance-mode bits on 0x0751 (F-14).
 	 */
 	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x07U, 0x07U, 0x00U);
-	ret2 = uwcc_ec_rmw_locked(0x0751U, 0xF0U, 0xF0U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(0x0751U, 0x40U, 0x40U, 0x00U);
 
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
@@ -1756,7 +1762,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		if (uwcc_ec_reg_is_manual_fan(reg.addr)) {
+		if (uwcc_ec_write_is_manual_fan(reg.addr, reg.val)) {
 			ret = uwcc_deadman_check_manual_fan_write(ctx, reg.addr, reg.val,
 								  &expected_gen);
 			if (ret)
@@ -1767,7 +1773,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		 * concurrent ioctl() calls on the same fd cannot race on fan_touched
 		 * rollback, and uwcc_fan_writers is already > 0 before the EC write.
 		 */
-		if (ctx && uwcc_ec_reg_is_manual_fan(reg.addr) &&
+		if (ctx && uwcc_ec_write_is_manual_fan(reg.addr, reg.val) &&
 		    !uwcc_ec_write_is_safe_fan_auto(reg.addr, reg.val) &&
 		    atomic_read_acquire(&ctx->fan_touched) == 0) {
 			if (mutex_lock_interruptible(&ctx->fan_lock))

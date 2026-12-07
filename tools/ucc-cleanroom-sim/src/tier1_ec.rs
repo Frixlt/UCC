@@ -12,10 +12,10 @@ use crate::it5571::{
     XRAM_REG_FAN_TARGET_DUTY, XRAM_REG_PWUP_APPLIED, XRAM_REG_WMI_EVENT_CODE,
 };
 use crate::tier0_ec::{
-    stock_auto_duty_raw, validate_charge_end_pct, EcChargeMode, EcChargingState, EcFanControlMode,
-    EcModelError, EcObservableState, EcPerfMode, EcPowerLimits, RamFanTable,
-    DEFAULT_THERMAL_OVERRIDE_C, DEFAULT_THERMAL_RELEASE_C, EC_FAN_DUTY_MAX_RAW, EC_WMI_SAFETY_CODE,
-    RAMFAN_TABLE_POINTS,
+    stock_auto_duty_raw, validate_charge_end_pct, validate_charge_start_pct, EcChargeMode,
+    EcChargingState, EcFanControlMode, EcModelError, EcObservableState, EcPerfMode, EcPowerLimits,
+    RamFanTable, DEFAULT_THERMAL_OVERRIDE_C, DEFAULT_THERMAL_RELEASE_C, EC_FAN_DUTY_MAX_RAW,
+    EC_WMI_SAFETY_CODE, RAMFAN_TABLE_POINTS,
 };
 
 /// EC XRAM register addresses (`0x0400..=0x0FFF`).
@@ -328,7 +328,14 @@ impl Tier1EcModel {
                 let _ = EcChargeMode::from_bits(val)?;
             }
             ec_reg::CHARGE_CTRL => {
-                validate_charge_end_pct(val & ec_bits::CHARGE_CTRL_MASK)?;
+                let end = val & ec_bits::CHARGE_CTRL_MASK;
+                validate_charge_end_pct(end)?;
+                let start = self.read_reg_unchecked(ec_reg::CHARGE_LIMIT_DOWN);
+                validate_charge_start_pct(start, end)?;
+            }
+            ec_reg::CHARGE_LIMIT_DOWN => {
+                let end = self.read_reg_unchecked(ec_reg::CHARGE_CTRL) & ec_bits::CHARGE_CTRL_MASK;
+                validate_charge_start_pct(val, end)?;
             }
             XRAM_REG_FAN_TARGET_DUTY if val > EC_FAN_DUTY_MAX_RAW => {
                 return Err(EcModelError::FanDutyOutOfRange {
@@ -464,9 +471,9 @@ impl Tier1EcModel {
         self.last_boot_ns = Some(boot_ns);
 
         let mut events = Vec::new();
-        if addr == ec_reg::CHARGE_CTRL {
+        if addr == ec_reg::CHARGE_CTRL || addr == ec_reg::CHARGE_LIMIT_DOWN {
             self.recompute_charge_inhibit_in_xram();
-            let final_val = self.read_reg_unchecked(ec_reg::CHARGE_CTRL);
+            let final_val = self.read_reg_unchecked(addr);
             if final_val != cur {
                 events.push(TimestampedActuatorEvent {
                     boot_ns,
@@ -1007,6 +1014,7 @@ impl Tier1EcModel {
             },
             charging: EcChargingState {
                 mode: EcChargeMode::from_bits(charge_reg).unwrap_or(EcChargeMode::Normal),
+                start_threshold_pct: self.read_reg_unchecked(ec_reg::CHARGE_LIMIT_DOWN),
                 end_threshold_pct: charge_ctrl & ec_bits::CHARGE_CTRL_MASK,
                 limit_reached: (charge_ctrl & ec_bits::CHARGE_CTRL_REACHED_BIT) != 0,
                 touchpad_led_bit: (charge_reg & ec_bits::TOUCHPAD_LED_BIT) != 0,
@@ -1087,13 +1095,23 @@ impl Tier1EcModel {
 
     fn recompute_charge_inhibit_in_xram(&mut self) {
         let cur = self.read_reg_unchecked(ec_reg::CHARGE_CTRL);
-        let threshold = cur & ec_bits::CHARGE_CTRL_MASK;
+        let end = cur & ec_bits::CHARGE_CTRL_MASK;
+        let was_reached = (cur & ec_bits::CHARGE_CTRL_REACHED_BIT) != 0;
+        let start = self.read_reg_unchecked(ec_reg::CHARGE_LIMIT_DOWN);
         let soc = self.read_reg_unchecked(ec_reg::BATTERY_SOC_PCT);
-        let reached = threshold != 0 && soc >= threshold;
-        let next = if reached {
-            threshold | ec_bits::CHARGE_CTRL_REACHED_BIT
+        let reached = if end == 0 {
+            false
+        } else if soc >= end {
+            true
+        } else if start != 0 {
+            was_reached && soc > start
         } else {
-            threshold
+            false
+        };
+        let next = if reached {
+            end | ec_bits::CHARGE_CTRL_REACHED_BIT
+        } else {
+            end
         };
         let _ = self.xram.write(ec_reg::CHARGE_CTRL, next);
     }

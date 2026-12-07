@@ -31,6 +31,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QVariantMap>
+#include <QtGlobal>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -41,12 +42,46 @@
 namespace ucc
 {
 
+static std::optional< bool > parseEnvBool( const QString &raw )
+{
+  const QString v = raw.trimmed().toLower();
+  if ( v == QLatin1String( "1" ) || v == QLatin1String( "true" ) ||
+       v == QLatin1String( "yes" ) || v == QLatin1String( "on" ) )
+    return true;
+  if ( v == QLatin1String( "0" ) || v == QLatin1String( "false" ) ||
+       v == QLatin1String( "no" ) || v == QLatin1String( "off" ) )
+    return false;
+  return std::nullopt;
+}
+
+struct ResolvedDbusTarget
+{
+  QString serviceName;
+  bool useSession = false;
+
+  QDBusConnection bus() const
+  {
+    return useSession ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
+  }
+};
+
+static ResolvedDbusTarget resolveDbusTarget()
+{
+  const QString customService = qEnvironmentVariable( "UCCD_DBUS_SERVICE" ).trimmed();
+  const std::optional< bool > sessionOverride =
+    parseEnvBool( qEnvironmentVariable( "UCCD_DBUS_SESSION" ) );
+  const bool useSession = sessionOverride.value_or( !customService.isEmpty() );
+  const QString serviceName = customService.isEmpty() ? dbusService() : customService;
+  return ResolvedDbusTarget{ serviceName, useSession };
+}
+
 static int methodTimeoutMs( const QString &method )
 {
-  // Fast path for read-only getters/queries (the vast majority of calls).
+  // Read-only getters/queries must accommodate uccd's UID lookup (4 s) + Polkit (5 s)
+  // budget (aligned with ucc-cli's 12 s timeout and DBUS_API.md).
   if ( method.startsWith( QLatin1String( "Get" ) ) ||
        method.startsWith( QLatin1String( "Is" ) ) )
-    return 1500;
+    return 12000;
 
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
   // interactive authentication dialog; give them a 35 s D-Bus timeout so they
@@ -117,8 +152,8 @@ static int methodTimeoutMs( const QString &method )
        method.startsWith( QLatin1String( "Scan" ) ) ||
        method.startsWith( QLatin1String( "Register" ) ) ||
        method.startsWith( QLatin1String( "Unregister" ) ) )
-    return 5000;
-  return 1500;
+    return 12000;
+  return 12000;
 }
 
 void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context, bool includeWaterCooler)
@@ -242,9 +277,10 @@ UccdClient::UccdClient( QObject *parent )
   // Watch for uccd appearing or disappearing on the system bus BEFORE checking
   // isServiceRegistered() in connectToDaemon(), eliminating the startup TOCTOU
   // window where a registration event could be missed.
+  const ResolvedDbusTarget target = resolveDbusTarget();
   m_serviceWatcher = new QDBusServiceWatcher(
-    dbusService(),
-    QDBusConnection::systemBus(),
+    target.serviceName,
+    target.bus(),
     QDBusServiceWatcher::WatchForOwnerChange,
     this );
 
@@ -265,33 +301,34 @@ void UccdClient::subscribeDbusSignals()
 {
   // D-Bus match rules keyed by well-known service/path/interface persist across
   // daemon restarts; track per-signal state to avoid duplicate connects on retry.
-  auto bus = QDBusConnection::systemBus();
+  const ResolvedDbusTarget target = resolveDbusTarget();
+  auto bus = target.bus();
   if ( !m_dbusSignalsSubscribed[0] )
-    m_dbusSignalsSubscribed[0] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[0] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "LightbarSettingsChanged" ), this,
                                               SIGNAL( lightbarSettingsChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[1] )
-    m_dbusSignalsSubscribed[1] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[1] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "PowerDeviceStatusChanged" ), this,
                                               SIGNAL( powerDeviceStatusChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[2] )
-    m_dbusSignalsSubscribed[2] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[2] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "PowerPolicyChanged" ), this,
                                               SIGNAL( powerPolicyChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[3] )
-    m_dbusSignalsSubscribed[3] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[3] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "ProfileChanged" ), this,
                                               SLOT( onProfileChangedSignal( QString, QString, QString ) ) );
   if ( !m_dbusSignalsSubscribed[4] )
-    m_dbusSignalsSubscribed[4] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[4] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "PowerStateChanged" ), this,
                                               SLOT( onPowerStateChangedSignal( QString ) ) );
   if ( !m_dbusSignalsSubscribed[5] )
-    m_dbusSignalsSubscribed[5] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[5] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "ModeReapplyPendingChanged" ), this,
                                               SIGNAL( modeReapplyPendingChanged( bool ) ) );
   if ( !m_dbusSignalsSubscribed[6] )
-    m_dbusSignalsSubscribed[6] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+    m_dbusSignalsSubscribed[6] = bus.connect( target.serviceName, dbusPath(), dbusInterface(),
                                               QStringLiteral( "WaterCoolerStatusChanged" ), this,
                                               SIGNAL( waterCoolerStatusChanged( QString ) ) );
 }
@@ -304,13 +341,16 @@ void UccdClient::connectToDaemon()
   // just create a QDBusInterface, because with a D-Bus activation .service
   // file the bus would auto-start uccd during the introspection call that
   // QDBusInterface performs in its constructor.
-  auto *busIface = QDBusConnection::systemBus().interface();
-  QString destination = dbusService();
+  const ResolvedDbusTarget target = resolveDbusTarget();
+  auto bus = target.bus();
+  auto *busIface = bus.interface();
+  QString destination = target.serviceName;
   if ( !busIface )
   {
     m_connected = false;
     m_interface.reset();  // no interface while disconnected
-    qWarning() << "[UccdClient] uccd D-Bus service not registered on the system bus";
+    qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
+               << ( target.useSession ? "session" : "system" ) << "bus";
     return;
   }
 
@@ -322,7 +362,8 @@ void UccdClient::connectToDaemon()
     {
       m_connected = false;
       m_interface.reset();  // no interface while disconnected
-      qWarning() << "[UccdClient] uccd D-Bus service not registered on the system bus";
+      qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
+                 << ( target.useSession ? "session" : "system" ) << "bus";
       return;
     }
     destination = owner.value();
@@ -331,7 +372,8 @@ void UccdClient::connectToDaemon()
   {
     m_connected = false;
     m_interface.reset();  // no interface while disconnected
-    qWarning() << "[UccdClient] uccd D-Bus service not registered on the system bus";
+    qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
+               << ( target.useSession ? "session" : "system" ) << "bus";
     return;
   }
 
@@ -341,7 +383,7 @@ void UccdClient::connectToDaemon()
     destination,
     dbusPath(),
     dbusInterface(),
-    QDBusConnection::systemBus() );
+    bus );
 
   m_connected = m_interface->isValid();
 
@@ -698,7 +740,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
     message.setArguments( args );
   message.setAutoStartService( false );
 
-  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
+  QDBusPendingCall pending = m_interface->connection().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );
@@ -769,7 +811,7 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
     message.setArguments( args );
   message.setAutoStartService( false );
 
-  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
+  QDBusPendingCall pending = m_interface->connection().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );

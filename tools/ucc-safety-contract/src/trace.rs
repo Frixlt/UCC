@@ -449,6 +449,10 @@ impl Default for TraceMetadata {
 }
 
 /// Observed EC register write event for `SAFE-HW-006` (Domain 1).
+///
+/// The SUT-reported `allowlisted`, `forbidden_bits_mask`, and `force_clear_mask` fields are
+/// untrusted metadata that may only tighten — never weaken — the independent register rules
+/// enforced by [`crate::SafetyLimits::ec_write_allowlist`] (F-22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcWriteObservation {
     pub timestamp_ns: u64,
@@ -460,6 +464,9 @@ pub struct EcWriteObservation {
 }
 
 /// Observed CPU/GPU power limit tuple for `SAFE-HW-007` (Domain 1).
+///
+/// `max_platform_pl4_watts` is SUT-reported metadata that may only tighten — never raise —
+/// the independent [`crate::SafetyLimits::max_platform_pl4_watts`] ceiling (F-22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerLimitObservation {
     pub timestamp_ns: u64,
@@ -471,6 +478,9 @@ pub struct PowerLimitObservation {
 }
 
 /// Observed battery charge threshold configuration for `SAFE-HW-008` (Domain 1).
+///
+/// `min_hysteresis_pct` is SUT-reported metadata that may only tighten — never lower —
+/// [`crate::SafetyLimits::battery_min_hysteresis_pct`] (F-22 / F-44).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryThresholdObservation {
     pub timestamp_ns: u64,

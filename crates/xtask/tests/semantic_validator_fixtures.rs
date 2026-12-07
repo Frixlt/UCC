@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 
 use tempfile::TempDir;
 use xtask::arch_check::{
-    load_workspace_inventory, run_semantic_clippy_check, CLOCK_BOUNDARY_ADAPTER_REL,
+    check_no_hardcoded_o_nofollow_octal, check_safety_contract_citations,
+    check_safety_contract_isolation, load_workspace_inventory, run_semantic_clippy_check,
+    CLOCK_BOUNDARY_ADAPTER_REL,
 };
 use xtask::phase3_check::{load_tools_workspace_inventory, run_tools_semantic_clippy_check};
 
@@ -619,5 +621,147 @@ fn workspace_inventory_and_semantic_clippy_reject_intermediate_dir_symlinks() {
     assert!(
         conf_parent_err.contains("symlink"),
         "expected symlink diagnostic for clippy_conf_dir under symlinked parent, got: {conf_parent_err}"
+    );
+}
+
+#[test]
+fn workspace_inventory_rejects_member_and_target_escaping_workspace_root() {
+    // 1. Workspace member outside workspace root (`../outside`).
+    let tmp_member = TempDir::new().expect("tempdir outside member");
+    let ws_root = tmp_member.path().join("ws");
+    let outside = tmp_member.path().join("outside");
+    write_file(
+        &outside,
+        "Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&outside, "src/lib.rs", "pub fn escaped() -> u32 { 1 }\n");
+    write_file(
+        &ws_root,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"../outside\"]\n",
+    );
+
+    let err_member = load_workspace_inventory(&ws_root.join("Cargo.toml"))
+        .expect_err("member escaping workspace via `../outside` must be rejected");
+    assert!(
+        err_member.contains("outside workspace root")
+            || err_member.contains("path traversal")
+            || err_member.contains("not hierarchically below the workspace root"),
+        "expected outside-workspace diagnostic, got: {err_member}"
+    );
+
+    // 2. Target `src_path` escaping workspace root (`path = "../../../outside_lib.rs"`).
+    let tmp_target = TempDir::new().expect("tempdir outside target");
+    let ws_root2 = tmp_target.path().join("ws");
+    write_file(
+        tmp_target.path(),
+        "outside_lib.rs",
+        "pub fn escaped_target() -> u32 { 2 }\n",
+    );
+    write_file(
+        &ws_root2,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/inner\"]\n",
+    );
+    write_file(
+        &ws_root2,
+        "crates/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"../../../outside_lib.rs\"\n",
+    );
+
+    let err_target = load_workspace_inventory(&ws_root2.join("Cargo.toml"))
+        .expect_err("target src_path escaping workspace via `../` must be rejected");
+    assert!(
+        err_target.contains("outside workspace root") || err_target.contains("path traversal"),
+        "expected outside-workspace diagnostic for target, got: {err_target}"
+    );
+}
+
+#[test]
+fn safety_contract_allows_include_var_and_rejects_include_macro() {
+    let ok_tmp = TempDir::new().expect("tempdir ok include var");
+    write_file(
+        ok_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        ok_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub fn keep_item(flag: bool) -> bool {
+    let include = true;
+    include && flag
+}
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+    );
+
+    let ok_iso = check_safety_contract_isolation(ok_tmp.path());
+    assert!(
+        ok_iso.passed,
+        "`let include = true;` must be allowed by isolation gate: {ok_iso:?}"
+    );
+    let ok_cit = check_safety_contract_citations(ok_tmp.path());
+    assert!(
+        ok_cit.passed,
+        "`let include = true;` must be allowed by citations gate: {ok_cit:?}"
+    );
+
+    let bad_tmp = TempDir::new().expect("tempdir bad include macro");
+    write_file(
+        bad_tmp.path(),
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        bad_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+include!("evil.rs");
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+    );
+
+    let bad_iso = check_safety_contract_isolation(bad_tmp.path());
+    assert!(
+        !bad_iso.passed,
+        "`include!(\"evil.rs\")` must be rejected by isolation gate: {bad_iso:?}"
+    );
+    let bad_cit = check_safety_contract_citations(bad_tmp.path());
+    assert!(
+        !bad_cit.passed,
+        "`include!(\"evil.rs\")` must be rejected by citations gate: {bad_cit:?}"
+    );
+}
+
+#[test]
+fn arch_check_forbids_hardcoded_0o400000_in_crates() {
+    let tmp = TempDir::new().expect("tempdir 0o400000");
+    write_file(
+        tmp.path(),
+        "crates/sample/src/lib.rs",
+        "pub const fn bad_flag() -> i32 { 0o400000 }\n",
+    );
+    let rep = check_no_hardcoded_o_nofollow_octal(tmp.path());
+    assert!(
+        !rep.passed,
+        "hardcoded 0o400000 in crates/ must fail NO_HARDCODED_O_NOFOLLOW_OCTAL"
+    );
+    assert!(
+        rep.violations.iter().any(|v| v.contains("0o400000")),
+        "expected 0o400000 diagnostic, got: {:?}",
+        rep.violations
     );
 }

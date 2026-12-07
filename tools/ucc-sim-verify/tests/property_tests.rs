@@ -14,7 +14,10 @@ use ucc_sim_verify::ec_regs::{
 use ucc_sim_verify::prng::{
     parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
 };
-use ucc_sim_verify::write_state::{gen_op_sequence, WriteOp, WriteState, WriteStateMachine};
+use ucc_sim_verify::write_state::{
+    gen_op_sequence, write_state_index, ReconcileOutcome, TxOutcome, WriteOp, WriteState,
+    WriteStateMachine,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct PairU8(u8, u8);
@@ -227,42 +230,28 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     assert_eq!(WriteState::ALL.len(), 11);
 
     let cfg = PropConfig::new(0x57A7_E006_0000_0006, DEFAULT_PROP_CASES);
-    let mut visited_states = BTreeSet::new();
+    let mut visited_states: BTreeSet<usize> = BTreeSet::new();
 
     let ran = run_property(
         cfg,
         gen_op_sequence,
         |ops| {
-            if ops.is_empty() { return Ok(()); }
+            if ops.is_empty() {
+                return Ok(());
+            }
             let mut sm = WriteStateMachine::new();
-            visited_states.insert(sm.state);
+            visited_states.insert(write_state_index(sm.state));
 
-            let mut tainted_in_epoch = false;
             for &op in ops {
                 let prev = sm.state;
                 let next = sm.apply(op);
-                visited_states.insert(next);
+                visited_states.insert(write_state_index(next));
                 sm.check_invariants()?;
 
-                if next.is_uncertain_or_failed_compensation() {
-                    tainted_in_epoch = true;
-                }
-                if next == WriteState::RolledBack && tainted_in_epoch {
+                if sm.tx_outcome == TxOutcome::RolledBack && !next.allows_rolled_back_outcome() {
                     return Err(format!(
-                        "RolledBack reached after uncertain/failed compensation (prev={prev:?}, op={op:?})"
+                        "TxOutcome::RolledBack reported for disallowed canonical WriteState::{next:?} (prev={prev:?}, op={op:?})"
                     ));
-                }
-                // Clean reset or new transaction clears epoch taint.
-                if matches!(op, WriteOp::ResetSafeAuto | WriteOp::ThermalOverride)
-                    || (matches!(
-                        prev,
-                        WriteState::Idle | WriteState::Applied | WriteState::RolledBack | WriteState::SafeAuto
-                    ) && op == WriteOp::Dispatch
-                        && !sm.suspended)
-                    || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
-                    || (next == WriteState::Applied || next == WriteState::SafeAuto)
-                {
-                    tainted_in_epoch = false;
                 }
             }
             Ok(())
@@ -271,12 +260,30 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     .expect("WriteState stateful property must hold across >= 512 sequences of 10..=50 ops");
 
     assert!(ran >= 512);
-    // Confirm all 11 states are actually reached during randomized stateful execution.
+    // Confirm all 11 canonical ucc_core::execution::WriteState variants are exercised.
     assert_eq!(
         visited_states.len(),
         WriteState::ALL.len(),
-        "expected all 11 WriteState variants to be exercised, visited: {visited_states:?}"
+        "expected all 11 canonical WriteState variants to be exercised, visited indices: {visited_states:?}"
     );
+
+    // Explicitly verify C04 witness: OutcomeUnknown -> CompensationPending -> Compensated -> TxOutcome::RolledBack.
+    let mut c04 = WriteStateMachine::new();
+    assert_eq!(c04.apply(WriteOp::Dispatch), WriteState::Dispatched);
+    assert_eq!(c04.apply(WriteOp::Timeout), WriteState::OutcomeUnknown);
+    assert_ne!(c04.tx_outcome, TxOutcome::RolledBack);
+    assert_eq!(
+        c04.apply(WriteOp::StartCompensation),
+        WriteState::CompensationPending
+    );
+    assert_ne!(c04.tx_outcome, TxOutcome::RolledBack);
+    assert_eq!(
+        c04.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedCompensated)),
+        WriteState::Compensated
+    );
+    assert_eq!(c04.tx_outcome, TxOutcome::RolledBack);
+    c04.check_invariants()
+        .expect("C04 path must satisfy invariants");
 }
 
 #[test]
@@ -434,32 +441,16 @@ fn prop_regression_file_replays_all_recorded_seeds() {
             | "write_state_stateful_sequences_10_to_50" => {
                 run_property(cfg, gen_op_sequence, |ops| {
                     let mut sm = WriteStateMachine::new();
-                    let mut tainted_in_epoch = false;
                     for &op in ops {
                         let prev = sm.state;
                         let next = sm.apply(op);
                         sm.check_invariants()?;
-                        if next.is_uncertain_or_failed_compensation() {
-                            tainted_in_epoch = true;
-                        }
-                        if tainted_in_epoch && next == WriteState::RolledBack {
-                            return Err(format!(
-                                "regression replay reached RolledBack after uncertain/conflict (prev={prev:?}, op={op:?})"
-                            ));
-                        }
-                        if matches!(op, WriteOp::ResetSafeAuto | WriteOp::ThermalOverride)
-                            || (matches!(
-                                prev,
-                                WriteState::Idle
-                                    | WriteState::Applied
-                                    | WriteState::RolledBack
-                                    | WriteState::SafeAuto
-                            ) && op == WriteOp::Dispatch
-                                && !sm.suspended)
-                            || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
-                            || (next == WriteState::Applied || next == WriteState::SafeAuto)
+                        if sm.tx_outcome == TxOutcome::RolledBack
+                            && !next.allows_rolled_back_outcome()
                         {
-                            tainted_in_epoch = false;
+                            return Err(format!(
+                                "regression replay reported RolledBack for disallowed state {next:?} (prev={prev:?}, op={op:?})"
+                            ));
                         }
                     }
                     Ok(())
@@ -481,10 +472,93 @@ fn prop_core_write_state_c04_contract_matches_closed_transitions() {
     assert!(CoreWriteState::CompensationConflict.is_terminal());
     assert!(!CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome());
     assert!(!CoreWriteState::CompensationConflict.allows_rolled_back_outcome());
+    // C04: OutcomeUnknown -> CompensationPending -> Compensated -> RolledBack is allowed after retire.
+    assert!(CoreWriteState::OutcomeUnknown.can_transition_to(CoreWriteState::CompensationPending));
+    assert!(CoreWriteState::CompensationPending.can_transition_to(CoreWriteState::Compensated));
+    assert!(CoreWriteState::Compensated.allows_rolled_back_outcome());
     for target in CoreWriteState::ALL {
         assert!(
             !CoreWriteState::CompensationConflict.can_transition_to(target),
             "C04 terminal CompensationConflict must reject transition to {target:?}"
         );
+    }
+}
+
+#[test]
+fn prop_production_config_and_hardware_validators_agree_on_bounds() {
+    use ucc_config::{ConfigManager, UccSettings};
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    use ucc_core::charging::ChargingPolicy;
+    use ucc_hardware::{RamFanCurve, RamFanPoint};
+
+    let cfg = PropConfig::new(0xC0AF_1607_0000_0007, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| PairU8(rng.next_u8(), rng.next_u8()),
+        |&PairU8(start, end)| {
+            let policy = ChargingPolicy {
+                start_threshold: Some(start),
+                end_threshold: Some(end),
+                ..ChargingPolicy::default()
+            };
+            let expected_policy_ok = start <= 100 && end <= 100 && start < end;
+            if policy.validate().is_ok() != expected_policy_ok {
+                return Err(format!(
+                    "ChargingPolicy::validate mismatch for ({start}, {end})"
+                ));
+            }
+
+            let settings = UccSettings {
+                charge_start_threshold: Some(start),
+                charge_end_threshold: Some(end),
+                ..UccSettings::default()
+            };
+            let settings_ok = ConfigManager::validate_settings(&settings).is_ok();
+            if settings_ok && !expected_policy_ok {
+                return Err(format!(
+                    "ucc_config::validate_settings accepted invalid thresholds ({start}, {end})"
+                ));
+            }
+
+            let expected_cmd_ok =
+                (20..=95).contains(&start) && (20..=100).contains(&end) && start < end;
+            let cmd_ok = ActionPayload::Core(CoreCommand::SetChargeThresholds {
+                start_percent: start,
+                end_percent: end,
+            })
+            .validate_pre_auth()
+            .is_ok();
+            if cmd_ok != expected_cmd_ok {
+                return Err(format!(
+                    "ActionPayload SetChargeThresholds mismatch for ({start}, {end})"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("production config/contract/core charging property must hold across >= 512 cases");
+    assert!(ran >= 512);
+
+    // Production ucc_hardware::RamFanCurve rejects all-zero curves and accepts valid monotonic curves.
+    let zero_pts = [RamFanPoint::new(40, 0), RamFanPoint::new(95, 0)];
+    assert!(RamFanCurve::from_points(&zero_pts, &zero_pts).is_err());
+    let valid_pts = [RamFanPoint::new(40, 20), RamFanPoint::new(95, 100)];
+    assert!(RamFanCurve::from_points(&valid_pts, &valid_pts).is_ok());
+}
+
+#[test]
+fn prop_ec_07d0_charge_start_0_or_20_to_95() {
+    use ucc_sim_verify::ec_regs::{validate_charge_start_07d0, EcValidationError};
+    for raw in 0u8..=255 {
+        let expected_ok = raw == 0 || (20..=95).contains(&raw);
+        let res = validate_charge_start_07d0(raw);
+        assert_eq!(
+            res.is_ok(),
+            expected_ok,
+            "0x07D0 validation mismatch for raw={raw}: {res:?}"
+        );
+        if !expected_ok {
+            assert_eq!(res, Err(EcValidationError::InvalidChargeStart07D0(raw)));
+        }
     }
 }

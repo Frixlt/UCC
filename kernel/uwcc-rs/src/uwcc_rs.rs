@@ -310,15 +310,16 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     }
 }
 
-/// Evaluates `/dev/uwcc` poll readiness at `read_seq` lock-free via `WMI_WRITE_SEQ`.
-///
-/// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
+/// Returns `true` if unread WMI events exist after `read_seq` (lock-free via `WMI_WRITE_SEQ`).
 #[inline]
 fn wmi_has_unread_at(read_seq: u64) -> bool {
     let behind = WMI_WRITE_SEQ.load(Ordering::Acquire).wrapping_sub(read_seq);
     behind > 0 && behind <= (1u64 << 63)
 }
 
+/// Evaluates `/dev/uwcc` poll readiness at `read_seq` lock-free via `WMI_WRITE_SEQ`.
+///
+/// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
     if wmi_has_unread_at(read_seq) {

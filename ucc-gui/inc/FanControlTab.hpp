@@ -73,6 +73,9 @@ public:
   void setWaterCoolerEnabled( bool enabled );
   void sendWaterCoolerEnable( bool enabled );
   bool isWaterCoolerEnabled() const;
+  bool isWaterCoolerEnableBusy() const { return m_wcEnableOp.busy; }
+  bool lastAppliedWaterCoolerEnabled() const { return m_lastAppliedWcEnabled; }
+  static int dbusLedModeForState( RGBState state );
 
   /** Update water cooler manual control state based on auto control setting. */
   void setWaterCoolerAutoControl( bool autoControl );

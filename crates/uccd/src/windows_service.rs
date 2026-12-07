@@ -7,9 +7,11 @@
 //! [`MockServiceStatusReporter`]) and real `#[cfg(windows)]` FFI bindings against `advapi32`
 //! (`StartServiceCtrlDispatcherW`, `RegisterServiceCtrlHandlerExW`, `SetServiceStatus`).
 
+use crate::backend::LiveUccdBackend;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use ucc_dbus::{NamedPipeError, NamedPipeServer, NamedPipeTransport, ServerStats, UccdBackend};
 
 /// Canonical Windows Service name registered with SCM.
 pub const WINDOWS_SERVICE_NAME: &str = "uccd";
@@ -29,6 +31,10 @@ pub const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
 pub const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
 /// Win32 `SERVICE_ACCEPT_POWEREVENT` bitflag.
 pub const SERVICE_ACCEPT_POWEREVENT: u32 = 0x0000_0040;
+
+/// Win32 `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` returned by `StartServiceCtrlDispatcherW`
+/// when the binary is launched interactively from a console rather than by Windows SCM.
+pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
 
 /// Configuration for registering and running `uccd` as a Windows Service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,6 +464,86 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             }),
         }
     }
+}
+
+/// Returns `true` when `err` indicates the process was started interactively rather than by SCM.
+pub const fn is_not_started_by_scm_error(err: &ServiceError) -> bool {
+    matches!(
+        err,
+        ServiceError::ScmError {
+            code: ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+            ..
+        }
+    )
+}
+
+struct BackendShutdownGuard<'a> {
+    backend: &'a LiveUccdBackend,
+}
+
+impl Drop for BackendShutdownGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.shutdown();
+    }
+}
+
+/// Activates hardware on `backend`, serves `server` until its shutdown flag is set or its
+/// transport drains, and guarantees `backend.shutdown()` on exit (normal, error, or panic).
+///
+/// Per-client disconnect cleanup (`UccdBackend::on_client_disconnected`) is enforced by
+/// [`NamedPipeServer::run_until_shutdown`] on EOF, error, timeout, or shutdown.
+pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+) -> Result<ServerStats, NamedPipeError> {
+    if server.is_shutdown() {
+        backend.shutdown();
+        return Ok(ServerStats::default());
+    }
+    let _shutdown_guard = BackendShutdownGuard { backend };
+    backend.activate_hardware();
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    server.run_until_shutdown()
+}
+
+/// Drives a [`ServiceLifecycle`] through `Stopped -> StartPending -> Running -> StopPending -> Stopped`
+/// while serving `transport` with `backend` via [`NamedPipeServer`].
+///
+/// Cross-platform lifecycle routing helper used to verify SCM transitions, Named Pipe JSON-RPC
+/// dispatch, client EOF disconnect cleanup, and `backend.shutdown()` without requiring Win32 APIs.
+pub fn run_service_lifecycle_with_pipe<R, T>(
+    lifecycle: &mut ServiceLifecycle<R>,
+    transport: T,
+    backend: Arc<LiveUccdBackend>,
+) -> Result<Result<ServerStats, NamedPipeError>, ServiceError>
+where
+    R: ServiceStatusReporter,
+    T: NamedPipeTransport,
+{
+    lifecycle.begin_start()?;
+    let stop_flag = lifecycle.stop_flag();
+    if stop_flag.load(Ordering::SeqCst) {
+        backend.shutdown();
+        lifecycle.mark_stopped(0)?;
+        return Ok(Ok(ServerStats::default()));
+    }
+    lifecycle.mark_running()?;
+
+    let server = NamedPipeServer::with_shutdown_flag(
+        transport,
+        Arc::clone(&backend) as Arc<dyn UccdBackend>,
+        stop_flag,
+    );
+    let serve_res = run_named_pipe_server_lifecycle(&server, backend.as_ref());
+    let exit_code = u32::from(serve_res.is_err());
+
+    if lifecycle.state() == ServiceState::Running {
+        lifecycle.begin_stop()?;
+    }
+    lifecycle.mark_stopped(exit_code)?;
+    Ok(serve_res)
 }
 
 #[cfg(windows)]

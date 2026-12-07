@@ -1059,6 +1059,9 @@ fn issue_56_55_52_58_65_50_production_regressions() {
     let leases_after: GetActiveLeasesResponseDto =
         serde_json::from_str(&backend.get_active_leases_json(":1.55", Some(1000))).unwrap();
     assert!(leases_after.leases.is_empty());
+    // F-35: GetActiveLeasesJSON is strictly read-only on OffloadLane::Read; drive the
+    // background lease reconciler explicitly in this unit test without a worker thread.
+    backend.reconcile_expired_temp_profile_leases();
     assert_ne!(
         backend
             .facade()

@@ -18,5 +18,8 @@ thiserror = { workspace = true }
 ucc-sim-runtime = { workspace = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -300,14 +300,15 @@ async fn t_cli_05_cooler_pump_protocol_codes() {
     let (daemon, _conn, bus_name) = start_mock_service("pump", backend.clone()).await;
 
     for code in ["0", "2", "3", "4"] {
-        let out = run_cli(&daemon, &bus_name, &["cooler", "pump", code]);
+        let out =
+            run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["cooler", "pump", code]);
         assert!(
             out.status.success(),
             "cooler pump {code} must succeed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let bad = run_cli(&daemon, &bus_name, &["cooler", "pump", "1"]);
+    let bad = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["cooler", "pump", "1"]);
     assert!(
         !bad.status.success(),
         "cooler pump 1 (prohibited 12V) must be rejected with non-zero exit"

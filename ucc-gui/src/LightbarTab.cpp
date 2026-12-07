@@ -113,15 +113,22 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
       if(connected) {resetAsyncOps();reload(false);}
       else {resetAsyncOps();m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload(true);});
-    connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_op.busy) showStatus();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){
+      if(m_op.busy) return;
+      m_op.invalidateReads();
+      if(!m_dirty) reload(true);
+    });
+    connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){
+      if(m_op.busy) return;
+      m_op.invalidateReads();
+      if(isVisible()) showStatus();
+    });
   }
   reload();
 }
 void LightbarTab::resetAsyncOps() {
   m_op.reset();
   m_testOp.reset();
-  m_statusOp.reset();
 }
 void LightbarTab::setControlsEnabled(bool enabled) {
   const bool interactive=enabled && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();
@@ -173,7 +180,6 @@ void LightbarTab::reload(bool preserveDirty) {
     return;
   }
   m_testOp.reset();
-  m_statusOp.reset();
   const auto gen=m_op.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen,preserveDirty](const QVariantMap &values) {
@@ -249,7 +255,6 @@ void LightbarTab::save() {
   auto frontOnly=collect();
   frontOnly.remove(QStringLiteral("lid_logo"));
   m_testOp.reset();
-  m_statusOp.reset();
   const auto gen=m_op.begin();
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lightbar settings..."));
@@ -285,10 +290,11 @@ void LightbarTab::save() {
   });
 }
 void LightbarTab::showStatus() {
-  const auto statusGen=m_statusOp.beginRead();
+  if(m_op.busy || !m_client || !m_client->isConnected()) return;
+  const auto readGen=m_op.beginRead();
   const auto opGen=m_op.gen;
-  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,statusGen,opGen](std::optional<QVariant> val) {
-    if(!m_statusOp.isCurrentRead(statusGen) || opGen!=m_op.gen || m_op.busy) return;
+  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,readGen,opGen](std::optional<QVariant> val) {
+    if(!m_op.isCurrentRead(readGen) || opGen!=m_op.gen || m_op.busy) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
     applyStatusObject(status);
   });
@@ -344,7 +350,11 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
       if(connected) {m_op.reset();reload(false);}
       else {m_op.reset();m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload(true);});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){
+      if(m_op.busy) return;
+      m_op.invalidateReads();
+      if(!m_dirty) reload(true);
+    });
   }
   reload();
 }

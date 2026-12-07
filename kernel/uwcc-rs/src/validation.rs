@@ -11,6 +11,8 @@ pub(crate) use super::validation_gen::{
     UWCC_SMRW_TABLE_LIMIT,
 };
 
+const _: () = assert!(EC_READ_ADDR_MIN <= EC_READ_ADDR_MAX);
+
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ValidationError {
@@ -140,7 +142,7 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
         }
-        0x07D0 if val > 100 => Err(ValidationError::InvalidArgument),
+        0x07D0 if val != 0 && (val < 20 || val > 95) => Err(ValidationError::InvalidArgument),
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
         _ => Ok(()),
     }
@@ -256,6 +258,22 @@ impl DeadmanError {
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
     super::validation_gen::is_manual_fan_ec_addr_gen(addr)
+}
+
+/// Returns `true` if writing `val` to `addr` activates manual fan control
+/// and requires an active dead-man lease.
+///
+/// On `0x0751`, only `BIT(6)` (`FAN_MODE_BOOST`, mask `0x40`) is gated by the
+/// dead-man switch; non-boost performance-profile writes (`(val & 0x40) == 0`)
+/// and `0x0786` (`TCC_OFFSET_C`) are outside the manual-fan dead-man domain.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn is_manual_fan_write(addr: u16, val: u8) -> bool {
+    if addr == 0x0751 {
+        (val & 0x40) != 0
+    } else {
+        is_manual_fan_ec_addr(addr)
+    }
 }
 
 /// Returns `true` if writing `val` to `addr` is a safe auto-fan reset write.
@@ -519,7 +537,7 @@ impl DeadmanState {
         if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if is_safe_fan_auto_write(addr, val) {
+        if !is_manual_fan_write(addr, val) || is_safe_fan_auto_write(addr, val) {
             return Ok(());
         }
         if self.tripped || self.restore_pending {
@@ -847,6 +865,16 @@ mod tests {
             validate_ec_write_value(0x07B9, 120),
             Err(ValidationError::InvalidArgument)
         );
+        // 0x07D0 (CHARGE_LIMIT_DOWN): 0 (off) or 20..=95 valid; 1..19 and 96..=255 invalid
+        for val in [0, 20, 75, 95] {
+            assert_eq!(validate_ec_write_value(0x07D0, val), Ok(()));
+        }
+        for val in [1, 19, 96, 100, 255] {
+            assert_eq!(
+                validate_ec_write_value(0x07D0, val),
+                Err(ValidationError::InvalidArgument)
+            );
+        }
         assert_eq!(validate_ec_write_value(0x0745, 255), Ok(()));
 
         // All other allowlisted registers receive full 0xFF write mask (incl. 0x0786/0x0787 whose BIT(7) is enable).
@@ -1071,15 +1099,17 @@ mod tests {
 
         // Rev 4 P0-1 / P0-4: legacy bypass at owner_generation == 0 is removed.
         for (addr, val) in [
-            (0x0751, 0x80),
             (0x0751, 0x40),
             (0x0751, 0xC0),
+            (0x0751, 0x50),
+            (0x0787, 0x01),
             (0x07C6, 0x04),
             (0x07C6, 0x07),
             (0x1804, 100),
             (0x1809, 100),
             (0x0F00, 0x55),
         ] {
+            assert!(is_manual_fan_write(addr, val));
             assert!(!is_safe_fan_auto_write(addr, val));
             assert_eq!(
                 dm.can_write_manual_fan(nz(100), addr, val, 1_000),
@@ -1088,10 +1118,31 @@ mod tests {
             );
         }
 
-        // Safe auto-fan resets (all writable control bits cleared) remain allowed even without an owner.
+        // F-14: Non-boost 0x0751 writes ((val & 0x40) == 0) and 0x0786 (TCC_OFFSET_C)
+        // are outside the manual-fan dead-man domain and do not require an active lease.
+        for (addr, val) in [
+            (0x0751, 0x00),
+            (0x0751, 0x10),
+            (0x0751, 0x3F),
+            (0x0751, 0x80),
+            (0x0751, 0xB0),
+            (0x0786, 0x00),
+            (0x0786, 0x0A),
+        ] {
+            assert!(!is_manual_fan_write(addr, val));
+            assert_eq!(
+                dm.can_write_manual_fan(nz(100), addr, val, 1_000),
+                Ok(()),
+                "expected non-manual write 0x{addr:04X}=0x{val:02X} to succeed without deadman"
+            );
+        }
+
+        // Safe auto-fan resets (all writable control bits cleared, plus TCC reset 0x0786=0x00)
+        // remain allowed even without an owner.
         for (addr, val) in [
             (0x0751, 0x00),
             (0x0751, 0x0F),
+            (0x0786, 0x00),
             (0x07C6, 0x00),
             (0x07C6, 0xF8),
         ] {
@@ -1102,8 +1153,11 @@ mod tests {
                 "expected safe auto write to be allowed for 0x{addr:04X}=0x{val:02X}"
             );
         }
-        // Control bits (0x0751 BIT(5..4), 0x07C6 BIT(1..0)) MUST NOT bypass dead-man switch.
-        for (addr, val) in [(0x0751, 0x10), (0x0751, 0x3F), (0x07C6, 0x03)] {
+        assert!(!is_safe_fan_auto_write(0x0786, 0x01));
+
+        // Manual-fan control bits (0x0751 BIT(6) boost, 0x07C6 BIT(1..0)) MUST NOT bypass dead-man switch.
+        for (addr, val) in [(0x0751, 0x7F), (0x07C6, 0x03)] {
+            assert!(is_manual_fan_write(addr, val));
             assert!(!is_safe_fan_auto_write(addr, val));
             assert_eq!(
                 dm.can_write_manual_fan(nz(100), addr, val, 1_000),
@@ -1455,13 +1509,13 @@ mod tests {
             Err(DeadmanError::Busy)
         );
 
-        // Verify manual fan register classification.
-        for addr in [
-            0x0751, 0x0786, 0x0787, 0x07C6, 0x0F00, 0x0F5F, 0x1804, 0x1809,
-        ] {
+        // Verify manual fan register classification (0x0786 TCC_OFFSET_C is non-manual per F-14).
+        for addr in [0x0751, 0x0787, 0x07C6, 0x0F00, 0x0F5F, 0x1804, 0x1809] {
             assert!(is_manual_fan_ec_addr(addr));
         }
-        for addr in [0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x07B9, 0x07C5] {
+        for addr in [
+            0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x0786, 0x07B9, 0x07C5,
+        ] {
             assert!(!is_manual_fan_ec_addr(addr));
         }
     }

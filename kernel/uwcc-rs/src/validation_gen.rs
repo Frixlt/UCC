@@ -48,7 +48,8 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x0767 => true, // [E5] USB sleep charging and WinLock trigger
         0x0769..=0x076B => true, // [E5] Lid logo RGB registers
         0x0783..=0x0785 => true, // [E6] Upstream Uniwill TDP limits (PL1/PL2/PL4)
-        0x0786..=0x0787 => true, // [E5] TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787)
+        0x0786 => true, // [E5] TCC/fan default (0x0786)
+        0x0787 => true, // [E5] FAN_SWITCH_SPEED (0x0787)
         0x078C => true, // [E5] Lid logo EC commit trigger
         0x07A6 => true, // [E6] Battery charging mode (preserves BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0)
         0x07AB => true, // [E5] Lid logo brightness and existence latch
@@ -102,13 +103,14 @@ pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {
 
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {
-    matches!(addr, 0x0751 | 0x0786..=0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809)
+    matches!(addr, 0x0751 | 0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809)
 }
 
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write_gen(addr: u16, val: u8) -> bool {
     match addr {
         0x0751 => (val & 0xF0) == 0, // [E6] Clearing all writable control bits 0xF0 restores EC auto fan control safely
+        0x0786 => val == 0, // [E5] Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease
         0x07C6 => (val & 0x07) == 0, // [E6] Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely
         _ => false,
     }

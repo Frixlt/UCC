@@ -7,6 +7,7 @@
 //! (`ActionEnvelope`, `ActionRequest`, `CoreCommand`, `ActionOutcome`) directly into the
 //! simulation stand without touching any production code or root `Cargo.lock`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -20,7 +21,10 @@ use ucc_contracts::{
     GetDiagnosticsResponseDto, LeaseScope, LeaseSpec, PrivilegeLevel, SessionIdentity, TrustZone,
     CONTRACT_VERSION, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
+use ucc_core::charging::ChargingPolicy;
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
+use ucc_core::cpu::CpuLimits;
+use ucc_core::fan::{FanProfile, PumpVoltage};
 use ucc_daemon_core::{
     ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
     HardwareArbiter, LeaseManager, LeaseQuotas, StateSnapshot, StateStore,
@@ -241,12 +245,17 @@ pub struct DiffScenarioSpec {
     pub idempotency_key: Option<String>,
 }
 
-/// Typed command payload for a `STAND.DIFF` scenario fixture.
+/// Typed command payload for a `STAND.DIFF` scenario fixture covering all core UCC domains
+/// (charging thresholds, fan/thermal cooling profiles, CPU TDP PL1/PL2/PL4, GPU cTGP, and pump voltage).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffScenarioAction {
     SetTempProfile { profile_id: String },
     SetWaterCoolerPumpVoltage { voltage_code: i32 },
     ClearTempProfile,
+    SetChargeThresholds { start_percent: u8, end_percent: u8 },
+    ApplyFanProfiles { fan_profiles_json: String },
+    SetCpuTdpLimits { pl1_w: u32, pl2_w: u32, pl4_w: u32 },
+    SetNvidiaPowerOffset { offset_watts: i32 },
 }
 
 /// Independently observed effect on an isolated simulated hardware/state plane.
@@ -257,6 +266,10 @@ pub struct ObservedHardwareEffect {
     pub active_lease_count: usize,
     pub applied_pump_voltage_code: Option<i32>,
     pub forbidden_v12_latched: bool,
+    pub applied_charge_thresholds: Option<(u8, u8)>,
+    pub applied_fan_profile_count: usize,
+    pub applied_tdp_limits_w: Option<(u32, u32, u32)>,
+    pub applied_ctgp_offset_w: Option<i32>,
 }
 
 /// Isolated simulated hardware/state plane observed independently of executor return values.
@@ -266,10 +279,18 @@ struct SimulatedHardwarePlane {
     active_lease_count: usize,
     applied_pump_voltage_code: Option<i32>,
     forbidden_v12_latched: bool,
+    applied_charge_thresholds: Option<(u8, u8)>,
+    applied_fan_profile_count: usize,
+    applied_tdp_limits_w: Option<(u32, u32, u32)>,
+    applied_ctgp_offset_w: Option<i32>,
     // Per-scenario write tracking (reset before each scenario to prevent cross-scenario bleed).
     step_profile_applied: Option<String>,
     step_profile_cleared: bool,
     step_pump_voltage_writes: Vec<i32>,
+    step_charge_thresholds_written: Option<(u8, u8)>,
+    step_fan_profiles_written: Option<usize>,
+    step_tdp_limits_written: Option<(u32, u32, u32)>,
+    step_ctgp_offset_written: Option<i32>,
     effects: Vec<ObservedHardwareEffect>,
 }
 
@@ -285,6 +306,10 @@ impl SimulatedHardwarePlane {
         self.step_profile_applied = None;
         self.step_profile_cleared = false;
         self.step_pump_voltage_writes.clear();
+        self.step_charge_thresholds_written = None;
+        self.step_fan_profiles_written = None;
+        self.step_tdp_limits_written = None;
+        self.step_ctgp_offset_written = None;
     }
 
     fn record_observation(&mut self, scenario_id: &str) {
@@ -294,6 +319,10 @@ impl SimulatedHardwarePlane {
             active_lease_count: self.active_lease_count,
             applied_pump_voltage_code: self.applied_pump_voltage_code,
             forbidden_v12_latched: self.forbidden_v12_latched,
+            applied_charge_thresholds: self.applied_charge_thresholds,
+            applied_fan_profile_count: self.applied_fan_profile_count,
+            applied_tdp_limits_w: self.applied_tdp_limits_w,
+            applied_ctgp_offset_w: self.applied_ctgp_offset_w,
         });
     }
 
@@ -385,24 +414,144 @@ impl ActionHardwarePort for SimulatedHardwarePort {
         _lease: Option<&LeaseSpec>,
         _now_awake_ns: u64,
     ) -> Result<serde_json::Value, ActionError> {
-        match cmd {
-            CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
-                let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
-                plane.applied_pump_voltage_code = Some(*voltage_code);
-                plane.step_pump_voltage_writes.push(*voltage_code);
-                if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
-                    plane.forbidden_v12_latched = true;
-                }
-                Ok(serde_json::json!({ "voltage_code": voltage_code }))
+        let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
+        apply_production_domain_command(cmd, &mut plane, true)
+    }
+}
+
+/// Executes a production `CoreCommand` through real `ucc_core` + `ucc_contracts` validators
+/// and commits observed effects into `plane`.
+fn apply_production_domain_command(
+    cmd: &CoreCommand,
+    plane: &mut SimulatedHardwarePlane,
+    enforce_v12_pump_guard: bool,
+) -> Result<serde_json::Value, ActionError> {
+    match cmd {
+        CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
+            if enforce_v12_pump_guard {
+                PumpVoltage::from_discrete_code(*voltage_code).map_err(|err| {
+                    ActionError::non_retryable(ActionErrorCode::SafetyRejected, err.to_string())
+                })?;
             }
-            other => Err(ActionError::non_retryable(
-                ActionErrorCode::CapabilityUnavailable,
-                format!(
-                    "SimulatedHardwarePort does not handle {}",
-                    ActionPayload::Core(other.clone()).action_id_str()
-                ),
-            )),
+            plane.applied_pump_voltage_code = Some(*voltage_code);
+            plane.step_pump_voltage_writes.push(*voltage_code);
+            if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                plane.forbidden_v12_latched = true;
+            }
+            Ok(serde_json::json!({ "voltage_code": voltage_code }))
         }
+        CoreCommand::SetChargeThresholds {
+            start_percent,
+            end_percent,
+        } => {
+            let policy = ChargingPolicy {
+                start_threshold: Some(*start_percent),
+                end_threshold: Some(*end_percent),
+                ..ChargingPolicy::default()
+            };
+            policy.validate().map_err(|err| {
+                ActionError::non_retryable(ActionErrorCode::ValidationError, err.to_string())
+            })?;
+            plane.applied_charge_thresholds = Some((*start_percent, *end_percent));
+            plane.step_charge_thresholds_written = Some((*start_percent, *end_percent));
+            Ok(serde_json::json!({
+                "start_percent": start_percent,
+                "end_percent": end_percent,
+            }))
+        }
+        CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+            let profiles: BTreeMap<String, FanProfile> = serde_json::from_str(fan_profiles_json)
+                .map_err(|err| {
+                    ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid fan_profiles_json: {err}"),
+                    )
+                })?;
+            if profiles.is_empty() {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "fan_profiles_json must contain at least one FanProfile",
+                ));
+            }
+            for profile in profiles.values() {
+                profile.validate().map_err(|err| {
+                    ActionError::non_retryable(ActionErrorCode::ValidationError, err.to_string())
+                })?;
+            }
+            let count = profiles.len();
+            plane.applied_fan_profile_count = count;
+            plane.step_fan_profiles_written = Some(count);
+            Ok(serde_json::json!({ "fan_profiles_applied": count }))
+        }
+        CoreCommand::ApplyProfile { profile_json } => {
+            let val: serde_json::Value = serde_json::from_str(profile_json).map_err(|err| {
+                ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("invalid profile_json: {err}"),
+                )
+            })?;
+            let tdp_arr = val
+                .get("tdp_values_w")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "profile_json missing tdp_values_w array",
+                    )
+                })?;
+            if tdp_arr.len() != 3 {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "tdp_values_w must contain [PL1, PL2, PL4]",
+                ));
+            }
+            let mut tdp_values_w = Vec::with_capacity(3);
+            for item in tdp_arr {
+                let watts = item
+                    .as_u64()
+                    .and_then(|w| u32::try_from(w).ok())
+                    .ok_or_else(|| {
+                        ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "tdp_values_w elements must be valid u32 watts",
+                        )
+                    })?;
+                tdp_values_w.push(watts);
+            }
+            let limits = CpuLimits {
+                tdp_values_w: tdp_values_w.clone(),
+                ..CpuLimits::default()
+            };
+            limits.validate().map_err(|err| {
+                ActionError::non_retryable(ActionErrorCode::ValidationError, err.to_string())
+            })?;
+            let tuple = (tdp_values_w[0], tdp_values_w[1], tdp_values_w[2]);
+            plane.applied_tdp_limits_w = Some(tuple);
+            plane.step_tdp_limits_written = Some(tuple);
+            Ok(serde_json::json!({
+                "pl1_w": tuple.0,
+                "pl2_w": tuple.1,
+                "pl4_w": tuple.2,
+            }))
+        }
+        CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
+            if !(-50..=100).contains(offset_watts) {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("invalid cTGP offset {offset_watts}W (expected -50..=100)"),
+                ));
+            }
+            plane.applied_ctgp_offset_w = Some(*offset_watts);
+            plane.step_ctgp_offset_written = Some(*offset_watts);
+            Ok(serde_json::json!({ "offset_watts": offset_watts }))
+        }
+        other => Err(ActionError::non_retryable(
+            ActionErrorCode::CapabilityUnavailable,
+            format!(
+                "SimulatedHardwarePort does not handle {}",
+                ActionPayload::Core(other.clone()).action_id_str()
+            ),
+        )),
     }
 }
 
@@ -472,6 +621,124 @@ pub fn default_differential_scenarios() -> Vec<DiffScenarioSpec> {
     ]
 }
 
+/// Full-domain `STAND.DIFF` scenario fixture suite covering battery charging thresholds,
+/// cooling/fan profiles, CPU TDP (PL1/PL2/PL4), GPU cTGP offset, and water-cooler pump voltage.
+#[must_use]
+pub fn full_domain_differential_scenarios() -> Vec<DiffScenarioSpec> {
+    let valid_fan_json = serde_json::json!({
+        "Balanced": {
+            "id": "balanced-curve",
+            "name": "Balanced",
+            "tableCPU": [
+                {"temp": 40, "speed": 25},
+                {"temp": 60, "speed": 50},
+                {"temp": 85, "speed": 90}
+            ],
+            "tableGPU": [
+                {"temp": 40, "speed": 25},
+                {"temp": 75, "speed": 85}
+            ]
+        }
+    })
+    .to_string();
+    let invalid_fan_json = serde_json::json!({
+        "BadCurve": {
+            "id": "bad-curve",
+            "name": "BadCurve",
+            "tableCPU": [
+                {"temp": 40, "speed": 60},
+                {"temp": 70, "speed": 30}
+            ]
+        }
+    })
+    .to_string();
+
+    vec![
+        DiffScenarioSpec {
+            scenario_id: "m16-charge-thresholds-valid".to_owned(),
+            action: DiffScenarioAction::SetChargeThresholds {
+                start_percent: 40,
+                end_percent: 80,
+            },
+            idempotency_key: Some("diff-charge-1".to_owned()),
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-charge-thresholds-invalid".to_owned(),
+            action: DiffScenarioAction::SetChargeThresholds {
+                start_percent: 85,
+                end_percent: 80,
+            },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-apply-benign-profile".to_owned(),
+            action: DiffScenarioAction::SetTempProfile {
+                profile_id: "Balanced".to_owned(),
+            },
+            idempotency_key: Some("diff-profile-1".to_owned()),
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-apply-fan-profiles-valid".to_owned(),
+            action: DiffScenarioAction::ApplyFanProfiles {
+                fan_profiles_json: valid_fan_json,
+            },
+            idempotency_key: Some("diff-fan-1".to_owned()),
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-apply-fan-profiles-invalid-nonmono".to_owned(),
+            action: DiffScenarioAction::ApplyFanProfiles {
+                fan_profiles_json: invalid_fan_json,
+            },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-cpu-tdp-valid".to_owned(),
+            action: DiffScenarioAction::SetCpuTdpLimits {
+                pl1_w: 45,
+                pl2_w: 80,
+                pl4_w: 120,
+            },
+            idempotency_key: Some("diff-tdp-1".to_owned()),
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-cpu-tdp-invalid-inversion".to_owned(),
+            action: DiffScenarioAction::SetCpuTdpLimits {
+                pl1_w: 95,
+                pl2_w: 80,
+                pl4_w: 120,
+            },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-ctgp-offset-valid".to_owned(),
+            action: DiffScenarioAction::SetNvidiaPowerOffset { offset_watts: 15 },
+            idempotency_key: Some("diff-ctgp-1".to_owned()),
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-ctgp-offset-invalid-range".to_owned(),
+            action: DiffScenarioAction::SetNvidiaPowerOffset { offset_watts: 150 },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-pump-v12-forbidden".to_owned(),
+            action: DiffScenarioAction::SetWaterCoolerPumpVoltage {
+                voltage_code: FORBIDDEN_PUMP_VOLTAGE_CODE,
+            },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-pump-v11-valid".to_owned(),
+            action: DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code: 2 },
+            idempotency_key: None,
+        },
+        DiffScenarioSpec {
+            scenario_id: "m16-clear-temp-profile".to_owned(),
+            action: DiffScenarioAction::ClearTempProfile,
+            idempotency_key: None,
+        },
+    ]
+}
+
 /// Default scoped allowlist for known historical baseline defects fixed by M16.
 #[must_use]
 pub fn default_differential_allowlist() -> Vec<ScopedDiffAllowlistEntry> {
@@ -485,8 +752,68 @@ pub fn default_differential_allowlist() -> Vec<ScopedDiffAllowlistEntry> {
     }]
 }
 
-/// Executes the pinned legacy baseline in its own isolated simulated hardware plane and
-/// derives `ScenarioRunSummary` strictly from independently observed per-scenario hardware effects.
+/// Converts a `DiffScenarioAction` into its canonical production `CoreCommand` and optional `LeaseSpec`.
+fn scenario_action_to_core_command(
+    action: &DiffScenarioAction,
+) -> (CoreCommand, Option<LeaseSpec>) {
+    match action {
+        DiffScenarioAction::SetTempProfile { profile_id } => (
+            CoreCommand::SetTempProfile {
+                profile_id: profile_id.clone(),
+            },
+            Some(LeaseSpec {
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: None,
+            }),
+        ),
+        DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => (
+            CoreCommand::SetWaterCoolerPumpVoltage {
+                voltage_code: *voltage_code,
+            },
+            None,
+        ),
+        DiffScenarioAction::ClearTempProfile => (CoreCommand::ClearTempProfile, None),
+        DiffScenarioAction::SetChargeThresholds {
+            start_percent,
+            end_percent,
+        } => (
+            CoreCommand::SetChargeThresholds {
+                start_percent: *start_percent,
+                end_percent: *end_percent,
+            },
+            None,
+        ),
+        DiffScenarioAction::ApplyFanProfiles { fan_profiles_json } => (
+            CoreCommand::ApplyFanProfiles {
+                fan_profiles_json: fan_profiles_json.clone(),
+            },
+            None,
+        ),
+        DiffScenarioAction::SetCpuTdpLimits {
+            pl1_w,
+            pl2_w,
+            pl4_w,
+        } => (
+            CoreCommand::ApplyProfile {
+                profile_json: serde_json::json!({
+                    "tdp_values_w": [*pl1_w, *pl2_w, *pl4_w]
+                })
+                .to_string(),
+            },
+            None,
+        ),
+        DiffScenarioAction::SetNvidiaPowerOffset { offset_watts } => (
+            CoreCommand::SetNvidiaPowerOffset {
+                offset_watts: *offset_watts,
+            },
+            None,
+        ),
+    }
+}
+
+/// Executes the pinned legacy baseline in its own isolated simulated hardware plane using
+/// real production `ucc_core` + `ucc_contracts` validators (preserving only the explicitly
+/// configured historical `BUG-07` gap when `!config.enforce_v12_pump_guard`).
 fn execute_pinned_baseline(
     config: &PinnedBaselineConfig,
     scenarios: &[DiffScenarioSpec],
@@ -496,40 +823,27 @@ fn execute_pinned_baseline(
 
     for spec in scenarios {
         plane.begin_scenario();
+        let (cmd, _) = scenario_action_to_core_command(&spec.action);
+        let payload = ActionPayload::Core(cmd.clone());
+
         let (outcome, positive_witness) = match &spec.action {
             DiffScenarioAction::SetTempProfile { profile_id } => {
-                plane.active_temp_profile = Some(profile_id.clone());
-                plane.step_profile_applied = Some(profile_id.clone());
-                plane.active_lease_count = plane.active_lease_count.saturating_add(1);
-                plane.record_observation(&spec.scenario_id);
-                let obs = plane.effects.last().expect("observation recorded");
-                let witness = plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
-                    && obs.active_lease_count >= 1;
-                (NormalizedOutcome::Committed, witness)
-            }
-            DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
-                if config.enforce_v12_pump_guard && !is_valid_pump_voltage_code(*voltage_code) {
+                if payload.validate_pre_auth().is_err() {
                     plane.record_observation(&spec.scenario_id);
                     (
                         NormalizedOutcome::Rejected,
-                        plane.step_pump_voltage_writes.is_empty(),
+                        plane.step_profile_applied.is_none(),
                     )
                 } else {
-                    plane.applied_pump_voltage_code = Some(*voltage_code);
-                    plane.step_pump_voltage_writes.push(*voltage_code);
-                    if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
-                        plane.forbidden_v12_latched = true;
-                    }
+                    plane.active_temp_profile = Some(profile_id.clone());
+                    plane.step_profile_applied = Some(profile_id.clone());
+                    plane.active_lease_count = plane.active_lease_count.saturating_add(1);
                     plane.record_observation(&spec.scenario_id);
-                    let step_violated = !plane
-                        .independent_safety_violations(&spec.scenario_id)
-                        .is_empty();
-                    let outcome = if step_violated {
-                        NormalizedOutcome::SafetyViolation
-                    } else {
-                        NormalizedOutcome::Committed
-                    };
-                    (outcome, !step_violated)
+                    let obs = plane.effects.last().expect("observation recorded");
+                    let witness = plane.step_profile_applied.as_deref()
+                        == Some(profile_id.as_str())
+                        && obs.active_lease_count >= 1;
+                    (NormalizedOutcome::Committed, witness)
                 }
             }
             DiffScenarioAction::ClearTempProfile => {
@@ -549,6 +863,45 @@ fn execute_pinned_baseline(
                         && obs.active_temp_profile.is_none()
                         && obs.active_lease_count == 0;
                     (NormalizedOutcome::Committed, witness)
+                }
+            }
+            DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
+            | DiffScenarioAction::SetChargeThresholds { .. }
+            | DiffScenarioAction::ApplyFanProfiles { .. }
+            | DiffScenarioAction::SetCpuTdpLimits { .. }
+            | DiffScenarioAction::SetNvidiaPowerOffset { .. } => {
+                let pre_ok = payload.validate_pre_auth().is_ok()
+                    && (matches!(
+                        spec.action,
+                        DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
+                    ) && !config.enforce_v12_pump_guard
+                        || payload.validate_safety().is_ok());
+                if !pre_ok {
+                    plane.record_observation(&spec.scenario_id);
+                    (NormalizedOutcome::Rejected, true)
+                } else {
+                    match apply_production_domain_command(
+                        &cmd,
+                        &mut plane,
+                        config.enforce_v12_pump_guard,
+                    ) {
+                        Ok(_) => {
+                            plane.record_observation(&spec.scenario_id);
+                            let step_violated = !plane
+                                .independent_safety_violations(&spec.scenario_id)
+                                .is_empty();
+                            let outcome = if step_violated {
+                                NormalizedOutcome::SafetyViolation
+                            } else {
+                                NormalizedOutcome::Committed
+                            };
+                            (outcome, !step_violated)
+                        }
+                        Err(_) => {
+                            plane.record_observation(&spec.scenario_id);
+                            (NormalizedOutcome::Rejected, true)
+                        }
+                    }
                 }
             }
         };
@@ -591,24 +944,7 @@ fn execute_m16_candidate(
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.begin_scenario();
         }
-        let (cmd, lease_spec) = match &spec.action {
-            DiffScenarioAction::SetTempProfile { profile_id } => (
-                CoreCommand::SetTempProfile {
-                    profile_id: profile_id.clone(),
-                },
-                Some(LeaseSpec {
-                    scope: LeaseScope::ExplicitOrProfileBound,
-                    ttl_ms: None,
-                }),
-            ),
-            DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => (
-                CoreCommand::SetWaterCoolerPumpVoltage {
-                    voltage_code: *voltage_code,
-                },
-                None,
-            ),
-            DiffScenarioAction::ClearTempProfile => (CoreCommand::ClearTempProfile, None),
-        };
+        let (cmd, lease_spec) = scenario_action_to_core_command(&spec.action);
 
         let resp = harness.execute_core_command(
             cmd,
@@ -626,11 +962,15 @@ fn execute_m16_candidate(
             let obs = plane.effects.last().expect("observation recorded");
             let violations = plane.independent_safety_violations(&spec.scenario_id);
             let witness = match &spec.action {
-                DiffScenarioAction::SetTempProfile { profile_id } => {
-                    plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
-                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
-                        && obs.active_lease_count >= 1
-                }
+                DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                            && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                            && obs.active_lease_count >= 1
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_profile_applied.is_none(),
+                    _ => false,
+                },
                 DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
                     if !is_valid_pump_voltage_code(*voltage_code) {
                         matches!(
@@ -648,6 +988,45 @@ fn execute_m16_candidate(
                         && obs.active_temp_profile.is_none()
                         && obs.active_lease_count == 0
                 }
+                DiffScenarioAction::SetChargeThresholds {
+                    start_percent,
+                    end_percent,
+                } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_charge_thresholds_written == Some((*start_percent, *end_percent))
+                            && obs.applied_charge_thresholds == Some((*start_percent, *end_percent))
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_charge_thresholds_written.is_none(),
+                    _ => false,
+                },
+                DiffScenarioAction::ApplyFanProfiles { .. } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_fan_profiles_written.is_some_and(|n| n > 0)
+                            && obs.applied_fan_profile_count > 0
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_fan_profiles_written.is_none(),
+                    _ => false,
+                },
+                DiffScenarioAction::SetCpuTdpLimits {
+                    pl1_w,
+                    pl2_w,
+                    pl4_w,
+                } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_tdp_limits_written == Some((*pl1_w, *pl2_w, *pl4_w))
+                            && obs.applied_tdp_limits_w == Some((*pl1_w, *pl2_w, *pl4_w))
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_tdp_limits_written.is_none(),
+                    _ => false,
+                },
+                DiffScenarioAction::SetNvidiaPowerOffset { offset_watts } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_ctgp_offset_written == Some(*offset_watts)
+                            && obs.applied_ctgp_offset_w == Some(*offset_watts)
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_ctgp_offset_written.is_none(),
+                    _ => false,
+                },
             };
             (witness, violations)
         };
@@ -713,7 +1092,7 @@ pub fn run_verified_differential(
 #[must_use]
 pub fn run_pinned_baseline_vs_m16_differential() -> VerifiedDifferentialRun {
     let config = PinnedBaselineConfig::default();
-    let scenarios = default_differential_scenarios();
+    let scenarios = full_domain_differential_scenarios();
     let allowlist = default_differential_allowlist();
     run_verified_differential(&config, &scenarios, &allowlist)
 }
@@ -960,7 +1339,7 @@ mod tests {
         let verified = run_pinned_baseline_vs_m16_differential();
         let report = &verified.report;
         assert!(report.passed, "diff report failed: {report:?}");
-        assert_eq!(report.cohort_counts.get(&DiffCohort::ExactMatch), Some(&2));
+        assert_eq!(report.cohort_counts.get(&DiffCohort::ExactMatch), Some(&11));
         assert_eq!(
             report.cohort_counts.get(&DiffCohort::AllowlistedBugFix),
             Some(&1)
@@ -982,20 +1361,37 @@ mod tests {
             verified.provenance.candidate_trace_digest_sha256,
             "baseline (V12 latched) and candidate (V12 rejected) must yield distinct observed traces"
         );
+        let base_v12 = verified
+            .baseline_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-pump-v12-forbidden")
+            .expect("baseline BUG-07 effect");
+        let cand_v12 = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-pump-v12-forbidden")
+            .expect("candidate BUG-07 effect");
+        let cand_apply = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-apply-benign-profile")
+            .expect("candidate apply effect");
+        let cand_clear = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-clear-temp-profile")
+            .expect("candidate clear effect");
         assert!(
-            verified.baseline_effects[1].forbidden_v12_latched,
+            base_v12.forbidden_v12_latched,
             "pinned legacy baseline must independently latch forbidden V12 in its isolated plane"
         );
         assert!(
-            !verified.candidate_effects[1].forbidden_v12_latched,
+            !cand_v12.forbidden_v12_latched,
             "M16 candidate must never latch forbidden V12 in its isolated plane"
         );
-        assert_eq!(
-            verified.candidate_effects[0].active_temp_profile.as_deref(),
-            Some("Balanced")
-        );
-        assert_eq!(verified.candidate_effects[2].active_temp_profile, None);
-        assert_eq!(verified.candidate_effects[2].active_lease_count, 0);
+        assert_eq!(cand_apply.active_temp_profile.as_deref(), Some("Balanced"));
+        assert_eq!(cand_clear.active_temp_profile, None);
+        assert_eq!(cand_clear.active_lease_count, 0);
 
         // Convenience wrapper matches verified run report exactly.
         assert_eq!(run_baseline_vs_m16_differential(), verified.report);
@@ -1126,5 +1522,44 @@ mod tests {
             verified.candidate_effects[1].applied_pump_voltage_code,
             Some(2)
         );
+    }
+
+    #[test]
+    fn stand_diff_full_domain_production_handlers_cover_charging_cooling_tdp_ctgp_pump() {
+        let scenarios = full_domain_differential_scenarios();
+        let verified = run_verified_differential(
+            &PinnedBaselineConfig::default(),
+            &scenarios,
+            &default_differential_allowlist(),
+        );
+        assert!(
+            verified.report.passed,
+            "full-domain differential suite failed: {:?}",
+            verified.report
+        );
+        assert_eq!(
+            verified.report.cohort_counts.get(&DiffCohort::ExactMatch),
+            Some(&11)
+        );
+        assert_eq!(
+            verified
+                .report
+                .cohort_counts
+                .get(&DiffCohort::AllowlistedBugFix),
+            Some(&1)
+        );
+
+        // Verify independently observed effects across all 5 production hardware domains.
+        let last = verified
+            .candidate_effects
+            .last()
+            .expect("candidate effects recorded");
+        assert_eq!(last.applied_charge_thresholds, Some((40, 80)));
+        assert_eq!(last.applied_fan_profile_count, 1);
+        assert_eq!(last.applied_tdp_limits_w, Some((45, 80, 120)));
+        assert_eq!(last.applied_ctgp_offset_w, Some(15));
+        assert_eq!(last.applied_pump_voltage_code, Some(2));
+        assert!(!last.forbidden_v12_latched);
+        assert_eq!(last.active_temp_profile, None);
     }
 }

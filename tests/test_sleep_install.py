@@ -497,7 +497,11 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
         preun_body = spec_text.split('\n%preun\n', 1)[1].split('\n%postun\n', 1)[0]
         postun_body = spec_text.split('\n%postun\n', 1)[1].split('\n%files\n', 1)[0]
 
-        def _rewrite_macros(body: str) -> str:
+        # Both scriptlets must guard systemd calls with /run/systemd/system.
+        self.assertIn('/run/systemd/system', preun_body)
+        self.assertIn('/run/systemd/system', postun_body)
+
+        def _rewrite_scriptlet(body: str, systemd_dir: Path) -> str:
             out_lines = []
             for line in body.splitlines():
                 stripped = line.strip()
@@ -505,10 +509,14 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                     macro, _, rest = stripped.partition(' ')
                     out_lines.append(f'rpm_macro_{macro[1:]} {rest}'.rstrip())
                 else:
-                    out_lines.append(line)
+                    out_lines.append(
+                        line.replace('/run/systemd/system', shlex.quote(str(systemd_dir)))
+                    )
             return '\n'.join(out_lines)
 
         macro_stubs = '\n'.join([
+            'systemctl() { printf "systemctl %s\n" "$*" >> "$UCC_HOOK_LOG"; return 0; }',
+            'rm() { printf "rm %s\n" "$*" >> "$UCC_HOOK_LOG"; return 99; }',
             'rpm_macro_systemd_preun() { printf "macro:systemd_preun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
             'rpm_macro_systemd_user_preun() { printf "macro:systemd_user_preun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
             'rpm_macro_systemd_postun_with_restart() { printf "macro:systemd_postun_with_restart %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
@@ -521,6 +529,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             stub_bin = root / 'bin'
             stub_bin.mkdir()
             log_file = root / 'calls.log'
+            fake_systemd_dir = root / 'run/systemd/system'
 
             systemctl_stub = stub_bin / 'systemctl'
             systemctl_stub.write_text(
@@ -539,60 +548,72 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 'UCC_HOOK_LOG': str(log_file),
             })
 
-            # %preun on upgrade ($1=1) and uninstall ($1=0)
-            preun_script = f'set -e\n{macro_stubs}\n{_rewrite_macros(preun_body)}\n'
-            for count in ('1', '0'):
-                log_file.write_text('')
-                subprocess.run(
-                    ['bash', '-c', preun_script, 'rpm-preun', count],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=30,
-                )
-                logged = log_file.read_text()
-                self.assertIn('macro:systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service', logged)
-                self.assertIn('macro:systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service', logged)
-                self.assertNotIn('rm ', logged)
-                if count == '1':
-                    self.assertNotIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
-                elif os.path.isdir('/run/systemd/system'):
-                    self.assertIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
+            preun_script = f'set -e\n{macro_stubs}\n{_rewrite_scriptlet(preun_body, fake_systemd_dir)}\n'
+            postun_script = f'set -e\n{macro_stubs}\n{_rewrite_scriptlet(postun_body, fake_systemd_dir)}\n'
 
-            # %postun on upgrade/rollback ($1=1): must NOT reload dbus as uninstall
-            postun_script = f'set -e\n{macro_stubs}\n{_rewrite_macros(postun_body)}\n'
-            log_file.write_text('')
-            subprocess.run(
-                ['bash', '-c', postun_script, 'rpm-postun', '1'],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            upgrade_log = log_file.read_text()
-            self.assertNotIn('systemctl reload dbus.service', upgrade_log)
-            self.assertNotIn('rm ', upgrade_log)
-            self.assertIn('macro:systemd_postun_with_restart uccd.service', upgrade_log)
-            self.assertIn('macro:systemd_postun uccd-sleep.service', upgrade_log)
-            self.assertIn('macro:systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service', upgrade_log)
+            for systemd_active in (True, False):
+                if systemd_active:
+                    fake_systemd_dir.mkdir(parents=True, exist_ok=True)
+                elif fake_systemd_dir.exists():
+                    fake_systemd_dir.rmdir()
 
-            # %postun on uninstall ($1=0): reloads dbus when systemd is running, never calls rm
-            log_file.write_text('')
-            subprocess.run(
-                ['bash', '-c', postun_script, 'rpm-postun', '0'],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            uninstall_log = log_file.read_text()
-            self.assertNotIn('rm ', uninstall_log)
-            if os.path.isdir('/run/systemd/system'):
-                self.assertIn('systemctl reload dbus.service', uninstall_log)
-            self.assertIn('macro:systemd_postun_with_restart uccd.service', uninstall_log)
+                # %preun on upgrade ($1=1) and uninstall ($1=0)
+                for count in ('1', '0'):
+                    with self.subTest(hook='preun', systemd_active=systemd_active, count=count):
+                        log_file.write_text('')
+                        subprocess.run(
+                            ['bash', '-c', preun_script, 'rpm-preun', count],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            timeout=30,
+                        )
+                        logged = log_file.read_text()
+                        self.assertIn('macro:systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service', logged)
+                        self.assertIn('macro:systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service', logged)
+                        self.assertNotIn('rm ', logged)
+                        if count == '0' and systemd_active:
+                            self.assertIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
+                        else:
+                            self.assertNotIn('systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service', logged)
+
+                # %postun on upgrade/rollback ($1=1): must NOT reload dbus as uninstall
+                with self.subTest(hook='postun', systemd_active=systemd_active, count='1'):
+                    log_file.write_text('')
+                    subprocess.run(
+                        ['bash', '-c', postun_script, 'rpm-postun', '1'],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    upgrade_log = log_file.read_text()
+                    self.assertNotIn('systemctl reload dbus.service', upgrade_log)
+                    self.assertNotIn('rm ', upgrade_log)
+                    self.assertIn('macro:systemd_postun_with_restart uccd.service', upgrade_log)
+                    self.assertIn('macro:systemd_postun uccd-sleep.service', upgrade_log)
+                    self.assertIn('macro:systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service', upgrade_log)
+
+                # %postun on uninstall ($1=0): reloads dbus iff systemd is running, never calls rm
+                with self.subTest(hook='postun', systemd_active=systemd_active, count='0'):
+                    log_file.write_text('')
+                    subprocess.run(
+                        ['bash', '-c', postun_script, 'rpm-postun', '0'],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    uninstall_log = log_file.read_text()
+                    self.assertNotIn('rm ', uninstall_log)
+                    if systemd_active:
+                        self.assertIn('systemctl reload dbus.service', uninstall_log)
+                    else:
+                        self.assertNotIn('systemctl reload dbus.service', uninstall_log)
+                    self.assertIn('macro:systemd_postun_with_restart uccd.service', uninstall_log)
 
     def test_dkms_install_hooks_execute_safely_on_install_upgrade_remove(self):
         dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'

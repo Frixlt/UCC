@@ -110,7 +110,7 @@
 | 12 | `GetForceYUV420OutputSwitchAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Доступность переключения принудительного вывода YUV420. |
 | 13 | `GetDisplayBrightness` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Текущая яркость экрана в процентах (`0..=100`, `-1` при ошибке). |
 | 14 | `SetDisplayBrightness` | `(i) -> (b)` | `(brightness: i32) -> bool` | `Control` | `Display` | Устанавливает яркость экрана (`0..=100`). |
-| 15 | `SetDisplayRefreshRate` | `(si) -> (b)` | `(display: &str, refresh_rate: i32) -> bool` | `Control` | `Display` `[64B]` | Устанавливает частоту обновления (`1..=1000` Гц) для указанного вывода. |
+| 15 | `SetDisplayRefreshRate` | `(si) -> (b)` | `(display: &str, refresh_rate: i32) -> bool` | `Control` | `Display` `[64B]` | Сохранён для обратной совместимости D-Bus и всегда возвращает `false` (`displayRefreshRateSupported: false` в `GetCapabilitiesJSON`); переключение частоты обновления экрана выполняется через `ucc-session-agent` (compositor). |
 | 16 | `WebcamSWAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Доступность программного выключателя веб-камеры (EC/WMI). |
 | 17 | `GetWebcamSWStatus` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Текущее состояние веб-камеры (`true` — включена). |
 | 18 | `SetWebcam` | `(b) -> (b)` | `(enabled: bool) -> bool` | `Control` | `Display` | Включает или отключает веб-камеру через EC-переключатель. |
@@ -253,7 +253,7 @@
 | 120 | `GetWaterCoolerPumpLevel` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Текущий код уровня/напряжения помпы СЖО. |
 | 121 | `SetWaterCoolerPumpVoltage` | `(i) -> (b)` | `(voltage: i32) -> bool` | `ManageHardware` | `Cooler` | Устанавливает код напряжения помпы (`0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off; код `1`=12V и прочие коды строго отклоняются до Polkit). Требует `manage-hardware`. |
 | 122 | `TurnOffWaterCoolerPump` | `() -> (b)` | `() -> bool` | `ManageHardware` | `Cooler` | Останавливает помпу СЖО. Требует `manage-hardware`. |
-| 123 | `SetWaterCoolerLEDColor` | `(iiii) -> (b)` | `(red: i32, green: i32, blue: i32, mode_val: i32) -> bool` | `Control` | `Cooler` | Задаёт RGB-цвет (`0..=255`) и режим подсветки блока СЖО (`0`=static, `1`=breathing и т.д.). |
+| 123 | `SetWaterCoolerLEDColor` | `(iiii) -> (b)` | `(red: i32, green: i32, blue: i32, mode_val: i32) -> bool` | `Control` | `Cooler` | Задаёт RGB-цвет (`0..=255`) и режим подсветки блока СЖО строго в диапазоне `0..=3` (`0`=static, `1`=breathe, `2`=colorful, `3`=breathe_color); значения вне `0..=3` отклоняются (`false` без записи в железо и `settings.json`). |
 | 124 | `TurnOffWaterCoolerLED` | `() -> (b)` | `() -> bool` | `Control` | `Cooler` | Отключает LED-подсветку блока СЖО. |
 | 125 | `IsWaterCoolerAutoControlEnabled` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Включено ли автоматическое управление помпой и вентилятором СЖО по кривым. |
 | 126 | `SetWaterCoolerAutoControl` | `(b) -> (b)` | `(enabled: bool) -> bool` | `Control \| ManageHardware*` | `Cooler` | Включает (`Control`) или отключает (`ManageHardware`) автоматическое управление СЖО. |

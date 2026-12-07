@@ -1676,3 +1676,322 @@ fn barrier_repro_suspend_blocks_admission_and_resume_restores_mutations() {
     );
     backend.shutdown();
 }
+
+#[test]
+fn f16_display_refresh_rate_returns_false_and_matches_capabilities_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+
+    assert!(
+        !backend.set_display_refresh_rate("eDP-1", 120),
+        "SetDisplayRefreshRate must return false (refresh-rate switching is owned by ucc-session-agent)"
+    );
+
+    let caps_raw = backend.get_capabilities_json();
+    let caps_val: Value = serde_json::from_str(&caps_raw).expect("valid capabilities JSON");
+    assert_eq!(
+        caps_val["displayRefreshRateSupported"],
+        Value::Bool(false),
+        "GetCapabilitiesJSON must honestly advertise displayRefreshRateSupported=false"
+    );
+    let caps_dto: ucc_contracts::GetCapabilitiesResponseDto =
+        serde_json::from_str(&caps_raw).expect("GetCapabilitiesResponseDto must still deserialize");
+    assert_eq!(caps_dto.contract_version, ucc_contracts::CONTRACT_VERSION);
+    backend.shutdown();
+}
+
+#[test]
+fn f18_water_cooler_led_mode_rejects_out_of_range_without_persisting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+
+    for mode in 0..=3 {
+        assert!(
+            backend.set_water_cooler_led_color(10, 20, 30, mode),
+            "valid water cooler LED mode {mode} must be accepted"
+        );
+    }
+
+    let settings_path = tmp.path().join("settings.json");
+    let before_raw = std::fs::read_to_string(&settings_path).expect("settings.json written");
+    let before_val: Value = serde_json::from_str(&before_raw).expect("valid settings.json");
+    assert_eq!(before_val["waterCoolerLed"]["ledMode"], json!(3));
+
+    for invalid_mode in [-1, 4, 5, 10] {
+        assert!(
+            !backend.set_water_cooler_led_color(200, 100, 50, invalid_mode),
+            "out-of-range water cooler LED mode {invalid_mode} must be rejected"
+        );
+    }
+
+    let after_raw = std::fs::read_to_string(&settings_path).expect("settings.json still readable");
+    let after_val: Value = serde_json::from_str(&after_raw).expect("valid settings.json");
+    assert_eq!(
+        after_val["waterCoolerLed"], before_val["waterCoolerLed"],
+        "rejected LED mode must not mutate waterCoolerLed in settings.json"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn f27_register_power_request_via_execute_action_cleaned_on_disconnect_including_named_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+    backend.activate_hardware();
+
+    // Named Pipe sender (`pipe:...`)
+    let pipe_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "game-pipe".to_string(),
+                mode: "ac".to_string(),
+                ttl_ms: None,
+            },
+        ),
+        lease: None,
+    };
+    let pipe_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&pipe_req).unwrap(),
+            "pipe:4242",
+            None,
+            ucc_contracts::PrivilegeLevel::Control,
+            true,
+        ))
+        .unwrap();
+    assert!(matches!(
+        pipe_resp.outcome,
+        ucc_contracts::ActionOutcome::Applied { .. }
+    ));
+
+    // D-Bus unique sender (`:1.x`)
+    let dbus_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "game-dbus".to_string(),
+                mode: "ac".to_string(),
+                ttl_ms: None,
+            },
+        ),
+        lease: None,
+    };
+    let dbus_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&dbus_req).unwrap(),
+            ":1.77",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(matches!(
+        dbus_resp.outcome,
+        ucc_contracts::ActionOutcome::Applied { .. }
+    ));
+
+    let policy_before: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_before["registered_apps"].as_array().unwrap().len(),
+        2
+    );
+
+    backend.on_client_disconnected("pipe:4242");
+    let policy_mid: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_mid["registered_apps"].as_array().unwrap().len(),
+        1,
+        "Named Pipe disconnect must evict RegisterPowerRequest without leaking"
+    );
+
+    backend.on_client_disconnected(":1.77");
+    let policy_after: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert!(
+        policy_after["registered_apps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "D-Bus disconnect must evict RegisterPowerRequest without leaking"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn f35_read_getters_are_strictly_read_only_without_hardware_mutations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+
+    let clock = Arc::new(ucc_hardware::MockClock::new());
+    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    platform.set_fan_temp(0, 55);
+    platform.set_fan_temp(1, 50);
+    platform.set_tdp_limits(0, (15, 90));
+    platform.set_tdp_limits(1, (20, 120));
+    platform.set_tdp_limits(2, (25, 140));
+    platform.set_perf_profile(2).unwrap();
+
+    let lighting = Arc::new(MockLightingTransport::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: platform.clone(),
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ucc_hardware::Clock>),
+    );
+    backend.activate_hardware();
+
+    // Register a short-TTL power request and a short-TTL temporary profile lease.
+    let power_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "short-ttl-app".to_string(),
+                mode: "battery".to_string(),
+                ttl_ms: Some(500),
+            },
+        ),
+        lease: None,
+    };
+    let _ = backend.execute_action_json(
+        &serde_json::to_string(&power_req).unwrap(),
+        ":1.90",
+        Some(1000),
+        ucc_contracts::PrivilegeLevel::Control,
+        false,
+    );
+
+    let temp_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.profile.set_temp"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(ucc_contracts::LeaseSpec {
+            scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+        }),
+    };
+    let _ = backend.execute_action_json(
+        &serde_json::to_string(&temp_req).unwrap(),
+        ":1.90",
+        Some(1000),
+        ucc_contracts::PrivilegeLevel::Control,
+        false,
+    );
+
+    // Advance awake clock past both TTLs so entries are expired.
+    clock.set_awake_now(10_000_000_000);
+    let writes_before = platform.journal().len();
+
+    let _state = backend.get_power_state();
+    let policy_val: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    let leases_dto: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.90", Some(1000))).unwrap();
+
+    assert_eq!(
+        platform.journal().len(),
+        writes_before,
+        "GetPowerState, GetPowerPolicyJSON, and GetActiveLeasesJSON must NOT mutate hardware on OffloadLane::Read"
+    );
+    assert!(
+        policy_val["registered_apps"].as_array().unwrap().is_empty(),
+        "expired power request must be filtered in memory"
+    );
+    assert!(
+        leases_dto.leases.is_empty(),
+        "expired lease must be filtered in memory"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn a2_rc_007_unknown_platform_backend_choice_fails_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_hardware::{DmiInfo, PlatformBackendSelection};
+
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("bogus_backend"), None)
+            .is_err(),
+        "unknown UCC_PLATFORM_BACKEND must return Err"
+    );
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("bogus_backend"), Some("uwcc"))
+            .is_err(),
+        "unknown UCC_PLATFORM_BACKEND must not silently fall back to settings or Auto"
+    );
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(None, Some("unknown_cfg")).is_err(),
+        "unknown settings.platform_backend must return Err"
+    );
+    assert_eq!(
+        uccd::backend::resolve_platform_backend_choice_checked(None, None).unwrap(),
+        PlatformBackendSelection::Auto
+    );
+    assert_eq!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("  "), Some("uwcc")).unwrap(),
+        PlatformBackendSelection::Uwcc
+    );
+
+    let sysfs: Arc<dyn Sysfs> = Arc::new(MockSysfs::new());
+    let dmi = DmiInfo::default();
+    let uwcc_called = AtomicBool::new(false);
+    let tuxedo_called = AtomicBool::new(false);
+    let selected = uccd::select_platform_backend_with_openers(
+        Some("bogus_backend"),
+        Some("uwcc"),
+        &dmi,
+        &sysfs,
+        || {
+            uwcc_called.store(true, Ordering::SeqCst);
+            None
+        },
+        || {
+            tuxedo_called.store(true, Ordering::SeqCst);
+            None
+        },
+    );
+    assert_eq!(selected.kind(), PlatformBackendKind::Unsupported);
+    assert!(!selected.is_available());
+    assert!(
+        !uwcc_called.load(Ordering::SeqCst) && !tuxedo_called.load(Ordering::SeqCst),
+        "fail-closed platform selection must not open uwcc or tuxedo_io on unknown env override"
+    );
+}

@@ -42,19 +42,24 @@ def _baseline_events() -> list[dict[str, str]]:
         _ev("W", "1804", "0096"),
         _ev("W", "07C6", "0000"),
         _ev("W", "0751", "0000"),
-        # Phase 2: deadman_sigkill_restore (0x0751=0x80, duty=160=0xA0 -> restore idx=16)
+        # Phase 2: deadman_sigkill_restore (0x0751=0xC0, duty=160=0xA0 -> RMW BIT(6) restore idx=16 -> 0x80)
         _ev("W", "07C6", "0004"),
-        _ev("W", "0751", "0080"),
+        _ev("W", "0751", "00C0"),
         _ev("W", "1804", "00A0"),
         _ev("W", "07C6", "0000"),
-        _ev("W", "0751", "0000"),
+        _ev("W", "0751", "0080"),
         # Phase 3: pm_suspend_resume_restore (0x0751=0x40 -> restore idx=20)
         _ev("W", "07C6", "0004"),
         _ev("W", "0751", "0040"),
         _ev("W", "07C6", "0000"),
         _ev("W", "0751", "0000"),
-        # Phase 4: unload/close auto-restore
+        # Phase 4: close auto-restore from Phase 3 re-claim
         _ev("W", "07C6", "0000"),
+        _ev("W", "0751", "0000"),
+        # Phase 5 (F-14): non-boost 0x0751=0x80 + TCC 0x0786=0x0A without deadman + teardown 0x0786=0x00
+        _ev("W", "0751", "0080"),
+        _ev("W", "0786", "000A"),
+        _ev("W", "0786", "0000"),
         _ev("W", "0751", "0000"),
     ]
 
@@ -81,6 +86,11 @@ def _baseline_guest_report() -> dict:
                 "passed": True,
                 "detail": "tok4=4 tok5=5 s3_auto_restored=1",
             },
+            {
+                "name": "f14_non_boost_and_tcc_no_deadman",
+                "passed": True,
+                "detail": "non_boost_0751=0x80 tcc_0786=0x0a persisted_15s=1 teardown_0786_00=1",
+            },
         ],
         "causal_windows": {
             "deadman_c03_timeout": {"start_event_idx": 10, "end_event_idx": 12},
@@ -101,6 +111,7 @@ class CausalVmRestoreTests(unittest.TestCase):
         self.assertEqual(summary["causal_phase_witnesses"][0]["c03_token"], 1)
         self.assertEqual(summary["causal_phase_witnesses"][1]["c03_token"], 3)
         self.assertEqual(summary["causal_phase_witnesses"][2]["c03_token"], 4)
+        self.assertTrue(summary["f14_verified"])
 
     def test_rejects_clustered_pairs(self) -> None:
         events = [
@@ -115,15 +126,19 @@ class CausalVmRestoreTests(unittest.TestCase):
             _ev("W", "07C6", "0004"),
             _ev("W", "0751", "0040"),
             _ev("W", "1804", "0096"),
-            _ev("W", "0751", "0080"),
+            _ev("W", "0751", "00C0"),
             _ev("W", "1804", "00A0"),
             _ev("W", "07C6", "0000"),
             _ev("W", "0751", "0000"),
             _ev("W", "07C6", "0000"),
-            _ev("W", "0751", "0000"),
+            _ev("W", "0751", "0080"),
             _ev("W", "07C6", "0000"),
             _ev("W", "0751", "0000"),
             _ev("W", "07C6", "0000"),
+            _ev("W", "0751", "0000"),
+            _ev("W", "0751", "0080"),
+            _ev("W", "0786", "000A"),
+            _ev("W", "0786", "0000"),
             _ev("W", "0751", "0000"),
         ]
         with self.assertRaisesRegex(RuntimeError, "clustered|physical"):
@@ -169,6 +184,25 @@ class CausalVmRestoreTests(unittest.TestCase):
         events.insert(7, _ev("W", "07C6", "0000"))
         events.insert(8, _ev("W", "0751", "0000"))
         with self.assertRaisesRegex(RuntimeError, "lacked physical manual->auto progress"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_clobbered_0751_during_tcc_window(self) -> None:
+        events = _baseline_events()
+        tcc_idx = events.index(_ev("W", "0786", "000A"))
+        events.insert(tcc_idx + 1, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "F-14 violation.*clobbered"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_missing_tcc_teardown(self) -> None:
+        events = [e for e in _baseline_events() if e != _ev("W", "0786", "0000")]
+        with self.assertRaisesRegex(RuntimeError, "0786.*0000"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_clobbered_non_boost_bit_on_sigkill_restore(self) -> None:
+        events = _baseline_events()
+        # Corrupt Phase 2 SIGKILL restore from 0x0080 (BIT(7) preserved) to 0x0000 (clobbered).
+        events[16] = _ev("W", "0751", "0000")
+        with self.assertRaisesRegex(RuntimeError, "F-14 violation.*SIGKILL restore clobbered"):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
 

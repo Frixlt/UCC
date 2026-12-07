@@ -29,16 +29,15 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(unix)]
-use tracing::error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+#[cfg(unix)]
 use ucc_dbus::PolkitAuthorizer;
 #[cfg(unix)]
 use ucc_hardware::traits::Clock;
+use uccd::LiveUccdBackend;
 #[cfg(unix)]
-use uccd::PidLock;
-use uccd::{DaemonRuntime, LiveUccdBackend};
+use uccd::{DaemonRuntime, PidLock};
 
 const DAEMON_NAME: &str = "uccd";
 #[cfg(unix)]
@@ -402,6 +401,8 @@ fn print_usage(prog: &str) {
     println!("      --debug    Run in debug mode (foreground with verbose logging)");
     println!("      --start    Start the daemon (default)");
     println!("      --stop     Stop the running daemon");
+    #[cfg(windows)]
+    println!("      --console  Run interactively in the console instead of as a Windows service");
 }
 
 fn print_version() {
@@ -414,6 +415,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prog = args.first().map(String::as_str).unwrap_or("uccd");
     let mut debug_mode = false;
     let mut stop_daemon_flag = false;
+    #[cfg(windows)]
+    let mut console_mode = false;
 
     for arg in args.iter().skip(1) {
         match arg.as_str() {
@@ -427,10 +430,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--debug" => {
                 debug_mode = true;
+                #[cfg(windows)]
+                {
+                    console_mode = true;
+                }
             }
             "--start" => {}
             "--stop" => {
                 stop_daemon_flag = true;
+            }
+            #[cfg(windows)]
+            "--console" => {
+                console_mode = true;
             }
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -446,7 +457,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if stop_daemon_flag {
         #[cfg(unix)]
         let code = stop_daemon(&pid_path);
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let code = {
+            eprintln!("--stop is not supported on Windows; use `sc stop uccd` or Services.");
+            1
+        };
+        #[cfg(not(any(unix, windows)))]
         let code = {
             eprintln!("--stop is not supported on this platform");
             1
@@ -472,38 +488,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    // Acquire exclusive PID lock before constructing the Tokio runtime
     #[cfg(unix)]
-    let _lock = match PidLock::acquire(&pid_path) {
-        Ok(l) => {
-            info!("Acquired PID lock on {}", pid_path.display());
-            l
-        }
-        Err(e) => {
-            error!("{e}");
-            std::process::exit(1);
-        }
-    };
+    {
+        // Acquire exclusive PID lock before constructing the Tokio runtime
+        let _lock = match PidLock::acquire(&pid_path) {
+            Ok(l) => {
+                info!("Acquired PID lock on {}", pid_path.display());
+                l
+            }
+            Err(e) => {
+                error!("{e}");
+                std::process::exit(1);
+            }
+        };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(4)
-        .enable_all()
-        .build()?;
-    let res = rt.block_on(run_daemon());
-    rt.shutdown_timeout(Duration::from_millis(500));
-    res
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()?;
+        let res = rt.block_on(run_daemon_unix());
+        rt.shutdown_timeout(Duration::from_millis(500));
+        res
+    }
+
+    #[cfg(windows)]
+    {
+        run_windows_entrypoint(console_mode)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("Unsupported platform for uccd daemon".into())
+    }
 }
 
-async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
+#[cfg(unix)]
+async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to D-Bus without acquiring com.uniwill.uccd yet: register objects BEFORE
     // requesting the well-known name so Type=dbus activation sees ready endpoints immediately (M8.2).
     // Fail closed when the system D-Bus is unavailable unless an explicit non-root test flag opts in.
-    #[cfg(unix)]
     let allow_session_fallback =
         std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1") && geteuid().as_raw() != 0;
-    #[cfg(not(unix))]
-    let allow_session_fallback = std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1");
     let (connection, bus_label) = match zbus::connection::Builder::system() {
         Ok(builder) => match builder.build().await {
             Ok(conn) => (conn, "system"),
@@ -533,7 +559,6 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Register SIGINT/SIGTERM BEFORE startup initialization so early termination during slow
     // hardware activation still performs bounded hardware cleanup and fan-auto restoration (`TA-03`).
     let (early_stop_tx, early_stop_rx) = tokio::sync::watch::channel(false);
-    #[cfg(unix)]
     let signal_watcher = {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
@@ -550,13 +575,6 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             let _ = early_stop_tx.send(true);
         })
     };
-    #[cfg(not(unix))]
-    let signal_watcher = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("Received Ctrl-C, initiating bounded shutdown");
-        }
-        let _ = early_stop_tx.send(true);
-    });
 
     let mut init_stop_rx = early_stop_rx.clone();
     let backend_fut = uccd::orchestrator::run_detached_blocking_value(
@@ -657,4 +675,99 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!("uccd daemon stopped");
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_windows_entrypoint(console_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if console_mode {
+        return run_windows_console();
+    }
+
+    let service_config = uccd::windows_service::WindowsServiceConfig::default();
+    match uccd::windows_service::run_windows_service(service_config, |stop_flag| {
+        match run_windows_named_pipe_server(stop_flag) {
+            Ok(stats) => {
+                info!(
+                    connections = stats.connections_served,
+                    requests = stats.requests_served,
+                    rejected = stats.rejected_frames,
+                    "uccd Windows service stopped cleanly"
+                );
+                0
+            }
+            Err(err) => {
+                error!("uccd Windows service failed: {err}");
+                1
+            }
+        }
+    }) {
+        Ok(()) => Ok(()),
+        Err(ref err) if uccd::windows_service::is_not_started_by_scm_error(err) => {
+            warn!("Not started by Windows SCM ({err}); falling back to interactive console mode");
+            run_windows_console()
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_console() -> Result<(), Box<dyn std::error::Error>> {
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_signal = Arc::clone(&stop_flag);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let signal_handle = rt.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("Received Ctrl-C, initiating bounded shutdown");
+            stop_for_signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let server_res: Result<ucc_dbus::ServerStats, Box<dyn std::error::Error>> =
+        rt.block_on(async {
+            let stop_for_server = Arc::clone(&stop_flag);
+            let stats =
+                tokio::task::spawn_blocking(move || run_windows_named_pipe_server(stop_for_server))
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error> {
+                        format!("Windows Named Pipe server task failed: {e}").into()
+                    })??;
+            Ok(stats)
+        });
+
+    signal_handle.abort();
+    rt.shutdown_timeout(Duration::from_millis(500));
+
+    let stats = server_res?;
+    info!(
+        connections = stats.connections_served,
+        requests = stats.requests_served,
+        rejected = stats.rejected_frames,
+        "uccd daemon stopped"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_windows_named_pipe_server(
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError> {
+    let transport = ucc_dbus::Win32NamedPipeTransport::new(
+        ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
+        ucc_dbus::WINDOWS_PIPE_SDDL,
+    )?;
+    info!(
+        pipe = ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
+        "Serving Windows Named Pipe IPC with hardened SDDL"
+    );
+    let backend = Arc::new(LiveUccdBackend::new_production());
+    let server = ucc_dbus::NamedPipeServer::with_shutdown_flag(
+        transport,
+        Arc::clone(&backend) as Arc<dyn ucc_dbus::UccdBackend>,
+        stop_flag,
+    );
+    let stats = uccd::windows_service::run_named_pipe_server_lifecycle(&server, backend.as_ref())?;
+    Ok(stats)
 }

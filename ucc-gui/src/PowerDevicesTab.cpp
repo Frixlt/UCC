@@ -469,6 +469,7 @@ void PowerDevicesTab::filter() {
 
 void PowerDevicesTab::showStatus(const QString &json) {
   if(m_op.busy || !m_available || !m_client || !m_client->isConnected()) return;
+  m_op.invalidateReads();
   const auto status=QJsonDocument::fromJson(json.toUtf8()).object();
   if(status.isEmpty()) {
     const QString emptyText=QStringLiteral("No application results yet");

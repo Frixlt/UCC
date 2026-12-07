@@ -842,7 +842,12 @@ fn run() -> Result<bool, String> {
     }
     let xram_sha256 = sha256_hex(&xram_slice);
 
-    let overall_ok = core_milestones_ok && hil_all_ok.unwrap_or(true);
+    let overall_ok = compute_overall_ok(
+        core_milestones_ok,
+        hil_all_ok,
+        host_ap_injected,
+        host_ap_ack_observed,
+    );
 
     // Build sanitized deterministic JSON report (NO local paths, NO OEM ROM bytes).
     let mut json = String::new();
@@ -1116,9 +1121,19 @@ fn write_report_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+#[must_use]
+fn compute_overall_ok(
+    core_milestones_ok: bool,
+    hil_all_ok: Option<bool>,
+    host_ap_injected: bool,
+    host_ap_ack_observed: bool,
+) -> bool {
+    core_milestones_ok && hil_all_ok.unwrap_or(true) && (!host_ap_injected || host_ap_ack_observed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_hil_snapshot_text;
+    use super::{compute_overall_ok, parse_hil_snapshot_text};
 
     #[test]
     fn parse_hil_snapshot_reads_nested_dmi_metadata() -> Result<(), String> {
@@ -1163,5 +1178,20 @@ mod tests {
             }
         }"#;
         assert!(parse_hil_snapshot_text(raw).is_err());
+    }
+
+    #[test]
+    fn overall_ok_requires_host_ap_ack_when_injected() {
+        // F-56: host_ap_injected=true with host_ap_ack_observed=false MUST fail closed.
+        assert!(!compute_overall_ok(true, Some(true), true, false));
+        assert!(!compute_overall_ok(true, None, true, false));
+
+        // Ack observed or no host injection passes when milestones & HIL pass.
+        assert!(compute_overall_ok(true, Some(true), true, true));
+        assert!(compute_overall_ok(true, None, false, false));
+
+        // Milestone or HIL failure still fails closed.
+        assert!(!compute_overall_ok(false, Some(true), true, true));
+        assert!(!compute_overall_ok(true, Some(false), true, true));
     }
 }

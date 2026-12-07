@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror = { workspace = true }
 ucc-core = { workspace = true }
 ucc-contracts = { workspace = true }

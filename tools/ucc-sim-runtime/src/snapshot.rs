@@ -150,6 +150,13 @@ impl WorldSnapshot {
         let plant = self.plant_state.as_ref().ok_or_else(|| {
             "incomplete WorldSnapshot: missing mandatory plant_state section".to_owned()
         })?;
+        if self.replay_state.is_none() {
+            return Err(
+                "incomplete WorldSnapshot: missing mandatory replay_state section".to_owned(),
+            );
+        }
+        self.scheduler_state.validate()?;
+        self.fault_state.validate()?;
         plant
             .params
             .validate()
@@ -159,19 +166,16 @@ impl WorldSnapshot {
             || !plant.heatsink_temp_c.is_finite()
             || !plant.ambient_temp_c.is_finite()
             || !plant.cpu_power_w.is_finite()
+            || plant.cpu_power_w < 0.0
             || !plant.gpu_power_w.is_finite()
+            || plant.gpu_power_w < 0.0
+            || !plant.dust_resistance_multiplier.is_finite()
+            || plant.dust_resistance_multiplier < 1.0
             || plant.fan_duty_pct > 100
             || plant.pump_duty_pct > 100
         {
             return Err("invalid plant_state runtime values in WorldSnapshot".to_owned());
         }
-        if self.replay_state.is_none() {
-            return Err(
-                "incomplete WorldSnapshot: missing mandatory replay_state section".to_owned(),
-            );
-        }
-        self.scheduler_state.validate()?;
-        self.fault_state.validate()?;
         Ok(())
     }
 

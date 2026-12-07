@@ -499,13 +499,13 @@ pub struct SavedCoolerConfig {
     pub led_rgb: Option<(u8, u8, u8, RgbState)>,
 }
 
-fn rgb_state_from_mode(mode_val: i32) -> RgbState {
+fn rgb_state_from_mode(mode_val: i32) -> Option<RgbState> {
     match mode_val {
-        0 => RgbState::Static,
-        1 => RgbState::Breathe,
-        2 => RgbState::Colorful,
-        3 => RgbState::BreatheColor,
-        _ => RgbState::Static,
+        0 => Some(RgbState::Static),
+        1 => Some(RgbState::Breathe),
+        2 => Some(RgbState::Colorful),
+        3 => Some(RgbState::BreatheColor),
+        _ => None,
     }
 }
 
@@ -525,17 +525,16 @@ pub(super) fn apply_saved_wc_led_preference(
         let v = obj.get(key)?.as_i64()?;
         u8::try_from(v).ok()
     };
-    if let (Some(r), Some(g), Some(b), Some(mode)) = (
+    if let (Some(r), Some(g), Some(b), Some(state)) = (
         parse_channel("red"),
         parse_channel("green"),
         parse_channel("blue"),
         obj.get("ledMode")
             .and_then(Value::as_i64)
-            .and_then(|mode| i32::try_from(mode).ok()),
+            .and_then(|mode| i32::try_from(mode).ok())
+            .and_then(rgb_state_from_mode),
     ) {
-        if mode >= 0 {
-            cooler.seed_desired_rgb_if_unset(r, g, b, rgb_state_from_mode(mode));
-        }
+        cooler.seed_desired_rgb_if_unset(r, g, b, state);
     }
 }
 
@@ -600,11 +599,10 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
         parse_channel("blue"),
         obj.get("ledMode")
             .and_then(|v| v.as_i64())
-            .and_then(|mode| i32::try_from(mode).ok()),
+            .and_then(|mode| i32::try_from(mode).ok())
+            .and_then(rgb_state_from_mode),
     ) {
-        (Some(r), Some(g), Some(b), Some(mode)) if mode >= 0 => {
-            Some((r, g, b, rgb_state_from_mode(mode)))
-        }
+        (Some(r), Some(g), Some(b), Some(state)) => Some((r, g, b, state)),
         _ => None,
     };
 
@@ -873,10 +871,13 @@ impl LiveUccdBackend {
 
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
+        let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            && self.facade.state_store().load().observed.lifecycle
+                == ucc_contracts::LifecycleState::Running;
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         {
             return self
                 .read_rw(&self.latest_fans)
@@ -915,7 +916,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         {
             drop(ctrl);
             return self
@@ -931,19 +932,20 @@ impl LiveUccdBackend {
         }
         let enabled = self.fan_control_enabled.load(Ordering::SeqCst)
             && self.capabilities.device.fan_control
-            && !self.facade.is_manual_thermal_override_blocked();
+            && !self.facade.is_manual_thermal_override_blocked()
+            && !watchdog_fenced_recovery;
         let mut tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
-                || !self.facade.allows_mutation()
+                || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         });
         drop(ctrl);
 
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         {
             return tick;
         }
@@ -962,6 +964,13 @@ impl LiveUccdBackend {
                 tick.fallback_auto = true;
                 return;
             }
+            // F-28: Engage P0 arbiter fence before restoring firmware auto so concurrent
+            // P1-P4 hardware mutations cannot race with emergency fan restoration.
+            let _ = self
+                .facade
+                .arbiter()
+                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
             if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
                 warn!(
                     %err,
@@ -971,6 +980,17 @@ impl LiveUccdBackend {
             }
             tick.fallback_auto = true;
         });
+        if thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
+            && self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
+            && self.facade.state_store().load().observed.lifecycle
+                == ucc_contracts::LifecycleState::Running
+            && self.facade.arbiter().claim_ownership().is_ok()
+        {
+            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        }
         if matches!(
             thermal_safety,
             ucc_daemon_core::ThermalSafetyState::SensorInvalid
@@ -1332,11 +1352,10 @@ impl LiveUccdBackend {
         else {
             return false;
         };
-        let state = rgb_state_from_mode(mode_val);
-        let persisted_mode = match mode_val {
-            0..=3 => mode_val,
-            _ => 0,
+        let Some(state) = rgb_state_from_mode(mode_val) else {
+            return false;
         };
+        let persisted_mode = mode_val;
         let blank_wc = self.effective_lid_lighting_policy().1;
         let desired_led = serde_json::json!({
             "red": r,

@@ -14,6 +14,7 @@
     "toolchain",
     "artifacts",
     "required_suites",
+    "suite_report_path",
     "evidence_refs"
   ],
   "properties": {
@@ -90,7 +91,8 @@
               "package",
               "driver",
               "tarball",
-              "binary"
+              "binary",
+              "report"
             ],
             "description": "Artifact category."
           },
@@ -185,6 +187,11 @@
           }
         }
       }
+    },
+    "suite_report_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative path to the hashed JSON suite counts report (must also be listed in `artifacts[]` with a verified SHA-256 digest)."
     },
     "reused_components": {
       "type": "array",
