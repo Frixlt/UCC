@@ -395,10 +395,9 @@ run_build_only() {
   fi
 
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
-  (
-    cd "$ARCH_OUT_DIR"
-    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
-  )
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  popd >/dev/null
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
@@ -519,14 +518,13 @@ run_sign_packages() {
 
   echo "==> Signing Arch binary packages (${#pkgs[@]}) with key ${GPG_FPR}"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig
-  (
-    cd "$ARCH_OUT_DIR"
-    local pkg
-    for pkg in ./*.pkg.tar.zst; do
-      gpg_detach_sign "$pkg"
-      gpg --batch --verify "${pkg}.sig" "$pkg"
-    done
-  )
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  local pkg
+  for pkg in ./*.pkg.tar.zst; do
+    gpg_detach_sign "$pkg"
+    gpg --batch --verify "${pkg}.sig" "$pkg"
+  done
+  popd >/dev/null
 
   export_public_key
   chmod -R a+rX "$OUT_DIR"
@@ -539,40 +537,39 @@ run_index_db() {
     exit 1
   fi
 
-  (
-    cd "$ARCH_OUT_DIR"
-    shopt -s nullglob
-    local pkgs=(./*.pkg.tar.zst)
-    shopt -u nullglob
-    if [[ "${#pkgs[@]}" -eq 0 ]]; then
-      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
-      exit 1
-    fi
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  shopt -s nullglob
+  local pkgs=(./*.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
 
-    rm -f ucc-rusted.db* ucc-rusted.files*
-    local repo_add_help
-    repo_add_help="$(repo-add --help 2>&1 || true)"
-    if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
-      repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
-    else
-      repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
-    fi
+  rm -f ucc-rusted.db* ucc-rusted.files*
+  local repo_add_help
+  repo_add_help="$(repo-add --help 2>&1 || true)"
+  if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
+    repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
+  else
+    repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
+  fi
 
-    # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
-    local link_name target_file
-    for link_name in ucc-rusted.db ucc-rusted.files; do
-      if [[ -L "$link_name" ]]; then
-        target_file="$(readlink -f "$link_name")"
-        atomic_write_cmd "$link_name" cat "$target_file"
-      fi
-    done
-
-    if [[ -s SHA256SUMS ]]; then
-      sha256sum -c SHA256SUMS
-    else
-      atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
+  local link_name target_file
+  for link_name in ucc-rusted.db ucc-rusted.files; do
+    if [[ -L "$link_name" ]]; then
+      target_file="$(readlink -f "$link_name")"
+      atomic_write_cmd "$link_name" cat "$target_file"
     fi
-  )
+  done
+
+  if [[ -s SHA256SUMS ]]; then
+    sha256sum -c SHA256SUMS
+  else
+    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  fi
+  popd >/dev/null
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
@@ -813,45 +810,44 @@ run_finalize_signed() {
   verify_expected_packages
   setup_gpg_home
 
-  (
-    cd "$ARCH_OUT_DIR"
-    local req
-    for req in ucc-rusted.db.tar.gz ucc-rusted.db ucc-rusted.files.tar.gz ucc-rusted.files; do
-      if [[ -L "$req" || ! -f "$req" || ! -s "$req" ]]; then
-        echo "ERROR: missing or invalid pacman database file '${req}' in ${ARCH_OUT_DIR}" >&2
-        exit 1
-      fi
-    done
-
-    verify_pacman_db_contents
-
-    shopt -s nullglob
-    local pkgs=(./*.pkg.tar.zst)
-    shopt -u nullglob
-    if [[ "${#pkgs[@]}" -eq 0 ]]; then
-      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  local req
+  for req in ucc-rusted.db.tar.gz ucc-rusted.db ucc-rusted.files.tar.gz ucc-rusted.files; do
+    if [[ -L "$req" || ! -f "$req" || ! -s "$req" ]]; then
+      echo "ERROR: missing or invalid pacman database file '${req}' in ${ARCH_OUT_DIR}" >&2
       exit 1
     fi
+  done
 
-    local pkg
-    for pkg in "${pkgs[@]}"; do
-      if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
-        echo "ERROR: missing package signature '${pkg}.sig'" >&2
-        exit 1
-      fi
-      gpg --batch --verify "${pkg}.sig" "$pkg"
-    done
+  verify_pacman_db_contents
 
-    gpg_detach_sign "ucc-rusted.db.tar.gz"
-    gpg_detach_sign "ucc-rusted.files.tar.gz"
-    atomic_write_cmd "ucc-rusted.db.sig" cat "ucc-rusted.db.tar.gz.sig"
-    atomic_write_cmd "ucc-rusted.files.sig" cat "ucc-rusted.files.tar.gz.sig"
+  shopt -s nullglob
+  local pkgs=(./*.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
 
-    gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
-    gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
-    gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
-    gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
-  )
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
+      echo "ERROR: missing package signature '${pkg}.sig'" >&2
+      exit 1
+    fi
+    gpg --batch --verify "${pkg}.sig" "$pkg"
+  done
+
+  gpg_detach_sign "ucc-rusted.db.tar.gz"
+  gpg_detach_sign "ucc-rusted.files.tar.gz"
+  atomic_write_cmd "ucc-rusted.db.sig" cat "ucc-rusted.db.tar.gz.sig"
+  atomic_write_cmd "ucc-rusted.files.sig" cat "ucc-rusted.files.tar.gz.sig"
+
+  gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
+  gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
+  gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
+  gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
+  popd >/dev/null
 
   export_public_key
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"

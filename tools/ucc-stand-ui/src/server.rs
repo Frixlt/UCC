@@ -547,6 +547,12 @@ impl InteractiveGuiServer {
         self.serve_loop(None, SOCKET_IO_TIMEOUT)
     }
 
+    /// Runs the interactive HTTP server loop until `stop` is set to `true`, then waits
+    /// for in-flight connections to finish before returning.
+    pub fn serve_until(&mut self, stop: &AtomicBool) -> io::Result<()> {
+        self.serve_loop(Some(stop), SOCKET_IO_TIMEOUT)
+    }
+
     fn serve_loop(&self, stop: Option<&AtomicBool>, timeout: Duration) -> io::Result<()> {
         let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
         loop {
@@ -1926,8 +1932,8 @@ mod tests {
 
         // 2) Small body exercises write_all_with_deadline with slow partial progress.
         let mut small_writer = SlowDripWriter {
-            chunk_cap: 32,
-            per_write_delay: Duration::from_millis(25),
+            chunk_cap: 16,
+            per_write_delay: Duration::from_millis(20),
             timeouts_seen: Vec::new(),
             bytes_written: 0,
         };
@@ -1937,7 +1943,7 @@ mod tests {
             "200 OK",
             "text/plain",
             b"ok",
-            small_started + Duration::from_millis(80),
+            small_started + Duration::from_millis(160),
         )
         .expect_err("slow-drip single-buffer write must trigger cumulative write deadline");
         assert_eq!(small_err.kind(), io::ErrorKind::TimedOut);
@@ -3075,7 +3081,7 @@ mod tests {
     fn gui_server_connection_limiter_saturation_and_backpressure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(300));
+        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_secs(2));
         let addr = guard.addr();
         let port = addr.port();
 
@@ -3083,21 +3089,34 @@ mod tests {
         let mut stalled: Vec<TcpStream> = (0..MAX_CONCURRENT_CONNECTIONS)
             .map(|_| TcpStream::connect(addr).unwrap())
             .collect();
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(60));
 
         // Issue a (MAX_CONCURRENT_CONNECTIONS + 1)-th request that must queue behind the limiter.
+        let (tx, rx) = std::sync::mpsc::channel();
         let queued = thread::spawn(move || {
-            http_request(
+            let resp = http_request(
                 addr,
                 &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
-            )
+            );
+            let _ = tx.send(resp);
         });
-        thread::sleep(Duration::from_millis(30));
+
+        // While all MAX_CONCURRENT_CONNECTIONS slots remain held, the queued request must stay blocked.
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "queued request completed while all connection slots were still saturated"
+        );
 
         // Release one stalled client so a ConnectionSlot frees up for the queued request.
         drop(stalled.pop());
 
-        let (head, body) = queued.join().unwrap();
+        let (head, body) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued request did not complete after releasing a stalled slot");
+        queued.join().unwrap();
         assert!(
             head.starts_with("HTTP/1.1 200 OK"),
             "expected queued GET /api/state to return 200 OK, got: {head}"
@@ -3107,5 +3126,34 @@ mod tests {
 
         drop(stalled);
         drop(guard);
+    }
+
+    #[test]
+    fn gui_server_serve_until_stops_cooperatively() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let addr = server.local_addr().unwrap();
+        let port = addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || server.serve_until(&stop_bg));
+
+        let (head, body) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK before shutdown, got: {head}"
+        );
+        let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+
+        let res = handle.join().expect("serve_until thread panicked");
+        assert!(res.is_ok(), "serve_until returned error: {res:?}");
     }
 }

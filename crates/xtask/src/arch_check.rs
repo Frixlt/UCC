@@ -6,7 +6,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Production source targets scanned by `CLOCK_HYGIENE`.
 pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
@@ -940,6 +940,7 @@ fn collect_instant_alias_info(
                 let mut angle = 0usize;
                 let mut paren = 0usize;
                 let mut bracket = 0usize;
+                let mut brace = 0usize;
                 let mut eq_pos = None;
                 while j < len {
                     let b = bytes[j];
@@ -948,17 +949,20 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' => angle += 1,
-                        b'>' => angle = angle.saturating_sub(1),
+                        b'<' if brace == 0 => angle += 1,
+                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
                         b']' => bracket = bracket.saturating_sub(1),
-                        b'=' if angle == 0 && paren == 0 && bracket == 0 => {
+                        b'{' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
+                        b'{' => brace += 1,
+                        b'}' => brace = brace.saturating_sub(1),
+                        b'=' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
                             eq_pos = Some(j);
                             break;
                         }
-                        b';' | b'{' if angle == 0 && paren == 0 && bracket == 0 => break,
+                        b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
                         _ => {}
                     }
                     j += 1;
@@ -981,8 +985,8 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' => r_angle += 1,
-                        b'>' => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_brace == 0 => r_angle += 1,
+                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -1531,6 +1535,7 @@ fn scan_rust_source_for_instant_now(
                             let mut g_angle = 1usize;
                             let mut g_paren = 0usize;
                             let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
                             let mut closed = false;
                             while g < len {
                                 if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
@@ -1552,9 +1557,18 @@ fn scan_rust_source_for_instant_now(
                                         }
                                         g_bracket -= 1;
                                     }
-                                    b';' | b'{' | b'}' if g_paren == 0 && g_bracket == 0 => break,
-                                    b'<' if g_paren == 0 && g_bracket == 0 => g_angle += 1,
-                                    b'>' if g_paren == 0 && g_bracket == 0 => {
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
                                         g_angle -= 1;
                                         if g_angle == 0 {
                                             p1 = skip_ws(bytes, g + 1);
@@ -1582,6 +1596,7 @@ fn scan_rust_source_for_instant_now(
                             let mut g_angle = 1usize;
                             let mut g_paren = 0usize;
                             let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
                             let mut closed = false;
                             while g < len {
                                 if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
@@ -1603,9 +1618,18 @@ fn scan_rust_source_for_instant_now(
                                         }
                                         g_bracket -= 1;
                                     }
-                                    b';' | b'{' | b'}' if g_paren == 0 && g_bracket == 0 => break,
-                                    b'<' if g_paren == 0 && g_bracket == 0 => g_angle += 1,
-                                    b'>' if g_paren == 0 && g_bracket == 0 => {
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
                                         g_angle -= 1;
                                         if g_angle == 0 {
                                             p1 = skip_ws(bytes, g + 1);
@@ -1685,6 +1709,7 @@ fn scan_rust_source_for_instant_now(
                             let mut g_angle = 1usize;
                             let mut g_paren = 0usize;
                             let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
                             let mut closed = false;
                             while g < len {
                                 if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
@@ -1706,9 +1731,18 @@ fn scan_rust_source_for_instant_now(
                                         }
                                         g_bracket -= 1;
                                     }
-                                    b';' | b'{' | b'}' if g_paren == 0 && g_bracket == 0 => break,
-                                    b'<' if g_paren == 0 && g_bracket == 0 => g_angle += 1,
-                                    b'>' if g_paren == 0 && g_bracket == 0 => {
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
                                         g_angle -= 1;
                                         if g_angle == 0 {
                                             p1 = skip_ws(bytes, g + 1);
@@ -2217,6 +2251,17 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
                 .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
             for member in parse_workspace_members_from_toml(&ws_content) {
                 let normalized = member.replace('\\', "/");
+                if Path::new(&normalized).components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                }) {
+                    return Err(format!(
+                        "invalid workspace member path `{member}` in {}: parent/root path components are forbidden",
+                        tools_manifest.display()
+                    ));
+                }
                 let segments: Vec<&str> = normalized.split('/').collect();
                 expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs)?;
             }
@@ -6225,8 +6270,10 @@ fn scan_safety_contract_source_preprocessed(
     if prod_compact.contains("include!(")
         || prod_compact.contains("include![")
         || prod_compact.contains("include!{")
+        || code_contains_ident(prod_masked, "include")
         || prod_compact.contains("#[path=")
         || prod_compact.contains("#![path=")
+        || (prod_compact.contains("cfg_attr(") && prod_compact.contains("path="))
         || prod_compact.contains("macro_rules!")
     {
         violations.push(format!(
@@ -11514,6 +11561,141 @@ impl Clock for RealClock {
                     .iter()
                     .any(|v| v.contains("ucc-spec-gen --check failed")),
             "non-zero exit from cargo run -p ucc-spec-gen must fail with violation: {drift_report:?}"
+        );
+    }
+
+    #[test]
+    fn round13_instant_now_const_generic_brace_arguments() {
+        let src = r#"
+type MyInst<const N: usize> = std::time::Instant;
+
+pub fn check_calls() {
+    let _ = MyInst::<{ 1 }>::now();
+    let _ = <MyInst<{ 1 }>>::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyInst"),
+            "MyInst must resolve as an Instant alias: {aliases:?}"
+        );
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "both MyInst::<{{ 1 }}>::now() and <MyInst<{{ 1 }}>>::now() must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round13_instant_alias_const_generic_default_and_rhs_braces() {
+        let src = r#"
+type Id<const B: bool, T> = T;
+type DefaultInst<const N: usize = { if 2 > 1 { 1 } else { 0 } }> = std::time::Instant;
+type RhsInst = Id<{ 1 < 2 }, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("DefaultInst"),
+            "const-generic default with `>` and nested braces must resolve DefaultInst: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("RhsInst"),
+            "RHS `Id<{{ 1 < 2 }}, std::time::Instant>` must resolve RhsInst: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round13_safety_contract_citations_standalone_rejects_include_ident_and_cfg_attr_path() {
+        let dir_inc = TempDir::new().expect("tempdir");
+        write_file(
+            dir_inc.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+use core::include as inc;
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+        );
+        let rep_inc = check_safety_contract_citations(dir_inc.path());
+        assert!(
+            !rep_inc.passed
+                && rep_inc
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("forbidden in safety-contract sources")),
+            "standalone check_safety_contract_citations must reject `include` ident: {rep_inc:?}"
+        );
+
+        let dir_cfg = TempDir::new().expect("tempdir");
+        write_file(
+            dir_cfg.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+#[cfg_attr(all(), path = "evil.rs")]
+mod hidden;
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+        );
+        let rep_cfg = check_safety_contract_citations(dir_cfg.path());
+        assert!(
+            !rep_cfg.passed
+                && rep_cfg
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("forbidden in safety-contract sources")),
+            "standalone check_safety_contract_citations must reject cfg_attr path: {rep_cfg:?}"
+        );
+    }
+
+    #[test]
+    fn round13_discover_tools_package_names_rejects_parent_and_root_members() {
+        let tmp_parent = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"../crates/uccd\"]\n",
+        );
+        let err_parent = discover_tools_package_names(tmp_parent.path())
+            .expect_err("parent-dir workspace member must return Err");
+        assert!(
+            err_parent.contains("parent/root path components"),
+            "unexpected error for parent-dir member: {err_parent}"
+        );
+
+        let tmp_root = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"/abs/member\"]\n",
+        );
+        let err_root = discover_tools_package_names(tmp_root.path())
+            .expect_err("root-dir workspace member must return Err");
+        assert!(
+            err_root.contains("parent/root path components"),
+            "unexpected error for root-dir member: {err_root}"
         );
     }
 }

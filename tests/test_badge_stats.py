@@ -949,7 +949,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             tests_payload = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
             self.assertEqual(tests_payload["message"], "1194 Rust · 25 CTest")
 
-            # Stale candidate returns exit code 2
+            # Stale candidate returns EXIT_STALE (10, distinct from argparse exit code 2)
+            self.assertEqual(badge_stats.EXIT_STALE, 10)
             self.assertEqual(
                 badge_stats.main(
                     [

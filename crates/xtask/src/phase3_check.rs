@@ -250,11 +250,12 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 let Some((alias_name, after_name)) = read_rust_ident(bytes, p_name) else {
                     continue;
                 };
-                // Scan forward to `=` at balanced `<>`/`()`/`[]` depth, aborting on `;` or `{`
+                // Scan forward to `=` at balanced `<>`/`()`/`[]`/`{}` depth, aborting on top-level `;` or `{`
                 let mut j = after_name;
                 let mut angle = 0usize;
                 let mut paren = 0usize;
                 let mut bracket = 0usize;
+                let mut brace = 0usize;
                 let mut eq_pos = None;
                 while j < len {
                     let b = bytes[j];
@@ -263,17 +264,20 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         continue;
                     }
                     match b {
-                        b'<' => angle += 1,
-                        b'>' => angle = angle.saturating_sub(1),
+                        b'<' if brace == 0 => angle += 1,
+                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
                         b']' => bracket = bracket.saturating_sub(1),
-                        b'=' if angle == 0 && paren == 0 && bracket == 0 => {
+                        b'{' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
+                        b'{' => brace += 1,
+                        b'}' => brace = brace.saturating_sub(1),
+                        b'=' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
                             eq_pos = Some(j);
                             break;
                         }
-                        b';' | b'{' if angle == 0 && paren == 0 && bracket == 0 => break,
+                        b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
                         _ => {}
                     }
                     j += 1;
@@ -296,8 +300,8 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         continue;
                     }
                     match b {
-                        b'<' => r_angle += 1,
-                        b'>' => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_brace == 0 => r_angle += 1,
+                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -1640,19 +1644,33 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
             return;
         }
     };
-    let mut section = String::new();
+    let mut in_root = true;
+    let mut in_disallowed_types_array = false;
     let mut has_hashmap = false;
     let mut has_hashset = false;
     for (_, stmt) in combine_multiline_toml_statements(&content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
-            section = stmt
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
+            in_root = false;
+            if stmt.starts_with("[[") && stmt.ends_with("]]") && stmt.len() >= 4 {
+                let segs = split_toml_key_segments(&stmt[2..stmt.len() - 2]);
+                in_disallowed_types_array = segs.len() == 1 && segs[0] == "disallowed-types";
+            } else {
+                in_disallowed_types_array = false;
+            }
             continue;
         }
-        if !section.is_empty() {
+        if in_disallowed_types_array {
+            if let Some(item) = parse_toml_string_field(&stmt, "path") {
+                if item == "std::collections::HashMap" {
+                    has_hashmap = true;
+                }
+                if item == "std::collections::HashSet" {
+                    has_hashset = true;
+                }
+            }
+            continue;
+        }
+        if !in_root {
             continue;
         }
         let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') else {
@@ -4292,6 +4310,71 @@ pub fn f(warnings: &str) {
         assert!(
             scan_tools_hygiene_tokens(&attr_cleaned).1,
             "#[allow(warnings)] attribute must still be flagged"
+        );
+    }
+
+    #[test]
+    fn round13_type_alias_const_generic_default_and_rhs_braces() {
+        let src_default =
+            "type LockAlias<const N: usize = { if 2 > 1 { 1 } else { 0 } }> = std::sync::Mutex<u32>;\n";
+        let cleaned_default = preprocess_rust_source(src_default, true, true);
+        let mut aliases_default = BTreeMap::new();
+        collect_type_and_use_aliases(&cleaned_default, &mut aliases_default);
+        assert_eq!(
+            aliases_default.get("LockAlias").map(|v| v.as_slice()),
+            Some(&["std::sync::Mutex<u32>".to_string()][..]),
+            "const-generic default with `>` and nested braces must capture LockAlias RHS: {aliases_default:?}"
+        );
+
+        let src_rhs = "type LockAlias = Wrapper<{ 1 < 2 }, std::sync::Mutex<u32>>;\n";
+        let cleaned_rhs = preprocess_rust_source(src_rhs, true, true);
+        let mut aliases_rhs = BTreeMap::new();
+        collect_type_and_use_aliases(&cleaned_rhs, &mut aliases_rhs);
+        assert_eq!(
+            aliases_rhs.get("LockAlias").map(|v| v.as_slice()),
+            Some(&["Wrapper<{ 1 < 2 }, std::sync::Mutex<u32>>".to_string()][..]),
+            "RHS with `<` inside const-generic braces must capture LockAlias RHS: {aliases_rhs:?}"
+        );
+    }
+
+    #[test]
+    fn round13_check_tools_clippy_toml_supports_array_of_tables_disallowed_types() {
+        let tmp_ok = TempDir::new().unwrap();
+        fs::write(
+            tmp_ok.path().join("clippy.toml"),
+            r#"[[disallowed-types]]
+path = "std::collections::HashMap"
+reason = "Use BTreeMap for deterministic output"
+
+[[disallowed-types]]
+path = "std::collections::HashSet"
+reason = "Use BTreeSet for deterministic output"
+"#,
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        check_tools_clippy_toml(tmp_ok.path(), &mut violations);
+        assert!(
+            violations.is_empty(),
+            "valid [[disallowed-types]] entries must pass check_tools_clippy_toml: {violations:?}"
+        );
+
+        let tmp_missing = TempDir::new().unwrap();
+        fs::write(
+            tmp_missing.path().join("clippy.toml"),
+            r#"[[disallowed-types]]
+path = "std::collections::HashMap"
+
+[[other]]
+path = "std::collections::HashSet"
+"#,
+        )
+        .unwrap();
+        let mut missing_violations = Vec::new();
+        check_tools_clippy_toml(tmp_missing.path(), &mut missing_violations);
+        assert!(
+            !missing_violations.is_empty(),
+            "HashSet under unrelated [[other]] table must still fail: {missing_violations:?}"
         );
     }
 }

@@ -1738,6 +1738,7 @@ def _is_valid_ico_structure(
     check_acpi: bool = True,
     *,
     metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
 ) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
@@ -1770,6 +1771,7 @@ def _is_valid_ico_structure(
         return False
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
     meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
+    png_offsets: set[int] = set()
     for start, end in spans:
         size = end - start
         if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
@@ -1781,12 +1783,15 @@ def _is_valid_ico_structure(
                 metadata_budget=meta_budget,
             ):
                 return False
+            png_offsets.add(start)
         else:
             if size > decomp_budget[0] or not _is_valid_ico_dib(data, start, size):
                 return False
             decomp_budget[0] -= size
     if metadata_budget is not None:
         metadata_budget[0] = meta_budget[0]
+    if validated_png_offsets is not None:
+        validated_png_offsets.update(png_offsets)
     return True
 
 
@@ -2149,6 +2154,7 @@ def _is_valid_icns_structure(
     check_acpi: bool = True,
     *,
     metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
 ) -> bool:
     """Walk ICNS elements to exact EOF, requiring allowlisted Apple OSTypes and valid payloads."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
@@ -2164,6 +2170,7 @@ def _is_valid_icns_structure(
     legacy_mask_bytes = 0
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
     meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
+    png_offsets: set[int] = set()
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -2187,6 +2194,7 @@ def _is_valid_icns_structure(
                     metadata_budget=meta_budget,
                 ):
                     return False
+                png_offsets.add(payload_start)
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
                 if not _is_valid_jp2_structure(
                     data[payload_start:payload_end],
@@ -2231,6 +2239,8 @@ def _is_valid_icns_structure(
         return False
     if metadata_budget is not None:
         metadata_budget[0] = meta_budget[0]
+    if validated_png_offsets is not None:
+        validated_png_offsets.update(png_offsets)
     return True
 
 
@@ -2240,20 +2250,35 @@ def _has_valid_image_magic(
     check_acpi: bool = True,
     *,
     metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
 ) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
     if suffix == ".png":
-        return _is_valid_png_structure(data, check_acpi=False, metadata_budget=metadata_budget)
+        if not _is_valid_png_structure(data, check_acpi=False, metadata_budget=metadata_budget):
+            return False
+        if validated_png_offsets is not None:
+            validated_png_offsets.add(0)
+        return True
     if suffix in (".jpg", ".jpeg"):
         return _is_valid_jpeg_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".webp":
         return _is_valid_webp_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".ico":
-        return _is_valid_ico_structure(data, check_acpi=False, metadata_budget=metadata_budget)
+        return _is_valid_ico_structure(
+            data,
+            check_acpi=False,
+            metadata_budget=metadata_budget,
+            validated_png_offsets=validated_png_offsets,
+        )
     if suffix == ".icns":
-        return _is_valid_icns_structure(data, check_acpi=False, metadata_budget=metadata_budget)
+        return _is_valid_icns_structure(
+            data,
+            check_acpi=False,
+            metadata_budget=metadata_budget,
+            validated_png_offsets=validated_png_offsets,
+        )
     return False
 
 
@@ -2421,21 +2446,23 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
                 )
-        outer_png_validated = False
         outer_meta_budget = [0]
+        validated_png_offsets: set[int] = set()
         if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
             elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(
-                suffix, data, check_acpi=False, metadata_budget=outer_meta_budget
+                suffix,
+                data,
+                check_acpi=False,
+                metadata_budget=outer_meta_budget,
+                validated_png_offsets=validated_png_offsets,
             ):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
                 )
-            elif suffix == ".png":
-                outer_png_validated = True
 
         if is_binary:
             acpi_sig = _find_acpi_binary_signature(data)
@@ -2444,20 +2471,19 @@ def check_firmware_leak_guard(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
             png_sig = b"\x89PNG\r\n\x1a\n"
-            png_pos = data.find(png_sig, len(png_sig) if outer_png_validated else 0)
+            png_pos = data.find(png_sig, 0)
             if png_pos != -1:
-                if outer_png_validated:
-                    png_pos = 0
-                png_meta_budget = [0] if outer_png_validated else outer_meta_budget
+                png_meta_budget = outer_meta_budget
                 while png_pos != -1:
-                    png_meta_err = _scan_png_compressed_metadata_for_leaks(
-                        data,
-                        metadata_budget=png_meta_budget,
-                        start_offset=png_pos,
-                    )
-                    if png_meta_err is not None:
-                        errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
-                        break
+                    if png_pos not in validated_png_offsets:
+                        png_meta_err = _scan_png_compressed_metadata_for_leaks(
+                            data,
+                            metadata_budget=png_meta_budget,
+                            start_offset=png_pos,
+                        )
+                        if png_meta_err is not None:
+                            errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
+                            break
                     png_pos = data.find(png_sig, png_pos + len(png_sig))
 
         # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments (string-aware).
@@ -2767,7 +2793,8 @@ def check_repo_consistency(
                 )
 
     # 7. Check zero stale references to old versioned filename
-    if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
+    old_plan_path = repo_root / "docs/architecture" / OLD_PLAN_NAME
+    if old_plan_path.exists() or old_plan_path.is_symlink():
         errors.append(f"Old versioned plan file still exists: docs/architecture/{OLD_PLAN_NAME}")
 
     cached_scan_texts: dict[str, str | None] = {MIGRATION_REL: migration_text}

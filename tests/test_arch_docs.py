@@ -4012,12 +4012,12 @@ UNBLOCKED only here
             _copy_minimal_repo_fixture(copy_root)
             roadmap_path = copy_root / check_arch_docs.ROADMAP_REL
             roadmap_path.write_text(
-                "## G-0a Gate Zero\n## G-1 Gate One\n",
+                "## G-PROCESS\n## G-FENCE\n",
                 encoding="utf-8",
             )
             errs_gates = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
-                any("expected >= 20 gate headings" in e for e in errs_gates),
+                any("expected >= 20 gate headings, found 2." in e for e in errs_gates),
                 errs_gates,
             )
 
@@ -4068,6 +4068,63 @@ UNBLOCKED only here
         stderr_out = stderr_buf.getvalue()
         self.assertIn("\\udcff", stderr_out)
         stderr_out.encode("utf-8")
+
+    def test_round13_ico_single_png_metadata_no_double_count_and_old_plan_symlink(self) -> None:
+        # >= 64 KiB .ico with a single 35 KiB PNG metadata chunk must pass without double-counting
+        ihdr_128 = struct.pack(">IIBBBBB", 128, 128, 8, 6, 0, 0, 0)
+        raw_128 = (b"\x00" + (b"\x01\x02\x03\x04" * 128)) * 128
+        idat_128 = zlib.compress(raw_128, level=0)
+        ico_png_35k = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_128)
+            + _png_chunk(b"tEXt", b"k\x00" + (b"I" * (35 * 1024)))
+            + _png_chunk(b"IDAT", idat_128)
+            + _png_chunk(b"IEND", b"")
+        )
+        dir_end = 6 + 16
+        ico_entry = struct.pack("<BBBBHHII", 128, 128, 0, 0, 1, 32, len(ico_png_35k), dir_end)
+        ico_35k = b"\x00\x00\x01\x00" + struct.pack("<H", 1) + ico_entry + ico_png_35k
+        self.assertGreaterEqual(len(ico_35k), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+
+        ico_budget = [0]
+        ico_png_offsets: set[int] = set()
+        self.assertTrue(
+            check_arch_docs._has_valid_image_magic(
+                ".ico",
+                ico_35k,
+                check_acpi=False,
+                metadata_budget=ico_budget,
+                validated_png_offsets=ico_png_offsets,
+            )
+        )
+        self.assertEqual(ico_png_offsets, {dir_end})
+        self.assertGreaterEqual(ico_budget[0], 35 * 1024)
+        self.assertLess(ico_budget[0], check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/single_meta.ico").write_bytes(ico_35k)
+            errs = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["assets/single_meta.ico"],
+            )
+            self.assertEqual(errs, [])
+
+        # Dangling symlink at docs/architecture/OLD_PLAN_NAME is also caught
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "old_plan_symlink"
+            _copy_minimal_repo_fixture(copy_root)
+            old_link = copy_root / "docs/architecture" / check_arch_docs.OLD_PLAN_NAME
+            old_link.symlink_to("nonexistent_target.md")
+            self.assertFalse(old_link.exists())
+            self.assertTrue(old_link.is_symlink())
+            errs_link = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Old versioned plan file still exists" in e for e in errs_link),
+                errs_link,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

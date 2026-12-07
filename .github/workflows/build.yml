@@ -482,6 +482,7 @@ jobs:
             -DBUILD_GUI=ON \
             -DBUILD_GNOME=ON \
             -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
@@ -526,7 +527,8 @@ jobs:
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON
           cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
@@ -542,7 +544,8 @@ jobs:
             -DUCC_WERROR=ON \
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON
           cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
@@ -646,7 +649,7 @@ jobs:
           FRESH_RC=$?
           set -e
 
-          if [ "$FRESH_RC" -eq 2 ]; then
+          if [ "$FRESH_RC" -eq 10 ]; then
             echo "::notice::Skipping badge publish because existing badges are newer than ${GITHUB_SHA}."
             exit 0
           elif [ "$FRESH_RC" -ne 0 ]; then

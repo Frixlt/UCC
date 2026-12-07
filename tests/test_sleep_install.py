@@ -196,15 +196,25 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertFalse(os.path.lexists(pending))
             self.assertFalse(os.path.lexists(preserved))
             # A later daemon write must not be replaced with the old saved copy.
+            preserved.parent.mkdir(parents=True, exist_ok=True)
+            preserved.write_text(original)
+            pending.write_text('')
             settings.write_text('{"profiles":{"new":{}}}')
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertEqual(settings.read_text(), '{"profiles":{"new":{}}}')
+            self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
             # Deleting a configuration intentionally must not resurrect stale data.
+            preserved.parent.mkdir(parents=True, exist_ok=True)
+            preserved.write_text(original)
+            pending.write_text('')
             settings.unlink()
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertFalse(settings.exists())
+            self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
 
     def test_restore_from_preserved_settings_without_pacsave(self):
         with tempfile.TemporaryDirectory() as tmp:

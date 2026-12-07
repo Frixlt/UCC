@@ -587,9 +587,21 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
     let mut allow_gui_audit_failure = false;
     let mut output_dir = None;
 
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
+        if after_double_dash {
+            if output_dir.is_some() {
+                return Err(format!("Unexpected extra argument: {}", args[i]));
+            }
+            output_dir = Some(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+            }
             "--build" => {
                 if build_dir.is_some() {
                     return Err("Duplicate --build flag".to_string());
@@ -759,9 +771,18 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     let mut user_unit_dir: Option<PathBuf> = None;
     let mut home_flag: Option<PathBuf> = None;
 
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
+        if after_double_dash {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+            }
             "--source" => {
                 if source.is_some() {
                     return Err("Duplicate --source flag".to_string());
@@ -827,6 +848,9 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     }
     match action {
         "quiesce" => {
+            if preferences.is_some() {
+                return Err("--preferences is not valid for quiesce".to_string());
+            }
             let src = source.ok_or("--source is required for quiesce")?;
             let state = transition.quiesce(&src)?;
             let json = serde_json::to_string_pretty(&state)
@@ -834,6 +858,9 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
             println!("{json}");
         }
         "activate" => {
+            if source.is_some() {
+                return Err("--source is not valid for activate".to_string());
+            }
             let prefs = preferences.ok_or("--preferences is required for activate")?;
             let state = transition.activate(&prefs)?;
             let json = serde_json::to_string_pretty(&state)
@@ -841,6 +868,12 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
             println!("{json}");
         }
         "restore" => {
+            if source.is_some() {
+                return Err("--source is not valid for restore".to_string());
+            }
+            if preferences.is_some() {
+                return Err("--preferences is not valid for restore".to_string());
+            }
             let state = transition.restore()?;
             let json = serde_json::to_string_pretty(&state)
                 .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
@@ -3212,5 +3245,91 @@ mod tests {
         assert!(is_help_command("-h"));
         assert!(!is_help_command("dist"));
         assert!(!is_help_command("--version"));
+    }
+
+    #[test]
+    fn cli_parsers_honor_double_dash_and_reject_mismatched_desktop_transition_flags() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        let prep = parse_prepare_deployment_args(&s(&[
+            "--build",
+            "/b",
+            "--data",
+            "/d",
+            "--normal-tests",
+            "/n.xml",
+            "--preview-tests",
+            "/p.xml",
+            "--",
+            "-out-dir",
+        ]))
+        .unwrap();
+        assert_eq!(prep.output_dir, PathBuf::from("-out-dir"));
+
+        let import = maintenance::parse_import_offline_args(&s(&[
+            "--capabilities",
+            "caps.json",
+            "--",
+            "-data-dir",
+            "-out-dir",
+        ]))
+        .unwrap();
+        assert_eq!(import.data_dir, PathBuf::from("-data-dir"));
+        assert_eq!(import.output_dir, PathBuf::from("-out-dir"));
+
+        let runner = SystemCommandRunner;
+        let err = run_desktop_transition_cli(
+            &s(&[
+                "--home",
+                "/tmp",
+                "--source",
+                "/src",
+                "--preferences",
+                "/prefs.json",
+                "--",
+                "quiesce",
+                "-state-dir",
+            ]),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(err, "--preferences is not valid for quiesce");
+
+        let err = run_desktop_transition_cli(
+            &s(&[
+                "--home",
+                "/tmp",
+                "--source",
+                "/src",
+                "--preferences",
+                "/prefs.json",
+                "activate",
+                "state-dir",
+            ]),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(err, "--source is not valid for activate");
+
+        let err = run_desktop_transition_cli(
+            &s(&["--home", "/tmp", "--source", "/src", "restore", "state-dir"]),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(err, "--source is not valid for restore");
+
+        let err = run_desktop_transition_cli(
+            &s(&[
+                "--home",
+                "/tmp",
+                "--preferences",
+                "/prefs.json",
+                "restore",
+                "state-dir",
+            ]),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(err, "--preferences is not valid for restore");
     }
 }

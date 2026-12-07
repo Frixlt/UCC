@@ -603,9 +603,18 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
     let mut tcc_archive = None;
     let mut brightness = None;
 
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
+        if after_double_dash {
+            positional.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+            }
             "--capabilities" => {
                 if capabilities.is_some() {
                     return Err("Duplicate --capabilities flag".to_string());
@@ -1059,10 +1068,16 @@ pub fn prepare_deployment(
             args.preview_tests.display()
         )
     })?;
+    let build_dir = fs::canonicalize(&args.build_dir).map_err(|e| {
+        format!(
+            "Failed resolving build-dir path {}: {e}",
+            args.build_dir.display()
+        )
+    })?;
     let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
     let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
 
-    let cache_text = fs::read_to_string(args.build_dir.join("CMakeCache.txt"))
+    let cache_text = fs::read_to_string(build_dir.join("CMakeCache.txt"))
         .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
     let cache_lines: Vec<&str> = cache_text.lines().collect();
     for required in [
@@ -1154,7 +1169,7 @@ pub fn prepare_deployment(
             .map(PathBuf::from)
             .unwrap_or_else(|| repo_root.join("target"));
         let rust_release_dir = rust_target_dir.join("release");
-        let cpp_import_check = args.build_dir.join("bin/ucc-import-check");
+        let cpp_import_check = build_dir.join("bin/ucc-import-check");
         let import_check_bin = if cpp_import_check.is_file() {
             cpp_import_check
         } else if rust_release_dir.join("ucc-import-check").is_file() {
@@ -1175,7 +1190,7 @@ pub fn prepare_deployment(
         )?;
 
         let stage = bundle.join("stage");
-        let build_str = args.build_dir.display().to_string();
+        let build_str = build_dir.display().to_string();
         let stage_str = stage.display().to_string();
         let install_out = run_checked(
             runner,
@@ -2433,7 +2448,7 @@ impl<'a> DesktopTransition<'a> {
 
         let state = DesktopTransitionState {
             source: resolved_source,
-            phase: "quiesced".to_string(),
+            phase: "quiescing".to_string(),
             files,
             old_units,
         };
@@ -2449,7 +2464,7 @@ impl<'a> DesktopTransition<'a> {
 
         create_private_dir(&self.directory, "Failed creating state dir")?;
 
-        let state = match self.prepare_quiesce_state(source, origins) {
+        let mut state = match self.prepare_quiesce_state(source, origins) {
             Ok(state) => state,
             Err(err) => {
                 let _ = fs::remove_dir_all(&self.directory);
@@ -2460,8 +2475,13 @@ impl<'a> DesktopTransition<'a> {
         if !state.old_units.is_empty() {
             let mut stop_args: Vec<&str> = vec!["--user", "stop"];
             stop_args.extend(state.old_units.iter().map(String::as_str));
-            run_checked(self.runner, "systemctl", &stop_args, &[])?;
+            if let Err(err) = run_checked(self.runner, "systemctl", &stop_args, &[]) {
+                let _ = fs::remove_dir_all(&self.directory);
+                return Err(err);
+            }
         }
+        state.phase = "quiesced".to_string();
+        self.save(&state)?;
         Ok(state)
     }
 
@@ -2469,6 +2489,12 @@ impl<'a> DesktopTransition<'a> {
         let desktop_override =
             self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
         let mut state = self.load()?;
+        if state.phase != "quiesced" {
+            return Err(format!(
+                "Cannot activate desktop transition from phase '{}' (expected 'quiesced')",
+                state.phase
+            ));
+        }
         if run_unchecked(self.runner, "systemctl", &["is-active", "uccd.service"])?.status != 0 {
             return Err("The system UCC daemon is not active".to_string());
         }
@@ -2604,6 +2630,9 @@ impl<'a> DesktopTransition<'a> {
 
     pub fn restore(&self) -> Result<DesktopTransitionState, String> {
         let mut state = self.load()?;
+        if state.phase == "restored" {
+            return Err("Desktop transition has already been restored".to_string());
+        }
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
         let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;

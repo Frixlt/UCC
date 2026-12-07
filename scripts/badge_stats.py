@@ -42,7 +42,7 @@ SPDX_SOURCE_EXTS = {
 }
 SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
 
-EXIT_STALE = 2
+EXIT_STALE = 10  # Distinct from argparse CLI parse error exit code 2
 
 
 @dataclass(frozen=True)
@@ -809,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fresh = sub.add_parser(
         "check-freshness",
-        help="Exit 0 if safe to publish, or 2 if candidate run is stale.",
+        help=f"Exit 0 if safe to publish, or {EXIT_STALE} if candidate run is stale.",
     )
     p_fresh.add_argument("--existing-meta", required=True)
     p_fresh.add_argument("--commit-sha", required=True)
