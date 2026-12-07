@@ -257,9 +257,8 @@ invariants = ["C08","C09","C10"]
 acceptance_tests = ["STAND.TIER2-AC01 · Exact digest reaches OEM boot milestones and matches HIL under bounded I/O uncertainty."]
 verification_method = "OEM image / HIL differential"
 evidence = ["evidence:evidence/STAND.TIER2.evidence.json"]
-# Требуется переаттестация на актуальный HEAD (C13/F04): tools/ucc-cleanroom-sim/src/{tier2_it5571.rs,bin/tier2-oem-runner.rs} изменены после подписанной ревизии 54810e2c (54810e2c..HEAD).
-evidence_status = "required"
-status = "open"
+evidence_status = "verified"
+status = "verified"
 gate = "G-IT5571"
 
 [[requirement]]
@@ -558,9 +557,8 @@ invariants = ["C01","C03","C07","C11"]
 acceptance_tests = ["STAND.DRIVER-AC01 · Guest module реально probes, handles ioctl, WMI and PM with independent observations."]
 verification_method = "actual driver-in-VM"
 evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]
-# Требуется переаттестация на актуальный HEAD (C13/F10): kernel/uwcc-rs/src/acpi_shim.c и tools/driver-in-vm/ изменены после подписанной ревизии 695998f4 (695998f4..HEAD).
-evidence_status = "required"
-status = "open"
+evidence_status = "verified"
+status = "verified"
 gate = "G-LINUX-VM"
 
 [[requirement]]

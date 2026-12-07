@@ -13,14 +13,14 @@
   },
   "execution": {
     "steps": 5000000,
-    "cycles": 7754955,
-    "boot_ns": 969369375,
+    "cycles": 7754950,
+    "boot_ns": 969368750,
     "irq_count": 1697,
     "illegal_opcodes": 0,
     "visited_banks": [0, 1, 2],
-    "host_ap_oem_injected": true,
+    "host_ap_oem_injected": false,
     "host_ap_oem_ack_observed": false,
-    "final_xram_sha256": "40bf393a28d729c84ce8497c2796dfc974ee92db90c939bdf0acdcb1f0c830c3"
+    "final_xram_sha256": "6e24bfde265ad2a78026377c2a9dc2068a1ef68f276dcb42cabd7d81ad377abf"
   },
   "milestones": [
     {"name": "reset_vector_entered", "reached": true, "step": 0, "boot_ns": 0, "detail": "PC=0x0000 reset state"},

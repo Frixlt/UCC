@@ -3,11 +3,11 @@
   "requirement_id": "STAND.DRIVER",
   "isolation_layer": "L4:Driver-in-VM",
   "host_device_passthrough": false,
-  "git_revision": "695998f4ac05b85f6d54389097fa7fc47c6980af",
-  "guest_kernel_release": "7.3.7-2-cachyos",
-  "qemu_version": "QEMU emulator version 11.1.3",
+  "git_revision": "ce4e049b2e4437aa44b40bbac33b09491fd8cd70",
+  "guest_kernel_release": "7.3.8-1-cachyos",
+  "qemu_version": "QEMU emulator version 11.1.4",
   "qemu_accel": "kvm",
-  "uwcc_rs_ko_sha256": "c9a9a99afcde8104dfcbc9f082761f2d7b8a895266ca0136b0717db37794b12e",
+  "uwcc_rs_ko_sha256": "751de562893cb6b2de2b6e4eef7daf477eba3de8cc3105b2949c43ac4744e96a",
   "ssdt_aml_sha256": "50fa01d7e85b7fa9845a5639d0add09a718addf52984ee6d5a73d1839fe747f6",
   "unload_verified": true,
   "dmesg_clean": true,
@@ -48,13 +48,43 @@
         "name": "pm_suspend_resume_restore",
         "passed": true,
         "detail": "tok4=4 tok5=5 acpi_s3_wake_restored=1"
+      },
+      {
+        "name": "f14_non_boost_and_tcc_no_deadman",
+        "passed": true,
+        "detail": "non_boost_0751=0x80 tcc_0786=0x0a persisted_15s=1 teardown_0786_00=1"
       }
     ],
     "all_passed": true
   },
   "independent_host_observer": {
-    "total_events": 28,
+    "total_events": 32,
     "auto_fan_restore_pairs": 6,
+    "physical_progress_episodes": 3,
+    "causal_phase_witnesses": [
+      {
+        "phase": "deadman_c03_timeout",
+        "c03_token": 1,
+        "manual_start_idx": 8,
+        "restore_idx": 12,
+        "physical_progress": true
+      },
+      {
+        "phase": "deadman_sigkill_restore",
+        "c03_token": 3,
+        "manual_start_idx": 15,
+        "restore_idx": 19,
+        "physical_progress": true
+      },
+      {
+        "phase": "pm_suspend_resume_restore",
+        "c03_token": 4,
+        "manual_start_idx": 20,
+        "restore_idx": 23,
+        "physical_progress": true
+      }
+    ],
+    "f14_verified": true,
     "final_ec_07c6": "0x00",
     "final_ec_0751": "0x00",
     "events": [
@@ -141,7 +171,7 @@
       {
         "tag": "W",
         "addr": "0751",
-        "val": "0080"
+        "val": "00C0"
       },
       {
         "tag": "W",
@@ -156,7 +186,7 @@
       {
         "tag": "W",
         "addr": "0751",
-        "val": "0000"
+        "val": "0080"
       },
       {
         "tag": "W",
@@ -181,6 +211,26 @@
       {
         "tag": "W",
         "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0080"
+      },
+      {
+        "tag": "W",
+        "addr": "0786",
+        "val": "000A"
+      },
+      {
+        "tag": "W",
+        "addr": "0786",
         "val": "0000"
       },
       {
