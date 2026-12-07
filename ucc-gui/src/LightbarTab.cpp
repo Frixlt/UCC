@@ -114,13 +114,13 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
       else {resetAsyncOps();m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
     connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){
-      if(m_op.busy) return;
+      if(m_op.busy || m_dirty) return;
       m_op.invalidateReads();
-      if(!m_dirty) reload(true);
+      reload(true);
     });
     connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){
       if(m_op.busy) return;
-      m_op.invalidateReads();
+      m_statusOp.invalidateReads();
       if(isVisible()) showStatus();
     });
   }
@@ -129,6 +129,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
 void LightbarTab::resetAsyncOps() {
   m_op.reset();
   m_testOp.reset();
+  m_statusOp.reset();
 }
 void LightbarTab::setControlsEnabled(bool enabled) {
   const bool interactive=enabled && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();
@@ -181,8 +182,9 @@ void LightbarTab::reload(bool preserveDirty) {
   }
   m_testOp.reset();
   const auto gen=m_op.beginRead();
+  const auto statusGen=m_statusOp.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
-    [this,gen,preserveDirty](const QVariantMap &values) {
+    [this,gen,statusGen,preserveDirty](const QVariantMap &values) {
       if(!m_op.isCurrentRead(gen)) return;
       if(preserveDirty && m_dirty) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetLightbarSettingsJSON"));
@@ -223,11 +225,15 @@ void LightbarTab::reload(bool preserveDirty) {
       }
       m_updatingUi=false;
       m_dirty=false;
-      const auto statusIt=values.constFind(QStringLiteral("GetLightbarStatusJSON"));
-      const auto status=(statusIt!=values.constEnd())
-        ? QJsonDocument::fromJson(statusIt.value().toString().toUtf8()).object()
-        : QJsonObject();
-      applyStatusObject(status);
+      if(m_statusOp.isCurrentRead(statusGen)) {
+        const auto statusIt=values.constFind(QStringLiteral("GetLightbarStatusJSON"));
+        const auto status=(statusIt!=values.constEnd())
+          ? QJsonDocument::fromJson(statusIt.value().toString().toUtf8()).object()
+          : QJsonObject();
+        applyStatusObject(status);
+      } else {
+        setControlsEnabled(m_available);
+      }
     });
 }
 QJsonObject LightbarTab::collect() const {
@@ -255,6 +261,7 @@ void LightbarTab::save() {
   auto frontOnly=collect();
   frontOnly.remove(QStringLiteral("lid_logo"));
   m_testOp.reset();
+  m_statusOp.invalidateReads();
   const auto gen=m_op.begin();
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lightbar settings..."));
@@ -291,10 +298,10 @@ void LightbarTab::save() {
 }
 void LightbarTab::showStatus() {
   if(m_op.busy || !m_client || !m_client->isConnected()) return;
-  const auto readGen=m_op.beginRead();
+  const auto readGen=m_statusOp.beginRead();
   const auto opGen=m_op.gen;
   readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,readGen,opGen](std::optional<QVariant> val) {
-    if(!m_op.isCurrentRead(readGen) || opGen!=m_op.gen || m_op.busy) return;
+    if(!m_statusOp.isCurrentRead(readGen) || opGen!=m_op.gen || m_op.busy) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
     applyStatusObject(status);
   });
@@ -351,9 +358,9 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
       else {m_op.reset();m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
     });
     connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){
-      if(m_op.busy) return;
+      if(m_op.busy || m_dirty) return;
       m_op.invalidateReads();
-      if(!m_dirty) reload(true);
+      reload(true);
     });
   }
   reload();

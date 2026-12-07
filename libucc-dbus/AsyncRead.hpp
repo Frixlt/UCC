@@ -2,6 +2,7 @@
 #pragma once
 #include "DbusConstants.hpp"
 #include "PreviewMode.hpp"
+#include "UccdClient.hpp"
 
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -26,12 +27,14 @@ inline void readUccdAsync(QObject *consumer, const QString &method, const QVaria
     if (ready) ready(std::nullopt);
     return;
   }
-  auto message = QDBusMessage::createMethodCall(dbusService(), dbusPath(),
+  const ResolvedDbusTarget target = resolveDbusTarget();
+  auto message = QDBusMessage::createMethodCall(target.serviceName, dbusPath(),
                                                 dbusInterface(), method);
   if (!args.isEmpty())
     message.setArguments(args);
   message.setAutoStartService(false);
-  auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, 1500), consumer);
+  auto *watcher = new QDBusPendingCallWatcher(
+    target.bus().asyncCall(message, methodTimeoutMs(method)), consumer);
   QObject *context = consumer ? consumer : static_cast<QObject *>(watcher);
   const bool hasConsumer = (consumer != nullptr);
   QPointer<QObject> guard(consumer);

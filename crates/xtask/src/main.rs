@@ -1181,80 +1181,6 @@ fn push_purl_percent_encoded(out: &mut String, raw: &str) {
     }
 }
 
-#[cfg(test)]
-fn generate_sbom_json_from_lock(lock_raw: &str, app_version: &str) -> String {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::fmt::Write as _;
-
-    let parsed = parse_cargo_lock_packages(lock_raw);
-    let mut seen_exact: BTreeSet<(&str, &str, Option<&str>, Option<&str>)> = BTreeSet::new();
-    let mut pkgs: Vec<LockPkg<'_>> = Vec::with_capacity(parsed.len());
-    let mut nv_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    for pkg in parsed {
-        if seen_exact.insert((pkg.name, pkg.version, pkg.source, pkg.checksum)) {
-            *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
-            pkgs.push(pkg);
-        }
-    }
-
-    let mut used_purls: BTreeSet<String> = BTreeSet::new();
-    let mut out = String::with_capacity(lock_raw.len().saturating_mul(2));
-    out.push_str(
-        "{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {\n    \"component\": {\n      \"type\": \"application\",\n      \"name\": \"ucc-rusted\",\n      \"version\": \"",
-    );
-    push_json_escaped(&mut out, app_version);
-    out.push_str("\"\n    }\n  },\n  \"components\": [\n");
-    for (idx, pkg) in pkgs.iter().enumerate() {
-        let mut purl = String::from("pkg:cargo/");
-        push_purl_percent_encoded(&mut purl, pkg.name);
-        purl.push('@');
-        push_purl_percent_encoded(&mut purl, pkg.version);
-        if nv_counts
-            .get(&(pkg.name, pkg.version))
-            .copied()
-            .unwrap_or(0)
-            > 1
-        {
-            purl.push_str("?source=");
-            push_purl_percent_encoded(&mut purl, pkg.source.unwrap_or("path"));
-            if used_purls.contains(&purl) {
-                let mut instance = 2usize;
-                loop {
-                    let candidate = format!("{purl}&instance={instance}");
-                    if !used_purls.contains(&candidate) {
-                        purl = candidate;
-                        break;
-                    }
-                    instance += 1;
-                }
-            }
-        }
-        used_purls.insert(purl.clone());
-
-        out.push_str("    {\"type\": \"library\", \"name\": \"");
-        push_json_escaped(&mut out, pkg.name);
-        out.push_str("\", \"version\": \"");
-        push_json_escaped(&mut out, pkg.version);
-        out.push_str("\", \"purl\": \"");
-        push_json_escaped(&mut out, &purl);
-        out.push('"');
-        if let Some(source) = pkg.source {
-            out.push_str(", \"description\": \"");
-            push_json_escaped(&mut out, source);
-            out.push('"');
-        }
-        if let Some(checksum) = pkg.checksum {
-            out.push_str(", \"hashes\": [{\"alg\": \"SHA-256\", \"content\": \"");
-            push_json_escaped(&mut out, checksum);
-            out.push_str("\"}]");
-        }
-        let comma = if idx + 1 < pkgs.len() { "," } else { "" };
-        let _ = writeln!(out, "}}{comma}");
-    }
-    out.push_str("  ]\n}\n");
-    out
-}
-
 fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
     let mut comps = Vec::new();
     let mut in_find_qt6 = false;
@@ -1331,7 +1257,7 @@ fn parse_kbuild_module_name(kbuild_raw: &str) -> Option<String> {
 fn generate_sbom_json_with_contours(
     root_lock_raw: &str,
     tools_lock_raw: Option<&str>,
-    cmake_raw: Option<&str>,
+    cmake_sources: &[&str],
     kbuild_raw: Option<&str>,
     app_version: &str,
 ) -> String {
@@ -1389,10 +1315,19 @@ fn generate_sbom_json_with_contours(
         }
     }
 
-    let qt6_components = cmake_raw
-        .map(parse_cmake_qt6_components)
-        .unwrap_or_default();
-    let has_cmake_gui = cmake_raw.is_some();
+    let mut qt6_components: Vec<String> = Vec::new();
+    for cmake_raw in cmake_sources {
+        for comp in parse_cmake_qt6_components(cmake_raw) {
+            // `Qt6::Test` is only enabled under `if( BUILD_TESTS )` and is not a runtime GUI dependency.
+            if comp == "Test" {
+                continue;
+            }
+            if !qt6_components.iter().any(|existing| existing == &comp) {
+                qt6_components.push(comp);
+            }
+        }
+    }
+    let has_cmake_gui = !cmake_sources.is_empty();
     if has_cmake_gui {
         contours.push("qt6-cpp-gui");
     }
@@ -1537,12 +1472,17 @@ pub fn generate_sbom_json(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
     let tools_lock_raw = fs::read_to_string(root.join("tools/Cargo.lock")).ok();
-    let cmake_raw = fs::read_to_string(root.join("CMakeLists.txt")).ok();
+    let root_cmake_raw = fs::read_to_string(root.join("CMakeLists.txt")).ok();
+    let gui_cmake_raw = fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).ok();
+    let cmake_sources: Vec<&str> = [root_cmake_raw.as_deref(), gui_cmake_raw.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
     let kbuild_raw = fs::read_to_string(root.join("kernel/uwcc-rs/Kbuild")).ok();
     Ok(generate_sbom_json_with_contours(
         &lock_raw,
         tools_lock_raw.as_deref(),
-        cmake_raw.as_deref(),
+        &cmake_sources,
         kbuild_raw.as_deref(),
         app_version,
     ))
@@ -3462,7 +3402,7 @@ mod tests {
             "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
             "checksum = \"aaaa\"\n",
         );
-        let sbom = generate_sbom_json_from_lock(lock, "1.2.0");
+        let sbom = generate_sbom_json_with_contours(lock, None, &[], None, "1.2.0");
         let count = maintenance::verify_cyclonedx_sbom_json(&sbom).unwrap();
         assert_eq!(
             count, 2,
@@ -3579,7 +3519,7 @@ mod tests {
             "version = \"1.2.3+build.42\"\n",
             "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         );
-        let sbom = generate_sbom_json_from_lock(lock, "1.2.0");
+        let sbom = generate_sbom_json_with_contours(lock, None, &[], None, "1.2.0");
         assert_eq!(maintenance::verify_cyclonedx_sbom_json(&sbom).unwrap(), 1);
         assert!(
             sbom.contains("\"purl\": \"pkg:cargo/meta-crate@1.2.3%2Bbuild.42\""),
@@ -4001,6 +3941,16 @@ mod tests {
         );
         assert!(comps.iter().any(|c| c["name"] == "ucc-gui"));
         assert!(comps.iter().any(|c| c["name"] == "Qt6::Widgets"));
+        assert!(comps.iter().any(|c| c["name"] == "Qt6::Charts"));
+        assert!(
+            !comps.iter().any(|c| c["name"] == "Qt6::Test"),
+            "test-only Qt6::Test must not appear as a runtime qt6-cpp-gui dependency"
+        );
+        assert_eq!(
+            comps.iter().filter(|c| c["name"] == "Qt6::Core").count(),
+            1,
+            "Qt6 components shared by root and ucc-gui CMakeLists.txt must be deduplicated"
+        );
         assert!(comps.iter().any(|c| c["name"] == "uwcc-rs"));
     }
 

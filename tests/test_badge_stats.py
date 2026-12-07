@@ -1259,7 +1259,49 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "float is not a valid integer"):
                     badge_stats._coerce_meta_int(bad_value, "commit_timestamp")
 
+        for bad_value, expected_type in (
+            (None, "NoneType"),
+            (True, "bool"),
+            (False, "bool"),
+            ("123", "str"),
+            ("not-an-int", "str"),
+        ):
+            with self.subTest(value=bad_value):
+                with self.assertRaisesRegex(
+                    ValueError, f"{expected_type} is not a valid integer"
+                ):
+                    badge_stats._coerce_meta_int(bad_value, "commit_timestamp")
+
+        with self.assertRaisesRegex(ValueError, "expected >= 0"):
+            badge_stats._coerce_meta_int(-1, "run_number", min_value=0)
+        with self.assertRaisesRegex(ValueError, "expected >= 1"):
+            badge_stats._coerce_meta_int(0, "commit_timestamp", min_value=1)
+        with self.assertRaisesRegex(ValueError, "expected >= 1"):
+            badge_stats._coerce_meta_int(-5, "commit_timestamp", min_value=1)
+
+        self.assertEqual(badge_stats._coerce_meta_int(0, "run_number", min_value=0), 0)
+        self.assertEqual(badge_stats._coerce_meta_int(1, "commit_timestamp", min_value=1), 1)
+
     def test_malformed_existing_meta_types(self) -> None:
+        # None means no existing metadata file (first run) -> fresh
+        stale_none, reason_none = badge_stats.is_stale_publish(
+            None,
+            commit_timestamp=1700000200,
+            commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            run_number=1,
+        )
+        self.assertFalse(stale_none)
+        self.assertEqual(reason_none, "no existing badge metadata")
+
+        # Valid boundary existing_meta (7-char mixed-case hex, timestamp=1, run_number=0)
+        stale_boundary, _ = badge_stats.is_stale_publish(
+            {"commit_sha": "AbCdEf1", "commit_timestamp": 1, "run_number": 0},
+            commit_timestamp=2,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=0,
+        )
+        self.assertFalse(stale_boundary)
+
         with self.assertRaises(ValueError):
             badge_stats.is_stale_publish(
                 "not-a-dict",  # type: ignore[arg-type]
@@ -1268,42 +1310,197 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 run_number=1,
             )
 
-        for bad_meta in (
-            {"commit_sha": 12345, "commit_timestamp": 1700000200, "run_number": 1},
-            {"commit_sha": "aaaa", "commit_timestamp": True, "run_number": 1},
-            {"commit_sha": "aaaa", "commit_timestamp": "not-an-int", "run_number": 1},
-            {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": False},
-            {"commit_sha": "aaaa", "commit_timestamp": 1700000200.5, "run_number": 1},
-            {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": 1.0},
-        ):
-            with self.assertRaises(ValueError):
-                badge_stats.is_stale_publish(
-                    bad_meta,
-                    commit_timestamp=1700000200,
-                    commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    run_number=2,
-                )
+        valid_sha = "aaaaaaa"
+        bad_cases: list[tuple[str, dict[str, object], str]] = [
+            ("empty-dict", {}, "non-empty JSON object"),
+            (
+                "missing-commit-sha",
+                {"commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "missing-commit-timestamp",
+                {"commit_sha": valid_sha, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "missing-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200},
+                "run_number",
+            ),
+            (
+                "none-commit-sha",
+                {"commit_sha": None, "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "none-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": None, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "none-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": None},
+                "run_number",
+            ),
+            (
+                "int-commit-sha",
+                {"commit_sha": 12345, "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "empty-commit-sha",
+                {"commit_sha": "", "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "nonhex-commit-sha",
+                {"commit_sha": "not-a-hex-sha", "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "short-commit-sha",
+                {"commit_sha": "123456", "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "long-commit-sha",
+                {"commit_sha": "a" * 41, "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "newline-commit-sha",
+                {"commit_sha": "abcdef1\n", "commit_timestamp": 1700000200, "run_number": 1},
+                "commit_sha",
+            ),
+            (
+                "bool-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": True, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "str-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": "not-an-int", "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "numeric-str-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": "1700000200", "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "zero-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": 0, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "negative-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": -10, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "float-commit-timestamp",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200.5, "run_number": 1},
+                "commit_timestamp",
+            ),
+            (
+                "bool-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": False},
+                "run_number",
+            ),
+            (
+                "str-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": "1"},
+                "run_number",
+            ),
+            (
+                "negative-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": -1},
+                "run_number",
+            ),
+            (
+                "float-run-number",
+                {"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": 1.0},
+                "run_number",
+            ),
+        ]
+        for label, bad_meta, expected_msg in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    badge_stats.is_stale_publish(
+                        bad_meta,
+                        commit_timestamp=1700000200,
+                        commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        run_number=2,
+                    )
 
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = Path(tmp) / "meta.json"
-            for raw in ("{bad-json", "[]", '{"commit_sha": 123}'):
-                meta_path.write_text(raw, encoding="utf-8")
-                self.assertEqual(
-                    badge_stats.main(
-                        [
-                            "check-freshness",
-                            "--existing-meta",
-                            str(meta_path),
-                            "--commit-sha",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                            "--commit-timestamp",
-                            "1700000200",
-                            "--run-number",
-                            "2",
-                        ]
+            cli_bad_raws = [
+                "{bad-json",
+                "[]",
+                "{}",
+                '{"commit_sha": 123}',
+                json.dumps({"commit_sha": valid_sha, "run_number": 1}),
+                json.dumps({"commit_sha": valid_sha, "commit_timestamp": 1700000200}),
+                json.dumps({"commit_sha": valid_sha, "commit_timestamp": -1, "run_number": 1}),
+                json.dumps({"commit_sha": valid_sha, "commit_timestamp": 1700000200, "run_number": -1}),
+                json.dumps({"commit_sha": "zzzzzzzzzz", "commit_timestamp": 1700000200, "run_number": 1}),
+            ]
+            for raw in cli_bad_raws:
+                with self.subTest(raw=raw):
+                    meta_path.write_text(raw, encoding="utf-8")
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(
+                            [
+                                "check-freshness",
+                                "--existing-meta",
+                                str(meta_path),
+                                "--commit-sha",
+                                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                "--commit-timestamp",
+                                "1700000200",
+                                "--run-number",
+                                "2",
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+
+            # Fail-closed with --repo-root as well (e.g. {} or non-hex commit_sha must not skip merge-base)
+            if (REPO_ROOT / ".git").exists():
+                for raw in (
+                    "{}",
+                    json.dumps(
+                        {
+                            "commit_sha": "not-a-hex-sha",
+                            "commit_timestamp": 1700000200,
+                            "run_number": 1,
+                        }
                     ),
-                    1,
-                )
+                ):
+                    with self.subTest(repo_root_raw=raw):
+                        meta_path.write_text(raw, encoding="utf-8")
+                        stderr_buf = io.StringIO()
+                        with contextlib.redirect_stderr(stderr_buf):
+                            rc = badge_stats.main(
+                                [
+                                    "check-freshness",
+                                    "--existing-meta",
+                                    str(meta_path),
+                                    "--repo-root",
+                                    str(REPO_ROOT),
+                                    "--commit-sha",
+                                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                    "--commit-timestamp",
+                                    "1700000200",
+                                    "--run-number",
+                                    "2",
+                                ]
+                            )
+                        self.assertEqual(rc, 1)
+                        self.assertIn("error:", stderr_buf.getvalue())
 
 
     def test_check_freshness_shallow_clone_warns_and_falls_back(self) -> None:

@@ -335,7 +335,7 @@ void MainWindow::updateKeyboardProfileButtonStates()
   const bool hwSupported = ( m_keyboardBrightnessSlider != nullptr || m_keyboardVisualizer != nullptr );
   const bool canMutate = hwSupported && m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
 
-  m_keyboardProfileCombo->setEnabled( canMutate );
+  m_keyboardProfileCombo->setEnabled( canMutate && !m_keyboardMutationOp.busy );
   m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate && !m_keyboardMutationOp.busy );
   m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate && !m_keyboardMutationOp.busy );
   m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate && !m_keyboardMutationOp.busy );
@@ -872,7 +872,7 @@ void MainWindow::onSaveKeyboardProfileClicked()
             reloadKeyboardProfiles();
             savedIdx = m_keyboardProfileCombo->findData( currentId );
           }
-          if ( savedIdx >= 0 && m_keyboardProfileCombo->currentIndex() != savedIdx )
+          if ( lightingUnchanged && savedIdx >= 0 && m_keyboardProfileCombo->currentIndex() != savedIdx )
           {
             const QSignalBlocker blocker( m_keyboardProfileCombo );
             m_keyboardProfileCombo->setCurrentIndex( savedIdx );

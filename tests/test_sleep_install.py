@@ -438,12 +438,20 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
 
     def test_debian_postrm_abort_upgrade_and_remove_preserve_settings(self):
         _require_tools(self, 'sh', reason='sh required')
-        postrm = SOURCE / 'debian/ucc.postrm'
+        postrm_text = (SOURCE / 'debian/ucc.postrm').read_text(encoding='utf-8')
+        self.assertIn('/run/systemd/system', postrm_text)
         with tempfile.TemporaryDirectory(prefix='ucc-deb-postrm-') as tmp:
             root = Path(tmp)
             stub_bin = root / 'bin'
             stub_bin.mkdir()
             log_file = root / 'calls.log'
+            fake_systemd_dir = root / 'run/systemd/system'
+
+            patched_postrm = root / 'ucc.postrm'
+            patched_postrm.write_text(
+                postrm_text.replace('/run/systemd/system', shlex.quote(str(fake_systemd_dir))),
+                encoding='utf-8',
+            )
 
             systemctl_stub = stub_bin / 'systemctl'
             systemctl_stub.write_text(
@@ -462,10 +470,11 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 'UCC_HOOK_LOG': str(log_file),
             })
 
+            fake_systemd_dir.mkdir(parents=True, exist_ok=True)
             for action in ('abort-upgrade', 'upgrade', 'failed-upgrade', 'abort-install'):
                 log_file.write_text('')
                 subprocess.run(
-                    ['sh', str(postrm), action, '1.1.3-1'],
+                    ['sh', str(patched_postrm), action, '1.1.3-1'],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -478,19 +487,28 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                     f'debian/ucc.postrm {action} must not invoke rm or systemctl',
                 )
 
-            log_file.write_text('')
-            subprocess.run(
-                ['sh', str(postrm), 'remove'],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            remove_log = log_file.read_text()
-            self.assertNotIn('rm ', remove_log, 'debian/ucc.postrm remove must not delete /etc/ucc')
-            if os.path.isdir('/run/systemd/system'):
-                self.assertIn('systemctl reload dbus.service', remove_log)
+            for systemd_active in (True, False):
+                if systemd_active:
+                    fake_systemd_dir.mkdir(parents=True, exist_ok=True)
+                elif fake_systemd_dir.exists():
+                    fake_systemd_dir.rmdir()
+
+                with self.subTest(action='remove', systemd_active=systemd_active):
+                    log_file.write_text('')
+                    subprocess.run(
+                        ['sh', str(patched_postrm), 'remove'],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    remove_log = log_file.read_text()
+                    self.assertNotIn('rm ', remove_log, 'debian/ucc.postrm remove must not delete /etc/ucc')
+                    if systemd_active:
+                        self.assertIn('systemctl reload dbus.service', remove_log)
+                    else:
+                        self.assertNotIn('systemctl reload dbus.service', remove_log)
 
     def test_rpm_preun_and_postun_upgrade_vs_uninstall_branches(self):
         spec_text = (SOURCE / 'ucc.spec').read_text(encoding='utf-8')
@@ -617,11 +635,37 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
 
     def test_dkms_install_hooks_execute_safely_on_install_upgrade_remove(self):
         dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'
+        script_text = dkms_install.read_text(encoding='utf-8')
+        self.assertIn('/run/systemd/system', script_text)
+        self.assertIn('/sys/class/hidraw', script_text)
+        self.assertIn('/sys/module/uwcc_rs', script_text)
+
         with tempfile.TemporaryDirectory(prefix='ucc-dkms-hooks-') as tmp:
             root = Path(tmp)
             stub_bin = root / 'bin'
             stub_bin.mkdir()
             log_file = root / 'calls.log'
+            fake_systemd_dir = root / 'run/systemd/system'
+            fake_module_dir = root / 'sys/module/uwcc_rs'
+            fake_module_dir.mkdir(parents=True)
+
+            (root / 'sys/class/hidraw/hidraw0/device').mkdir(parents=True)
+            (root / 'sys/class/hidraw/hidraw0/device/uevent').write_text(
+                'DRIVER=hid-generic\nHID_ID=0003:0000048D:00008291\n'
+            )
+            (root / 'sys/class/hidraw/hidraw1/device').mkdir(parents=True)
+            (root / 'sys/class/hidraw/hidraw1/device/uevent').write_text(
+                'DRIVER=hid-generic\nHID_ID=0003:0000046D:0000C52B\n'
+            )
+
+            patched_script = root / 'uwcc-dkms.install'
+            patched_text = (
+                script_text
+                .replace('/run/systemd/system', shlex.quote(str(fake_systemd_dir)))
+                .replace('/sys/class/hidraw', f'{shlex.quote(str(root))}/sys/class/hidraw')
+                .replace('/sys/module/uwcc_rs', shlex.quote(str(fake_module_dir)))
+            )
+            patched_script.write_text(patched_text, encoding='utf-8')
 
             udevadm_stub = stub_bin / 'udevadm'
             udevadm_stub.write_text(
@@ -641,34 +685,37 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 'UCC_HOOK_LOG': str(log_file),
             })
 
-            for hook in ('post_install', 'post_upgrade', 'post_remove'):
-                log_file.write_text('')
-                subprocess.run(
-                    ['bash', '-c', f'set -e; source "$1"; {hook} 1.1.3-1 1.1.2-1', 'dkms-test', str(dkms_install)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=30,
-                )
-                logged = log_file.read_text()
-                for forbidden in ('rm ', 'rmmod ', 'modprobe '):
-                    self.assertNotIn(forbidden, logged)
-                if os.path.isdir('/run/systemd/system'):
-                    import re
-                    self.assertIn('udevadm control --reload-rules', logged)
-                    self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
-                    has_ite_hidraw = False
-                    for hidraw_path in Path('/sys/class/hidraw').glob('hidraw*'):
-                        try:
-                            uevent = (hidraw_path / 'device/uevent').read_text(errors='ignore')
-                        except OSError:
-                            continue
-                        if re.search(r'HID_ID=.*:0000048D:', uevent, re.IGNORECASE):
-                            has_ite_hidraw = True
-                            break
-                    if has_ite_hidraw:
-                        self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw', logged)
+            for systemd_active in (True, False):
+                if systemd_active:
+                    fake_systemd_dir.mkdir(parents=True, exist_ok=True)
+                elif fake_systemd_dir.exists():
+                    fake_systemd_dir.rmdir()
+
+                for hook in ('post_install', 'post_upgrade', 'post_remove'):
+                    with self.subTest(hook=hook, systemd_active=systemd_active):
+                        log_file.write_text('')
+                        proc = subprocess.run(
+                            ['bash', '-c', f'set -e; source "$1"; {hook} 1.1.3-1 1.1.2-1', 'dkms-test', str(patched_script)],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            timeout=30,
+                        )
+                        logged = log_file.read_text()
+                        for forbidden in ('rm ', 'rmmod ', 'modprobe '):
+                            self.assertNotIn(forbidden, logged)
+                        if systemd_active:
+                            self.assertIn('udevadm control --reload-rules', logged)
+                            self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
+                            self.assertIn('udevadm trigger --action=change --subsystem-match=hidraw --sysname-match=hidraw0', logged)
+                            self.assertNotIn('hidraw1', logged)
+                        else:
+                            self.assertEqual(logged, '')
+                        if hook == 'post_upgrade':
+                            self.assertIn('uwcc_rs', proc.stdout)
+                        else:
+                            self.assertNotIn('uwcc_rs', proc.stdout)
 
     def test_dkms_reload_udev_targets_only_ite_hidraw_devices(self):
         dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'

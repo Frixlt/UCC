@@ -36,6 +36,7 @@ private:
   std::array<Mode,3> m_modes;
   AsyncOpSlot m_op;
   AsyncOpSlot m_testOp;
+  AsyncOpSlot m_statusOp;
   bool m_available = false;
   bool m_updatingUi = false;
   bool m_dirty = false;

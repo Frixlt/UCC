@@ -410,6 +410,24 @@ private slots:
     }
 
     QTRY_COMPARE_WITH_TIMEOUT( server.object()->brightnessCalls.load(), 1, 3000 );
+
+    // Issue a second RPC on a live consumer over the same D-Bus connection so the
+    // event loop deterministically processes delivery of the first reply before checking `!called`.
+    QObject probeConsumer;
+    bool probeDone = false;
+    std::optional< QVariant > probeVal;
+    ucc::readUccdAsync(
+      &probeConsumer,
+      QStringLiteral( "GetDisplayBrightness" ),
+      {},
+      [&]( std::optional< QVariant > val ) {
+        probeDone = true;
+        probeVal = std::move( val );
+      } );
+    QTRY_VERIFY_WITH_TIMEOUT( probeDone, 3000 );
+    QCOMPARE( server.object()->brightnessCalls.load(), 2 );
+    QVERIFY( probeVal.has_value() );
+    QCOMPARE( probeVal->toInt(), 75 );
     QCoreApplication::processEvents();
     QVERIFY( !called );
   }
@@ -688,6 +706,95 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT( done, 3000 );
     QVERIFY2( err.isEmpty(), qPrintable( err ) );
     QCOMPARE( val, std::optional< std::string >( "cycle_profiles" ) );
+  }
+
+  void asyncReadDelayedReplyExceedingOldTimeoutSucceeds()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    QObject consumer;
+    bool done = false;
+    std::optional< QVariant > val;
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetDelayedModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        done = true;
+        val = std::move( v );
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 5000 );
+    QVERIFY( val.has_value() );
+    QCOMPARE( val->toString(), QStringLiteral( "delayed_ok" ) );
+  }
+
+  void asyncReadHonorsEnvServiceAndSessionOverrides()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString customService = QStringLiteral( "org.test.uccd.custom_async_read" );
+    MockUccdServer server;
+    QVERIFY( server.start( customService ) );
+
+    qputenv( "UCCD_DBUS_SERVICE", customService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    QObject consumer;
+    bool sysDone = false;
+    std::optional< QVariant > sysVal;
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        sysDone = true;
+        sysVal = std::move( v );
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( sysDone, 3000 );
+    QVERIFY( sysVal.has_value() );
+    QCOMPARE( sysVal->toString(), QStringLiteral( "cycle_profiles" ) );
+    QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+
+    // Switching UCCD_DBUS_SESSION=1 must route readUccdAsync away from the system bus
+    // (when session bus is distinct from the isolated system bus).
+    if ( qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" )
+         != qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" ) )
+    {
+      qputenv( "UCCD_DBUS_SESSION", "1" );
+      bool sessDone = false;
+      std::optional< QVariant > sessVal = QVariant( QStringLiteral( "sentinel" ) );
+      ucc::readUccdAsync(
+        &consumer,
+        QStringLiteral( "GetModeButtonAction" ),
+        {},
+        [&]( std::optional< QVariant > v ) {
+          sessDone = true;
+          sessVal = std::move( v );
+        } );
+      QTRY_VERIFY_WITH_TIMEOUT( sessDone, 3000 );
+      QVERIFY( !sessVal.has_value() );
+      QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+    }
   }
 };
 

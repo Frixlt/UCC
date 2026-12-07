@@ -305,26 +305,53 @@ class Repro1d07126ContribTest(unittest.TestCase):
         )
         self.assertTrue(workflow_files, 'M-PKG-06: expected workflow files under .github/workflows/')
 
+        def is_pinned_uses(ref: str) -> bool:
+            if ref.startswith('./'):
+                return True
+            if ref.startswith('docker://'):
+                return bool(re.search(r'@sha256:[0-9a-f]{64}\Z', ref))
+            if '@' not in ref:
+                return False
+            pin = ref.rsplit('@', 1)[1]
+            return bool(re.fullmatch(r'[0-9a-f]{40}', pin))
+
         missing_permissions = []
         unpinned_actions = []
         for wf in workflow_files:
-            content = wf.read_text(encoding='utf-8')
-            if not re.search(r'(?m)^\s*permissions\s*:', content):
+            parsed = yaml.safe_load(wf.read_text(encoding='utf-8'))
+            self.assertIsInstance(parsed, dict, f'M-PKG-06: {wf.name} must parse to a YAML mapping')
+            jobs = parsed.get('jobs')
+            self.assertIsInstance(jobs, dict, f'M-PKG-06: {wf.name} must define a jobs mapping')
+            self.assertTrue(jobs, f'M-PKG-06: {wf.name} must define at least one job')
+
+            has_top_permissions = 'permissions' in parsed and parsed['permissions'] is not None
+            all_jobs_have_permissions = all(
+                isinstance(job_cfg, dict) and 'permissions' in job_cfg and job_cfg['permissions'] is not None
+                for job_cfg in jobs.values()
+            )
+            if not (has_top_permissions or all_jobs_have_permissions):
                 missing_permissions.append(wf.name)
-            for ref in re.findall(r'(?m)^\s*-?\s*uses:\s*([^\s#]+@[^\s#]+)', content):
-                if ref.startswith('./'):
+
+            for job_id, job_cfg in jobs.items():
+                if not isinstance(job_cfg, dict):
                     continue
-                tag = ref.rsplit('@', 1)[1]
-                if not re.fullmatch(r'[0-9a-f]{40}', tag):
-                    unpinned_actions.append(f'{wf.name}: {ref}')
+                job_uses = job_cfg.get('uses')
+                if isinstance(job_uses, str) and not is_pinned_uses(job_uses.strip()):
+                    unpinned_actions.append(f'{wf.name} ({job_id}): {job_uses}')
+                for idx, step in enumerate(job_cfg.get('steps') or []):
+                    if not isinstance(step, dict):
+                        continue
+                    step_uses = step.get('uses')
+                    if isinstance(step_uses, str) and not is_pinned_uses(step_uses.strip()):
+                        unpinned_actions.append(f'{wf.name} ({job_id} step {idx}): {step_uses}')
 
         self.assertFalse(
             missing_permissions,
-            f'M-PKG-06: CI workflows missing explicit permissions block: {missing_permissions}',
+            f'M-PKG-06: CI workflows missing explicit top-level or per-job permissions block: {missing_permissions}',
         )
         self.assertFalse(
             unpinned_actions,
-            f'M-PKG-06: CI workflows use unpinned @master/@main actions: {unpinned_actions}',
+            f'M-PKG-06: CI workflows use unpinned actions (must be 40-hex SHA or @sha256:<64-hex> for docker://): {unpinned_actions}',
         )
 
 
@@ -623,8 +650,35 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         self.assertIn('tested_source_tree_sha', dist_text, 'release.yml dist must filter evidence by tested_source_tree_sha/release_revision')
         self.assertIn('ucc-binaries-', dist_text, 'release.yml dist must archive staged release binaries (F-24)')
 
+        self.assertIn(
+            'merge-base',
+            dist_text,
+            'release.yml dist must support ancestor evidence check via git merge-base --is-ancestor',
+        )
+        self.assertIn(
+            'docs/architecture/REQUIREMENTS_TRACEABILITY.toml',
+            dist_text,
+            'release.yml dist must enforce zero-diff outside evidence/ and REQUIREMENTS_TRACEABILITY.toml',
+        )
+
         arch_text = yaml.safe_dump(jobs['arch-packages'])
         self.assertIn('arch-packages-manifest.sha256', arch_text, 'release.yml arch-packages must generate arch-packages-manifest.sha256')
+
+        pub_arch_needs = jobs['publish-arch-repo'].get('needs', [])
+        if isinstance(pub_arch_needs, str):
+            pub_arch_needs = [pub_arch_needs]
+        pub_arch_if = str(jobs['publish-arch-repo'].get('if', ''))
+        for dep in ('gui-and-ctest', 'rust-msrv', 'windows-msvc-check'):
+            self.assertIn(
+                dep,
+                pub_arch_needs,
+                f'release.yml publish-arch-repo must depend on {dep!r}, got needs={pub_arch_needs!r}',
+            )
+            self.assertIn(
+                f"needs.{dep}.result == 'success'",
+                pub_arch_if,
+                f'release.yml publish-arch-repo if: must require needs.{dep}.result == success',
+            )
 
     def test_build_workflow_msrv_runs_clippy_and_rust_primary_forbids_e6_skip(self):
         _, parsed = self._load_workflow('build.yml')
@@ -645,7 +699,7 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         )
 
     def test_formal_and_assurance_workflow_defines_required_jobs_and_triggers(self):
-        _, parsed = self._load_workflow('formal-and-assurance.yml')
+        raw, parsed = self._load_workflow('formal-and-assurance.yml')
         # PyYAML 1.1 loads bare `on:` key as boolean True.
         triggers = parsed.get('on') if 'on' in parsed else parsed.get(True)
         self.assertIsInstance(triggers, dict, 'formal-and-assurance.yml must define mapping under on:')
@@ -661,6 +715,30 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
             'driver-in-vm-check',
         ):
             self.assertIn(required_job, jobs, f'formal-and-assurance.yml must define job {required_job!r}')
+
+        self.assertNotIn(
+            '-deadlock',
+            raw,
+            'formal-and-assurance.yml must not pass -deadlock to TLC (disables deadlock checking)',
+        )
+
+        tla_text = yaml.safe_dump(jobs['tla-model-check'])
+        self.assertIn(
+            'sha256sum -c',
+            tla_text,
+            'formal-and-assurance.yml tla-model-check must verify tla2tools.jar with sha256sum -c',
+        )
+
+        mutants_steps = jobs['cargo-mutants'].get('steps') or []
+        install_mutants_tools = [
+            str((step.get('with') or {}).get('tool', ''))
+            for step in mutants_steps
+            if isinstance(step, dict) and str(step.get('uses', '')).startswith('taiki-e/install-action@')
+        ]
+        self.assertTrue(
+            any(re.search(r'cargo-mutants@[0-9]+\.[0-9]+\.[0-9]+', t) for t in install_mutants_tools),
+            f'formal-and-assurance.yml cargo-mutants must pin version (cargo-mutants@X.Y.Z), got {install_mutants_tools!r}',
+        )
 
 
 if __name__ == '__main__':

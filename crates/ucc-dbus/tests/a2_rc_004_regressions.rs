@@ -132,20 +132,42 @@ fn f04_differential_ipc_vs_contracts_depth_17_floats_aliases_and_payload_limits(
     }
 
     // 3. Alias parity (`waterCoolerFan`, `pump`, `cpu`, `gpu`).
-    let alias_cases = [
-        r#"{"id":"a1","name":"A1","fan":{"useControl":true,"pump":[{"temp":40,"speed":3}]}}"#,
-        r#"{"id":"a2","name":"A2","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":0}]}}"#,
-        r#"{"id":"a3","name":"A3","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":0.6}]}}"#,
-        r#"{"id":"a4","name":"A4","fan":{"useControl":true,"tableWaterCoolerFan":[],"cpu":[{"temp":40,"speed":0}]}}"#,
-        r#"{"id":"a5","name":"A5","fan":{"useControl":true,"tableWaterCoolerFan":[],"gpu":[{"temp":40,"speed":0.4}]}}"#,
-        r#"{"id":"a6","name":"A6","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":40}]}}"#,
+    let alias_cases: [(&str, bool); 6] = [
+        (
+            r#"{"id":"a1","name":"A1","fan":{"useControl":true,"pump":[{"temp":40,"speed":3}]}}"#,
+            true,
+        ),
+        (
+            r#"{"id":"a2","name":"A2","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":0}]}}"#,
+            true,
+        ),
+        (
+            r#"{"id":"a3","name":"A3","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":0.6}]}}"#,
+            true,
+        ),
+        (
+            r#"{"id":"a4","name":"A4","fan":{"useControl":true,"tableWaterCoolerFan":[],"cpu":[{"temp":40,"speed":0}]}}"#,
+            true,
+        ),
+        (
+            r#"{"id":"a5","name":"A5","fan":{"useControl":true,"tableWaterCoolerFan":[],"gpu":[{"temp":40,"speed":0.4}]}}"#,
+            true,
+        ),
+        (
+            r#"{"id":"a6","name":"A6","fan":{"useControl":true,"waterCoolerFan":[{"temp":40,"speed":40}]}}"#,
+            false,
+        ),
     ];
-    for case in alias_cases {
+    for (case, expected_mh) in alias_cases {
         let contract_mh = ucc_contracts::profile_requires_manage_hardware(case);
         let ipc_mh = profile_requires_manage_hardware(case);
         assert_eq!(
-            ipc_mh, contract_mh,
-            "ipc vs ucc-contracts mismatch on alias case: {case}"
+            ipc_mh, expected_mh,
+            "unexpected ipc classification on alias case: {case}"
+        );
+        assert_eq!(
+            contract_mh, expected_mh,
+            "unexpected ucc-contracts classification on alias case: {case}"
         );
     }
 

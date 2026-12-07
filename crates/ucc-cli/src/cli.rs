@@ -101,7 +101,7 @@ pub fn parse_valid_json(raw: &str) -> Result<String, String> {
 
 /// Validate water cooler pump voltage code (0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected).
 pub fn validate_pump_code(code: i32) -> Result<i32, String> {
-    if matches!(code, 0 | 2 | 3 | 4) {
+    if ucc_dbus::is_valid_pump_voltage_code(code) {
         Ok(code)
     } else {
         Err(format!(
@@ -605,8 +605,8 @@ pub enum CoolerAction {
         /// Blue (0-255)
         #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         b: i32,
-        /// Mode (0=static, 1=breathing, 0..=10)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=10))]
+        /// Mode (0=static, 1=breathe, 2=colorful, 3=breathe_color)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=3))]
         mode: i32,
     },
 

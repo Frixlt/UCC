@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QDBusPendingCallWatcher>
 #include <QDBusServiceWatcher>
 #include <QSignalSpy>
 #include <QSlider>
@@ -330,8 +331,8 @@ private slots:
     QVERIFY( dashboard.m_waterCoolerEnableOp.gen > enableGenBeforeDisable );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 
-    // Drain queued D-Bus batch callbacks from the superseded poll.
-    QTest::qWait( 50 );
+    // Drain queued D-Bus batch callbacks from the superseded poll deterministically.
+    QTRY_COMPARE_WITH_TIMEOUT( dashboard.findChildren< QDBusPendingCallWatcher * >().size(), 0, 3000 );
     QCoreApplication::processEvents();
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
     QVERIFY( !dashboard.m_waterCoolerReadOp.busy );

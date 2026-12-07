@@ -205,6 +205,22 @@ async fn t_cli_01_keyboard_color_get_activate_and_info_wire_format() {
         "keyboard activate must accept structured `json` field in custom keyboard profile: {}",
         String::from_utf8_lossy(&out_act.stderr)
     );
+    {
+        let written = backend.kb_written.lock().unwrap();
+        assert_eq!(
+            written.len(),
+            1,
+            "keyboard activate must issue one SetKeyboardBacklightStatesJSON call"
+        );
+        let act_payload: Value = serde_json::from_str(&written[0])
+            .expect("keyboard activate payload must be valid JSON");
+        assert_eq!(act_payload["keyboardProfileId"], "kb_prof1");
+        assert_eq!(act_payload["states"][0]["mode"], 0);
+        assert_eq!(act_payload["states"][0]["brightness"], 200);
+        assert_eq!(act_payload["states"][0]["red"], 10);
+        assert_eq!(act_payload["states"][0]["green"], 20);
+        assert_eq!(act_payload["states"][0]["blue"], 30);
+    }
 
     let out_color = run_cli(
         &daemon,
@@ -212,6 +228,26 @@ async fn t_cli_01_keyboard_color_get_activate_and_info_wire_format() {
         &["keyboard", "color", "10", "20", "30", "200"],
     );
     assert!(out_color.status.success(), "{out_color:?}");
+    {
+        let written = backend.kb_written.lock().unwrap();
+        assert_eq!(
+            written.len(),
+            2,
+            "keyboard color must issue a second SetKeyboardBacklightStatesJSON call"
+        );
+        let color_payload: Value =
+            serde_json::from_str(&written[1]).expect("keyboard color payload must be valid JSON");
+        assert_eq!(color_payload["brightness"], 200);
+        let states = color_payload["states"]
+            .as_array()
+            .expect("keyboard color payload must contain states array");
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["mode"], 0);
+        assert_eq!(states[0]["brightness"], 200);
+        assert_eq!(states[0]["red"], 10);
+        assert_eq!(states[0]["green"], 20);
+        assert_eq!(states[0]["blue"], 30);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -371,10 +407,29 @@ async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
         .unwrap();
 
     let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["profile", "list"]);
+    assert!(
+        !out.status.success(),
+        "hanging profile list RPC must fail with non-zero exit status: {out:?}"
+    );
+    assert!(
+        out.status.code().is_some(),
+        "hanging profile list RPC must exit cleanly with a status code, not a signal: {out:?}"
+    );
     assert_ne!(
         out.status.code(),
         Some(124),
         "non-status RPC hung past 20s without CLI timeout deadline"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_lower = stderr.to_lowercase();
+    assert!(
+        !stderr.trim().is_empty()
+            && (stderr_lower.contains("error")
+                || stderr_lower.contains("deadline")
+                || stderr_lower.contains("timeout")
+                || stderr_lower.contains("timed out")
+                || stderr_lower.contains("could not retrieve")),
+        "expected error or timeout message in stderr, got: {stderr}"
     );
 }
 

@@ -26,6 +26,7 @@ DBUS_SIGNAL_WORD_RE = re.compile(r"\bsignal\b")
 DBUS_PROPERTY_WORD_RE = re.compile(r"\bproperty\b")
 DBUS_NAME_ARG_RE = re.compile(r'\bname\s*=\s*"([^"]+)"')
 QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}")
 
 SPDX_SOURCE_EXTS = {
     ".rs",
@@ -372,17 +373,46 @@ def _require_int(value: object, field: str, *, min_value: int | None = None) -> 
     return value
 
 
-def _coerce_meta_int(value: object, field: str) -> int:
-    if value is None:
-        return 0
-    if isinstance(value, (bool, float)):
+def _coerce_meta_int(value: object, field: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             f"Invalid metadata field '{field}': {type(value).__name__} is not a valid integer"
         )
-    try:
-        return int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid metadata field '{field}': {value!r}") from exc
+    if value < min_value:
+        raise ValueError(
+            f"Invalid metadata field '{field}': expected >= {min_value}, got {value}"
+        )
+    return value
+
+
+def _validate_existing_meta(existing_meta: object) -> tuple[str, int, int]:
+    """Validate loaded existing badge metadata fail-closed using the candidate contract."""
+    if not isinstance(existing_meta, dict):
+        raise ValueError(
+            f"Invalid existing badge metadata: expected dict, got {type(existing_meta).__name__}"
+        )
+    if not existing_meta:
+        raise ValueError("Invalid existing badge metadata: expected non-empty JSON object")
+
+    if "commit_sha" not in existing_meta:
+        raise ValueError("Missing required metadata field 'commit_sha'")
+    prev_sha_raw = existing_meta["commit_sha"]
+    if not isinstance(prev_sha_raw, str) or not COMMIT_SHA_RE.fullmatch(prev_sha_raw):
+        raise ValueError(
+            f"Invalid metadata field 'commit_sha': expected 7-40 hex characters, got {prev_sha_raw!r}"
+        )
+
+    if "commit_timestamp" not in existing_meta:
+        raise ValueError("Missing required metadata field 'commit_timestamp'")
+    prev_ts = _coerce_meta_int(
+        existing_meta["commit_timestamp"], "commit_timestamp", min_value=1
+    )
+
+    if "run_number" not in existing_meta:
+        raise ValueError("Missing required metadata field 'run_number'")
+    prev_run = _coerce_meta_int(existing_meta["run_number"], "run_number", min_value=0)
+
+    return prev_sha_raw.lower(), prev_ts, prev_run
 
 
 def _load_json_dict(path: Path, label: str) -> dict[str, object]:
@@ -407,35 +437,20 @@ def is_stale_publish(
     candidate_is_descendant: bool = False,
 ) -> tuple[bool, str]:
     """Return `(is_stale, reason)` to prevent older CI runs from overwriting newer badges."""
+    _validate_run_metadata(commit_sha, commit_timestamp, run_number)
     if existing_meta is None:
         return False, "no existing badge metadata"
-    if not isinstance(existing_meta, dict):
-        raise ValueError(
-            f"Invalid existing badge metadata: expected dict, got {type(existing_meta).__name__}"
-        )
-    if not existing_meta:
-        return False, "no existing badge metadata"
 
-    prev_sha_raw = existing_meta.get("commit_sha")
-    if prev_sha_raw is None:
-        prev_sha = ""
-    elif isinstance(prev_sha_raw, str):
-        prev_sha = prev_sha_raw.lower()
-    else:
-        raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
-
+    prev_sha, prev_ts, prev_run = _validate_existing_meta(existing_meta)
     norm_commit_sha = commit_sha.lower()
 
-    prev_ts = _coerce_meta_int(existing_meta.get("commit_timestamp"), "commit_timestamp")
-    prev_run = _coerce_meta_int(existing_meta.get("run_number"), "run_number")
-
-    if prev_sha and prev_sha != norm_commit_sha and existing_is_descendant:
+    if prev_sha != norm_commit_sha and existing_is_descendant:
         return True, f"existing commit {prev_sha[:12]} is a descendant of {norm_commit_sha[:12]}"
 
-    if prev_sha and prev_sha != norm_commit_sha and candidate_is_descendant:
+    if prev_sha != norm_commit_sha and candidate_is_descendant:
         return False, f"candidate commit {norm_commit_sha[:12]} is a descendant of {prev_sha[:12]}"
 
-    if prev_sha and prev_sha == norm_commit_sha:
+    if prev_sha == norm_commit_sha:
         if run_number < prev_run:
             return (
                 True,
@@ -532,7 +547,7 @@ def cmd_scan_repo(args: argparse.Namespace) -> int:
 
 def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
     """Resolve a commit SHA to its canonical lowercase 40-char object ID if possible."""
-    if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+    if not sha or not COMMIT_SHA_RE.fullmatch(sha):
         return sha.lower()
     try:
         proc = subprocess.run(
@@ -558,15 +573,15 @@ def _validate_run_metadata(
     commit_timestamp: int,
     run_number: int,
 ) -> None:
-    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
+    if not isinstance(commit_sha, str) or not COMMIT_SHA_RE.fullmatch(commit_sha):
         raise ValueError(
             f"Invalid --commit-sha {commit_sha!r}: expected 7-40 hex characters."
         )
-    if commit_timestamp <= 0:
+    if isinstance(commit_timestamp, bool) or not isinstance(commit_timestamp, int) or commit_timestamp <= 0:
         raise ValueError(
             f"Invalid --commit-timestamp {commit_timestamp!r}: expected positive integer."
         )
-    if run_number < 0:
+    if isinstance(run_number, bool) or not isinstance(run_number, int) or run_number < 0:
         raise ValueError(
             f"Invalid --run-number {run_number!r}: expected non-negative integer."
         )
@@ -575,26 +590,21 @@ def _validate_run_metadata(
 def cmd_check_freshness(args: argparse.Namespace) -> int:
     _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     meta_path = Path(args.existing_meta)
-    existing_meta = None
+    existing_meta: dict[str, object] | None = None
+    prev_sha: str | None = None
     if (meta_path.is_symlink() or meta_path.exists()) and not meta_path.is_file():
         raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
     if meta_path.is_file():
         existing_meta = _load_json_dict(meta_path, "existing_meta")
+        prev_sha, _prev_ts, _prev_run = _validate_existing_meta(existing_meta)
 
     existing_is_descendant = False
     candidate_is_descendant = False
     resolved_commit_sha = args.commit_sha.lower()
     effective_meta = existing_meta
 
-    if existing_meta and args.repo_root:
-        prev_sha_raw = existing_meta.get("commit_sha")
-        if prev_sha_raw is None:
-            prev_sha = ""
-        elif isinstance(prev_sha_raw, str):
-            prev_sha = prev_sha_raw
-        else:
-            raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
-
+    if existing_meta is not None and args.repo_root:
+        assert prev_sha is not None
         repo_dir = str(Path(args.repo_root).resolve())
         try:
             shallow_proc = subprocess.run(
@@ -626,18 +636,12 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             )
 
         norm_cand_sha = _resolve_commit_sha(repo_dir, args.commit_sha)
-        norm_prev_sha = _resolve_commit_sha(repo_dir, prev_sha) if prev_sha else ""
+        norm_prev_sha = _resolve_commit_sha(repo_dir, prev_sha)
         resolved_commit_sha = norm_cand_sha
-        if prev_sha:
-            effective_meta = dict(existing_meta)
-            effective_meta["commit_sha"] = norm_prev_sha
+        effective_meta = dict(existing_meta)
+        effective_meta["commit_sha"] = norm_prev_sha
 
-        if (
-            norm_prev_sha
-            and norm_prev_sha != norm_cand_sha
-            and re.fullmatch(r"[0-9a-f]{7,40}", norm_cand_sha)
-            and re.fullmatch(r"[0-9a-f]{7,40}", norm_prev_sha)
-        ):
+        if norm_prev_sha != norm_cand_sha:
             try:
                 proc = subprocess.run(
                     [

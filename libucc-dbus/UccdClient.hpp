@@ -44,6 +44,20 @@ enum class DeviceSupportStatus
   Timeout
 };
 
+struct ResolvedDbusTarget
+{
+  QString serviceName;
+  bool useSession = false;
+
+  QDBusConnection bus() const
+  {
+    return useSession ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
+  }
+};
+
+ResolvedDbusTarget resolveDbusTarget();
+int methodTimeoutMs( const QString &method );
+
 /**
  * @brief DBus client for communicating with uccd daemon
  *

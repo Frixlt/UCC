@@ -33,6 +33,7 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 \
             -o /tmp/tla2tools.jar \
             "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  /tmp/tla2tools.jar" | sha256sum -c -
           test -s /tmp/tla2tools.jar
 
       - name: Run TLC on ucc_core_arbiter_lifecycle.tla
@@ -40,7 +41,6 @@ jobs:
           set -euo pipefail
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
-            -deadlock \
             -config docs/architecture/proofs/ucc_core_arbiter_lifecycle.cfg \
             docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla
 
@@ -68,7 +68,7 @@ jobs:
       - name: Install cargo-mutants
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants@27.1.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
