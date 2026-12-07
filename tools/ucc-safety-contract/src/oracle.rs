@@ -2106,7 +2106,11 @@ impl FourWayOracle {
                 limits.thermal_ambient_min_c - limits.thermal_ambient_max_tolerance_c;
             let floor_c = {
                 let eff = raw_floor_c.max(contract_floor_c);
-                if eff == 0.0 { 0.0 } else { eff }
+                if eff == 0.0 {
+                    0.0
+                } else {
+                    eff
+                }
             };
             let effective_max_slew = cfg.max_slew_c_per_s.min(limits.thermal_max_slew_c_per_s);
             if !cfg.ambient_temp_c.is_finite()
