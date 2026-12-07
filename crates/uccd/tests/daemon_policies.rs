@@ -888,15 +888,6 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         Some(&src[start..start + needle.len() + next_boundary])
     }
 
-    fn parse_i32_const(src: &str, name: &str) -> Option<i32> {
-        let needle = format!("const {name}");
-        let line = src
-            .lines()
-            .find(|l| l.contains(&needle) && l.contains('='))?;
-        let rhs = line.split_once('=')?.1.split(';').next()?.trim();
-        rhs.parse::<i32>().ok()
-    }
-
     fn assert_token_gated_by_cfg_unix(src: &str, token: &str, path_label: &str) {
         let stripped = strip_line_comments(src);
         let mut depth: usize = 0;
@@ -1154,15 +1145,21 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/uccd/src/backend/nvml_cache.rs"
     );
 
-    assert_eq!(
-        parse_i32_const(&nvml_cache_src, "NVIDIA_POWER_OFFSET_MIN_W"),
-        Some(-50),
-        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MIN_W must be -50 in nvml_cache.rs"
+    assert!(
+        nvml_cache_src.contains("ucc_dbus::{NVIDIA_POWER_OFFSET_MAX_W, NVIDIA_POWER_OFFSET_MIN_W}")
+            || nvml_cache_src
+                .contains("ucc_dbus::{NVIDIA_POWER_OFFSET_MIN_W, NVIDIA_POWER_OFFSET_MAX_W}"),
+        "RC-4 / HA09-5: nvml_cache.rs must re-export NVIDIA_POWER_OFFSET_* from ucc_dbus SSOT"
     );
     assert_eq!(
-        parse_i32_const(&nvml_cache_src, "NVIDIA_POWER_OFFSET_MAX_W"),
-        Some(100),
-        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MAX_W must be 100 in nvml_cache.rs"
+        ucc_dbus::NVIDIA_POWER_OFFSET_MIN_W,
+        -50,
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MIN_W SSOT must be -50"
+    );
+    assert_eq!(
+        ucc_dbus::NVIDIA_POWER_OFFSET_MAX_W,
+        100,
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MAX_W SSOT must be 100"
     );
 
     // 4. HA09-2: Thermal watchdog wired across facade, cooling, and orchestrator.

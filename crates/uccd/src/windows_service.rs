@@ -496,12 +496,31 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
     server: &NamedPipeServer<T>,
     backend: &LiveUccdBackend,
 ) -> Result<ServerStats, NamedPipeError> {
+    run_named_pipe_server_lifecycle_with_readiness(server, backend, || {})
+}
+
+/// Activates hardware on `backend`, invokes `on_ready` once initialization has completed,
+/// serves `server` until its shutdown flag is set or its transport drains, and guarantees
+/// `backend.shutdown()` on exit (normal, error, or panic) (`R4-1`).
+pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
     if server.is_shutdown() {
         backend.shutdown();
         return Ok(ServerStats::default());
     }
     let _shutdown_guard = BackendShutdownGuard { backend };
     backend.activate_hardware();
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    on_ready();
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
@@ -667,7 +686,8 @@ mod win32_scm {
         }
     }
 
-    type ServiceRunner = Box<dyn FnOnce(Arc<AtomicBool>) -> u32 + Send + 'static>;
+    type ReadyNotifier = Box<dyn FnOnce() -> Result<(), ServiceError> + Send + 'static>;
+    type ServiceRunner = Box<dyn FnOnce(Arc<AtomicBool>, ReadyNotifier) -> u32 + Send + 'static>;
 
     struct ActiveServiceSlot {
         config: WindowsServiceConfig,
@@ -749,7 +769,7 @@ mod win32_scm {
                 return;
             }
 
-            {
+            let stop_flag = {
                 let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_stop_requested() {
                     let _ = guard.force_mark_stopped(0);
@@ -759,27 +779,32 @@ mod win32_scm {
                     let _ = guard.force_mark_stopped(1);
                     return;
                 }
-            }
-
-            let stop_flag = {
-                let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_stop_requested() {
-                    let _ = guard.force_mark_stopped(0);
-                    return;
-                }
-                if guard.state() == ServiceState::StartPending {
-                    if guard.mark_running().is_err() {
-                        let _ = guard.force_mark_stopped(1);
-                        return;
-                    }
-                }
                 guard.stop_flag()
             };
+
+            let lifecycle_for_ready = Arc::clone(&lifecycle);
+            let stop_for_ready = Arc::clone(&stop_flag);
+            let mark_ready: ReadyNotifier = Box::new(move || {
+                let mut guard = lifecycle_for_ready
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.is_stop_requested() {
+                    stop_for_ready.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                if guard.state() == ServiceState::StartPending {
+                    if let Err(err) = guard.mark_running() {
+                        stop_for_ready.store(true, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
 
             let exit_code = match runner {
                 Some(run_fn) => {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_fn(stop_flag)
+                        run_fn(stop_flag, mark_ready)
                     })) {
                         Ok(code) => code,
                         Err(_) => 1,
@@ -809,13 +834,38 @@ mod win32_scm {
     }
 
     /// Connects the process main thread to the Windows Service Control Manager via
-    /// `StartServiceCtrlDispatcherW` and runs `runner` with a cooperative stop flag.
+    /// `StartServiceCtrlDispatcherW` and runs `runner` with a cooperative stop flag,
+    /// transitioning immediately to `SERVICE_RUNNING` before invoking `runner`.
     pub fn run_windows_service<F>(
         config: WindowsServiceConfig,
         runner: F,
     ) -> Result<(), ServiceError>
     where
         F: FnOnce(Arc<AtomicBool>) -> u32 + Send + 'static,
+    {
+        run_windows_service_with_readiness(config, move |stop_flag, mark_ready| {
+            if mark_ready().is_err() {
+                return 1;
+            }
+            runner(stop_flag)
+        })
+    }
+
+    /// Connects the process main thread to the Windows Service Control Manager via
+    /// `StartServiceCtrlDispatcherW` and runs `runner` with a cooperative stop flag and a
+    /// readiness callback that transitions the service from `StartPending` to `Running` only
+    /// after transport, backend, and hardware initialization succeed (`R4-1`).
+    pub fn run_windows_service_with_readiness<F>(
+        config: WindowsServiceConfig,
+        runner: F,
+    ) -> Result<(), ServiceError>
+    where
+        F: FnOnce(
+                Arc<AtomicBool>,
+                Box<dyn FnOnce() -> Result<(), ServiceError> + Send + 'static>,
+            ) -> u32
+            + Send
+            + 'static,
     {
         let wide_name = encode_wide(&config.service_name);
         {
@@ -869,4 +919,6 @@ mod win32_scm {
 }
 
 #[cfg(windows)]
-pub use win32_scm::{run_windows_service, Win32ServiceStatusReporter};
+pub use win32_scm::{
+    run_windows_service, run_windows_service_with_readiness, Win32ServiceStatusReporter,
+};

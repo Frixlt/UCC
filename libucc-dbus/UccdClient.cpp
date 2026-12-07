@@ -54,18 +54,7 @@ static std::optional< bool > parseEnvBool( const QString &raw )
   return std::nullopt;
 }
 
-struct ResolvedDbusTarget
-{
-  QString serviceName;
-  bool useSession = false;
-
-  QDBusConnection bus() const
-  {
-    return useSession ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
-  }
-};
-
-static ResolvedDbusTarget resolveDbusTarget()
+ResolvedDbusTarget resolveDbusTarget()
 {
   const QString customService = qEnvironmentVariable( "UCCD_DBUS_SERVICE" ).trimmed();
   const std::optional< bool > sessionOverride =
@@ -75,14 +64,8 @@ static ResolvedDbusTarget resolveDbusTarget()
   return ResolvedDbusTarget{ serviceName, useSession };
 }
 
-static int methodTimeoutMs( const QString &method )
+int methodTimeoutMs( const QString &method )
 {
-  // Read-only getters/queries must accommodate uccd's UID lookup (4 s) + Polkit (5 s)
-  // budget (aligned with ucc-cli's 12 s timeout and DBUS_API.md).
-  if ( method.startsWith( QLatin1String( "Get" ) ) ||
-       method.startsWith( QLatin1String( "Is" ) ) )
-    return 12000;
-
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
   // interactive authentication dialog; give them a 35 s D-Bus timeout so they
   // do not time out prematurely. Kept sorted for O(log N) binary_search.
@@ -144,15 +127,9 @@ static int methodTimeoutMs( const QString &method )
   if ( std::binary_search( kPolkitMethods.begin(), kPolkitMethods.end(), method ) )
     return 35000;
 
-  if ( method.startsWith( QLatin1String( "Set" ) ) ||
-       method.startsWith( QLatin1String( "Enable" ) ) ||
-       method.startsWith( QLatin1String( "Turn" ) ) ||
-       method.startsWith( QLatin1String( "Reset" ) ) ||
-       method.startsWith( QLatin1String( "Trigger" ) ) ||
-       method.startsWith( QLatin1String( "Scan" ) ) ||
-       method.startsWith( QLatin1String( "Register" ) ) ||
-       method.startsWith( QLatin1String( "Unregister" ) ) )
-    return 12000;
+  // Read-only getters/queries and other non-Polkit methods must accommodate
+  // uccd's UID lookup (4 s) + Polkit (5 s) budget (aligned with ucc-cli's
+  // 12 s timeout and DBUS_API.md).
   return 12000;
 }
 

@@ -1817,7 +1817,7 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(20..=95).contains(&value) {
+        if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -1856,7 +1856,7 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(20..=100).contains(&value) {
+        if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -2593,20 +2593,7 @@ impl UccdBackend for LiveUccdBackend {
                     ..
                 })
             );
-        let acquires_session_bound = matches!(
-            &env.request.payload,
-            ActionPayload::Core(
-                CoreCommand::AcquireLease {
-                    scope: ucc_contracts::LeaseScope::SessionBound,
-                    ..
-                } | CoreCommand::RegisterPowerRequest { .. }
-            )
-        ) || (is_set_temp
-            && env
-                .request
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
+        let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
 
         // R10 P1-1 / R25 P2: Register an in-flight disconnect flag for this `SessionBound` caller
         // under `disconnected_senders` with an RAII cleanup guard so: (a) a reconnecting client

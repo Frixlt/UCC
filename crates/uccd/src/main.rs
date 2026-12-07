@@ -684,23 +684,36 @@ fn run_windows_entrypoint(console_mode: bool) -> Result<(), Box<dyn std::error::
     }
 
     let service_config = uccd::windows_service::WindowsServiceConfig::default();
-    match uccd::windows_service::run_windows_service(service_config, |stop_flag| {
-        match run_windows_named_pipe_server(stop_flag) {
-            Ok(stats) => {
-                info!(
-                    connections = stats.connections_served,
-                    requests = stats.requests_served,
-                    rejected = stats.rejected_frames,
-                    "uccd Windows service stopped cleanly"
-                );
-                0
+    match uccd::windows_service::run_windows_service_with_readiness(
+        service_config,
+        |stop_flag, mark_ready| {
+            let ready_error = std::sync::Mutex::new(None);
+            let result = run_windows_named_pipe_server_with_readiness(stop_flag, || {
+                if let Err(err) = mark_ready() {
+                    *ready_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                }
+            });
+            if let Some(err) = ready_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                error!("uccd Windows service failed reporting SERVICE_RUNNING: {err}");
+                return 1;
             }
-            Err(err) => {
-                error!("uccd Windows service failed: {err}");
-                1
+            match result {
+                Ok(stats) => {
+                    info!(
+                        connections = stats.connections_served,
+                        requests = stats.requests_served,
+                        rejected = stats.rejected_frames,
+                        "uccd Windows service stopped cleanly"
+                    );
+                    0
+                }
+                Err(err) => {
+                    error!("uccd Windows service failed: {err}");
+                    1
+                }
             }
-        }
-    }) {
+        },
+    ) {
         Ok(()) => Ok(()),
         Err(ref err) if uccd::windows_service::is_not_started_by_scm_error(err) => {
             warn!("Not started by Windows SCM ({err}); falling back to interactive console mode");
@@ -754,6 +767,17 @@ fn run_windows_console() -> Result<(), Box<dyn std::error::Error>> {
 fn run_windows_named_pipe_server(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError> {
+    run_windows_named_pipe_server_with_readiness(stop_flag, || {})
+}
+
+#[cfg(windows)]
+fn run_windows_named_pipe_server_with_readiness<F>(
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    on_ready: F,
+) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError>
+where
+    F: FnOnce(),
+{
     let transport = ucc_dbus::Win32NamedPipeTransport::new(
         ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
         ucc_dbus::WINDOWS_PIPE_SDDL,
@@ -768,6 +792,10 @@ fn run_windows_named_pipe_server(
         Arc::clone(&backend) as Arc<dyn ucc_dbus::UccdBackend>,
         stop_flag,
     );
-    let stats = uccd::windows_service::run_named_pipe_server_lifecycle(&server, backend.as_ref())?;
+    let stats = uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness(
+        &server,
+        backend.as_ref(),
+        on_ready,
+    )?;
     Ok(stats)
 }

@@ -50,20 +50,12 @@ use zbus::zvariant::{OwnedValue, Value as ZValue};
 /// Environment variable overriding `settings.platformBackend` (`"auto"`, `"uwcc"`, `"tuxedo_io"`).
 pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
 
-/// Valid values for `experimental.modeButton0x00b0Action` (`CONTRACT.md` §2.2).
-pub const MODE_BUTTON_ACTIONS: &[&str] = &[
-    "firmware",
-    "cycle_profiles",
-    "toggle_custom_max",
-    "emit_key_f14",
-];
-
 /// Linux `<linux/input-event-codes.h>` keycode for `KEY_F14`.
 pub const LINUX_KEY_F14: u16 = 184;
 
 /// Returns true if `action` is a supported `0x00B0` mode-button action.
 pub fn is_valid_mode_button_action(action: &str) -> bool {
-    MODE_BUTTON_ACTIONS.contains(&action)
+    ucc_core::VALID_MODE_BUTTON_ACTIONS.contains(&action)
 }
 
 /// Joins an OS worker thread up to `deadline` without spawning auxiliary threads.
@@ -608,6 +600,10 @@ pub struct LiveUccdBackend {
     pub(super) water_cooler_connected: AtomicBool,
     pub(super) cooler_suspending: AtomicBool,
     pub(super) thermal_watchdog_fenced: AtomicBool,
+    /// Leaf lock serializing P0 arbiter fence transitions (`mark_suspending_immediate`,
+    /// thermal watchdog escalation/recovery, and post-resume fence reconciliation).
+    /// Never held across blocking I/O (`R2-2`).
+    pub(super) fence_transition_lock: Mutex<()>,
     pub(super) sleep_op_lock: Mutex<()>,
     pub(super) sleep_epoch: AtomicU64,
 
@@ -965,6 +961,7 @@ impl LiveUccdBackend {
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
             thermal_watchdog_fenced: AtomicBool::new(false),
+            fence_transition_lock: Mutex::new(()),
             sleep_op_lock: Mutex::new(()),
             sleep_epoch: AtomicU64::new(0),
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
@@ -2790,6 +2787,7 @@ impl LiveUccdBackend {
     /// offloading `on_system_suspend_epoch` (`F-28`), so in-flight P1-P4 hardware mutations abort
     /// or reject immediately and P0 fencing is active before releasing `sleep_inhibitor_fd`.
     pub fn mark_suspending_immediate(&self) {
+        let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         let _ = self
@@ -2893,8 +2891,14 @@ impl LiveUccdBackend {
         // Ensure a superseded resume never leaves LifecycleCoordinator stuck in `Resuming`
         // (since `Resuming -> Suspending` is not a valid transition; `Resuming -> Running` allows
         // a queued suspend epoch to transition cleanly `Running -> Suspending -> Suspended`).
+        // R2-3: Never call `mark_running()` if a newer suspend epoch already set
+        // `cooler_suspending` and engaged its P0 `Revoking` fence — `mark_running()` would call
+        // `claim_ownership()` and drop the new epoch's fence. `on_system_suspend_epoch` handles
+        // the `Resuming` lifecycle via its fallback P0 triad while keeping the fence intact.
         let release_resuming_if_superseded = || {
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.facade.state_store().snapshot().observed.lifecycle
                     == ucc_contracts::LifecycleState::Resuming
             {
@@ -2904,8 +2908,17 @@ impl LiveUccdBackend {
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
-        self.cooler_suspending.store(false, Ordering::SeqCst);
-        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        {
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
+            {
+                drop(_fence_guard);
+                release_resuming_if_superseded();
+                return;
+            }
+            self.cooler_suspending.store(false, Ordering::SeqCst);
+            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        }
         if !reconcile_power {
             self.notify_power_event();
         }
@@ -3067,22 +3080,46 @@ impl LiveUccdBackend {
             false
         };
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
-            self.set_activation_pending(false);
-            self.facade.mark_running(self.is_vendor_unsupported());
-            // F-28: If a preceding suspend timed out after `mark_suspending_immediate()` engaged
-            // `OwnershipState::Revoking` before `LifecycleCoordinator::suspend` ran, `mark_running`
-            // is a no-op because lifecycle remained `Running`. Reclaim ownership cleanly unless EC
-            // is poisoned or thermal safety is still blocking manual overrides.
-            if matches!(
-                self.facade.arbiter().ownership(),
-                ucc_contracts::OwnershipState::Revoking(_)
-            ) && self.facade.state_store().load().observed.lifecycle
-                == ucc_contracts::LifecycleState::Running
-                && !self.is_ec_poisoned()
-                && !self.facade.is_manual_thermal_override_blocked()
-            {
-                let _ = self.facade.arbiter().claim_ownership();
+            let entered_running = {
+                let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+                if self.write_aborted_by_shutdown()
+                    || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    false
+                } else {
+                    self.facade.mark_running(self.is_vendor_unsupported());
+                    // F-28 / R2-1 / R2-2: If a preceding suspend timed out or was superseded after
+                    // `mark_suspending_immediate()` engaged `Revoking`, or if the arbiter is still
+                    // `Fenced`, `mark_running` is a no-op when lifecycle remained `Running`.
+                    // Reclaim ownership when thermal safety permits, or arm
+                    // `thermal_watchdog_fenced` so subsequent `tick_fans_once` cycles can read
+                    // sensors and lift the fence once thermal safety returns to `Normal`.
+                    if !self.is_ec_poisoned()
+                        && self.facade.state_store().load().observed.lifecycle
+                            == ucc_contracts::LifecycleState::Running
+                        && matches!(
+                            self.facade.arbiter().ownership(),
+                            ucc_contracts::OwnershipState::Revoking(_)
+                                | ucc_contracts::OwnershipState::Fenced(_)
+                        )
+                    {
+                        if !self.facade.is_manual_thermal_override_blocked() {
+                            if self.facade.arbiter().claim_ownership().is_ok() {
+                                self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+                            }
+                        } else {
+                            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    true
+                }
+            };
+            if !entered_running {
+                release_resuming_if_superseded();
+                return;
             }
+            self.set_activation_pending(false);
             if !self.is_lid_closed() {
                 if self.lightbar_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()

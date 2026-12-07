@@ -190,6 +190,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
     connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
       m_op.reset();
+      m_statusOp.reset();
       if(connected) {
         reloadAsync();
       } else {
@@ -232,6 +233,7 @@ void PowerDevicesTab::reload() {
 void PowerDevicesTab::reloadAsync() {
   if(!m_client || !m_client->isConnected()) {
     m_op.reset();
+    m_statusOp.reset();
     m_available=false;
     setControlsEnabled(false);
     m_status->setText(QStringLiteral("Service unavailable"));
@@ -239,15 +241,16 @@ void PowerDevicesTab::reloadAsync() {
   }
   if(m_op.busy) return;
   const auto gen=m_op.beginRead();
+  const auto statusGen=m_statusOp.beginRead();
   readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
-    [this,gen](const QVariantMap &values){
+    [this,gen,statusGen](const QVariantMap &values){
       if(!m_op.isCurrentRead(gen)) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetPowerDeviceSettingsJSON"));
       const auto document=(settingsIt!=values.constEnd())
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
         : QJsonDocument();
       applySettingsDocument(document);
-      if(m_available) {
+      if(m_available && m_statusOp.isCurrentRead(statusGen)) {
         if(const auto statusIt=values.constFind(QStringLiteral("GetPowerDeviceStatusJSON")); statusIt!=values.constEnd())
           showStatus(statusIt.value().toString());
       }
@@ -410,6 +413,7 @@ void PowerDevicesTab::save() {
   if(readOnlyPreview || m_op.busy || !m_client || !m_client->isConnected()) return;
   const auto json=QJsonDocument(collect()).toJson(QJsonDocument::Compact).toStdString();
   const auto gen=m_op.begin();
+  m_statusOp.invalidateReads();
   setControlsEnabled(false);
   m_status->setText(QStringLiteral("Saving power policies..."));
   m_client->setPowerDeviceSettingsJSONAsync(json,this,[this,gen](bool ok,const QString &errMsg) {
@@ -432,6 +436,7 @@ void PowerDevicesTab::save() {
 void PowerDevicesTab::scan() {
   if(readOnlyPreview || m_op.busy || !m_client || !m_client->isConnected()) return;
   const auto gen=m_op.begin();
+  m_statusOp.invalidateReads();
   setControlsEnabled(false);
   m_status->setText(QStringLiteral("Scanning hardware..."));
   m_client->scanPowerDevicesAsync(this,[this,gen](bool ok,const QString &errMsg) {
@@ -469,7 +474,7 @@ void PowerDevicesTab::filter() {
 
 void PowerDevicesTab::showStatus(const QString &json) {
   if(m_op.busy || !m_available || !m_client || !m_client->isConnected()) return;
-  m_op.invalidateReads();
+  m_statusOp.invalidateReads();
   const auto status=QJsonDocument::fromJson(json.toUtf8()).object();
   if(status.isEmpty()) {
     const QString emptyText=QStringLiteral("No application results yet");

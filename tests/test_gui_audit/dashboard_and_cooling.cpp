@@ -79,6 +79,7 @@ void GuiAudit::displayingManualControlsMustNotStopCooling() {
     QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Breathe), 1);
     QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Colorful), 2);
     QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::BreatheColor), 3);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Temperature), 0);
     QCOMPARE(ucc::FanControlTab::dbusLedModeForState(ucc::RGBState::Temperature), static_cast<int>(ucc::RGBState::Static));
     QComboBox *ledCombo = nullptr;
     for (auto *combo : tab.findChildren<QComboBox *>()) {
@@ -90,6 +91,7 @@ void GuiAudit::displayingManualControlsMustNotStopCooling() {
     QCOMPARE(ledCombo->itemData(tempIdx).toInt(), static_cast<int>(ucc::RGBState::Temperature));
 #ifndef UCC_READ_ONLY_PREVIEW
     ledCombo->setCurrentIndex(tempIdx);
+    QCOMPARE(ucc::FanControlTab::dbusLedModeForState(static_cast<ucc::RGBState>(ledCombo->currentData().toInt())), 0);
     QTRY_VERIFY_WITH_TIMEOUT(stats().value("writes").toArray().contains(QStringLiteral("SetWaterCoolerLEDColor")), 2000);
     QCOMPARE(ledCombo->currentIndex(), tempIdx);
 #endif
@@ -160,6 +162,10 @@ void GuiAudit::dashboardShowsDriverFailureAndClearsAfterRecovery() {
     QTRY_VERIFY_WITH_TIMEOUT(names->count() > 0, 3000);
     QVERIFY(QMetaObject::invokeMethod(&window, "onApplyClicked", Qt::DirectConnection));
     QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains(QStringLiteral("ApplyProfile")), 2500);
+    QTRY_VERIFY_WITH_TIMEOUT(
+      window.statusBar() != nullptr
+      && window.statusBar()->currentMessage().startsWith(QStringLiteral("Profile applied:")),
+      2500);
     QCoreApplication::processEvents();
     QVERIFY2(!stats()["writes"].toArray().contains(QStringLiteral("EnableWaterCooler")),
              "ApplyProfile must not trigger redundant EnableWaterCooler when target state matches current state");

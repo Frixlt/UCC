@@ -122,7 +122,7 @@
 
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
-| 22 | `GetFanDataCPU` | `() -> (a{sv})` | `() -> HashMap<String, OwnedValue>` | `Read` | `Read` | Словарь `{"temp": {"timestamp": i64, "data": i32}, "speed": {"timestamp": i64, "data": i32}}` для вентилятора CPU (индекс 0). |
+| 22 | `GetFanDataCPU` | `() -> (a{sv})` | `() -> HashMap<String, OwnedValue>` | `Read` | `Read` | Словарь `{"temp": {"timestamp": i64, "data": i32}, "speed": {"timestamp": i64, "data": i32}}` (и опционально `"realRpm": {"timestamp": i64, "data": i32}` при поддержке тахометра) для вентилятора CPU (индекс 0). |
 | 23 | `GetFanDataGPU1` | `() -> (a{sv})` | `() -> HashMap<String, OwnedValue>` | `Read` | `Read` | Данные температуры и скорости вентилятора GPU1 (индекс 1). |
 | 24 | `GetFanDataGPU2` | `() -> (a{sv})` | `() -> HashMap<String, OwnedValue>` | `Read` | `Read` | Данные температуры и скорости вентилятора GPU2 (индекс 2). |
 | 25 | `GetDGpuInfoValuesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON телеметрии дискретного GPU (температура, частоты, мощность, утилизация, VRAM, P-state, `ctgpW`, `dynamicBoostW`). |
@@ -141,7 +141,7 @@
 | 38 | `GetNVIDIAPowerCTRLAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Доступность управления NVIDIA cTGP / Power Limit. |
 | 39 | `GetNVIDIAPowerCTRLDefaultPowerLimit` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Базовый (default) лимит мощности NVIDIA dGPU в Вт. |
 | 40 | `GetNVIDIAPowerCTRLMaxPowerLimit` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Максимальный лимит мощности NVIDIA dGPU в Вт. |
-| 41 | `SetNVIDIAPowerOffset` | `(i) -> (b)` | `(offset: i32) -> bool` | `ManageHardware` | `PowerGpu` | Устанавливает смещение NVIDIA cTGP (`-1000..=1000` Вт). Требует `manage-hardware`. |
+| 41 | `SetNVIDIAPowerOffset` | `(i) -> (b)` | `(offset: i32) -> bool` | `ManageHardware` | `PowerGpu` | Устанавливает смещение NVIDIA cTGP (`-50..=100` Вт). Требует `manage-hardware`. |
 | 42 | `GetCTGPAdjustmentSupported` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Аппаратная поддержка регулировки cTGP. |
 | 43 | `GetHwpDynamicBoostSupported` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Поддержка Intel HWP Dynamic Boost. |
 | 44 | `GetMonitorDataSince` | `(x) -> (ay)` | `(since_timestamp_ms: i64) -> Vec<u8>` | `Read` | `Read` | Бинарная выгрузка 10 временных рядов телеметрии с момента `since_timestamp_ms` (Unix мс). |
@@ -166,7 +166,7 @@
 | 58 | `DeleteCustomProfile` | `(s) -> (b)` | `(profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Удаляет пользовательский профиль по `profile_id`. |
 | 59 | `GetSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON глобальных настроек (`stateMap`, `cpuSettingsEnabled`, `fanControlEnabled`, `fahrenheit`, `chargingProfile`, и др.). |
 | 60 | `SetStateMap` | `(ss) -> (b)` | `(state: &str, profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Привязывает состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`) к `profile_id`. |
-| 61 | `SetBatchStateMap` | `(s) -> (b)` | `(state_map_json: &str) -> bool` | `Control` | `Profile` `[256KB]` | Атомарно обновляет несколько привязок `stateMap` из JSON-объекта. |
+| 61 | `SetBatchStateMap` | `(s) -> (b)` | `(state_map_json: &str) -> bool` | `Control` | `Profile` `[256KB]` | Атомарно обновляет несколько привязок `stateMap` из JSON-объекта (внутренний лимит бэкенда `uccd` — `64 KiB`, `MAX_STATE_MAP_JSON_BYTES`). |
 | 62 | `ODMProfilesAvailable` | `() -> (as)` | `() -> Vec<String>` | `Read` | `Read` | Список имён аппаратных ODM-профилей (например, `quiet`, `balanced`, `enthusiast`). |
 | 63 | `ODMPowerLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущих и допустимых ODM-лимитов мощности (PL1, PL2, PL4). |
 | 64 | `ConsumeModeReapplyPending` | `() -> (b)` | `() -> bool` | `Control` | `Misc` | Атомарно считывает и сбрасывает флаг необходимости повторного применения режима; при сбросе `true -> false` шлёт `mode_reapply_pending_changed(false)`. |
@@ -376,12 +376,13 @@
 
 ### 5.3. `FanData` (`GetFanDataCPU`, `GetFanDataGPU1`, `GetFanDataGPU2`)
 
-Тип D-Bus: `a{sv}` (`HashMap<String, OwnedValue>`). Каждый ключ содержит вложенный словарь `a{sv}` с меткой времени (`i64`, Unix мс) и значением (`i32`, `-1` при недоступности):
+Тип D-Bus: `a{sv}` (`HashMap<String, OwnedValue>`). Каждый ключ содержит вложенный словарь `a{sv}` с меткой времени (`i64`, Unix мс) и значением (`i32`, `-1` при недоступности). Ключ `"realRpm"` опционален и присутствует только когда аппаратный бэкенд поддерживает чтение тахометра RPM:
 
 ```text
 {
-  "temp":  { "timestamp": <i64 ms>, "data": <i32 °C> },
-  "speed": { "timestamp": <i64 ms>, "data": <i32 %> }
+  "temp":    { "timestamp": <i64 ms>, "data": <i32 °C> },
+  "speed":   { "timestamp": <i64 ms>, "data": <i32 %> },
+  "realRpm": { "timestamp": <i64 ms>, "data": <i32 RPM> } // опционально
 }
 ```
 

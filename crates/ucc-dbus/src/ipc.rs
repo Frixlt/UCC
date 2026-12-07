@@ -18,16 +18,9 @@ pub const WINDOWS_NAMED_PIPE_PATH: &str = r"\\.\pipe\ucc-rusted";
 /// Maximum permitted IPC frame size in bytes (256 KiB, aliased to [`crate::MAX_JSON_PAYLOAD_BYTES`]).
 pub const MAX_IPC_FRAME_BYTES: usize = crate::MAX_JSON_PAYLOAD_BYTES;
 
-/// Forbidden manual water-cooler pump voltage code (`V12` is banned across all interfaces).
-pub const FORBIDDEN_PUMP_VOLTAGE_CODE: i32 = 1;
-
-/// Returns `true` when `code` is an allowed manual water-cooler pump voltage code.
-///
-/// Valid manual codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), and `4` (`Off`).
-/// Code `1` (`V12`) is strictly forbidden.
-pub const fn is_valid_pump_voltage_code(code: i32) -> bool {
-    matches!(code, 0 | 2 | 3 | 4)
-}
+/// Forbidden manual water-cooler pump voltage code (`V12` is banned across all interfaces)
+/// and validator for allowed manual pump voltage codes (`0, 2, 3, 4`).
+pub use ucc_contracts::{is_valid_pump_voltage_code, FORBIDDEN_PUMP_VOLTAGE_CODE};
 
 /// Allowed actions for the experimental hardware mode button (`0x00B0`).
 pub use ucc_core::VALID_MODE_BUTTON_ACTIONS;
@@ -439,41 +432,10 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     ucc_contracts::profile_requires_manage_hardware(profile_json)
 }
 
-/// Validates `fan.manualPumpVoltage` on a parsed JSON profile object.
+/// Validates `fan.manualPumpVoltage` and pump curves on a parsed JSON profile object
+/// via the `ucc_contracts` single source of truth.
 fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
-    let Some(raw) = val.get("fan").and_then(|f| f.get("manualPumpVoltage")) else {
-        return Ok(());
-    };
-    if raw.is_null() {
-        return Ok(());
-    }
-    let Some(code_i64) = raw.as_i64() else {
-        return Err("invalid fan.manualPumpVoltage; valid manual codes are 0, 2, 3, 4".to_string());
-    };
-    if code_i64 == -1 {
-        return Ok(());
-    }
-    if code_i64 < -1 {
-        return Err(format!(
-            "invalid pump voltage code {code_i64}; expected -1 sentinel or valid manual code (0, 2, 3, 4)"
-        ));
-    }
-    let Ok(code) = i32::try_from(code_i64) else {
-        return Err(format!(
-            "invalid pump voltage code {code_i64}; valid manual codes are 0, 2, 3, 4"
-        ));
-    };
-    if code == FORBIDDEN_PUMP_VOLTAGE_CODE {
-        return Err(
-            "pump voltage code 1 (V12) is forbidden; valid manual codes are 0, 2, 3, 4".to_string(),
-        );
-    }
-    if !is_valid_pump_voltage_code(code) {
-        return Err(format!(
-            "invalid pump voltage code {code}; valid manual codes are 0, 2, 3, 4"
-        ));
-    }
-    Ok(())
+    ucc_contracts::validate_profile_pump_safety(val).map_err(|err| err.message)
 }
 
 /// Validates a profile JSON payload and classifies whether it requires `ManageHardware`
@@ -2041,10 +2003,10 @@ fn dispatch_inner(
             let Some(value) = i32_param(p, "value") else {
                 return IpcResponse::failure(req.id, "missing int param 'value'");
             };
-            if !(0..=100).contains(&value) {
+            if !crate::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
                 return IpcResponse::failure(
                     req.id,
-                    format!("charge start threshold {value} out of range 0..=100"),
+                    format!("charge start threshold {value} out of range 20..=95"),
                 );
             }
             IpcResponse::success(
@@ -2056,10 +2018,10 @@ fn dispatch_inner(
             let Some(value) = i32_param(p, "value") else {
                 return IpcResponse::failure(req.id, "missing int param 'value'");
             };
-            if !(0..=100).contains(&value) {
+            if !crate::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
                 return IpcResponse::failure(
                     req.id,
-                    format!("charge end threshold {value} out of range 0..=100"),
+                    format!("charge end threshold {value} out of range 20..=100"),
                 );
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_charge_end_threshold(value)))

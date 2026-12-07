@@ -178,9 +178,97 @@ fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
     journal_fnv1a_64(&payload) == rec.checksum_fnv64
 }
 
+#[cfg(unix)]
+const fn unix_read_nofollow_flags() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0x0001_0000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const O_NOFOLLOW: i32 = 0x0002_0000;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const O_NOFOLLOW: i32 = 0x0000_0100;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    const O_NONBLOCK: i32 = 0x0000_0080;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const O_NONBLOCK: i32 = 0x0000_4000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    const O_NONBLOCK: i32 = 0x0000_0800;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const O_NONBLOCK: i32 = 0x0000_0004;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    const O_NOCTTY: i32 = 0x0000_0800;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const O_NOCTTY: i32 = 0x0000_8000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    const O_NOCTTY: i32 = 0x0000_0100;
+    #[cfg(all(unix, target_os = "macos"))]
+    const O_NOCTTY: i32 = 0x0002_0000;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    const O_NOCTTY: i32 = 0x0000_8000;
+
+    O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+}
+
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(unix_read_nofollow_flags());
+            opts.open(path)?
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to read non-regular file '{}'", path.display()),
+        ));
+    }
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)?;
