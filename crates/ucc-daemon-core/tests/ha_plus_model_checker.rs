@@ -285,7 +285,7 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
 }
 
 // ============================================================================
-// Model 2: Production StateStore + P4 Telemetry Publication Interleavings (BFS)
+// Model 2: Production StateStore + P4 Telemetry Publication (4-Step Exhaustive Traces)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

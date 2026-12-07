@@ -150,7 +150,7 @@ Level 0 (Ingress Serialization):
 - **Tooling Note:** `cargo-mutants` binary is **BLOCKED** in this offline VM (logged for Agent 4 CI). Instead, an automated Python semantic mutation harness executed **24 concrete single-line semantic mutations** spanning **all 12 mandatory HA-05 classes** violating `C01–C13`, restoring each file cleanly after every test run.
 - **Measured Kill Rate on Tested Applicable Semantic Mutations:** **22 / 22 KILLED** in Wave HA + **7 / 7 additional non-equivalent mutations KILLED** in Wave HA+ = **29 / 29 KILLED** within the declared manual corpus (`M02` and single-site `M34` documented as equivalent; `M16` `fsync` strictly **`UNVERIFIED`**; full `cargo-mutants` **`BLOCKED`** locally).
 - **Equivalent / Host-Unobservable Mutants (Documented Separately, 2):**
-  - `M02` (`arbiter.rs:548` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:542` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
+  - `M02` (`arbiter.rs:549` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:543` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
   - `M16` (`journal.rs:239` `file.sync_all()`): **UNOBSERVABLE WITHOUT POWER-LOSS INJECTION** — Linux tmpfs/ext4 page cache exposes buffered `write_all` bytes to subsequent opens even without `fsync`. Logged in Handoff to Agent 4 for `dm-flakey` / `strace` verification in CI.
 
 | ID | Mutation Class | Target (`file:line`) | Violated Contract | Killing Test (`2647286`) | Result |

@@ -54,7 +54,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`11` actual `s
 
 | Location | Prior Role | Action Taken (`8ca02e8`) | Status |
 | :--- | :--- | :--- | :---: |
-| `ucc-daemon-core/tests/ha_formal_model_check.rs` (3 sites) | Synchronization (`sleep(60ms)`, `sleep(80ms)`) before releasing barriers / testing `QueueFull` | **ELIMINATED:** Added read-only `HardwareArbiter::queued_len(domain, priority)` (`arbiter.rs:360`) and replaced all 3 sleeps with deterministic queue-depth polling (`0` sleeps remaining) | **FIXED** |
+| `ucc-daemon-core/tests/ha_formal_model_check.rs` (3 sites) | Synchronization (`sleep(60ms)`, `sleep(80ms)`) before releasing barriers / testing `QueueFull` | **ELIMINATED:** Added read-only `HardwareArbiter::queued_len(domain, priority)` (`arbiter.rs:359`) and replaced all 3 sleeps with deterministic queue-depth polling (`0` sleeps remaining) | **FIXED** |
 | `ucc-daemon-core/tests/ha_plus_crash_and_soak.rs` | P0 saturation shutdown synchronization | Built with `queued_len()` + `ownership()` polling (`0` sleeps) | **CLEAN** |
 | `ucc-hardware/src/bluez_cooler.rs` (`:1164,:1364,:1401,:1410`), `devices/controller.rs:841`, `traits.rs:1514`, `hardware_fan_and_cooler.rs:768`, `hardware_driver_contracts.rs:199` | Real-timeout / async cancellation / process-kill tests | Explicitly real-time timeout/polling behavior tests (not synchronization hacks); kept isolated in `ucc-hardware` | **JUSTIFIED (REAL-TIMEOUT)** |
 
@@ -85,7 +85,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`11` actual `s
 ## 5. HA+-04 — Expanded Semantic Mutation Corpus (Wave HA + Wave HA+)
 
 - **Wave HA Base Corpus (`M01..M24`, `2647286`):** `22/22` applicable killed (`M02` equivalent, `M16` `UNVERIFIED`).
-- **Re-evaluation of `M02` (`arbiter.rs:548` `p0_latch` check):** Confirmed **EQUIVALENT** under the current `HardwareArbiter` invariant (`Model 1` BFS `InvLatchCoupling` verified across all `5,223` reachable states that `p0_latch == true => ownership != Claimed`, so line `542` always rejects before line `548` is reached). Retained as defense-in-depth.
+- **Re-evaluation of `M02` (`arbiter.rs:549` `p0_latch` check):** Confirmed **EQUIVALENT** under the current `HardwareArbiter` invariant (`Model 1` BFS `InvLatchCoupling` verified across all `5,223` reachable states that `p0_latch == true => ownership != Claimed`, so line `543` always rejects before line `549` is reached). Retained as defense-in-depth.
 - **Status of `M16` (`journal.rs:239` `file.sync_all()`):** Strictly **`UNVERIFIED`** (requires block-layer power-loss injection via `dm-flakey` / `strace` in Agent 4 CI).
 - **Wave HA+ Expansion (`8ca02e8`, complex concurrency/boundary/order mutations):**
 
@@ -125,7 +125,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`11` actual `s
 
 ### 7.1 Mandatory Safety Under P0 Queue Saturation (`8ca02e8`)
 - **Defect Discovered & Fixed in Wave HA+:** Previously, `ArbiterLimits::p0_limit` rejected new `P0Safety` requests with `QueueFull` even when all queued P0 entries belonged to a superseded older `epoch` (blocking `LifecycleCoordinator::shutdown()` after `engage_p0_fence`).
-- **Fix (`arbiter_queue.rs:251-267`, `arbiter.rs:648-658,732-738`):** Added `DomainQueue::prune_stale_p0(issued_epoch)` to evict and cancel (`ArbiterError::StaleEpoch`) all older-epoch P0 tasks when `q.p0.len() >= p0_limit`.
+- **Fix (`arbiter_queue.rs:251-267`, `arbiter.rs:649-659,733-739`):** Added `DomainQueue::prune_stale_p0(issued_epoch)` to evict and cancel (`ArbiterError::StaleEpoch`) all older-epoch P0 tasks when `q.p0.len() >= p0_limit`.
 - **Proof (`ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad`):** Saturates `Ec` `q.p0` to `p0_limit = 2` while `Ec` worker is held on a barrier, triggers `LifecycleCoordinator::shutdown()`, verifies stale P0 eviction while the blocker is still held, and confirms full M16 triad (`set_pwup -> set_mode_enable -> set_fans_auto`) completes cleanly (**SCENARIO TESTED** + **M26 KILLED**).
 
 ### 7.2 Multi-Checkpoint Long-Running Soak (`ha_plus_06_long_running_soak_rss_and_thread_stability` @ `8ca02e8`)
@@ -173,7 +173,7 @@ Workload: **100,000 `LeaseManager` acquire+revoke cycles** (repeatedly overflowi
 
 ## 10. HA+-09 — Adversarial Evidence Audit of Wave HA Claims
 
-| Prior Wave HA Claim | Actual Evidence Tier (`8ca02e8`) | Adversarial Correction Applied |
+| Prior Wave HA Claim | Actual Evidence Tier (`ab016ef`) | Adversarial Correction Applied |
 | :--- | :---: | :--- |
 | *"12/12 formal properties verified"* | **BOUNDED MODEL CHECKED** (Models 1, 4) / **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** (Models 2, 3, 5) / **SCENARIO TESTED** | Downgraded from blanket "formal properties" to exact per-property tiers; added genuine explicit-state BFS models + TLA+ spec (`UNEXECUTED`). |
 | *"Exhaustive interleaving verification"* | **BOUNDED MODEL CHECKED** | Restricted strictly to declared finite bounds in `ha_plus_model_checker.rs` (5,223 states for Arbiter, 1,296 traces each for `StateStore`/`LeaseManager`); arbitrary OS/memory-model interleavings remain **BLOCKED** (`Loom`). |
