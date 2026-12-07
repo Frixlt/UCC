@@ -34,6 +34,8 @@ pub enum StepApplyOutcome {
 pub enum StepError {
     #[error("mandatory baseline unreadable: {0}")]
     BaselineError(String),
+    #[error("step cancelled before hardware dispatch: {0}")]
+    CancelledBeforeStart(String),
     #[error("hardware apply failed before mutation: {0}")]
     ApplyError(String),
     #[error("hardware readback mismatch: expected {expected:?}, observed {observed:?}")]

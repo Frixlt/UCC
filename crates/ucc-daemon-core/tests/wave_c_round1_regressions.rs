@@ -258,11 +258,19 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
 fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
-    let count = HardwareDomain::ALL.len();
+    // F-06: Ec, HidLighting, and SysfsDevice share PhysicalBus::EcAcpi and serialize
+    // mutually; wedge all 4 mutually-independent physical buses concurrently.
+    let independent_domains = [
+        HardwareDomain::Ec,
+        HardwareDomain::SysfsCpu,
+        HardwareDomain::Nvml,
+        HardwareDomain::BleCooler,
+    ];
+    let count = independent_domains.len();
     let entered = Arc::new(Barrier::new(count + 1));
     let release = Arc::new(Barrier::new(count + 1));
     let mut handles = Vec::new();
-    for dom in HardwareDomain::ALL {
+    for dom in independent_domains {
         let a = Arc::clone(&arb);
         let e = Arc::clone(&entered);
         let r = Arc::clone(&release);

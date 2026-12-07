@@ -849,7 +849,20 @@ impl WindowsWmiEcBackend {
     }
 
     /// Enables or disables EC Fan Boost mode (`0x0751 BIT(6)`), preserving other bits.
+    ///
+    /// Consistent with [`crate::uwcc::UwccBackend::set_fan_boost`] and `M16.WIN-PREVIEW-SAFETY`,
+    /// enabling boost (`enabled == true`) fails closed with [`PlatformError::Unsupported`] when
+    /// `self.caps.device.fan_control` is `false` (no kernel dead-man switch). Disabling boost
+    /// (`enabled == false`) remains permitted so safe return-to-auto works.
     pub fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
+        if !self.transport.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        if enabled && !self.caps.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG,
+            ));
+        }
         let guard = self.lock_ec();
         if enabled {
             self.rmw_ec_bits_locked(&guard, ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT, 0)?;
@@ -2542,7 +2555,9 @@ mod tests {
         );
         transport.set_fail_write_reg(None);
 
-        // (c) Fail-closed manual fan write on RamFan 1.5 0x1A preserves explicit_fan_boost.
+        // (c) F-32 / M16.WIN-PREVIEW-SAFETY: set_fan_boost(true) and manual fan writes fail
+        // closed with Unsupported when caps.device.fan_control == false, while set_fan_boost(false)
+        // remains permitted to safely clear an externally latched boost bit.
         let ramfan_transport = Arc::new(MockWmiEcTransport::new(true));
         ramfan_transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
         ramfan_transport.set_reg(
@@ -2552,18 +2567,23 @@ mod tests {
         ramfan_transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
         ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
         ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        ramfan_transport.set_reg(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_BOOST_BIT);
         let ramfan_backend = WindowsWmiEcBackend::new(
             Arc::clone(&ramfan_transport) as _,
             WmiPlatformLimits::default(),
         );
-        ramfan_backend.set_fan_boost(true).unwrap();
-        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert!(!ramfan_backend.capabilities().device.fan_control);
+        assert!(matches!(
+            ramfan_backend.set_fan_boost(true),
+            Err(PlatformError::Unsupported(msg)) if msg == WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG
+        ));
+        assert!(!ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
         assert!(matches!(
             ramfan_backend.set_fan_speed_percent(0, 60),
             Err(PlatformError::Unsupported(_))
         ));
-        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
-        assert_ne!(
+        ramfan_backend.set_fan_boost(false).unwrap();
+        assert_eq!(
             ramfan_transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & ec_reg::FAN_BOOST_BIT,
             0
         );

@@ -7,8 +7,20 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = 1000;
 const MAX_DISPLAY_RESOLUTION_PX: i32 = 16384;
-const NVIDIA_CTGP_OFFSET_MIN: i32 = 0;
-const NVIDIA_CTGP_OFFSET_MAX: i32 = 1000;
+/// Minimum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
+pub const NVIDIA_CTGP_OFFSET_MIN: i32 = -50;
+/// Maximum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
+pub const NVIDIA_CTGP_OFFSET_MAX: i32 = 100;
+
+/// Validates an NVIDIA cTGP offset in Watts against the SSOT bounds (`-50..=100`).
+pub fn validate_nvidia_ctgp_offset(offset: i32) -> Result<(), ValidationError> {
+    if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset) {
+        return Err(ValidationError::Custom(format!(
+            "nvidiaCTGPOffset {offset} out of range (must be {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX})"
+        )));
+    }
+    Ok(())
+}
 const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
 
 /// Display resolution and refresh rate settings for a profile.
@@ -190,12 +202,7 @@ where
 {
     let pts = Option::<Vec<FanPoint>>::deserialize(deserializer)?.unwrap_or_default();
     for pt in &pts {
-        if pt.speed > 100 {
-            return Err(serde::de::Error::custom(format!(
-                "fan curve speed {} exceeds maximum 100%",
-                pt.speed
-            )));
-        }
+        pt.validate().map_err(serde::de::Error::custom)?;
     }
     Ok(pts)
 }
@@ -206,12 +213,7 @@ where
 {
     let pts = Option::<Vec<PumpPoint>>::deserialize(deserializer)?.unwrap_or_default();
     for pt in &pts {
-        if pt.speed > 3 {
-            return Err(serde::de::Error::custom(format!(
-                "pump curve speed {} exceeds maximum safe level 3 (12V forbidden)",
-                pt.speed
-            )));
-        }
+        pt.validate().map_err(serde::de::Error::custom)?;
     }
     Ok(pts)
 }
@@ -653,7 +655,7 @@ impl<'de> Deserialize<'de> for UccProfile {
                 keyboard.keyboard_profile_id = sel.clone();
             }
         }
-        Ok(Self {
+        let profile = Self {
             id: wire.id,
             name: wire.name,
             description: wire.description,
@@ -670,7 +672,11 @@ impl<'de> Deserialize<'de> for UccProfile {
             selected_keyboard_profile: wire.selected_keyboard_profile,
             charging,
             extra: wire.extra,
-        })
+        };
+        profile
+            .validate_serde_invariants()
+            .map_err(serde::de::Error::custom)?;
+        Ok(profile)
     }
 }
 
@@ -732,15 +738,18 @@ impl UccProfile {
         }
     }
 
-    /// Validates the profile against all domain invariants:
-    /// - Non-empty profile `id` and `name`
-    /// - Display brightness, refresh rate, and resolution when enabled
-    /// - CPU limits, frequency bounds, core selection, governor/EPP charset, TCC `max_temp_c`
-    /// - ODM power limits (TDP range and monotonicity)
-    /// - NVIDIA cTGP offset (`0..=1000`) and Dynamic Boost (`0..=25`)
-    /// - Fan speed, pump voltage, and curve/pump monotonicity
-    /// - Charging policy thresholds
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    /// Enforces hard structural and safety invariants during `UccProfile::deserialize` (`F-07`):
+    /// - Non-empty `id` and `name`
+    /// - NVIDIA cTGP offset (`-50..=100` SSOT) and Dynamic Boost (`0..=25`)
+    /// - No reserved key shadowing in `extra` / `keyboard.extra`
+    /// - Display bounds (`ProfileDisplay::validate`)
+    /// - CPU scalar bounds (`ProfileCpu::validate` without legacy TDP monotonicity)
+    /// - Per-point fan/pump safety bounds and forbidden `PumpVoltage::V12` rejection
+    ///
+    /// Legacy cross-entry monotonicity (TDP/fan curves) and charging threshold bounds remain
+    /// enforced by [`Self::validate`] so `ucc-config` can quarantine a single quirky v1.x
+    /// legacy profile without rejecting the entire `settings.json` file.
+    fn validate_serde_invariants(&self) -> Result<(), ValidationError> {
         if self.id.trim().is_empty() {
             return Err(ValidationError::Custom(
                 "profile id must not be empty".to_string(),
@@ -752,11 +761,7 @@ impl UccProfile {
             ));
         }
         if let Some(offset) = self.nvidia_ctgp_offset {
-            if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset) {
-                return Err(ValidationError::Custom(format!(
-                    "nvidiaCTGPOffset {offset} out of range (must be {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX})"
-                )));
-            }
+            validate_nvidia_ctgp_offset(offset)?;
         }
         if let Some(boost_w) = self.nvidia_dynamic_boost_w {
             if boost_w > NVIDIA_DYNAMIC_BOOST_MAX_W {
@@ -806,6 +811,40 @@ impl UccProfile {
             }
         }
         self.display.validate()?;
+        self.cpu.validate(&[])?;
+        if let Some(speed) = self.fan.manual_fan_speed {
+            if speed > 100 {
+                return Err(ValidationError::InvalidFanSpeed { speed });
+            }
+        }
+        if let Some(voltage) = self.fan.manual_pump_voltage {
+            PumpVoltage::from_discrete_code(voltage)?;
+        }
+        for pt in self
+            .fan
+            .table_cpu
+            .iter()
+            .chain(self.fan.table_gpu.iter())
+            .chain(self.fan.table_water_cooler_fan.iter())
+        {
+            pt.validate()?;
+        }
+        for pt in &self.fan.table_pump {
+            pt.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Validates the profile against all domain invariants:
+    /// - Non-empty profile `id` and `name`
+    /// - Display brightness, refresh rate, and resolution when enabled
+    /// - CPU limits, frequency bounds, core selection, governor/EPP charset, TCC `max_temp_c`
+    /// - ODM power limits (TDP range and monotonicity)
+    /// - NVIDIA cTGP offset (`-50..=100`) and Dynamic Boost (`0..=25`)
+    /// - Fan speed, pump voltage, and curve/pump monotonicity
+    /// - Charging policy thresholds (`20..=95` / `20..=100`, `start < end`)
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_serde_invariants()?;
         self.cpu.validate(&self.odm_power_limits)?;
         self.fan.validate()?;
         self.charging.validate()?;

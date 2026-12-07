@@ -19,7 +19,7 @@ use ucc_core::execution::{JournalEntry, WriteState};
 use crate::journal::TxJournal;
 
 /// Ensures `path`'s parent directory exists and fsyncs the parent directory on Unix
-/// so atomic renames and newly created journal/settings files are crash-durable.
+/// so atomic renames and newly created journal/settings files are crash-durable (`F-36`).
 pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
@@ -27,9 +27,14 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        let dir = std::fs::File::open(parent)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("journal parent '{}' is not a directory", parent.display()),
+            ));
         }
+        dir.sync_all()?;
     }
     Ok(())
 }

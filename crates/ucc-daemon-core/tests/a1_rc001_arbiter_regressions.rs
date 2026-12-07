@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Regression tests for WP-A1-1 / A1-RC-001 (`F-02`, `F-06`, `F-29`):
+//! - `F-02`: Atomic `(OwnershipState, p0_latch, epoch)` packing, synchronized enqueue (zero
+//!   spurious `StaleEpoch` for `P0Safety` vs `engage_p0_fence`), `in_flight` published before
+//!   `TASK_STARTED`, and `claim_ownership()` quiescence check across ALL 6 `HardwareDomain::ALL`.
+//! - `F-06`: `PhysicalConflictSet` mutual exclusion across `Ec`, `HidLighting`, and `SysfsDevice`
+//!   while allowing `SysfsCpu`/`Nvml`/`BleCooler` parallelism; `ports.rs` alignment with
+//!   `ucc_core::execution::CommandPort` (`ArbiterCommandPort`).
+//! - `F-29`: TLA+ spec & cfg traceability checks and honest bounded-verification coverage.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use ucc_contracts::OwnershipState;
+use ucc_core::clock::{AwakeDeadline, AwakeInstant, OpDeadline};
+use ucc_core::execution::{
+    AuthToken, CancelOutcome, CommandPort, DispatchReject, EffectCommand, OffloadLane, OpId,
+    ResourceKey, ResourceValue,
+};
+use ucc_daemon_core::arbiter::{
+    ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, HardwareArbiter, HardwareDomain,
+    PhysicalBus, PhysicalConflictSet,
+};
+use ucc_daemon_core::ports::{lane_to_domain, ArbiterCommandPort, UnboundHardwarePort};
+
+// ============================================================================
+// F-02 Regressions
+// ============================================================================
+
+#[test]
+fn f02_p0_latch_is_atomically_coupled_with_ownership_and_epoch() {
+    let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+    assert!(!arbiter.p0_latch_active());
+    assert_eq!(arbiter.ownership(), OwnershipState::Free);
+
+    let e1 = arbiter.claim_ownership().expect("initial claim");
+    assert_eq!(arbiter.ownership(), OwnershipState::Claimed(e1));
+    assert!(!arbiter.p0_latch_active());
+
+    let e2 = arbiter.engage_p0_fence(OwnershipState::Revoking(0));
+    assert!(e2 > e1);
+    assert_eq!(arbiter.ownership(), OwnershipState::Revoking(e2));
+    assert!(arbiter.p0_latch_active());
+
+    let e3 = arbiter.claim_ownership().expect("reclaim after fence");
+    assert!(e3 > e2);
+    assert_eq!(arbiter.ownership(), OwnershipState::Claimed(e3));
+    assert!(!arbiter.p0_latch_active());
+}
+
+#[test]
+fn f02_p0_safety_concurrent_with_engage_p0_fence_does_not_hit_toctou_stale_epoch() {
+    // Stress concurrent `execute_sync(..., P0Safety)` against `engage_p0_fence()` while
+    // `Ec` worker is idle (not backed up by old-epoch tasks). With ownership/epoch read
+    // synchronized with enqueue under `ownership_tx`, a P0Safety call that enters after
+    // `engage_p0_fence` gets the new epoch and executes instead of failing with StaleEpoch.
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+
+    for round in 0..40 {
+        let _ = arbiter.claim_ownership().expect("claim");
+        let start = Arc::new(Barrier::new(2));
+        let s1 = Arc::clone(&start);
+        let a1 = Arc::clone(&arbiter);
+
+        let fence_thr = thread::spawn(move || {
+            s1.wait();
+            a1.engage_p0_fence(OwnershipState::Fenced(0))
+        });
+
+        start.wait();
+        let p0_res = arbiter.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P0Safety,
+            None,
+            Duration::from_secs(2),
+            |tok| tok.issued_epoch(),
+        );
+        let fence_ep = fence_thr.join().expect("fence thread");
+
+        match p0_res {
+            Ok(ran_ep) => {
+                // Either ran in pre-fence epoch (before fence took ownership_tx) or post-fence epoch.
+                assert!(
+                    ran_ep == fence_ep || ran_ep + 1 == fence_ep,
+                    "round {round}: unexpected epoch {ran_ep} vs fence {fence_ep}"
+                );
+            }
+            Err(ArbiterError::StaleEpoch {
+                issued_epoch,
+                current_epoch,
+            }) => {
+                // Only legitimately possible if P0 enqueued in epoch k and fence bumped to k+1
+                // before worker popped it; NEVER allowed to see issued_epoch > current_epoch.
+                assert!(
+                    issued_epoch < current_epoch && current_epoch == fence_ep,
+                    "round {round}: invalid StaleEpoch {issued_epoch} vs {current_epoch}"
+                );
+            }
+            Err(other) => panic!("round {round}: unexpected P0Safety error: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn f02_claim_ownership_rejects_in_flight_on_every_non_ec_domain() {
+    // Verify F-02 Path B: `claim_ownership()` MUST check `in_flight` across ALL 6 domains
+    // in `HardwareDomain::ALL`, not just `HardwareDomain::Ec`.
+    for domain in HardwareDomain::ALL {
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let _ = arbiter.claim_ownership().expect("initial claim");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let e_c = Arc::clone(&entered);
+        let r_c = Arc::clone(&release);
+        let arb_c = Arc::clone(&arbiter);
+
+        let worker_task = thread::spawn(move || {
+            arb_c.execute_sync(
+                domain,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                move |_tok| {
+                    e_c.wait();
+                    r_c.wait();
+                },
+            )
+        });
+
+        entered.wait();
+        let fence_ep = arbiter.engage_p0_fence(OwnershipState::Fenced(0));
+        let claim_res = arbiter.claim_ownership();
+        assert!(
+            matches!(
+                claim_res,
+                Err(ArbiterError::Fenced {
+                    domain: d,
+                    ownership: OwnershipState::Fenced(ep),
+                }) if d == domain.as_str() && ep == fence_ep
+            ),
+            "claim_ownership must refuse while `{}` is in_flight, got: {claim_res:?}",
+            domain.as_str()
+        );
+
+        release.wait();
+        worker_task.join().expect("join").expect("task ok");
+
+        // Once the in-flight task finishes, `claim_ownership()` MUST immediately succeed.
+        let reclaimed = arbiter
+            .claim_ownership()
+            .expect("claim must succeed once domain is quiescent");
+        assert!(reclaimed > fence_ep);
+    }
+}
+
+#[test]
+fn f02_claim_ownership_rejects_non_empty_queue_on_non_ec_domain() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let _ = arbiter.claim_ownership().expect("claim");
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let e_c = Arc::clone(&entered);
+    let r_c = Arc::clone(&release);
+    let arb1 = Arc::clone(&arbiter);
+
+    // Block Nvml worker with an in-flight task, then enqueue a second task behind it.
+    let t1 = thread::spawn(move || {
+        arb1.execute_sync(
+            HardwareDomain::Nvml,
+            ArbiterPriority::P1ProfileTx,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                e_c.wait();
+                r_c.wait();
+            },
+        )
+    });
+    entered.wait();
+
+    let arb2 = Arc::clone(&arbiter);
+    let t2 = thread::spawn(move || {
+        arb2.execute_sync(
+            HardwareDomain::Nvml,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| (),
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while arbiter.queued_count(HardwareDomain::Nvml) == 0 {
+        assert!(std::time::Instant::now() < wait_deadline);
+        thread::yield_now();
+    }
+
+    let _ = arbiter.engage_p0_fence(OwnershipState::Fenced(0));
+    assert!(matches!(
+        arbiter.claim_ownership(),
+        Err(ArbiterError::Fenced { domain: "nvml", .. })
+    ));
+
+    release.wait();
+    let _ = t1.join().expect("t1 join");
+    let _ = t2.join().expect("t2 join");
+    arbiter
+        .claim_ownership()
+        .expect("claim succeeds after nvml drains");
+}
+
+// ============================================================================
+// F-06 Regressions: PhysicalConflictSet & CommandPort Alignment
+// ============================================================================
+
+#[test]
+fn f06_physical_conflict_set_serializes_ec_hid_lighting_and_sysfs_device() {
+    assert_eq!(
+        PhysicalConflictSet::bus_for(HardwareDomain::Ec),
+        PhysicalBus::EcAcpi
+    );
+    assert_eq!(
+        PhysicalConflictSet::bus_for(HardwareDomain::HidLighting),
+        PhysicalBus::EcAcpi
+    );
+    assert_eq!(
+        PhysicalConflictSet::bus_for(HardwareDomain::SysfsDevice),
+        PhysicalBus::EcAcpi
+    );
+    assert!(PhysicalConflictSet::conflicts_with(
+        HardwareDomain::Ec,
+        HardwareDomain::HidLighting
+    ));
+    assert!(PhysicalConflictSet::conflicts_with(
+        HardwareDomain::Ec,
+        HardwareDomain::SysfsDevice
+    ));
+    assert!(PhysicalConflictSet::conflicts_with(
+        HardwareDomain::HidLighting,
+        HardwareDomain::SysfsDevice
+    ));
+    assert!(!PhysicalConflictSet::conflicts_with(
+        HardwareDomain::Ec,
+        HardwareDomain::SysfsCpu
+    ));
+    assert!(DomainMask::EC_ACPI_CONFLICT.contains(HardwareDomain::Ec));
+    assert!(DomainMask::EC_ACPI_CONFLICT.contains(HardwareDomain::HidLighting));
+    assert!(DomainMask::EC_ACPI_CONFLICT.contains(HardwareDomain::SysfsDevice));
+    assert!(HardwareDomain::Ec
+        .conflict_mask()
+        .intersects(HardwareDomain::HidLighting.mask()));
+
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+
+    let active_ec_acpi = Arc::new(AtomicUsize::new(0));
+    let max_overlap = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for domain in [
+        HardwareDomain::Ec,
+        HardwareDomain::HidLighting,
+        HardwareDomain::SysfsDevice,
+    ] {
+        for _ in 0..8 {
+            let a = Arc::clone(&arbiter);
+            let act = Arc::clone(&active_ec_acpi);
+            let max_ov = Arc::clone(&max_overlap);
+            handles.push(thread::spawn(move || {
+                a.execute_sync(
+                    domain,
+                    ArbiterPriority::P2Interactive,
+                    None,
+                    Duration::from_secs(5),
+                    move |_tok| {
+                        let now = act.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_ov.fetch_max(now, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(2));
+                        act.fetch_sub(1, Ordering::SeqCst);
+                    },
+                )
+                .expect("conflict-serialized task succeeds");
+            }));
+        }
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+    assert_eq!(
+        max_overlap.load(Ordering::SeqCst),
+        1,
+        "Ec, HidLighting, and SysfsDevice MUST NEVER overlap on PhysicalBus::EcAcpi"
+    );
+}
+
+#[test]
+fn f06_non_conflicting_domains_execute_in_parallel() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+
+    // Ec (EcAcpi) and SysfsCpu (CpuSysfs) are on disjoint physical buses and must rendezvous.
+    let rendezvous = Arc::new(Barrier::new(2));
+    let r1 = Arc::clone(&rendezvous);
+    let r2 = Arc::clone(&rendezvous);
+    let a1 = Arc::clone(&arbiter);
+    let a2 = Arc::clone(&arbiter);
+
+    let t1 = thread::spawn(move || {
+        a1.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                r1.wait();
+            },
+        )
+    });
+    let t2 = thread::spawn(move || {
+        a2.execute_sync(
+            HardwareDomain::SysfsCpu,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                r2.wait();
+            },
+        )
+    });
+
+    t1.join().expect("t1").expect("ec task ok");
+    t2.join().expect("t2").expect("sysfs_cpu task ok");
+}
+
+#[test]
+fn f06_arbiter_command_port_aligns_with_ucc_core_command_port() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let epoch = arbiter.claim_ownership().expect("claim");
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_c = Arc::clone(&called);
+    let port = ArbiterCommandPort::new(Arc::clone(&arbiter), Duration::from_secs(2), move |cmd| {
+        assert_eq!(cmd.op_id, OpId(42));
+        called_c.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+
+    assert_eq!(lane_to_domain(OffloadLane::Profile), HardwareDomain::Ec);
+    assert_eq!(
+        lane_to_domain(OffloadLane::Lighting),
+        HardwareDomain::HidLighting
+    );
+    assert_eq!(
+        lane_to_domain(OffloadLane::Charging),
+        HardwareDomain::SysfsDevice
+    );
+
+    let cmd = EffectCommand {
+        op_id: OpId(42),
+        lane: OffloadLane::Profile,
+        resource: ResourceKey::new("ec.tdp"),
+        target: ResourceValue::U64(45),
+        deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
+    };
+
+    // Stale generation is rejected fail-closed.
+    let stale_err = port.dispatch(
+        cmd.clone(),
+        AuthToken {
+            principal: "uid:1000".into(),
+            generation: epoch + 10,
+        },
+    );
+    assert!(matches!(
+        stale_err,
+        Err(DispatchReject::StaleGeneration { .. })
+    ));
+    assert!(!called.load(Ordering::SeqCst));
+
+    // Valid generation executes through HardwareArbiter and returns OpReceipt.
+    let receipt = port
+        .dispatch(
+            cmd.clone(),
+            AuthToken {
+                principal: "uid:1000".into(),
+                generation: epoch,
+            },
+        )
+        .expect("dispatch ok");
+    assert_eq!(receipt.op_id, OpId(42));
+    assert_eq!(receipt.owner_generation, epoch);
+    assert!(called.load(Ordering::SeqCst));
+    assert_eq!(port.cancel(OpId(42)), CancelOutcome::AlreadyCompleted);
+    assert_eq!(port.cancel(OpId(999)), CancelOutcome::NotFound);
+
+    // UnboundHardwarePort also implements CommandPort fail-closed.
+    let unbound = UnboundHardwarePort;
+    assert_eq!(
+        unbound.dispatch(
+            cmd,
+            AuthToken {
+                principal: "uid:1000".into(),
+                generation: epoch,
+            }
+        ),
+        Err(DispatchReject::Unauthorized)
+    );
+    assert_eq!(unbound.cancel(OpId(42)), CancelOutcome::NotFound);
+}

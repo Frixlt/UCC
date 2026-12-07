@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use ucc_contracts::{LeaseHandle, MAX_LEASE_TTL_MS};
+use ucc_core::clock::OpDeadline;
 
 /// Configurable quota limits enforced by `LeaseManager` (`M16 §4.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub struct LeaseSnapshot {
     pub(crate) handle: LeaseHandle,
     pub(crate) is_core: bool,
     pub(crate) kind: SnapshotKind,
+    pub(crate) deadline: Option<OpDeadline>,
 }
 
 impl LeaseSnapshot {
@@ -90,9 +92,13 @@ pub(crate) struct LeaseState {
     pub(crate) next_lease_id: u64,
     pub(crate) next_seq: u64,
     pub(crate) generation: u64,
-    /// Conservative lower bound on active lease expiries (`u64::MAX` when none have TTL).
+    /// Conservative lower bound on active lease awake expiries (`u64::MAX` when none have TTL).
     pub(crate) min_expiry_awake_ns: u64,
+    /// Whether any active lease carries an `OpDeadline::Boot` (`F-05`).
+    pub(crate) has_boot_deadlines: bool,
     pub(crate) leases: BTreeMap<u64, LeaseHandle>,
+    /// Per-lease typed `OpDeadline::{Awake, Boot}` for sleep- and reboot-safe expiry (`F-05`).
+    pub(crate) lease_deadlines: BTreeMap<u64, OpDeadline>,
     /// Lease IDs granted true `Zone1Core` status (prevents spoofed `internal:*` from consuming core slots).
     pub(crate) core_lease_ids: BTreeSet<u64>,
     /// Bounded highest revoked generation per `connection_id` with LRU ticket (`ADR-11`).
@@ -108,7 +114,9 @@ impl Default for LeaseState {
             next_seq: 1,
             generation: 0,
             min_expiry_awake_ns: u64::MAX,
+            has_boot_deadlines: false,
             leases: BTreeMap::new(),
+            lease_deadlines: BTreeMap::new(),
             core_lease_ids: BTreeSet::new(),
             revoked_sessions: HashMap::new(),
             revoked_order: BTreeMap::new(),

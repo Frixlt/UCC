@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `CapabilityRegistry` and `TelemetryStore` (P4 sensor ingestion & 3-second sensor watchdog)
-//! (`M16.CORE`, `M16 §1.3`, `§1.4`).
+//! `CapabilityRegistry` and `TelemetryStore` (P4 sensor ingestion & 3-second sensor watchdog
+//! with `Awake` and `BootTimestamp` / `OpDeadline` tracking) (`M16.CORE`, `M16 §1.3`, `§1.4`, `F-05`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use ucc_contracts::{CapabilityAvailability, CapabilityDescriptor, CapabilitySnapshot};
+use ucc_core::clock::{AwakeDeadline, AwakeInstant, BootTimestamp, CalendarTimestamp, OpDeadline};
 
 use crate::state::{Observation, StateStore, TelemetryPatchOutcome, ThermalSafetyState};
 
@@ -88,13 +89,21 @@ impl CapabilityRegistry {
     }
 }
 
-/// `TelemetryStore` publishes P4 sensor samples and enforces the 3-second sensor watchdog (`M16 §1.3`, `§1.4`).
+#[derive(Debug, Default)]
+struct TelemetryBootClockState {
+    last_boot_timestamp: Option<BootTimestamp>,
+    watchdog_boot_deadline: Option<OpDeadline>,
+}
+
+/// `TelemetryStore` publishes P4 sensor samples and enforces the 3-second sensor watchdog
+/// across both `Awake` and `BootTimestamp` (`OpDeadline::{Awake, Boot}`) axes (`M16 §1.3`, `§1.4`, `F-05`).
 pub struct TelemetryStore {
     state_store: Arc<StateStore>,
     watchdog_armed_at_ns: AtomicU64,
     watchdog_tripped_at_ns: AtomicU64,
     cpu_temp_seen: AtomicBool,
     gpu_temp_seen: AtomicBool,
+    boot_clock: Mutex<TelemetryBootClockState>,
 }
 
 /// Raw telemetry sample produced by background P4 polling.
@@ -121,6 +130,7 @@ impl TelemetryStore {
             watchdog_tripped_at_ns: AtomicU64::new(0),
             cpu_temp_seen: AtomicBool::new(false),
             gpu_temp_seen: AtomicBool::new(false),
+            boot_clock: Mutex::new(TelemetryBootClockState::default()),
         }
     }
 
@@ -128,6 +138,77 @@ impl TelemetryStore {
     pub fn arm_watchdog(&self, now_awake_ns: u64) {
         self.watchdog_armed_at_ns
             .fetch_max(now_awake_ns, Ordering::AcqRel);
+    }
+
+    /// Arms or re-arms the 3-second sensor watchdog across both `Awake` and `BootTimestamp` axes (`F-05`).
+    pub fn arm_watchdog_boot(&self, now_awake_ns: u64, now_boot: BootTimestamp) {
+        self.arm_watchdog(now_awake_ns);
+        let mut guard = self.boot_clock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_boot_timestamp = Some(now_boot);
+        if now_boot.boot_id != [0u8; 16] {
+            let deadline_ns = now_boot.boot_ns.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS);
+            guard.watchdog_boot_deadline = Some(OpDeadline::Boot(BootTimestamp::new(
+                now_boot.boot_id,
+                deadline_ns,
+            )));
+        }
+    }
+
+    /// Returns the most recent `BootTimestamp` observed by `TelemetryStore` (`F-05`).
+    #[must_use]
+    pub fn last_boot_timestamp(&self) -> Option<BootTimestamp> {
+        self.boot_clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_boot_timestamp
+    }
+
+    /// Returns the current watchdog [`OpDeadline`] (`OpDeadline::Boot` if armed/sampled with a
+    /// valid `BootTimestamp`, otherwise `OpDeadline::Awake`) (`F-05`).
+    #[must_use]
+    pub fn watchdog_deadline(&self) -> OpDeadline {
+        if let Some(dl) = self
+            .boot_clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watchdog_boot_deadline
+        {
+            return dl;
+        }
+        let armed_at = self.watchdog_armed_at_ns.load(Ordering::Acquire);
+        let snap = self.state_store.load();
+        let last_ref = snap
+            .observed
+            .freshness
+            .last_valid_temperature_ns
+            .map_or(armed_at, |t| t.max(armed_at));
+        OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(
+            last_ref.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS),
+        )))
+    }
+
+    /// Publishes a P4 telemetry sample alongside its reboot-safe [`BootTimestamp`] (`F-05`).
+    pub fn publish_sample_with_boot(
+        &self,
+        sample: TelemetrySampleInput,
+        boot_ts: BootTimestamp,
+    ) -> TelemetryPatchOutcome {
+        let has_valid_temp = sample.cpu_temp_c.is_some_and(is_valid_temperature_c)
+            || sample.gpu_temp_c.is_some_and(is_valid_temperature_c);
+        let cancelled = sample.cancelled;
+        let outcome = self.publish_sample(sample);
+        if !cancelled {
+            let mut guard = self.boot_clock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_boot_timestamp = Some(boot_ts);
+            if has_valid_temp && boot_ts.boot_id != [0u8; 16] {
+                let deadline_ns = boot_ts.boot_ns.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS);
+                guard.watchdog_boot_deadline = Some(OpDeadline::Boot(BootTimestamp::new(
+                    boot_ts.boot_id,
+                    deadline_ns,
+                )));
+            }
+        }
+        outcome
     }
 
     /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
@@ -295,6 +376,59 @@ impl TelemetryStore {
     where
         F: FnOnce(),
     {
+        self.evaluate_sensor_watchdog_inner(now_awake_ns, None, on_escalate)
+    }
+
+    /// Dual-clock watchdog evaluation checking both `Awake` and `OpDeadline::Boot` (`BootTimestamp`)
+    /// so elapsed S3/S4 sleep or boot incarnation change trips the watchdog until re-armed (`F-05`).
+    pub fn evaluate_sensor_watchdog_dual(
+        &self,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> ThermalSafetyState {
+        self.evaluate_sensor_watchdog_dual_with(now_awake_ns, now_boot, || {})
+    }
+
+    /// Dual-clock watchdog evaluation with `on_escalate` callback (`F-05`).
+    pub fn evaluate_sensor_watchdog_dual_with<F>(
+        &self,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+        on_escalate: F,
+    ) -> ThermalSafetyState
+    where
+        F: FnOnce(),
+    {
+        self.evaluate_sensor_watchdog_inner(now_awake_ns, Some(now_boot), on_escalate)
+    }
+
+    fn is_boot_deadline_expired(&self, now_awake_ns: u64, now_boot: Option<BootTimestamp>) -> bool {
+        let Some(boot_now) = now_boot else {
+            return false;
+        };
+        let dl = self
+            .boot_clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watchdog_boot_deadline;
+        dl.is_some_and(|d| {
+            d.is_expired(
+                AwakeInstant::from_nanos(now_awake_ns),
+                boot_now,
+                CalendarTimestamp(0),
+            )
+        })
+    }
+
+    fn evaluate_sensor_watchdog_inner<F>(
+        &self,
+        now_awake_ns: u64,
+        now_boot: Option<BootTimestamp>,
+        on_escalate: F,
+    ) -> ThermalSafetyState
+    where
+        F: FnOnce(),
+    {
         let armed_at = self.watchdog_armed_at_ns.load(Ordering::Acquire);
         let mut escalated = false;
         let mut result_state = ThermalSafetyState::Normal;
@@ -306,8 +440,9 @@ impl TelemetryStore {
             .freshness
             .last_valid_temperature_ns
             .map_or(armed_at, |t| t.max(armed_at));
-        let expired = now_awake_ns.saturating_sub(last_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
-        if !expired {
+        let awake_expired = now_awake_ns.saturating_sub(last_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
+        let boot_expired = self.is_boot_deadline_expired(now_awake_ns, now_boot);
+        if !awake_expired && !boot_expired {
             return snap.observed.thermal_safety;
         }
         if matches!(
@@ -326,7 +461,10 @@ impl TelemetryStore {
                 .freshness
                 .last_valid_temperature_ns
                 .map_or(cur_armed, |t| t.max(cur_armed));
-            if now_awake_ns.saturating_sub(cur_ref) > SENSOR_WATCHDOG_TIMEOUT_NS
+            let cur_awake_expired =
+                now_awake_ns.saturating_sub(cur_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
+            let cur_boot_expired = self.is_boot_deadline_expired(now_awake_ns, now_boot);
+            if (cur_awake_expired || cur_boot_expired)
                 && !matches!(
                     st.observed.thermal_safety,
                     ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency

@@ -58,17 +58,17 @@ fn regression_temperature_filter_rejects_nan_inf_and_invalid_alpha() {
 
 #[test]
 fn regression_nvidia_ctgp_offset_validation_range() {
-    for valid in [0, 15, 500, 1000] {
+    for valid in [-50, -10, 0, 15, 100] {
         let mut p = UccProfile::new("ctgp-ok", "cTGP OK");
         p.nvidia_ctgp_offset = Some(valid);
         assert!(p.validate().is_ok(), "offset {valid} should be valid");
     }
-    for invalid in [-100, -1, 1001, i32::MAX, i32::MIN] {
+    for invalid in [-100, -51, 101, 500, 1000, i32::MAX, i32::MIN] {
         let mut p = UccProfile::new("ctgp-bad", "cTGP Bad");
         p.nvidia_ctgp_offset = Some(invalid);
         assert!(
             p.validate().is_err(),
-            "offset {invalid} outside 0..=1000 must fail validate()"
+            "offset {invalid} outside -50..=100 must fail validate()"
         );
     }
 }

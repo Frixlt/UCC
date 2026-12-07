@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Helper and query operations for [`super::LeaseManager`].
+//! Helper, query, and dual-clock (`OpDeadline::{Awake, Boot}` / `BootTimestamp`) operations
+//! for [`super::LeaseManager`] (`F-05`, `C02`, `C08`).
 
-use ucc_contracts::{LeaseHandle, LeasePriority, LeaseResource, TrustZone};
+use ucc_contracts::{
+    AuthContext, LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, TrustZone,
+};
+use ucc_core::clock::{AwakeDeadline, AwakeInstant, BootTimestamp, OpDeadline};
 
 use super::LeaseManager;
-use crate::lease_types::LeaseState;
+use crate::lease_types::{LeaseError, LeaseSnapshot, LeaseState, SnapshotKind};
 
 impl LeaseManager {
     /// Returns the maximum numeric `"rank"` across all active `PowerInhibit` leases (`M16 §4.4`).
@@ -17,6 +21,278 @@ impl LeaseManager {
             .filter(|h| h.resource == LeaseResource::PowerInhibit)
             .filter_map(|h| h.payload.get("rank").and_then(serde_json::Value::as_u64))
             .max()
+    }
+
+    /// Acquires or upserts a lease bound to either `OpDeadline::Boot` (`use_boot_clock == true`,
+    /// expiring across S3/S4 sleep and reboot) or `OpDeadline::Awake` (`F-05`, `C02`, `C08`).
+    pub fn acquire_with_deadline(
+        &self,
+        req: LeaseRequest,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+        use_boot_clock: bool,
+    ) -> Result<(LeaseHandle, Option<LeaseSnapshot>), LeaseError> {
+        self.acquire_internal(req, now_awake_ns, Some(now_boot), use_boot_clock)
+    }
+
+    /// Acquires or upserts a lease whose TTL is enforced on the reboot- and sleep-safe
+    /// `OpDeadline::Boot` axis (`F-05`, `C02`, `C08`).
+    pub fn acquire_boot(
+        &self,
+        req: LeaseRequest,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Result<LeaseHandle, LeaseError> {
+        self.acquire_with_deadline(req, now_awake_ns, now_boot, true)
+            .map(|(h, _)| h)
+    }
+
+    /// Returns the typed [`OpDeadline`] bound to `lease_id`, if active and TTL-bounded (`F-05`).
+    #[must_use]
+    pub fn lease_deadline(&self, lease_id: u64) -> Option<OpDeadline> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lease_deadlines
+            .get(&lease_id)
+            .copied()
+    }
+
+    /// Expires all leases whose `OpDeadline::Awake` or `OpDeadline::Boot` elapsed at
+    /// `(now_awake_ns, now_boot)` — expiring `Boot`-axis leases across S3 sleep and reboot (`F-05`).
+    pub fn expire_due_dual(&self, now_awake_ns: u64, now_boot: BootTimestamp) -> Vec<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::expire_due_locked_dual(&mut st, now_awake_ns, Some(now_boot))
+    }
+
+    /// Returns `(generation, active_leases)` after pruning both `Awake` and `Boot` expired leases.
+    #[must_use]
+    pub fn active_leases_dual(
+        &self,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> (u64, Vec<LeaseHandle>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        (st.generation, st.leases.values().cloned().collect())
+    }
+
+    /// Returns the number of non-expired leases at `(now_awake_ns, now_boot)` without mutating state.
+    #[must_use]
+    pub fn active_count_dual(&self, now_awake_ns: u64, now_boot: BootTimestamp) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if now_awake_ns < st.min_expiry_awake_ns && !st.has_boot_deadlines {
+            return st.leases.len();
+        }
+        st.leases
+            .values()
+            .filter(|h| {
+                !Self::is_lease_expired(
+                    h,
+                    st.lease_deadlines.get(&h.lease_id),
+                    now_awake_ns,
+                    Some(now_boot),
+                )
+            })
+            .count()
+    }
+
+    /// Resolves the highest-precedence active lease for `resource` at `(now_awake_ns, now_boot)`.
+    #[must_use]
+    pub fn effective_lease_dual(
+        &self,
+        resource: &LeaseResource,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Option<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        st.leases
+            .values()
+            .filter(|h| &h.resource == resource)
+            .max_by_key(|h| (h.priority, h.is_active_console, h.acquired_seq))
+            .cloned()
+    }
+
+    /// Dual-clock renewal preserving whether `lease_id` uses `OpDeadline::Boot` or `OpDeadline::Awake`.
+    pub fn renew_dual(
+        &self,
+        lease_id: u64,
+        caller: &AuthContext,
+        ttl_ms: u64,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Result<LeaseHandle, LeaseError> {
+        let invalid_ttl = || LeaseError::InvalidTtl {
+            ttl_ms,
+            max_ttl_ms: self.quotas.max_ttl_ms,
+        };
+        if ttl_ms == 0 || ttl_ms > self.quotas.max_ttl_ms {
+            return Err(invalid_ttl());
+        }
+        let ttl_ns = ttl_ms.checked_mul(1_000_000).ok_or_else(invalid_ttl)?;
+        let new_awake_exp = now_awake_ns.checked_add(ttl_ns).ok_or_else(invalid_ttl)?;
+        let new_boot_exp = now_boot
+            .boot_ns
+            .checked_add(ttl_ns)
+            .ok_or_else(invalid_ttl)?;
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        let Some(existing) = st.leases.get(&lease_id) else {
+            return Err(LeaseError::NotFound { lease_id });
+        };
+        if existing.priority == LeasePriority::Safety && caller.trust_zone != TrustZone::Zone1Core {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        let is_owner = existing.principal == caller.principal.quota_key;
+        let is_admin =
+            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
+        if !is_owner && !is_admin {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        let was_boot = matches!(st.lease_deadlines.get(&lease_id), Some(OpDeadline::Boot(_)));
+        let updated = {
+            let entry = st
+                .leases
+                .get_mut(&lease_id)
+                .ok_or(LeaseError::NotFound { lease_id })?;
+            entry.expires_at_awake_ns = Some(new_awake_exp);
+            entry.clone()
+        };
+        let new_deadline = if was_boot && now_boot.boot_id != [0u8; 16] {
+            st.has_boot_deadlines = true;
+            OpDeadline::Boot(BootTimestamp::new(now_boot.boot_id, new_boot_exp))
+        } else {
+            OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_awake_exp)))
+        };
+        st.lease_deadlines.insert(lease_id, new_deadline);
+        st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
+        st.generation = st.generation.saturating_add(1);
+        Ok(updated)
+    }
+
+    /// Dual-clock authorized release returning a rollback snapshot (`F-05`).
+    pub fn release_authorized_with_snapshot_dual(
+        &self,
+        lease_id: u64,
+        caller: &AuthContext,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Result<LeaseSnapshot, LeaseError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        let Some(existing) = st.leases.get(&lease_id) else {
+            return Err(LeaseError::NotFound { lease_id });
+        };
+        if existing.priority == LeasePriority::Safety && caller.trust_zone != TrustZone::Zone1Core {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        let is_owner = existing.principal == caller.principal.quota_key;
+        let is_admin =
+            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
+        if !is_owner && !is_admin {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        let removed = st
+            .leases
+            .remove(&lease_id)
+            .ok_or(LeaseError::NotFound { lease_id })?;
+        let is_core = st.core_lease_ids.remove(&lease_id);
+        let deadline = st.lease_deadlines.remove(&lease_id);
+        Self::finish_removal(&mut st, true);
+        Ok(LeaseSnapshot {
+            kind: SnapshotKind::Removed,
+            handle: removed,
+            is_core,
+            deadline,
+        })
+    }
+
+    /// Dual-clock profile-bound revocation with rollback snapshots (`F-05`, `F-12`).
+    pub fn revoke_profile_bound_with_snapshots_dual(
+        &self,
+        resource: &LeaseResource,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Vec<LeaseSnapshot> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        let ids: Vec<u64> = st
+            .leases
+            .iter()
+            .filter(|(_, h)| {
+                h.scope == ucc_contracts::LeaseScope::ExplicitOrProfileBound
+                    && &h.resource == resource
+                    && h.priority <= LeasePriority::HardwareKey
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(handle) = st.leases.remove(&id) {
+                let is_core = st.core_lease_ids.remove(&id);
+                let deadline = st.lease_deadlines.remove(&id);
+                removed.push(LeaseSnapshot {
+                    kind: SnapshotKind::Removed,
+                    handle,
+                    is_core,
+                    deadline,
+                });
+            }
+        }
+        Self::finish_removal(&mut st, !removed.is_empty());
+        removed
+    }
+
+    /// Revokes all non-`Safety` leases marked `revoke_on_power_state_change == true` (`M16 §4.4`).
+    pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
+        self.revoke_power_state_bound_impl(None)
+    }
+
+    /// Time-aware variant of [`Self::revoke_power_state_bound`] that prunes expired leases at
+    /// `now_awake_ns` first.
+    pub fn revoke_power_state_bound_at(&self, now_awake_ns: u64) -> Vec<LeaseHandle> {
+        self.revoke_power_state_bound_impl(Some(now_awake_ns))
+    }
+
+    fn revoke_power_state_bound_impl(&self, now_awake_ns: Option<u64>) -> Vec<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+        }
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
+        });
+        Self::finish_removal(&mut st, !removed.is_empty());
+        removed
+    }
+
+    /// Dual-clock power-state-bound revocation (`F-05`).
+    pub fn revoke_power_state_bound_dual(
+        &self,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> Vec<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
+        });
+        Self::finish_removal(&mut st, !removed.is_empty());
+        removed
     }
 
     /// Returns the number of currently stored leases (unpruned; use [`Self::active_count`] for TTL-filtered queries).
@@ -35,25 +311,62 @@ impl LeaseManager {
         self.len() == 0
     }
 
+    pub(super) fn is_lease_expired(
+        handle: &LeaseHandle,
+        deadline: Option<&OpDeadline>,
+        now_awake_ns: u64,
+        now_boot: Option<BootTimestamp>,
+    ) -> bool {
+        match deadline {
+            Some(OpDeadline::Boot(bt)) => {
+                let boot_expired = now_boot.is_some_and(|bn| bt.is_expired_relative_to(bn));
+                let awake_expired = handle
+                    .expires_at_awake_ns
+                    .is_some_and(|exp| now_awake_ns >= exp);
+                boot_expired || awake_expired
+            }
+            Some(OpDeadline::Awake(d)) => d.is_expired(AwakeInstant::from_nanos(now_awake_ns)),
+            Some(OpDeadline::Calendar(_)) | None => handle
+                .expires_at_awake_ns
+                .is_some_and(|exp| now_awake_ns >= exp),
+        }
+    }
+
     pub(super) fn prune_expired_locked(st: &mut LeaseState, now_awake_ns: u64) {
-        if now_awake_ns < st.min_expiry_awake_ns {
+        Self::prune_expired_locked_dual(st, now_awake_ns, None);
+    }
+
+    pub(super) fn prune_expired_locked_dual(
+        st: &mut LeaseState,
+        now_awake_ns: u64,
+        now_boot: Option<BootTimestamp>,
+    ) {
+        if now_awake_ns < st.min_expiry_awake_ns && !(now_boot.is_some() && st.has_boot_deadlines) {
             return;
         }
         let mut removed_any = false;
         let mut next_min = u64::MAX;
+        let mut any_boot = false;
         let core_ids = &mut st.core_lease_ids;
+        let deadlines = &mut st.lease_deadlines;
         st.leases.retain(|&id, h| {
+            let dl = deadlines.get(&id);
+            if Self::is_lease_expired(h, dl, now_awake_ns, now_boot) {
+                core_ids.remove(&id);
+                deadlines.remove(&id);
+                removed_any = true;
+                return false;
+            }
             if let Some(exp) = h.expires_at_awake_ns {
-                if now_awake_ns >= exp {
-                    core_ids.remove(&id);
-                    removed_any = true;
-                    return false;
-                }
                 next_min = next_min.min(exp);
+            }
+            if matches!(dl, Some(OpDeadline::Boot(_))) {
+                any_boot = true;
             }
             true
         });
         st.min_expiry_awake_ns = next_min;
+        st.has_boot_deadlines = any_boot;
         if removed_any {
             st.generation = st.generation.saturating_add(1);
         }
@@ -78,6 +391,7 @@ impl LeaseManager {
                 if !st.core_lease_ids.is_empty() {
                     st.core_lease_ids.remove(&id);
                 }
+                st.lease_deadlines.remove(&id);
                 removed.push(h);
             }
         }
@@ -85,20 +399,43 @@ impl LeaseManager {
     }
 
     pub(super) fn expire_due_locked(st: &mut LeaseState, now_awake_ns: u64) -> Vec<LeaseHandle> {
-        if now_awake_ns < st.min_expiry_awake_ns {
+        Self::expire_due_locked_dual(st, now_awake_ns, None)
+    }
+
+    pub(super) fn expire_due_locked_dual(
+        st: &mut LeaseState,
+        now_awake_ns: u64,
+        now_boot: Option<BootTimestamp>,
+    ) -> Vec<LeaseHandle> {
+        if now_awake_ns < st.min_expiry_awake_ns && !(now_boot.is_some() && st.has_boot_deadlines) {
             return Vec::new();
         }
         let mut next_min = u64::MAX;
-        let removed = Self::extract_matching(st, |h| {
-            if let Some(exp) = h.expires_at_awake_ns {
-                if now_awake_ns >= exp {
-                    return true;
+        let mut any_boot = false;
+        let mut to_remove = Vec::new();
+        for (&id, h) in &st.leases {
+            let dl = st.lease_deadlines.get(&id);
+            if Self::is_lease_expired(h, dl, now_awake_ns, now_boot) {
+                to_remove.push(id);
+            } else {
+                if let Some(exp) = h.expires_at_awake_ns {
+                    next_min = next_min.min(exp);
                 }
-                next_min = next_min.min(exp);
+                if matches!(dl, Some(OpDeadline::Boot(_))) {
+                    any_boot = true;
+                }
             }
-            false
-        });
+        }
+        let mut removed = Vec::with_capacity(to_remove.len());
+        for id in to_remove {
+            if let Some(h) = st.leases.remove(&id) {
+                st.core_lease_ids.remove(&id);
+                st.lease_deadlines.remove(&id);
+                removed.push(h);
+            }
+        }
         st.min_expiry_awake_ns = next_min;
+        st.has_boot_deadlines = any_boot;
         if !removed.is_empty() {
             st.generation = st.generation.saturating_add(1);
         }

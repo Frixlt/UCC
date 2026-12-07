@@ -525,8 +525,9 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         vec![true, false]
     );
     let reports_7000 = mock_7000.recorded_reports();
-    // 2 front brightness (hinge 0x21 + base 0x22) + 1 logo color (0x14 0x03) + 2 front off + 1 logo black = 6
-    assert_eq!(reports_7000.len(), 6);
+    // 3 front brightness (hinge 0x21 + base 0x22 + 500ms base repeat 0x22)
+    // + 1 logo color (0x14 0x03) + 2 front off (logo active -> no 0x08 0x05) + 1 logo black = 7
+    assert_eq!(reports_7000.len(), 7);
     let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
     assert_eq!(
         reports_7000[0].1,
@@ -536,9 +537,13 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         reports_7000[1].1,
         vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
     );
-    assert_eq!(reports_7000[2].1, vec![0x14, 0x03, 0x01, 12, 34, 56, 0, 0]);
-    assert_eq!(reports_7000[3].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
-    assert_eq!(reports_7000[4].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        reports_7000[2].1,
+        vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+    );
+    assert_eq!(reports_7000[3].1, vec![0x14, 0x03, 0x01, 12, 34, 56, 0, 0]);
+    assert_eq!(reports_7000[4].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[5].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
 
     // Writing all 3 zones (hinge + base + logo) re-enables EC power automatically for non-black
     mock_7000.clear_reports();
@@ -634,16 +639,17 @@ fn lightbar_controller_over_hid_preserves_all_animations_and_flash_stays_off() {
         assert!(!lb.is_animating());
 
         let final_reports = mock_hid.recorded_reports();
-        // 2 front zones (hinge flag=1 + base flag=2) written on completion
-        assert_eq!(final_reports.len(), 2);
+        // 2 front color packets (hinge flag=1 + base flag=2) + 2 0x08 apply packets (0x21 + 0x22)
+        assert_eq!(final_reports.len(), 4);
+        let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
         if matches!(anim, LightbarAnimation::Flash | LightbarAnimation::PulseOff) {
             assert!(lb.is_flash_off());
-            for (idx, (_, r)) in final_reports.iter().enumerate() {
+            for (idx, (_, r)) in final_reports[..2].iter().enumerate() {
                 assert_eq!(r, &vec![0x14, (idx + 1) as u8, 0x01, 0, 0, 0, 0, 0]);
             }
         } else {
             assert!(!lb.is_flash_off());
-            for (idx, (_, r)) in final_reports.iter().enumerate() {
+            for (idx, (_, r)) in final_reports[..2].iter().enumerate() {
                 let expected = vec![
                     0x14,
                     (idx + 1) as u8,
@@ -657,6 +663,14 @@ fn lightbar_controller_over_hid_preserves_all_animations_and_flash_stays_off() {
                 assert_eq!(r, &expected);
             }
         }
+        assert_eq!(
+            final_reports[2].1,
+            vec![0x08, 0x21, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+        );
+        assert_eq!(
+            final_reports[3].1,
+            vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+        );
     }
 
     assert!(

@@ -24,9 +24,10 @@ fn legacy_pump_level_4_is_rejected_by_validation_and_clamps_on_runtime_lookup() 
     );
     // Defense-in-depth runtime lookup still clamps unvalidated level 4 to V11.
     let voltage = profile.get_pump_speed_for_temp(60);
+    #[allow(deprecated)]
+    let forbidden_v12 = PumpVoltage::V12;
     assert_ne!(
-        voltage,
-        PumpVoltage::V12,
+        voltage, forbidden_v12,
         "V12 must never be returned for hardware execution"
     );
     assert_eq!(voltage, PumpVoltage::V11, "Level 4 should clamp to V11");

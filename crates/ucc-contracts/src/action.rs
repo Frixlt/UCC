@@ -1213,14 +1213,6 @@ fn wc_fan_table_has_zero_speed(v: &Value) -> bool {
     }
 }
 
-fn fan_table_is_absent_or_empty(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(arr)) => arr.is_empty(),
-        Some(_) => false,
-    }
-}
-
 /// Evaluates the 8 privileged hardware checks on a parsed JSON profile object (`M16 §2.1`).
 #[must_use]
 pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
@@ -1379,21 +1371,14 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             {
                 return true;
             }
-            // Fail closed when no valid non-empty WC fan table is present (or when both are supplied and either is empty/invalid).
-            let wc_fan_absent_or_empty = match (wc_primary, wc_alias) {
-                (None, None) => true,
-                (Some(p), None) => fan_table_is_absent_or_empty(Some(p)),
-                (None, Some(a)) => fan_table_is_absent_or_empty(Some(a)),
-                (Some(p), Some(a)) => {
-                    fan_table_is_absent_or_empty(Some(p)) || fan_table_is_absent_or_empty(Some(a))
-                }
-            };
+            // F-07 / A1-RC-007: 0% speed in CPU/GPU fan tables ALWAYS requires ManageHardware,
+            // regardless of whether a water-cooler fan table is present or non-empty.
             for k in ["tableCPU", "cpu", "tableGPU", "gpu"] {
                 if let Some(v) = obj.get(k) {
                     if !v.is_null() && !v.is_array() {
                         return true;
                     }
-                    if wc_fan_absent_or_empty && wc_fan_table_has_zero_speed(v) {
+                    if wc_fan_table_has_zero_speed(v) {
                         return true;
                     }
                 }

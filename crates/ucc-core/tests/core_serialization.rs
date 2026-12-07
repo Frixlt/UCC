@@ -131,7 +131,7 @@ fn legacy_profile_dto_rejects_out_of_range_and_preserves_valid_boundaries() {
                 table_water_cooler_fan: Vec::new(),
             }),
             charge_type: Some("Long Life".to_string()),
-            charge_start_threshold: Some(0),
+            charge_start_threshold: Some(20),
             charge_end_threshold: Some(100),
             ..LegacyProfileDto::default()
         };
@@ -142,7 +142,7 @@ fn legacy_profile_dto_rejects_out_of_range_and_preserves_valid_boundaries() {
         assert_eq!(prof.fan.manual_fan_speed, Some(manual_fan as u8));
         assert_eq!(prof.fan.manual_pump_voltage, Some(pump_code));
         assert_eq!(prof.charging.charge_type, Some(ChargeType::LongLife));
-        assert_eq!(prof.charging.start_threshold, Some(0));
+        assert_eq!(prof.charging.start_threshold, Some(20));
         assert_eq!(prof.charging.end_threshold, Some(100));
 
         let rt = LegacyProfileDto::from_profile(&prof);
@@ -150,7 +150,7 @@ fn legacy_profile_dto_rejects_out_of_range_and_preserves_valid_boundaries() {
         assert_eq!(fan.manual_fan_speed, manual_fan);
         assert_eq!(fan.manual_pump_voltage, pump_code);
         assert_eq!(rt.charge_type.as_deref(), Some("LongLife"));
-        assert_eq!(rt.charge_start_threshold, Some(0));
+        assert_eq!(rt.charge_start_threshold, Some(20));
         assert_eq!(rt.charge_end_threshold, Some(100));
     }
 

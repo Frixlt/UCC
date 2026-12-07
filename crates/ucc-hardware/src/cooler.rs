@@ -599,6 +599,7 @@ pub enum RgbTarget {
     },
 }
 
+#[allow(deprecated)] // Defense-in-depth clamp for legacy PumpVoltage::V12 until uccd removes its match arm.
 fn from_core_pump_voltage(v: ucc_core::PumpVoltage) -> PumpVoltage {
     match v {
         ucc_core::PumpVoltage::V11 | ucc_core::PumpVoltage::V12 => PumpVoltage::V11,
@@ -2001,6 +2002,7 @@ mod review_regression_tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn from_core_pump_voltage_and_sync_current_clamp_v12_to_v11() {
         assert_eq!(
             from_core_pump_voltage(ucc_core::PumpVoltage::V12),

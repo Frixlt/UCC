@@ -162,17 +162,28 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
     s2.wait();
     let e_fence = arbiter.engage_p0_fence(OwnershipState::Fenced(99));
     assert!(e_fence > epoch0);
-    let e_reclaim = arbiter.claim_ownership().expect("reclaim ownership");
+    // F-02 invariant: claim_ownership MUST refuse while any domain (including SysfsCpu) has an in-flight task.
+    assert!(
+        arbiter.claim_ownership().is_err(),
+        "claim_ownership must fail while SysfsCpu task is still in-flight"
+    );
+    let tok_observed = captured_tok.lock().unwrap().clone().unwrap();
+    assert!(
+        tok_observed.is_cancelled(),
+        "FencingToken must report cancelled immediately after engage_p0_fence"
+    );
+    r2.wait();
+    assert!(tok_thread.join().unwrap().unwrap());
+    let e_reclaim = arbiter
+        .claim_ownership()
+        .expect("reclaim ownership after all domains quiesce");
     assert!(e_reclaim > e_fence);
     // Even after re-claiming (OwnershipState::Claimed and p0_latch == false),
-    // the old token's issued_epoch is stale and MUST report cancelled.
-    let tok_observed = captured_tok.lock().unwrap().clone().unwrap();
+    // the old token's issued_epoch is stale and MUST remain cancelled.
     assert!(
         tok_observed.is_cancelled(),
         "stale FencingToken must remain cancelled after engage_p0_fence + claim_ownership"
     );
-    r2.wait();
-    assert!(tok_thread.join().unwrap().unwrap());
 }
 
 /// Property P5: Exhaustive 11-state `WriteState` DAG model check:
