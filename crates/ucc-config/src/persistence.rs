@@ -102,11 +102,10 @@ impl Drop for TempFileGuard {
 
 #[cfg(all(not(unix), windows))]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(all(not(unix), windows))]
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-#[cfg(not(unix))]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -758,6 +757,26 @@ pub fn write_atomic_with_gate(
     content: &[u8],
     commit_gate: impl FnOnce() -> bool,
 ) -> Result<bool, ConfigError> {
+    write_atomic_with_gate_inner(target_path.as_ref(), content, commit_gate, true)
+}
+
+/// Atomically writes content to `target_path` without following any symlink or reparse-point
+/// target (including in-directory symlinks), matching `read_bounded_nofollow` semantics for
+/// `ConfigManager::save*` / `load*` symmetry.
+pub(crate) fn write_atomic_with_gate_nofollow(
+    target_path: impl AsRef<Path>,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+) -> Result<bool, ConfigError> {
+    write_atomic_with_gate_inner(target_path.as_ref(), content, commit_gate, false)
+}
+
+fn write_atomic_with_gate_inner(
+    raw_target: &Path,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+    allow_in_dir_symlink: bool,
+) -> Result<bool, ConfigError> {
     // 1. Guard against writes during read-only preview mode
     if is_read_only_preview() {
         return Err(ConfigError::ReadOnlyPreview);
@@ -775,22 +794,30 @@ pub fn write_atomic_with_gate(
         )));
     }
 
-    // Resolve symlink targets only when they resolve to an existing file inside the
-    // same configuration directory; reject broken or escaping symlinks (`P0-08`).
+    // When `allow_in_dir_symlink` is enabled (`write_atomic` / `write_atomic_with_gate`),
+    // resolve symlink targets only when they resolve to an existing file inside the same
+    // configuration directory; reject broken, escaping, or reparse-point-parent symlinks (`P0-08`).
+    // When `allow_in_dir_symlink` is disabled (`ConfigManager::save*`), reject all symlink and
+    // reparse-point targets so `save()` and `load()` enforce symmetric no-follow semantics.
     let resolved_storage: PathBuf;
-    let raw_target = target_path.as_ref();
     let target_path = match fs::symlink_metadata(raw_target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
+            if !allow_in_dir_symlink {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write through symlink/reparse-point target {}",
+                    raw_target.display()
+                )));
+            }
             let raw_parent = raw_target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             if fs::symlink_metadata(raw_parent)
-                .map(|m| m.file_type().is_symlink())
+                .map(|pmeta| pmeta.file_type().is_symlink() || is_reparse_point(&pmeta))
                 .unwrap_or(false)
             {
                 return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to write through symlink parent directory {}",
+                    "Refusing to write through symlink/reparse-point parent directory {}",
                     raw_parent.display()
                 )));
             }
@@ -834,11 +861,11 @@ pub fn write_atomic_with_gate(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // 2. Ensure parent directory exists (rejecting live or dangling symlink parents)
+    // 2. Ensure parent directory exists (rejecting live or dangling symlink/reparse-point parents)
     match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to write inside symlink parent directory {}",
+                "Refusing to write inside symlink/reparse-point parent directory {}",
                 parent.display()
             )));
         }

@@ -44,15 +44,19 @@ public:
   }
   bool isAvailable() const {return m_available;}
   void reloadTopology() {
-    readUccdAsync(this,"GetCpuTopologyJSON",{},[this](std::optional<QVariant> reply){
-      setTopology(reply ? QJsonDocument::fromJson(reply->toString().toUtf8()).array() : QJsonArray{});
+    const quint64 gen=++m_topologyGen;
+    readUccdAsync(this,"GetCpuTopologyJSON",{},[this,gen](std::optional<QVariant> reply){
+      if(gen!=m_topologyGen) return;
+      const QJsonArray topology=reply ? QJsonDocument::fromJson(reply->toString().toUtf8()).array() : QJsonArray{};
+      if((!reply.has_value() || topology.isEmpty()) && m_available) return;
+      setTopology(topology);
     });
   }
   bool individual() const {return m_mode->currentData().toBool();}
   bool hasHeightForWidth() const override {return false;}
   void setEditable(bool editable) {m_editable=editable && !readOnlyPreview;updateControls();}
   void setProfile(const QJsonObject& cpu) {
-    m_loaded=cpu;m_loading=true;
+    m_loaded=cpu;m_loading=true;m_userEdited=false;
     clearMissingCpus();
     if(m_available) for(const auto& id:cpu["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
     m_mode->setCurrentIndex(cpu["enabledCores"].isArray() ? 1 : 0);
@@ -60,7 +64,7 @@ public:
   }
   void setLegacyCount(int count) {
     if(individual()) return;
-    m_loaded.remove("enabledCores");m_loaded["onlineCores"]=count;m_loading=true;applyLoadedSelection();m_loading=false;
+    m_loaded.remove("enabledCores");m_loaded["onlineCores"]=count;m_loading=true;m_userEdited=false;applyLoadedSelection();m_loading=false;
   }
   void writeProfile(QJsonObject& cpu) const {
     if(individual()) {
@@ -88,6 +92,7 @@ private:
     }
   }
   void setTopology(const QJsonArray& topology) {
+    if(topology.isEmpty() && m_available) return;
     m_loading=true;
     clearMissingCpus();
     for(const auto& value:topology) {
@@ -99,7 +104,9 @@ private:
     if(m_available) {
       for(const auto& id:m_loaded["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
     }
-    applyLoadedSelection();m_loading=false;updateControls();
+    if(!m_userEdited) applyLoadedSelection();
+    else updateSummary();
+    m_loading=false;updateControls();
     m_status->setText(m_available ? "P = performance core · E = efficient core" : "Individual CPU selection requires CPU topology from the updated daemon.");
   }
   void addCpu(int id,const QString& type,bool mandatory,const QJsonObject& info) {
@@ -110,6 +117,7 @@ private:
     const int pos=static_cast<int>(m_checks.size())-1;m_grid->addWidget(check,pos/4,pos%4);
     connect(check,&QCheckBox::toggled,this,[this,check](bool selected){
       if(m_loading) return;
+      m_userEdited=true;
       if(!selected && std::none_of(m_checks.cbegin(),m_checks.cend(),[](auto* c){return c->isChecked();})) {QSignalBlocker guard(check);check->setChecked(true);}
       updateSummary();emit selectionChanged();
     });
@@ -134,7 +142,7 @@ private:
     m_loading=true;
     for(auto it=m_checks.begin();it!=m_checks.end();++it) it.value()->setChecked(m_mandatory.contains(it.key()) || (kind=="All" && m_types[it.key()]!="missing") || m_types[it.key()]==kind);
     if(!m_checks.isEmpty() && std::none_of(m_checks.cbegin(),m_checks.cend(),[](auto* c){return c->isChecked();})) m_checks.first()->setChecked(true);
-    m_loading=false;updateSummary();emit selectionChanged();
+    m_loading=false;m_userEdited=true;updateSummary();emit selectionChanged();
   }
   void updateSummary() {
     int count=0,p=0,e=0;
@@ -159,6 +167,7 @@ private:
   QMap<QString,QPushButton*> m_presets;
   QSet<int> m_mandatory;
   QJsonObject m_loaded;
-  bool m_loading=false,m_editable=false,m_available=false;
+  quint64 m_topologyGen=0;
+  bool m_loading=false,m_editable=false,m_available=false,m_userEdited=false;
 };
 }

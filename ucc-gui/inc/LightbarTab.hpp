@@ -36,6 +36,8 @@ private:
   bool m_saving = false;
   bool m_testing = false;
   bool m_available = false;
+  bool m_updatingUi = false;
+  bool m_dirty = false;
 };
 
 class LogoTab:public QWidget {
@@ -61,5 +63,7 @@ private:
   quint64 m_generation = 0;
   bool m_saving = false;
   bool m_hasLidLogo = false;
+  bool m_updatingUi = false;
+  bool m_dirty = false;
 };
 }

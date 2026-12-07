@@ -491,15 +491,24 @@ void FanControlTab::updateButtonStates( bool uccdConnected )
 {
   const QString id = m_fanProfileCombo ? m_fanProfileCombo->currentData().toString() : QString();
   const bool isCustom = ( !id.isEmpty() && !m_builtinFanProfiles.contains( id ) );
+  const bool busy = m_renameBusy || m_mutationBusy;
 
   if ( m_applyFanProfilesButton )   m_applyFanProfilesButton->setEnabled( uccdConnected && !readOnlyPreview );
-  if ( m_saveFanProfilesButton )    m_saveFanProfilesButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
-  if ( m_copyFanProfileButton )     m_copyFanProfileButton->setEnabled( !id.isEmpty() && uccdConnected && !readOnlyPreview );
-  if ( m_removeFanProfileButton )   m_removeFanProfileButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
+  if ( m_saveFanProfilesButton )    m_saveFanProfilesButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview && !busy );
+  if ( m_copyFanProfileButton )     m_copyFanProfileButton->setEnabled( !id.isEmpty() && uccdConnected && !readOnlyPreview && !busy );
+  if ( m_removeFanProfileButton )   m_removeFanProfileButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview && !busy );
 
   // Only allow renaming custom fan profiles
   if ( m_fanProfileCombo && m_fanProfileCombo->lineEdit() )
-    m_fanProfileCombo->lineEdit()->setReadOnly( !isCustom || !uccdConnected || readOnlyPreview || m_renameBusy );
+    m_fanProfileCombo->lineEdit()->setReadOnly( !isCustom || !uccdConnected || readOnlyPreview || busy );
+}
+
+void FanControlTab::setMutationBusy( bool busy )
+{
+  if ( m_mutationBusy == busy )
+    return;
+  m_mutationBusy = busy;
+  updateButtonStates( m_uccdClient && m_uccdClient->isConnected() );
 }
 
 void FanControlTab::setEditorsEditable( bool editable )
@@ -513,13 +522,17 @@ void FanControlTab::setEditorsEditable( bool editable )
 
 void FanControlTab::onFanProfileComboRenamed()
 {
-  if ( m_renameBusy ) return;
+  if ( m_renameBusy || m_mutationBusy ) {
+    if ( m_fanProfileCombo && m_fanProfileCombo->currentIndex() >= 0 )
+      m_fanProfileCombo->setEditText( m_fanProfileCombo->itemText( m_fanProfileCombo->currentIndex() ) );
+    return;
+  }
   if ( !m_profileManager || !m_fanProfileCombo || !m_fanProfileCombo->lineEdit() ) return;
 
   int idx = m_fanProfileCombo->currentIndex();
   if ( idx < 0 ) return;
 
-  if ( readOnlyPreview ) {
+  if ( readOnlyPreview || ( m_uccdClient && !m_uccdClient->isConnected() ) ) {
     m_fanProfileCombo->setEditText( m_fanProfileCombo->itemText( idx ) );
     return;
   }
@@ -541,20 +554,20 @@ void FanControlTab::onFanProfileComboRenamed()
 
   m_renameBusy = true;
   const quint64 gen = ++m_renameGen;
-  m_fanProfileCombo->lineEdit()->setReadOnly( true );
+  updateButtonStates( !m_uccdClient || m_uccdClient->isConnected() );
+  emit renameBusyChanged( true );
 
   m_profileManager->renameFanProfileAsync( fanProfileId, newName, this,
     [this, fanProfileId, oldName, newName, gen]( bool ok, const QString & ) {
       if ( gen != m_renameGen ) return;
       m_renameBusy = false;
-      if ( !m_fanProfileCombo ) return;
-      if ( m_fanProfileCombo->lineEdit() )
-      {
-        const QString curId = m_fanProfileCombo->currentData().toString();
-        const bool isCustom = ( !curId.isEmpty() && !m_builtinFanProfiles.contains( curId ) );
-        const bool uccdConnected = ( !m_uccdClient || m_uccdClient->isConnected() );
-        m_fanProfileCombo->lineEdit()->setReadOnly( !isCustom || !uccdConnected || readOnlyPreview );
+      if ( !m_fanProfileCombo ) {
+        emit renameBusyChanged( false );
+        return;
       }
+      const bool uccdConnected = ( !m_uccdClient || m_uccdClient->isConnected() );
+      updateButtonStates( uccdConnected );
+      emit renameBusyChanged( false );
       if ( ok ) {
         int curIdx = m_fanProfileCombo->findData( fanProfileId );
         if ( curIdx >= 0 )
@@ -732,6 +745,7 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     const bool wasRenameBusy = m_renameBusy;
     ++m_renameGen;
     m_renameBusy = false;
+    m_mutationBusy = false;
     if ( wasRenameBusy && m_fanProfileCombo )
     {
       const int idx = m_fanProfileCombo->currentIndex();
@@ -753,6 +767,8 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     if ( m_ledModeCombo )              m_ledModeCombo->setEnabled( false );
     if ( m_colorPickerButton )         m_colorPickerButton->setEnabled( false );
     updateButtonStates( false );
+    if ( wasRenameBusy )
+      emit renameBusyChanged( false );
     if ( wasEnableBusy )
     {
       emit waterCoolerEnableChanged( m_lastAppliedWcEnabled );

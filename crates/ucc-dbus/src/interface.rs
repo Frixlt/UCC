@@ -777,7 +777,7 @@ impl<B: UccdBackend> UccdInterface<B> {
 
 impl Default for UccdInterface<DefaultUccdBackend> {
     fn default() -> Self {
-        Self::new(DefaultUccdBackend)
+        Self::new(DefaultUccdBackend::new())
     }
 }
 
@@ -936,7 +936,7 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
 
 impl Default for UccdLegacyInterface<DefaultUccdBackend> {
     fn default() -> Self {
-        Self::new(DefaultUccdBackend)
+        Self::new(DefaultUccdBackend::new())
     }
 }
 

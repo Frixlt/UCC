@@ -348,6 +348,7 @@ class UccIndicator extends PanelMenu.Button {
             label,
             style_class: 'ucc-tab-button',
             toggle_mode: true,
+            can_focus: true,
             x_expand: true,
         });
         btn.connect('clicked', () => this._selectTab(id));
@@ -512,6 +513,8 @@ class UccIndicator extends PanelMenu.Button {
         this._fnLockSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Fn Lock',
             label: 'OFF',
         });
         this._fnLockSwitch.connect('clicked', async () => {
@@ -546,6 +549,8 @@ class UccIndicator extends PanelMenu.Button {
         this._webcamSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Webcam',
             label: 'OFF',
         });
         this._webcamSwitch.connect('clicked', async () => {
@@ -623,6 +628,7 @@ class UccIndicator extends PanelMenu.Button {
         const openBtn = new St.Button({
             label: 'Open Control Center',
             style_class: 'ucc-open-btn',
+            can_focus: true,
             x_expand: true,
         });
         openBtn.connect('clicked', () => {
@@ -664,6 +670,8 @@ class UccIndicator extends PanelMenu.Button {
         this._wcEnableSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler',
             label: 'OFF',
         });
         this._wcEnableSwitch.connect('clicked', async () => {
@@ -751,6 +759,7 @@ class UccIndicator extends PanelMenu.Button {
                 label,
                 style_class: 'ucc-combo-btn',
                 toggle_mode: true,
+                can_focus: true,
                 x_expand: true,
             });
             btn._voltageCode = code;
@@ -785,6 +794,8 @@ class UccIndicator extends PanelMenu.Button {
         this._wcLedSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler LED',
             label: 'OFF',
         });
         this._wcLedSwitch.connect('clicked', async () => {

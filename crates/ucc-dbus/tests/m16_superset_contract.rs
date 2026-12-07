@@ -57,7 +57,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         .unwrap();
     register_uccd_service(
         &conn,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(AllowAllAuthorizer),
     )
     .await
@@ -225,7 +225,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         .unwrap();
     register_uccd_service(
         &deny_conn,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(ucc_dbus::DenyAllAuthorizer),
     )
     .await
@@ -285,7 +285,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
 
 #[test]
 fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_session() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
 
     for method in [
         "GetCapabilitiesJSON",

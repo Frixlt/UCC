@@ -3,10 +3,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::RwLock;
 use zbus::zvariant::OwnedValue;
-
-static DEFAULT_BRIGHTNESS: AtomicI32 = AtomicI32::new(100);
-static ACTIVE_PROFILE_JSON: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// Backend trait covering all 135 D-Bus methods.
 pub trait UccdBackend: Send + Sync + 'static {
@@ -555,19 +553,37 @@ pub trait UccdBackend: Send + Sync + 'static {
 }
 
 /// Default mock/in-memory backend for UccdInterface.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultUccdBackend;
+#[derive(Debug)]
+pub struct DefaultUccdBackend {
+    brightness: AtomicI32,
+    active_profile_json: RwLock<Option<String>>,
+}
+
+impl DefaultUccdBackend {
+    pub fn new() -> Self {
+        Self {
+            brightness: AtomicI32::new(100),
+            active_profile_json: RwLock::new(None),
+        }
+    }
+}
+
+impl Default for DefaultUccdBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl UccdBackend for DefaultUccdBackend {
     fn get_display_brightness(&self) -> i32 {
-        DEFAULT_BRIGHTNESS.load(Ordering::SeqCst)
+        self.brightness.load(Ordering::SeqCst)
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
         if !(0..=100).contains(&brightness) {
             return false;
         }
-        DEFAULT_BRIGHTNESS.store(brightness, Ordering::SeqCst);
+        self.brightness.store(brightness, Ordering::SeqCst);
         true
     }
 
@@ -579,14 +595,14 @@ impl UccdBackend for DefaultUccdBackend {
         if profile.validate().is_err() {
             return false;
         }
-        match ACTIVE_PROFILE_JSON.write() {
+        match self.active_profile_json.write() {
             Ok(mut lock) => {
                 *lock = Some(profile_json.to_string());
                 true
             }
             Err(e) => {
                 tracing::warn!(
-                    "ACTIVE_PROFILE_JSON lock poisoned in DefaultUccdBackend::apply_profile: {e}"
+                    "active_profile_json lock poisoned in DefaultUccdBackend::apply_profile: {e}"
                 );
                 false
             }
@@ -594,7 +610,7 @@ impl UccdBackend for DefaultUccdBackend {
     }
 
     fn get_active_profile_json(&self) -> String {
-        if let Ok(lock) = ACTIVE_PROFILE_JSON.read() {
+        if let Ok(lock) = self.active_profile_json.read() {
             if let Some(ref p) = *lock {
                 return p.clone();
             }

@@ -2167,7 +2167,10 @@ impl LiveUccdBackend {
         }
         let test_path = self.sys_root.join("run/ucc/sleep-state.json");
         if std::fs::symlink_metadata(&test_path).is_ok() {
+            #[cfg(unix)]
             let owner_uid = nix::unistd::geteuid().as_raw();
+            #[cfg(not(unix))]
+            let owner_uid = 0;
             return Some(SleepStateStore::new(test_path, owner_uid));
         }
         None

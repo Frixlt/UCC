@@ -139,11 +139,12 @@ namespace ucc
     // Slot: called when DBus connection status changes
     void onUccdConnectionChanged( bool connected );
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();
     void updateButtonStates();
+    bool isFanMutationBusy() const;
     void setupFanControlTab();
     void connectFanControlTab();
     void updateProfileEditingWidgets( bool isCustom );
@@ -324,8 +325,12 @@ namespace ucc
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;
+    quint64 m_applyGen = 0;
     QPointer<QDBusPendingCallWatcher> m_pendingFanApplyWatcher;
     bool m_fanApplyInProgress = false;
+    quint64 m_fanApplyGen = 0;
+    bool m_fanMutationInProgress = false;
+    quint64 m_fanMutationGen = 0;
     bool m_initializing = true;  // true during constructor, prevents hardware writes
 
     // Device capability flags (queried from daemon at startup)

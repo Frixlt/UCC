@@ -16,7 +16,7 @@ async fn export_introspection() {
         .unwrap();
     register_uccd_service(
         &conn,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(AllowAllAuthorizer),
     )
     .await

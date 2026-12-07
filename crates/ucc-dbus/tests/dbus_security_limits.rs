@@ -252,7 +252,7 @@ async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
         .unwrap();
     register_uccd_service(
         &server,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(DenyAllAuthorizer),
     )
     .await
@@ -303,9 +303,13 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), tracker.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server,
+        Arc::new(DefaultUccdBackend::new()),
+        tracker.clone(),
+    )
+    .await
+    .unwrap();
 
     let client_conn = zbus::Connection::session().await.unwrap();
     let proxy = UccdProxy::builder(&client_conn)
@@ -427,7 +431,7 @@ fn t_sec_08_dbus_policy_conf_allows_legacy_alias_and_restricts_method_call() {
 // Re-export check helper to keep UccdInterface directly constructible
 #[allow(dead_code)]
 fn _ensure_interface_type_constructible() -> UccdInterface<DefaultUccdBackend> {
-    UccdInterface::new(DefaultUccdBackend)
+    UccdInterface::new(DefaultUccdBackend::new())
 }
 
 struct ReadEnabledBackend;
@@ -738,7 +742,7 @@ async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() 
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), auth.clone())
+    register_uccd_service(&server, Arc::new(DefaultUccdBackend::new()), auth.clone())
         .await
         .unwrap();
 
@@ -927,9 +931,13 @@ async fn set_monitor_history_horizon_out_of_range_rejected_before_auth() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server_conn, Arc::new(DefaultUccdBackend), auth.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server_conn,
+        Arc::new(DefaultUccdBackend::new()),
+        auth.clone(),
+    )
+    .await
+    .unwrap();
 
     let client_conn = Builder::address(daemon.address.as_str())
         .unwrap()

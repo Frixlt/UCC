@@ -87,12 +87,13 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
     QVERIFY(window.findChild<QCheckBox*>("enabledCpu23")->isChecked());
 #endif
     // The dynamically revealed grid must expand the card, rather than clip its CPUs.
-    QTest::qWait(100);
     auto* selectionWidget=window.findChild<ucc::CpuCoreSelectionWidget*>();
     auto* lastCpu=window.findChild<QCheckBox*>("enabledCpu23");
-    QVERIFY(selectionWidget->rect().contains(lastCpu->mapTo(selectionWidget,QPoint(0,lastCpu->height()-1))));
+    QVERIFY(selectionWidget);QVERIFY(lastCpu);
+    QTRY_VERIFY_WITH_TIMEOUT(selectionWidget->rect().contains(lastCpu->mapTo(selectionWidget,QPoint(0,lastCpu->height()-1))),2000);
     for(auto* sibling:selectionWidget->parentWidget()->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly)) {
       if(sibling==selectionWidget || sibling->isHidden()) continue;
+      QTRY_VERIFY_WITH_TIMEOUT(!selectionWidget->geometry().intersects(sibling->geometry()),2000);
       QVERIFY2(!selectionWidget->geometry().intersects(sibling->geometry()),qPrintable(QString("%1: selection %2,%3 %4x%5; sibling %6,%7 %8x%9").arg(sibling->metaObject()->className()).arg(selectionWidget->x()).arg(selectionWidget->y()).arg(selectionWidget->width()).arg(selectionWidget->height()).arg(sibling->x()).arg(sibling->y()).arg(sibling->width()).arg(sibling->height())));
     }
     const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");

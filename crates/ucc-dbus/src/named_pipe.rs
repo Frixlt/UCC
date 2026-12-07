@@ -266,7 +266,9 @@ pub trait NamedPipeConnection: Send {
     /// Returns the caller identity if it is already known before reading the first frame.
     ///
     /// Win32 Named Pipes require reading at least one byte before `ImpersonateNamedPipeClient`
-    /// succeeds, so `Win32NamedPipeConnection` returns `None` until the first frame is read.
+    /// succeeds; `Win32NamedPipeConnection` inspects the client's process token to pre-identify
+    /// privileged (`SY`/`BA`) callers for reserved worker slots, while unprivileged or
+    /// uninspectable clients return `None` until the first frame is read.
     fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
         None
     }
@@ -1128,9 +1130,13 @@ mod win32 {
     const OPEN_EXISTING: u32 = 3;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     const SECURITY_IDENTIFICATION_FLAG: u32 = 0x0001_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_GROUPS_CLASS: u32 = 2;
     const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
     const SECURITY_IDENTIFICATION: u32 = 1;
     const WIN_INTERACTIVE_SID: u32 = 11;
     const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
@@ -1190,6 +1196,11 @@ mod win32 {
             h_named_pipe: *mut c_void,
             client_process_id: *mut u32,
         ) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
@@ -1406,12 +1417,18 @@ mod win32 {
             p_sid: *mut c_void,
             cb_sid: *mut u32,
         ) -> i32;
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
         fn OpenThreadToken(
             thread_handle: *mut c_void,
             desired_access: u32,
             open_as_self: i32,
             token_handle: *mut *mut c_void,
         ) -> i32;
+        fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> i32;
         fn GetTokenInformation(
             token_handle: *mut c_void,
             token_information_class: u32,
@@ -1505,7 +1522,7 @@ mod win32 {
         }
     }
 
-    fn is_impersonated_member_of(token: *mut c_void, well_known_sid: u32) -> bool {
+    fn create_well_known_sid(well_known_sid: u32) -> Option<[u32; 17]> {
         let mut sid_buf = [0u32; 17];
         let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
         // SAFETY: `sid_buf` is 4-byte aligned and 68 bytes (SECURITY_MAX_SID_SIZE).
@@ -1517,9 +1534,13 @@ mod win32 {
                 &mut sid_len,
             )
         };
-        if created == 0 {
+        (created != 0).then_some(sid_buf)
+    }
+
+    fn is_impersonated_member_of(token: *mut c_void, well_known_sid: u32) -> bool {
+        let Some(sid_buf) = create_well_known_sid(well_known_sid) else {
             return false;
-        }
+        };
         let mut is_member: i32 = 0;
         // SAFETY: `token` is a valid impersonation token opened with `OpenAsSelf = TRUE`
         // and `TOKEN_QUERY`; passing it explicitly works at SecurityIdentification level
@@ -1601,6 +1622,145 @@ mod win32 {
             let slice = std::slice::from_raw_parts(guard.0, len);
             String::from_utf16(slice).ok()
         }
+    }
+
+    fn token_user_matches_sid(token: *mut c_void, target_sid: *const c_void) -> bool {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenUser`.
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 4096 {
+            return false;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut ret_len: u32 = 0;
+        // SAFETY: `buf` is pointer-aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<SidAndAttributes>() {
+            return false;
+        }
+        // SAFETY: `TokenUser` starts with `SID_AND_ATTRIBUTES`.
+        let user = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
+        if user.sid.is_null() {
+            return false;
+        }
+        // SAFETY: `user.sid` points into `buf` and `target_sid` is a valid well-known SID.
+        unsafe { EqualSid(user.sid, target_sid) != 0 }
+    }
+
+    fn token_groups_has_enabled_sid(token: *mut c_void, target_sid: *const c_void) -> bool {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenGroups`.
+        unsafe {
+            GetTokenInformation(token, TOKEN_GROUPS_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 65_536 {
+            return false;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut ret_len: u32 = 0;
+        // SAFETY: `buf` is pointer-aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_GROUPS_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<u32>() {
+            return false;
+        }
+        // SAFETY: `TokenGroups` starts with `DWORD GroupCount`.
+        let group_count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
+        if group_count == 0 {
+            return false;
+        }
+        let groups_offset =
+            std::mem::align_of::<SidAndAttributes>().max(std::mem::size_of::<u32>());
+        let Some(groups_bytes) = group_count.checked_mul(std::mem::size_of::<SidAndAttributes>())
+        else {
+            return false;
+        };
+        let Some(required_len) = groups_offset.checked_add(groups_bytes) else {
+            return false;
+        };
+        if (ret_len as usize) < required_len {
+            return false;
+        }
+        // SAFETY: `buf` is pointer-aligned and contains `group_count` `SID_AND_ATTRIBUTES`
+        // entries starting at `groups_offset`, verified against `ret_len`.
+        let groups = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr()
+                    .cast::<u8>()
+                    .add(groups_offset)
+                    .cast::<SidAndAttributes>(),
+                group_count,
+            )
+        };
+        groups.iter().any(|group| {
+            let enabled = (group.attributes & SE_GROUP_ENABLED) != 0
+                && (group.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0;
+            enabled && !group.sid.is_null() && unsafe { EqualSid(group.sid, target_sid) != 0 }
+        })
+    }
+
+    fn pre_read_inspect_privileged_identity(handle: *mut c_void) -> Option<CallerIdentity> {
+        let mut pid: u32 = 0;
+        // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
+        if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 || pid == 0 {
+            return None;
+        }
+        // SAFETY: Opening the client process with minimal query rights for pre-read slot reservation.
+        let proc_handle =
+            Win32Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+
+        let mut raw_token: *mut c_void = ptr::null_mut();
+        // SAFETY: `proc_handle` is a valid process handle and `raw_token` is a valid out-pointer.
+        if unsafe { OpenProcessToken(proc_handle.as_raw(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return None;
+        }
+        let token = Win32Handle::new(raw_token)?;
+
+        let sy_sid = create_well_known_sid(WIN_LOCAL_SYSTEM_SID)?;
+        let sy_ptr = sy_sid.as_ptr().cast::<c_void>();
+        let is_system = token_user_matches_sid(token.as_raw(), sy_ptr)
+            || token_groups_has_enabled_sid(token.as_raw(), sy_ptr);
+
+        let is_admin = if is_system {
+            false
+        } else if let Some(ba_sid) = create_well_known_sid(WIN_BUILTIN_ADMINISTRATORS_SID) {
+            let ba_ptr = ba_sid.as_ptr().cast::<c_void>();
+            token_user_matches_sid(token.as_raw(), ba_ptr)
+                || token_groups_has_enabled_sid(token.as_raw(), ba_ptr)
+        } else {
+            false
+        };
+
+        if !is_system && !is_admin {
+            return None;
+        }
+
+        let user_sid = query_token_user_sid(token.as_raw());
+        let role = if is_system { "SY" } else { "BA" };
+        Some(CallerIdentity::privileged(pipe_client_principal(
+            handle,
+            role,
+            user_sid.as_deref(),
+        )))
     }
 
     fn pipe_client_principal(handle: *mut c_void, role: &str, user_sid: Option<&str>) -> String {
@@ -2033,6 +2193,10 @@ mod win32 {
             let id = inspect_pipe_client_identity(self.handle.as_raw())?;
             *cached = Some(id.clone());
             Ok(id)
+        }
+
+        fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+            pre_read_inspect_privileged_identity(self.handle.as_raw())
         }
 
         fn pre_read_client_key(&self) -> Option<String> {

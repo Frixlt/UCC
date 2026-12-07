@@ -239,16 +239,23 @@ private:
     {                                                                                                \
       const QString sysAddr = qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" );                     \
       const QString requireEnv = qEnvironmentVariable( "UCC_REQUIRE_DBUS_TESTS" );                   \
-      if ( requireEnv == QLatin1String( "1" ) || !sysAddr.isEmpty() )                                \
+      const QString ciEnv = qEnvironmentVariable( "CI" ).trimmed();                                  \
+      const QString ghaEnv = qEnvironmentVariable( "GITHUB_ACTIONS" ).trimmed();                     \
+      const bool inCi = ( !ciEnv.isEmpty() && ciEnv != QLatin1String( "0" )                          \
+                          && ciEnv.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 )   \
+                        || ( !ghaEnv.isEmpty() && ghaEnv != QLatin1String( "0" )                     \
+                             && ghaEnv.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 ); \
+      if ( requireEnv == QLatin1String( "1" ) || !sysAddr.isEmpty() || inCi )                        \
       {                                                                                              \
         const QString err = QDBusConnection::systemBus().lastError().message();                      \
         QFAIL( qPrintable(                                                                           \
           QStringLiteral(                                                                            \
             "Isolated D-Bus system bus connection failed (DBUS_SYSTEM_BUS_ADDRESS='%1', "            \
-            "UCC_REQUIRE_DBUS_TESTS='%2'): %3" )                                                     \
-            .arg( sysAddr, requireEnv, err ) ) );                                                    \
+            "UCC_REQUIRE_DBUS_TESTS='%2', CI='%3', GITHUB_ACTIONS='%4'): %5" )                       \
+            .arg( sysAddr, requireEnv, ciEnv, ghaEnv, err ) ) );                                     \
       }                                                                                              \
-      QSKIP( "Isolated D-Bus daemon is not available" );                                             \
+      QSKIP( "Isolated D-Bus daemon is not available (local skip; set CI=1 or "                      \
+             "UCC_REQUIRE_DBUS_TESTS=1 to fail)" );                                                  \
     }                                                                                                \
   } while ( false )
 

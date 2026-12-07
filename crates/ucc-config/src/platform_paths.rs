@@ -108,7 +108,12 @@ where
     }
 }
 
-/// Returns the default system settings file path on the current host OS.
+/// Returns the default system settings file path on the current host OS
+/// (`/etc/ucc/settings.json` on Unix, `%ProgramData%\ucc-rusted\settings.json` on Windows).
+///
+/// On Unix, [`crate::ConfigManager`] and [`crate::system_config_path`] also recognize the
+/// legacy extensionless `/etc/ucc/settings` path first when present on disk and synchronize
+/// read/write fallback with this `.json` path.
 pub fn default_system_settings_path() -> PathBuf {
     resolve_platform_paths(PathPlatform::host(), |k| env::var(k).ok()).system_settings_file
 }

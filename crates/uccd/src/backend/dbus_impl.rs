@@ -1482,20 +1482,55 @@ impl UccdBackend for LiveUccdBackend {
         if !self.facade.allows_mutation() {
             return false;
         }
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if ucc_config::is_read_only_preview()
+            || self.write_aborted_by_shutdown()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
-        self.update_settings(|s| {
-            s.custom_keyboard_profiles
-                .as_mut()
-                .and_then(|m| m.remove(id))
-                .map(|_| ())
-        })
-        .is_some()
-            && !self.facade.is_profile_journal_blocked()
+        let deleted = self
+            .update_settings_with_commit(
+                |s| {
+                    s.custom_keyboard_profiles
+                        .as_mut()
+                        .and_then(|m| m.remove(id))?;
+                    for prof in s.profiles.values_mut() {
+                        if prof.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                            prof.selected_keyboard_profile = None;
+                        }
+                        if prof.keyboard.keyboard_profile_id.trim() == id {
+                            prof.keyboard.keyboard_profile_id.clear();
+                        }
+                    }
+                    Some(())
+                },
+                || {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let mut active_changed = false;
+                    if active.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                        active.selected_keyboard_profile = None;
+                        active_changed = true;
+                    }
+                    if active.keyboard.keyboard_profile_id.trim() == id {
+                        active.keyboard.keyboard_profile_id.clear();
+                        active_changed = true;
+                    }
+                    let updated = active_changed.then(|| active.clone());
+                    drop(active);
+                    if let Some(ref prof) = updated {
+                        self.sync_latest_committed_profile(prof);
+                    }
+                },
+            )
+            .is_some();
+        deleted && !self.facade.is_profile_journal_blocked()
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -1800,17 +1835,33 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_supported(&self) -> bool {
-        self.discover_fn_lock_path().is_some()
+        if self.discover_fn_lock_path().is_some() {
+            return true;
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        let Some(path) = self.discover_fn_lock_path() else {
+        if let Some(path) = self.discover_fn_lock_path() {
+            return self
+                .sysfs
+                .read(&path)
+                .ok()
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return false;
-        };
-        self.sysfs
-            .read(&path)
-            .ok()
-            .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"))
+        }
+        self.platform.read_fn_lock().unwrap_or(false)
     }
 
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
@@ -1823,9 +1874,10 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Hardware control is unavailable".to_string());
         };
-        let Some(path) = self.discover_fn_lock_path() else {
+        let path = self.discover_fn_lock_path();
+        if path.is_none() && !self.platform.is_available() {
             return Err("Fn-Lock control is not supported on this device".to_string());
-        };
+        }
         if self.write_aborted_by_shutdown() {
             return Err("Daemon shutting down".to_string());
         }
@@ -1840,38 +1892,71 @@ impl UccdBackend for LiveUccdBackend {
         {
             return Err("daemon lifecycle or journal state does not permit mutations".to_string());
         }
-        let prev_val = self
-            .sysfs
-            .read(&path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.sysfs
-            .write(&path, if status { "1" } else { "0" })
-            .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-        let persisted = self
-            .update_settings(|s| {
-                s.fn_lock_enabled = Some(status);
-                Some(())
-            })
-            .is_some();
-        if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-            {
-                if let Some(prev) = prev_val {
-                    if let Err(err) = self.sysfs.write(&path, &prev) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            prev,
-                            error = %err,
-                            "set_fn_lock_status: failed rolling back sysfs value"
-                        );
+        if let Some(path) = path {
+            let prev_val = self
+                .sysfs
+                .read(&path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            self.sysfs
+                .write(&path, if status { "1" } else { "0" })
+                .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.sysfs.write(&path, &prev) {
+                            tracing::warn!(
+                                path = %path.display(),
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back sysfs value"
+                            );
+                        }
                     }
                 }
+                return Err("Failed to persist Fn-Lock status".to_string());
             }
-            return Err("Failed to persist Fn-Lock status".to_string());
+        } else {
+            let prev_val = self.platform.read_fn_lock().ok();
+            self.platform.set_fn_lock(status).map_err(|e| match e {
+                ucc_hardware::PlatformError::Unsupported(_) => {
+                    "Fn-Lock control is not supported on this device".to_string()
+                }
+                other => format!("Failed to write Fn-Lock status: {other}"),
+            })?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.platform.set_fn_lock(prev) {
+                            tracing::warn!(
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back platform fn_lock value"
+                            );
+                        }
+                    }
+                }
+                return Err("Failed to persist Fn-Lock status".to_string());
+            }
         }
         if self.facade.is_profile_journal_blocked() {
             return Err("Fn-Lock settings durability uncertain".to_string());

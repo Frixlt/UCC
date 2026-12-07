@@ -234,6 +234,9 @@ void MainWindow::hideEvent(QHideEvent *event)
 void MainWindow::closeEvent(QCloseEvent *event)
 {
   m_closing = true;
+  ++m_applyGen;
+  ++m_fanApplyGen;
+  ++m_fanMutationGen;
   if ( m_pendingApplyWatcher )
   {
     m_pendingApplyWatcher->disconnect( this );
@@ -247,6 +250,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     m_pendingFanApplyWatcher.clear();
   }
   m_fanApplyInProgress = false;
+  m_fanMutationInProgress = false;
   QMainWindow::closeEvent( event );
 }
 
@@ -826,6 +830,8 @@ void MainWindow::connectFanControlTab()
         m_profileFanProfileCombo->setItemText( idx, newName );
     }
   } );
+  connect( m_fanControlTab, &FanControlTab::renameBusyChanged,
+           this, [this]( bool ) { updateButtonStates(); } );
 }
 
 void MainWindow::setupProfilesPage()
@@ -2608,8 +2614,11 @@ void MainWindow::onCpuCoresChanged( int value )
 
 // Sub-profile sync helpers: update combo + editor without writing to hardware
 
-void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId )
+void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force )
 {
+  if ( !force && ( m_keyboardProfileDirty || m_keyboardSaveInProgress || m_keyboardDeleteInProgress ) )
+    return;
+
   selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
   if ( !m_profileChanged && !m_saveInProgress
        && m_profileManager
@@ -3808,7 +3817,7 @@ void MainWindow::updateButtonStates( void)
   if ( m_applyButton )
     m_applyButton->setEnabled( canMutate && !m_pendingApplyWatcher );
   if ( m_copyProfileButton )
-    m_copyProfileButton->setEnabled( canMutate );
+    m_copyProfileButton->setEnabled( canMutate && !m_saveInProgress );
   if ( m_removeProfileButton )
   {
     const bool isCustom = m_profileManager && m_profileCombo
@@ -3821,12 +3830,18 @@ void MainWindow::updateButtonStates( void)
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
   {
+    m_fanControlTab->setMutationBusy( m_fanMutationInProgress );
     m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
     if ( m_fanApplyInProgress && m_fanControlTab->applyButton() )
       m_fanControlTab->applyButton()->setEnabled( false );
   }
 
   updateKeyboardProfileButtonStates();
+}
+
+bool MainWindow::isFanMutationBusy() const
+{
+  return m_fanMutationInProgress || ( m_fanControlTab && m_fanControlTab->isRenameBusy() );
 }
 
 QString MainWindow::buildProfileJSON() const
@@ -4032,17 +4047,18 @@ void MainWindow::onApplyClicked()
     m_applyButton->setEnabled( false );
   statusBar()->showMessage( QStringLiteral( "Applying profile: " ) + appliedName + QStringLiteral( "…" ) );
 
+  const quint64 applyGen = ++m_applyGen;
   m_pendingApplyWatcher = m_profileManager->getClient()->applyProfileAsync(
     profileJSON.toStdString(),
     this,
-    [this, appliedName]( bool ok, const QString &err ) {
-      m_pendingApplyWatcher.clear();
-      if ( m_closing )
+    [this, appliedName, applyGen]( bool ok, const QString &err ) {
+      if ( m_closing || applyGen != m_applyGen )
         return;
+      m_pendingApplyWatcher.clear();
       updateButtonStates();
       if ( !ok )
       {
-        if ( m_profileManager )
+        if ( m_profileManager && !m_profileChanged && !m_saveInProgress )
         {
           const QString activeId = m_profileManager->activeProfileId();
           if ( m_profileCombo )
@@ -4161,7 +4177,9 @@ void MainWindow::onSaveFanProfilesClicked()
 
 void MainWindow::onCopyProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  if ( !m_profileManager || !m_profileCombo )
     return;
   QString current = m_profileCombo->currentText();
 
@@ -4195,18 +4213,26 @@ void MainWindow::onCopyProfileClicked()
   // Set new name
   obj["name"] = newName;
 
+  m_saveInProgress = true;
+  const quint64 saveGen = ++m_saveGen;
+  updateButtonStates();
+
   // Save asynchronously
   QString newJson = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-  m_profileManager->saveProfileAsync(newJson, this, [this, current, newId, newName](bool ok, const QString &err) {
-    if (m_closing) return;
+  m_profileManager->saveProfileAsync(newJson, this, [this, current, newId, newName, saveGen](bool ok, const QString &err) {
+    if (m_closing || saveGen != m_saveGen) return;
+    m_saveInProgress = false;
+    updateButtonStates();
     if (!ok) {
       const QString msg = err.isEmpty() ? QStringLiteral("Failed to copy profile.") : err;
       statusBar()->showMessage( msg, 5000 );
       QMessageBox::warning(this, "Error", msg);
       return;
     }
-    if (int newIndex = m_profileCombo->findData(newId); newIndex != -1) {
-      m_profileCombo->setCurrentIndex(newIndex);
+    if (!m_profileChanged) {
+      if (int newIndex = m_profileCombo->findData(newId); newIndex != -1) {
+        m_profileCombo->setCurrentIndex(newIndex);
+      }
     }
     statusBar()->showMessage( QString("Profile '%1' copied to '%2'").arg(current).arg(newName) );
   });
@@ -4399,7 +4425,9 @@ void MainWindow::onKeyboardProfileComboRenamed()
 
 void MainWindow::onRemoveFanProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || isFanMutationBusy() || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  if ( !m_profileManager || !m_fanControlTab || !m_fanControlTab->fanProfileCombo() )
     return;
   QString currentProfile = m_fanControlTab->fanProfileCombo()->currentText();
   QString fanProfileId = m_fanControlTab->fanProfileCombo()->currentData().toString();
@@ -4452,11 +4480,18 @@ void MainWindow::onRemoveFanProfileClicked()
     QMessageBox::Yes | QMessageBox::No
   );
   if ( !self || m_closing ) return;
+  if ( isFanMutationBusy() || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
 
   if (reply == QMessageBox::Yes) {
+    m_fanMutationInProgress = true;
+    const quint64 fanMutGen = ++m_fanMutationGen;
+    updateButtonStates();
     m_profileManager->deleteFanProfileAsync( fanProfileId, this,
-      [this, fanProfileId, currentProfile]( bool ok, const QString & ) {
-        if ( m_closing ) return;
+      [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString & ) {
+        if ( m_closing || fanMutGen != m_fanMutationGen ) return;
+        m_fanMutationInProgress = false;
+        updateButtonStates();
         if ( ok ) {
           if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
             int idx = m_fanControlTab->fanProfileCombo()->findData( fanProfileId );
@@ -4676,6 +4711,23 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     m_capabilitiesInFlight = false;
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
+    ++m_applyGen;
+    if ( m_pendingApplyWatcher )
+    {
+      m_pendingApplyWatcher->disconnect( this );
+      m_pendingApplyWatcher->deleteLater();
+      m_pendingApplyWatcher.clear();
+    }
+    ++m_fanApplyGen;
+    m_fanApplyInProgress = false;
+    if ( m_pendingFanApplyWatcher )
+    {
+      m_pendingFanApplyWatcher->disconnect( this );
+      m_pendingFanApplyWatcher->deleteLater();
+      m_pendingFanApplyWatcher.clear();
+    }
+    ++m_fanMutationGen;
+    m_fanMutationInProgress = false;
     ++m_saveGen;
     m_saveInProgress = false;
     ++m_keyboardSaveGen;
@@ -4754,6 +4806,7 @@ void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>
   // Pump points changed - refresh fan control button states
   if ( m_fanControlTab )
   {
+    m_fanControlTab->setMutationBusy( m_fanMutationInProgress );
     m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
     if ( m_fanApplyInProgress && m_fanControlTab->applyButton() )
       m_fanControlTab->applyButton()->setEnabled( false );
@@ -4762,7 +4815,9 @@ void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>
 
 void MainWindow::onCopyFanProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || isFanMutationBusy() || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  if ( !m_profileManager || !m_fanControlTab || !m_fanControlTab->fanProfileCombo() )
     return;
   QString currentProfileId = m_fanControlTab->fanProfileCombo()->currentData().toString();
 
@@ -4775,11 +4830,22 @@ void MainWindow::onCopyFanProfileClicked()
   if ( currentName.endsWith(" [Built-in]") )
     currentName = currentName.left( currentName.size() - 11 ); // 11 is length of " [Built-in]"
 
-  auto copyWithJson = [this, currentName]( const QString &json ) {
-    if ( m_closing || !m_fanControlTab || !m_fanControlTab->fanProfileCombo() )
+  m_fanMutationInProgress = true;
+  const quint64 fanMutGen = ++m_fanMutationGen;
+  updateButtonStates();
+
+  auto copyWithJson = [this, currentName, fanMutGen]( const QString &json ) {
+    if ( m_closing || fanMutGen != m_fanMutationGen )
       return;
+    if ( !m_fanControlTab || !m_fanControlTab->fanProfileCombo() ) {
+      m_fanMutationInProgress = false;
+      updateButtonStates();
+      return;
+    }
     const QString trimmed = json.trimmed();
     if ( trimmed.isEmpty() || trimmed == QLatin1String( "{}" ) ) {
+      m_fanMutationInProgress = false;
+      updateButtonStates();
       QMessageBox::warning( this, "Error", "Failed to get fan profile data." );
       return;
     }
@@ -4797,8 +4863,10 @@ void MainWindow::onCopyFanProfileClicked()
     // Save it under the new name with a new ID
     QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
     m_profileManager->setFanProfileAsync( newId, profileName, trimmed, this,
-      [this, newId, profileName]( bool ok, const QString & ) {
-      if ( m_closing ) return;
+      [this, newId, profileName, fanMutGen]( bool ok, const QString & ) {
+      if ( m_closing || fanMutGen != m_fanMutationGen ) return;
+      m_fanMutationInProgress = false;
+      updateButtonStates();
       if ( ok ) {
         if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
           if ( m_fanControlTab->fanProfileCombo()->findData( newId ) == -1 )
@@ -4855,16 +4923,17 @@ void MainWindow::onApplyFanProfilesClicked()
   QString json = QString::fromUtf8( doc.toJson( QJsonDocument::Compact ) );
 
   m_fanApplyInProgress = true;
+  const quint64 fanApplyGen = ++m_fanApplyGen;
   if ( m_fanControlTab && m_fanControlTab->applyButton() )
     m_fanControlTab->applyButton()->setEnabled( false );
   statusBar()->showMessage( "Applying fan profiles..." );
 
   m_pendingFanApplyWatcher = m_UccdClient->callBoolAsync( QStringLiteral( "ApplyFanProfiles" ), { json }, this,
-    [this]( bool ok, const QString & ) {
+    [this, fanApplyGen]( bool ok, const QString & ) {
+      if ( m_closing || fanApplyGen != m_fanApplyGen )
+        return;
       m_pendingFanApplyWatcher.clear();
       m_fanApplyInProgress = false;
-      if ( m_closing )
-        return;
       updateButtonStates();
       if ( ok )
       {
@@ -4886,7 +4955,9 @@ void MainWindow::onApplyFanProfilesClicked()
 
 void MainWindow::saveFanPoints()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || isFanMutationBusy() )
+    return;
+  if ( !m_profileManager || !m_fanControlTab || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
   QJsonObject obj;
   obj["tableCPU"] = serializeFanCurvePoints( m_fanControlTab->cpuEditor(), false );
@@ -4915,10 +4986,16 @@ void MainWindow::saveFanPoints()
     return;
   }
 
+  m_fanMutationInProgress = true;
+  const quint64 fanMutGen = ++m_fanMutationGen;
+  updateButtonStates();
+
   // Save into selected custom profile (by ID) asynchronously
   m_profileManager->setFanProfileAsync( currentId, currentName, json, this,
-    [this]( bool ok, const QString &err ) {
-      if ( m_closing ) return;
+    [this, fanMutGen]( bool ok, const QString &err ) {
+      if ( m_closing || fanMutGen != m_fanMutationGen ) return;
+      m_fanMutationInProgress = false;
+      updateButtonStates();
       if ( ok )
         statusBar()->showMessage( "Fan profiles saved" );
       else

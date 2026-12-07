@@ -6,7 +6,8 @@
 
 use crate::error::ConfigError;
 use crate::persistence::{
-    append_suffix, is_read_only_preview, write_atomic_restore, write_atomic_with_gate,
+    append_suffix, is_read_only_preview, is_reparse_point, write_atomic_restore,
+    write_atomic_with_gate_nofollow,
 };
 use crate::settings::{create_default_settings, UccSettings};
 use std::fs;
@@ -24,8 +25,12 @@ pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 /// Alternate relative path under user config directory.
 pub const USER_CONFIG_JSON_REL_PATH: &str = "ucc/settings.json";
 
-/// Returns the standard system configuration path (`/etc/ucc/settings` on Unix,
-/// `%ProgramData%\ucc-rusted\settings.json` on Windows).
+/// Returns the standard system configuration path (`/etc/ucc/settings` on Unix for
+/// legacy compatibility, `%ProgramData%\ucc-rusted\settings.json` on Windows).
+///
+/// On Unix, [`crate::platform_paths::default_system_settings_path`] returns the canonical
+/// `.json` path (`/etc/ucc/settings.json`); [`ConfigManager`] checks and synchronizes both
+/// `/etc/ucc/settings` and `default_system_settings_path()` during read/write resolution.
 pub fn system_config_path() -> PathBuf {
     #[cfg(windows)]
     {
@@ -37,15 +42,54 @@ pub fn system_config_path() -> PathBuf {
     }
 }
 
+/// Returns the canonical JSON system configuration path from [`crate::platform_paths::default_system_settings_path`]
+/// (`/etc/ucc/settings.json` on Unix, `%ProgramData%\ucc-rusted\settings.json` on Windows).
 fn system_config_json_path() -> PathBuf {
-    #[cfg(windows)]
+    crate::platform_paths::default_system_settings_path()
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_system_profile_path(raw: &str) -> bool {
+    let normalized = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    normalized.contains(r"\system32\config\systemprofile")
+        || normalized.contains(r"\syswow64\config\systemprofile")
+        || normalized.contains(r"\serviceprofiles\localservice")
+        || normalized.contains(r"\serviceprofiles\networkservice")
+}
+
+/// Returns `true` when Windows environment variables indicate a system service context
+/// (missing/empty `APPDATA`, or `APPDATA` / `USERPROFILE` pointing into a built-in service
+/// profile such as `\System32\config\systemprofile`, `LocalService`, or `NetworkService`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_system_service_env<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let appdata = get_env("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let userprofile = get_env("USERPROFILE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if appdata
+        .as_deref()
+        .is_some_and(is_windows_system_profile_path)
     {
-        crate::platform_paths::default_system_settings_path()
+        return true;
     }
-    #[cfg(not(windows))]
+    if userprofile
+        .as_deref()
+        .is_some_and(is_windows_system_profile_path)
     {
-        PathBuf::from(SYSTEM_CONFIG_JSON_PATH)
+        return true;
     }
+    appdata.is_none()
+}
+
+#[cfg(windows)]
+fn is_windows_system_service() -> bool {
+    is_windows_system_service_env(|k| std::env::var(k).ok())
 }
 
 /// Returns `true` if a filesystem entry exists at `p` without following symlinks,
@@ -85,6 +129,9 @@ fn resolve_user_config_in_base(base: &Path) -> PathBuf {
 pub fn user_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        if is_windows_system_service() {
+            return None;
+        }
         let user_dir = crate::platform_paths::default_user_config_dir();
         let json_path = user_dir.join("settings.json");
         if entry_exists(&json_path) {
@@ -191,7 +238,9 @@ impl ConfigManager {
     pub fn resolve_read_path(&self) -> Option<PathBuf> {
         #[cfg(unix)]
         let euid = nix::unistd::geteuid().as_raw();
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let euid = if is_windows_system_service() { 0 } else { 1000 };
+        #[cfg(not(any(unix, windows)))]
         let euid = 1000;
 
         self.resolve_read_path_for_euid(euid)
@@ -261,6 +310,11 @@ impl ConfigManager {
 
         #[cfg(unix)]
         if nix::unistd::geteuid().is_root() {
+            return Self::resolve_system_write_path(&sys_path, &sys_json);
+        }
+
+        #[cfg(windows)]
+        if is_windows_system_service() {
             return Self::resolve_system_write_path(&sys_path, &sys_json);
         }
 
@@ -725,18 +779,18 @@ impl ConfigManager {
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() {
+                if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) {
                     return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to restore backup inside symlink parent directory {}",
+                        "Refusing to restore backup inside symlink/reparse-point parent directory {}",
                         parent.display()
                     )));
                 }
             }
         }
         if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup over symlink target {}",
+                    "Refusing to restore backup over symlink/reparse-point target {}",
                     path.display()
                 )));
             }
@@ -821,7 +875,7 @@ impl ConfigManager {
         Self::validate_settings(settings)?;
 
         let json = settings.to_json_pretty()?;
-        write_atomic_with_gate(path, json.as_bytes(), commit_gate)
+        write_atomic_with_gate_nofollow(path, json.as_bytes(), commit_gate)
     }
 }
 
@@ -934,6 +988,60 @@ mod tests {
         assert!(
             ConfigManager::validate_or_quarantine_settings(&mut settings).is_err(),
             "Invalid profile referenced via alias must fail validation instead of being quarantined"
+        );
+    }
+
+    #[test]
+    fn windows_system_service_env_detection() {
+        assert!(is_windows_system_service_env(|_| None));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some("   ".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\Alice".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" =>
+                Some(r"C:\Windows\System32\config\systemprofile\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Windows\System32\config\systemprofile".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Windows\system32\config\systemprofile".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" =>
+                Some(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming".to_string()),
+            _ => None,
+        }));
+        assert!(!is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\Alice".to_string()),
+            _ => None,
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_load_symmetrically_reject_in_dir_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_file = dir.path().join("real-settings.json");
+        let link_file = dir.path().join("settings.json");
+        let settings = create_default_settings();
+        fs::write(&real_file, settings.to_json_pretty().unwrap()).unwrap();
+        symlink(&real_file, &link_file).unwrap();
+
+        let mgr = ConfigManager::with_custom_path(&link_file);
+        assert!(
+            matches!(mgr.load(), Err(ConfigError::PermissionDenied(_))),
+            "ConfigManager::load must reject in-directory symlink"
+        );
+        assert!(
+            matches!(mgr.save(&settings), Err(ConfigError::PermissionDenied(_))),
+            "ConfigManager::save must reject in-directory symlink symmetrically with load"
         );
     }
 }

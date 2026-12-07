@@ -786,9 +786,16 @@ private slots:
   // unreadable path (EACCES) must return false without calling std::terminate.
   void n28_sysfs_node_is_available_does_not_terminate_on_eacces() {
     if (::geteuid() == 0) {
-      if (qEnvironmentVariable("UCC_REQUIRE_NON_ROOT_TESTS") == QLatin1String("1"))
-        QFAIL("EACCES probe requires non-root UID (UCC_REQUIRE_NON_ROOT_TESTS=1)");
-      QSKIP("EACCES probe requires non-root UID");
+      const auto isCiEnv = [](const char *name) {
+        const QString v = qEnvironmentVariable(name).trimmed();
+        return !v.isEmpty() && v != QLatin1String("0")
+               && v.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0;
+      };
+      if (qEnvironmentVariable("UCC_REQUIRE_NON_ROOT_TESTS") == QLatin1String("1")
+          || isCiEnv("CI") || isCiEnv("GITHUB_ACTIONS")) {
+        QFAIL("EACCES probe requires non-root UID (required under CI / GITHUB_ACTIONS / UCC_REQUIRE_NON_ROOT_TESTS=1)");
+      }
+      QSKIP("EACCES probe requires non-root UID (local skip; set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)");
     }
 
     QTemporaryDir tmpDir;

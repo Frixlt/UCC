@@ -735,7 +735,7 @@ void MainWindow::onCopyKeyboardProfileClicked()
   auto finishCopy = [this, saveGen, newId, currentName, name]( const QString &json ) {
     if ( m_closing || saveGen != m_keyboardSaveGen )
       return;
-    if ( json.isEmpty() )
+    if ( json.isEmpty() || json.trimmed() == QLatin1String( "{}" ) )
     {
       m_keyboardSaveInProgress = false;
       updateKeyboardProfileButtonStates();

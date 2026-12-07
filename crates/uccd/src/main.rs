@@ -7,29 +7,48 @@
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
+#[cfg(unix)]
 use nix::libc;
+#[cfg(unix)]
 use nix::sys::signal::{kill, Signal};
+#[cfg(unix)]
 use nix::sys::stat::fstat;
+#[cfg(unix)]
 use nix::unistd::{access, geteuid, AccessFlags, Pid};
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, warn};
+#[cfg(unix)]
+use tracing::error;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use ucc_dbus::PolkitAuthorizer;
+#[cfg(unix)]
 use ucc_hardware::traits::Clock;
-use uccd::{DaemonRuntime, LiveUccdBackend, PidLock};
+#[cfg(unix)]
+use uccd::PidLock;
+use uccd::{DaemonRuntime, LiveUccdBackend};
 
 const DAEMON_NAME: &str = "uccd";
+#[cfg(unix)]
 const RUNTIME_PID_DIR: &str = "/run/ucc";
+#[cfg(unix)]
 const RUNTIME_PID_FILE: &str = "/run/ucc/uccd.pid";
+#[cfg(unix)]
 const FALLBACK_SYSTEM_PID_FILE: &str = "/run/uccd.pid";
 
+#[cfg(unix)]
 fn resolve_pid_file() -> PathBuf {
     if access(RUNTIME_PID_DIR, AccessFlags::W_OK).is_ok() {
         return PathBuf::from(RUNTIME_PID_FILE);
@@ -46,6 +65,7 @@ fn resolve_pid_file() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()))
 }
 
+#[cfg(unix)]
 fn parse_proc_state_and_starttime(stat_contents: &str) -> Option<(&str, u64)> {
     // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` may contain
     // spaces or parentheses, so anchor after the final `')'`. Field 3 (`state`) is index 0 and
@@ -57,10 +77,12 @@ fn parse_proc_state_and_starttime(stat_contents: &str) -> Option<(&str, u64)> {
     Some((state, starttime))
 }
 
+#[cfg(unix)]
 fn parse_proc_starttime(stat_contents: &str) -> Option<u64> {
     parse_proc_state_and_starttime(stat_contents).map(|(_, st)| st)
 }
 
+#[cfg(unix)]
 fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
     for line in status_contents.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
@@ -76,6 +98,7 @@ fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
 /// Verifies process identity (UID via `/proc/<pid>` metadata + `/proc/<pid>/status`, exact `comm`,
 /// and monotonic `starttime` from `/proc/<pid>/stat`) to prevent signaling another user's process
 /// or a recycled PID.
+#[cfg(unix)]
 fn verify_daemon_process(
     pid: i32,
     expected_uid: u32,
@@ -128,6 +151,7 @@ fn verify_daemon_process(
     Ok(starttime)
 }
 
+#[cfg(unix)]
 fn candidate_pid_files(primary: &Path) -> Vec<PathBuf> {
     let mut paths = vec![primary.to_path_buf()];
     for fallback in [
@@ -154,6 +178,7 @@ fn candidate_pid_files(primary: &Path) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(unix)]
 fn resolve_existing_pid_file(primary: &Path) -> PathBuf {
     if fs::symlink_metadata(primary).is_ok() {
         return primary.to_path_buf();
@@ -166,6 +191,7 @@ fn resolve_existing_pid_file(primary: &Path) -> PathBuf {
     primary.to_path_buf()
 }
 
+#[cfg(unix)]
 fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_ino: u64) {
     let parent = pid_path
         .parent()
@@ -232,6 +258,7 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
     let _ = locked.unlock();
 }
 
+#[cfg(unix)]
 fn stop_daemon(pid_path: &Path) -> i32 {
     let resolved_path = resolve_existing_pid_file(pid_path);
     let pid_path = resolved_path.as_path();
@@ -413,10 +440,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    #[cfg(unix)]
     let pid_path = resolve_pid_file();
 
     if stop_daemon_flag {
+        #[cfg(unix)]
         let code = stop_daemon(&pid_path);
+        #[cfg(not(unix))]
+        let code = {
+            eprintln!("--stop is not supported on this platform");
+            1
+        };
         std::process::exit(code);
     }
 
@@ -439,6 +473,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Acquire exclusive PID lock before constructing the Tokio runtime
+    #[cfg(unix)]
     let _lock = match PidLock::acquire(&pid_path) {
         Ok(l) => {
             info!("Acquired PID lock on {}", pid_path.display());
@@ -464,8 +499,11 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to D-Bus without acquiring com.uniwill.uccd yet: register objects BEFORE
     // requesting the well-known name so Type=dbus activation sees ready endpoints immediately (M8.2).
     // Fail closed when the system D-Bus is unavailable unless an explicit non-root test flag opts in.
+    #[cfg(unix)]
     let allow_session_fallback =
         std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1") && geteuid().as_raw() != 0;
+    #[cfg(not(unix))]
+    let allow_session_fallback = std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1");
     let (connection, bus_label) = match zbus::connection::Builder::system() {
         Ok(builder) => match builder.build().await {
             Ok(conn) => (conn, "system"),
@@ -494,17 +532,28 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register SIGINT/SIGTERM BEFORE startup initialization so early termination during slow
     // hardware activation still performs bounded hardware cleanup and fan-auto restoration (`TA-03`).
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (early_stop_tx, early_stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let signal_watcher = {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    info!("Received SIGINT, initiating bounded shutdown");
+                }
+                _ = sigterm.recv() => {
+                    info!("Received SIGTERM, initiating bounded shutdown");
+                }
+            }
+            let _ = early_stop_tx.send(true);
+        })
+    };
+    #[cfg(not(unix))]
     let signal_watcher = tokio::spawn(async move {
-        tokio::select! {
-            _ = sigint.recv() => {
-                info!("Received SIGINT, initiating bounded shutdown");
-            }
-            _ = sigterm.recv() => {
-                info!("Received SIGTERM, initiating bounded shutdown");
-            }
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("Received Ctrl-C, initiating bounded shutdown");
         }
         let _ = early_stop_tx.send(true);
     });

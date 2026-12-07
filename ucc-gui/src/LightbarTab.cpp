@@ -70,6 +70,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
         current.rgb=picked;
         current.custom->setText("Custom: "+picked.name());
         current.color->setCurrentIndex(current.color->findData("custom"));
+        self->m_dirty=true;
       }
     });
     tabs->addTab(page,tabTitles[i]);
@@ -83,6 +84,16 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   hint->setWordWrap(true);hint->setObjectName("muted");layout->addWidget(hint);
   m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
   setControlsEnabled(false);
+  auto markDirty=[this]{if(!m_updatingUi) m_dirty=true;};
+  connect(m_managed,&QCheckBox::toggled,this,markDirty);
+  connect(m_silent,&QCheckBox::toggled,this,markDirty);
+  connect(m_welcome,&QCheckBox::toggled,this,markDirty);
+  for(auto &mode : m_modes) {
+    connect(mode.enabled,&QCheckBox::toggled,this,markDirty);
+    connect(mode.animation,QOverload<int>::of(&QComboBox::currentIndexChanged),this,markDirty);
+    connect(mode.brightness,QOverload<int>::of(&QSpinBox::valueChanged),this,markDirty);
+    connect(mode.color,QOverload<int>::of(&QComboBox::currentIndexChanged),this,markDirty);
+  }
   connect(reloadButton,&QPushButton::clicked,this,&LightbarTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LightbarTab::save);
   connect(m_test,&QPushButton::clicked,this,[this] {
@@ -101,9 +112,9 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
       if(connected) {m_saving=false;m_testing=false;reload();}
-      else {++m_generation;m_saving=false;m_testing=false;m_available=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
+      else {++m_generation;m_saving=false;m_testing=false;m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving) reload();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving && !m_dirty) reload();});
     connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_saving) showStatus();});
   }
   reload();
@@ -173,6 +184,7 @@ void LightbarTab::reload() {
         setStatusText(QStringLiteral("Lightbar controls require the updated UCC daemon."));
         return;
       }
+      m_updatingUi=true;
       m_settings=doc.object();
       m_managed->setChecked(m_settings[QStringLiteral("managed")].toBool());
       m_silent->setChecked(m_settings[QStringLiteral("silent_mode")].toBool());
@@ -197,6 +209,8 @@ void LightbarTab::reload() {
         if(mode.custom->text()!=customText)
           mode.custom->setText(customText);
       }
+      m_updatingUi=false;
+      m_dirty=false;
       const auto statusIt=values.constFind(QStringLiteral("GetLightbarStatusJSON"));
       const auto status=(statusIt!=values.constEnd())
         ? QJsonDocument::fromJson(statusIt.value().toString().toUtf8()).object()
@@ -245,6 +259,7 @@ void LightbarTab::save() {
       m_saving=false;
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
+        m_dirty=false;
         applyStatusObject(status);
         if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("available")].toBool(true)) {
           const QString err=status[QStringLiteral("error")].toString();
@@ -298,6 +313,7 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
     if(picked.isValid()) {
       self->m_rgb=picked;
       self->m_colorButton->setText("Color: "+picked.name());
+      self->m_dirty=true;
     }
   });
   layout->addWidget(card);
@@ -311,14 +327,17 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   layout->addStretch(1);
 
   setControlsEnabled(false);
+  auto markDirty=[this]{if(!m_updatingUi) m_dirty=true;};
+  connect(m_enabled,&QCheckBox::toggled,this,markDirty);
+  connect(m_brightness,QOverload<int>::of(&QSpinBox::valueChanged),this,markDirty);
   connect(reloadButton,&QPushButton::clicked,this,&LogoTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LogoTab::save);
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
       if(connected) {m_saving=false;reload();}
-      else {++m_generation;m_saving=false;m_hasLidLogo=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
+      else {++m_generation;m_saving=false;m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving) reload();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving && !m_dirty) reload();});
   }
   reload();
 }
@@ -380,6 +399,7 @@ void LogoTab::reload() {
         setStatusText(QStringLiteral("Lid logo controls require the updated UCC daemon."));
         return;
       }
+      m_updatingUi=true;
       const QJsonObject root=doc.object();
       if(root[QStringLiteral("lid_logo")].isObject()) {
         m_logoSettings=root[QStringLiteral("lid_logo")].toObject();
@@ -397,6 +417,8 @@ void LogoTab::reload() {
       const QString colorText=QStringLiteral("Color: ")+m_rgb.name();
       if(m_colorButton->text()!=colorText)
         m_colorButton->setText(colorText);
+      m_updatingUi=false;
+      m_dirty=false;
       const auto statusIt=values.constFind(QStringLiteral("GetLightbarStatusJSON"));
       const auto status=(statusIt!=values.constEnd())
         ? QJsonDocument::fromJson(statusIt.value().toString().toUtf8()).object()
@@ -425,6 +447,7 @@ void LogoTab::save() {
       m_saving=false;
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
+        m_dirty=false;
         m_logoSettings[QStringLiteral("enabled")]=logo[QStringLiteral("enabled")];
         m_logoSettings[QStringLiteral("brightness")]=logo[QStringLiteral("brightness")];
         m_logoSettings[QStringLiteral("color")]=logo[QStringLiteral("color")];

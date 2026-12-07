@@ -92,6 +92,8 @@ public:
 
   /** Update button enable states. */
   void updateButtonStates( bool uccdConnected );
+  bool isRenameBusy() const { return m_renameBusy; }
+  void setMutationBusy( bool busy );
 
   /** Set editor editability. */
   void setEditorsEditable( bool editable );
@@ -104,6 +106,7 @@ signals:
   void removeRequested();
   void fanProfileChanged( const QString &fanProfileId );
   void fanProfileRenamed( const QString &oldName, const QString &newName );
+  void renameBusyChanged( bool busy );
   void cpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void gpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
@@ -188,6 +191,7 @@ private:
   bool m_lastAppliedLedEnabled = true;
   int m_lastAppliedLedModeIndex = 0;
   bool m_renameBusy = false;
+  bool m_mutationBusy = false;
   quint64 m_renameGen = 0;
 };
 

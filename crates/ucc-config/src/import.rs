@@ -75,6 +75,24 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
+#[cfg(all(not(unix), windows))]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(all(not(unix), windows))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(not(unix))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
@@ -138,31 +156,45 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let pmeta = fs::symlink_metadata(parent)?;
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) || !pmeta.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
-                        "Refusing to traverse symlink or non-directory parent {}",
+                        "Refusing to traverse symlink/reparse-point or non-directory parent {}",
                         parent.display()
                     ),
                 ));
             }
         }
         let lmeta = fs::symlink_metadata(path)?;
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        if lmeta.file_type().is_symlink()
+            || is_reparse_point(&lmeta)
+            || !lmeta.file_type().is_file()
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "Refusing to read symlink or non-regular file {}",
+                    "Refusing to read symlink/reparse-point or non-regular file {}",
                     path.display()
                 ),
             ));
         }
-        let file = OpenOptions::new().read(true).open(path)?;
-        if !file.metadata()?.is_file() {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(path)?;
+        let fmeta = file.metadata()?;
+        if fmeta.file_type().is_symlink() || is_reparse_point(&fmeta) || !fmeta.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read non-regular file {}", path.display()),
+                format!(
+                    "Refusing to read symlink/reparse-point or non-regular file {}",
+                    path.display()
+                ),
             ));
         }
         Ok(file)
@@ -2154,9 +2186,9 @@ pub fn write_offline_import_bundle(
                 ConfigError::Io(err)
             }
         })?;
-        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) || !pmeta.is_dir() {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to write import bundle inside symlink or non-directory parent {}",
+                "Refusing to write import bundle inside symlink/reparse-point or non-directory parent {}",
                 parent.display()
             )));
         }

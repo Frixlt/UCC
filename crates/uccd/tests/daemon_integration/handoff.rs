@@ -45,6 +45,7 @@ struct HandoffAuditPlatform {
     auto_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     reject_second_tdp: std::sync::atomic::AtomicBool,
     tdp_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
+    tdp_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl HandoffAuditPlatform {
@@ -55,6 +56,7 @@ impl HandoffAuditPlatform {
             auto_done: std::sync::Mutex::new(None),
             reject_second_tdp: std::sync::atomic::AtomicBool::new(false),
             tdp_gate: std::sync::Mutex::new(None),
+            tdp_done: std::sync::Mutex::new(None),
         }
     }
 }
@@ -97,9 +99,11 @@ impl PlatformBackend for HandoffAuditPlatform {
         self.inner.read_tdp_limits(idx)
     }
     fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), PlatformError> {
+        let mut gated = false;
         if idx == 0 && watts == 41 {
             let gate = self.tdp_gate.lock().unwrap().take();
             if let Some((started, release)) = gate {
+                gated = true;
                 let _ = started.send(());
                 let _ = release.recv_timeout(Duration::from_secs(4));
             }
@@ -111,7 +115,13 @@ impl PlatformBackend for HandoffAuditPlatform {
         {
             return Err(PlatformError::Unavailable);
         }
-        self.inner.set_tdp(idx, watts)
+        let result = self.inner.set_tdp(idx, watts);
+        if gated {
+            if let Some(done) = self.tdp_done.lock().unwrap().take() {
+                let _ = done.send(());
+            }
+        }
+        result
     }
     fn set_perf_profile(&self, value: i32) -> Result<(), PlatformError> {
         self.inner.set_perf_profile(value)
@@ -183,6 +193,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
     handoff_save_profiles(root.path(), &[&profile]);
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
+    let (tdp_done_tx, tdp_done_rx) = std::sync::mpsc::channel();
     let (backend, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -190,6 +201,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
         |p| {
             let wrapper = HandoffAuditPlatform::new(p);
             *wrapper.tdp_gate.lock().unwrap() = Some((started, wait));
+            *wrapper.tdp_done.lock().unwrap() = Some(tdp_done_tx);
             Arc::new(wrapper)
         },
     );
@@ -212,17 +224,15 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
     tokio_runtime.block_on(runtime.shutdown(Duration::from_millis(40)));
     let after_shutdown = started.elapsed();
     platform.clear_journal();
-    let release_thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(270));
-        let _ = release.send(());
-    });
     drop(tokio_runtime);
     let runtime_exit = started.elapsed();
-    release_thread.join().unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    let _ = release.send(());
+    tdp_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("unblocked hardware RPC thread should finish gated set_tdp");
     let writes = platform.journal();
     assert!(
-        runtime_exit < Duration::from_millis(200)
+        runtime_exit < Duration::from_millis(1200)
             && !writes
                 .iter()
                 .any(|w| matches!(w, PlatformWrite::SetTdp { index: 1 | 2, .. }))

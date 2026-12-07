@@ -39,15 +39,20 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
     QVERIFY(selected->isEnabled());QTimer::singleShot(0,[]{auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(box);const auto closeBox=qScopeGuard([box]{box->reject();});QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));});QTest::mouseClick(selected,Qt::LeftButton);QCOMPARE(table->rowCount(),1);
 #endif
     const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QTest::qWait(350);QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/battery-processes.png"));QVERIFY(ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},snapshot,"max perfomance").pixmap(64,64).save(output+"/tray-manual.png"));}
-    window.showMinimized();QTest::qWait(50);QVERIFY(!widget->monitor()->isActive());window.hide();QVERIFY(!widget->monitor()->isActive());
+    window.showMinimized();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);window.hide();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);
     QVERIFY(stats()["writes"].toArray().isEmpty());
   }
 void GuiAudit::sessionAgentRelaysOnlyNotificationEvents() {
     const auto agentPath=QCoreApplication::applicationDirPath()+"/ucc-session-agent";
     if(!QFile::exists(agentPath)) {
-      if(qEnvironmentVariable("UCC_REQUIRE_SESSION_AGENT_TEST")==QLatin1String("1"))
-        QFAIL("Session agent not built (UCC_REQUIRE_SESSION_AGENT_TEST=1)");
-      QSKIP("Session agent not built");
+      const auto isCiEnv=[](const char *name){
+        const QString v=qEnvironmentVariable(name).trimmed();
+        return !v.isEmpty() && v!=QLatin1String("0") && v.compare(QLatin1String("false"),Qt::CaseInsensitive)!=0;
+      };
+      if(qEnvironmentVariable("UCC_REQUIRE_SESSION_AGENT_TEST")==QLatin1String("1")
+         || isCiEnv("CI") || isCiEnv("GITHUB_ACTIONS"))
+        QFAIL("Session agent not built (required under CI / GITHUB_ACTIONS / UCC_REQUIRE_SESSION_AGENT_TEST=1)");
+      QSKIP("Session agent not built (local skip; set CI=1 or UCC_REQUIRE_SESSION_AGENT_TEST=1 to fail)");
     }
     control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());
     QFile monitor(root.path()+"/dbus-monitor");QVERIFY(monitor.open(QIODevice::WriteOnly));
@@ -183,13 +188,13 @@ void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     QVERIFY(payload["lid"]["turnOffKeyboardBacklightOnLidClose"].toBool());
     QVERIFY(!payload["lid"]["turnOffWaterCoolerLedOnLidClose"].toBool());
 #endif
-    QTest::qWait(80);
+    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible() && window.size()==QSize(1280,900) && table->columnWidth(0)>=120, 2000);
     verifyWindowFitsLayout(window, QSize(1280,900), "power-devices-1280x900");
     if(QTest::currentTestFailed()) return;
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) QVERIFY(window.grab().save(output+"/power-devices.png"));
     window.resize(1024,768);
-    QTest::qWait(100);
+    QTRY_VERIFY_WITH_TIMEOUT(window.size()==QSize(1024,768) && table->columnWidth(0)>=120, 2000);
     verifyWindowFitsLayout(window, QSize(1024,768), "power-devices-1024x768");
     if(QTest::currentTestFailed()) return;
   }

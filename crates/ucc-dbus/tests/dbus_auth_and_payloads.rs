@@ -82,9 +82,13 @@ async fn r02_apply_profile_with_charging_fields_requires_manage_hardware() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server_allow, Arc::new(DefaultUccdBackend), tracker.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server_allow,
+        Arc::new(DefaultUccdBackend::new()),
+        tracker.clone(),
+    )
+    .await
+    .unwrap();
 
     let deny_backend = Arc::new(CountingApplyBackend {
         apply_calls: AtomicUsize::new(0),
