@@ -3385,7 +3385,16 @@ fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile
             self.inner.read_fan_speed_percent(fan_idx)
         }
         fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, PlatformError> {
-            self.inner.read_fan_rpm(fan_idx)
+            let res = self.inner.read_fan_rpm(fan_idx);
+            if self.arm_heartbeat_pause.swap(false, Ordering::AcqRel) {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.0 = true;
+                self.cv.notify_all();
+                while !g.1 {
+                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            res
         }
         fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
             self.inner.set_fan_speed_percent(fan_idx, percent)
@@ -3432,22 +3441,26 @@ fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile
         fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.set_pwup(enable, level)
         }
+        fn is_deadman_lease_claimed(&self) -> bool {
+            self.inner.is_deadman_lease_claimed()
+        }
+        fn deadman_owner_generation(&self) -> Option<u64> {
+            self.inner.deadman_owner_generation()
+        }
         fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
-            self.inner.heartbeat_deadman()?;
-            if self.arm_heartbeat_pause.swap(false, Ordering::AcqRel) {
-                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                g.0 = true;
-                self.cv.notify_all();
-                while !g.1 {
-                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-            Ok(())
+            self.inner.heartbeat_deadman()
+        }
+        fn heartbeat_deadman_with_proof(
+            &self,
+            proof: ucc_hardware::ThermalCycleProof,
+        ) -> Result<(), PlatformError> {
+            self.inner.heartbeat_deadman_with_proof(proof)
         }
     }
 
     let tmp = tempfile::tempdir().unwrap();
     let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    mock.set_mock_deadman_lease_claimed(true);
     let platform = Arc::new(BarrierPlatform {
         inner: Arc::clone(&mock),
         arm_heartbeat_pause: AtomicBool::new(false),
@@ -4208,8 +4221,11 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
     assert_eq!(escalations.load(Ordering::SeqCst), 1);
     assert!(backend.facade().is_manual_thermal_override_blocked());
 
-    // Manual cooling overrides must be blocked while SensorInvalid is active,
-    // whereas restoring auto control must remain permitted.
+    let manual_curve_json = r#"[{"temp":40,"speed":30},{"temp":85,"speed":90}]"#;
+    let apply_curves_json = r#"{"cpu":[{"temp":40,"speed":30},{"temp":85,"speed":90}],"gpu":[{"temp":40,"speed":30},{"temp":85,"speed":90}]}"#;
+
+    // Manual cooling and CPU/GPU fan overrides must be blocked while SensorInvalid is active,
+    // including disabling water cooler auto control, whereas restoring auto control remains permitted.
     assert!(
         !backend.set_water_cooler_fan_speed(50),
         "manual water cooler fan speed must be blocked during SensorInvalid"
@@ -4217,6 +4233,22 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
     assert!(
         !backend.set_water_cooler_pump_voltage(2),
         "manual water cooler pump level must be blocked during SensorInvalid"
+    );
+    assert!(
+        !backend.set_water_cooler_auto_control(false),
+        "disabling water cooler auto control must be rejected during SensorInvalid"
+    );
+    assert!(
+        !backend.set_fan_profile_cpu(manual_curve_json),
+        "manual CPU fan override must be blocked during SensorInvalid"
+    );
+    assert!(
+        !backend.set_fan_profile_dgpu(manual_curve_json),
+        "manual GPU fan override must be blocked during SensorInvalid"
+    );
+    assert!(
+        !backend.apply_fan_profiles(apply_curves_json),
+        "manual apply_fan_profiles must be blocked during SensorInvalid"
     );
     assert!(
         backend.set_water_cooler_auto_control(true),
@@ -4251,8 +4283,501 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
         ThermalSafetyState::Normal
     );
     assert!(!backend.facade().is_manual_thermal_override_blocked());
+    // Feed a normal cooling tick + auto-control sync after recovery so CoolerController clears failsafe overheat_override.
+    let _ = backend.tick_fans_once();
+    assert!(backend.set_water_cooler_auto_control(true));
     assert!(
         backend.set_water_cooler_fan_speed(50),
         "manual water cooler fan speed must be unblocked after recovery to Normal"
+    );
+    assert!(
+        backend.set_fan_profile_cpu(manual_curve_json),
+        "manual CPU fan override must succeed in Normal thermal safety state"
+    );
+    assert!(
+        backend.set_fan_profile_dgpu(manual_curve_json),
+        "manual GPU fan override must succeed in Normal thermal safety state"
+    );
+
+    // ThermalSafetyState::Emergency must likewise block manual cooling/fan overrides and
+    // set_water_cooler_auto_control(false), while still permitting restoring auto control.
+    backend.facade().state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Emergency;
+    });
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::Emergency
+    );
+    assert!(backend.facade().is_manual_thermal_override_blocked());
+    let state_emergency = backend.facade().evaluate_sensor_watchdog_with(|| {
+        escalations.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(state_emergency, ThermalSafetyState::Emergency);
+    assert_eq!(
+        escalations.load(Ordering::SeqCst),
+        1,
+        "watchdog evaluation in Emergency must not downgrade or re-fire SensorInvalid callback"
+    );
+    assert!(
+        !backend.set_water_cooler_fan_speed(50),
+        "manual water cooler fan speed must be blocked during Emergency"
+    );
+    assert!(
+        !backend.set_water_cooler_pump_voltage(2),
+        "manual water cooler pump level must be blocked during Emergency"
+    );
+    assert!(
+        !backend.set_water_cooler_auto_control(false),
+        "disabling water cooler auto control must be rejected during Emergency"
+    );
+    assert!(
+        !backend.set_fan_profile_cpu(manual_curve_json),
+        "manual CPU fan override must be blocked during Emergency"
+    );
+    assert!(
+        !backend.set_fan_profile_dgpu(manual_curve_json),
+        "manual GPU fan override must be blocked during Emergency"
+    );
+    assert!(
+        !backend.apply_fan_profiles(apply_curves_json),
+        "manual apply_fan_profiles must be blocked during Emergency"
+    );
+    assert!(
+        backend.set_water_cooler_auto_control(true),
+        "restoring water cooler auto control must NOT be blocked during Emergency"
+    );
+}
+
+#[test]
+fn a1_rc_004_deadman_lease_renews_only_after_confirmed_fresh_successful_cycle() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use ucc_daemon_core::ThermalSafetyState;
+    use ucc_hardware::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
+
+    struct DeadmanSpyPlatform {
+        inner: Arc<MockPlatformBackend>,
+        unproved_heartbeats: AtomicUsize,
+        proved_heartbeats: AtomicUsize,
+        fail_fan_writes: AtomicBool,
+    }
+
+    impl PlatformBackend for DeadmanSpyPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            if self.fail_fan_writes.load(Ordering::SeqCst) {
+                return Err(PlatformError::Io {
+                    context: "injected unknown/timed-out fan write outcome",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "injected unknown/timed-out fan write outcome",
+                    ),
+                });
+            }
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn is_deadman_lease_claimed(&self) -> bool {
+            self.inner.is_deadman_lease_claimed()
+        }
+        fn deadman_owner_generation(&self) -> Option<u64> {
+            self.inner.deadman_owner_generation()
+        }
+        fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+            self.unproved_heartbeats.fetch_add(1, Ordering::SeqCst);
+            self.inner.heartbeat_deadman()
+        }
+        fn heartbeat_deadman_with_proof(
+            &self,
+            proof: ucc_hardware::ThermalCycleProof,
+        ) -> Result<(), PlatformError> {
+            self.proved_heartbeats.fetch_add(1, Ordering::SeqCst);
+            self.inner.heartbeat_deadman_with_proof(proof)
+        }
+        fn reset_deadman_lease(&self) {
+            self.inner.reset_deadman_lease();
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(MockClock::new());
+    let inner = Arc::new(MockPlatformBackend::uniwill_default());
+    inner.set_mock_deadman_lease_claimed(true);
+    inner.set_fan_temp(0, 55);
+    inner.set_fan_temp(1, 50);
+
+    let spy = Arc::new(DeadmanSpyPlatform {
+        inner: Arc::clone(&inner),
+        unproved_heartbeats: AtomicUsize::new(0),
+        proved_heartbeats: AtomicUsize::new(0),
+        fail_fan_writes: AtomicBool::new(false),
+    });
+
+    let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "a1-rc-004-deadman".into(),
+        platform: spy.clone(),
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: cfg,
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: Default::default(),
+    })
+    .with_clock(clock.clone());
+    backend.facade().mark_running(false);
+
+    // 1. Confirmed fresh successful cooling cycle MUST renew the deadman lease via ThermalCycleProof.
+    let snap_ok = backend.tick_fans_once();
+    assert!(!snap_ok.fallback_auto);
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        1,
+        "confirmed fresh successful cooling cycle must renew deadman lease with ThermalCycleProof"
+    );
+    assert_eq!(inner.mock_heartbeat_count(), 1);
+    assert_eq!(
+        spy.unproved_heartbeats.load(Ordering::SeqCst),
+        0,
+        "uccd must never call raw unproved heartbeat_deadman()"
+    );
+
+    // 2. Sensor read error MUST NOT renew the deadman lease (even before 3s watchdog trips).
+    inner.set_fan_temp_error(0);
+    clock.advance(Duration::from_millis(500));
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        1,
+        "sensor read error must NOT renew deadman lease"
+    );
+
+    // 3. Stale sensor data (>3s without valid reading -> SensorInvalid) MUST NOT renew lease.
+    clock.advance(Duration::from_millis(3_100));
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::SensorInvalid
+    );
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        1,
+        "stale sensor telemetry (SensorInvalid) must NOT renew deadman lease"
+    );
+
+    // Recover sensor (<80 C): first tick clears SensorInvalid while manual override is still blocked,
+    // so renewal stays held until the subsequent confirmed manual cooling cycle.
+    inner.set_fan_temp(0, 58);
+    clock.advance(Duration::from_millis(200));
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::Normal
+    );
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        1,
+        "sensor-recovery tick while manual override was still blocked must not renew prematurely"
+    );
+    clock.advance(Duration::from_millis(200));
+    let snap_recovered = backend.tick_fans_once();
+    assert!(!snap_recovered.fallback_auto);
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        2,
+        "confirmed cycle after sensor recovery must resume deadman lease renewal"
+    );
+    assert_eq!(inner.mock_heartbeat_count(), 2);
+
+    // 4. Unknown / failed fan write outcome MUST NOT renew the deadman lease (even on 1st failure).
+    spy.fail_fan_writes.store(true, Ordering::SeqCst);
+    clock.advance(Duration::from_millis(200));
+    let snap_write_err = backend.tick_fans_once();
+    assert!(
+        snap_write_err.speeds_percent.iter().all(Option::is_none),
+        "failed fan write must report None confirmed speed"
+    );
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        2,
+        "unknown/failed fan write outcome must NOT renew deadman lease"
+    );
+
+    // Second consecutive write failure triggers write failsafe auto -> still MUST NOT renew.
+    clock.advance(Duration::from_millis(200));
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        spy.proved_heartbeats.load(Ordering::SeqCst),
+        2,
+        "write-failsafe fallback cycle must NOT renew deadman lease"
+    );
+    assert_eq!(
+        spy.unproved_heartbeats.load(Ordering::SeqCst),
+        0,
+        "uccd must never call raw unproved heartbeat_deadman()"
+    );
+}
+
+#[test]
+fn mode_b_live_entrypoint_session_drop_profile_recovery_and_final_journal_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use ucc_hardware::Sysfs;
+    use uccd::DbusSignalEvent;
+
+    struct EnospcOnBrightnessSysfs {
+        inner: Arc<MockSysfs>,
+        journal: Mutex<Option<Arc<ucc_daemon_core::TxJournal>>>,
+        arm_enospc: AtomicBool,
+    }
+
+    impl Sysfs for EnospcOnBrightnessSysfs {
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            self.inner.read(path)
+        }
+        fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+            self.inner.write(path, content)?;
+            if path.file_name().and_then(|n| n.to_str()) == Some("brightness")
+                && self.arm_enospc.swap(false, Ordering::AcqRel)
+            {
+                if let Some(ref j) = *self.journal.lock().unwrap_or_else(|e| e.into_inner()) {
+                    j.set_inject_enospc(true);
+                }
+            }
+            Ok(())
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn read_dir(&self, path: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+            self.inner.read_dir(path)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_sysfs = Arc::new(MockSysfs::new());
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    mock_sysfs.set_file(bl_dir.join("brightness"), "50");
+    mock_sysfs.set_file(bl_dir.join("max_brightness"), "100");
+    mock_sysfs.set_file(bl_dir.join("type"), "raw");
+    mock_sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/type"), "Mains");
+    mock_sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/online"), "1");
+
+    let hooked_sysfs = Arc::new(EnospcOnBrightnessSysfs {
+        inner: Arc::clone(&mock_sysfs),
+        journal: Mutex::new(None),
+        arm_enospc: AtomicBool::new(false),
+    });
+
+    let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "mode-b-live-journal".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: hooked_sysfs.clone(),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: cfg,
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    *hooked_sysfs
+        .journal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(backend.tx_journal()));
+    backend.facade().mark_running(false);
+
+    // Register two custom profiles with distinct brightness values so hardware writes are observable.
+    let mut base_p = ucc_config::default_office_profile();
+    base_p.id = "modeb-base".to_string();
+    base_p.name = "Mode B Base".to_string();
+    base_p.display.use_brightness = true;
+    base_p.display.brightness = 45;
+    assert!(backend.save_custom_profile(&serde_json::to_string(&base_p).unwrap()));
+    assert!(backend.set_active_profile("modeb-base"));
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "45"
+    );
+
+    let mut temp_p = ucc_config::default_high_performance_profile();
+    temp_p.id = "modeb-temp".to_string();
+    temp_p.name = "Mode B Temp".to_string();
+    temp_p.display.use_brightness = true;
+    temp_p.display.brightness = 80;
+    assert!(backend.save_custom_profile(&serde_json::to_string(&temp_p).unwrap()));
+
+    // 1. Live session acquires temporary profile lease via ExecuteActionJSON, then disconnects abruptly.
+    let lease_payload =
+        ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile {
+            profile_id: "modeb-temp".to_string(),
+        });
+    let lease_req = serde_json::to_string(&ucc_contracts::ActionRequest {
+        id: lease_payload.action_id(),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: Some("modeb-session-temp-lease-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: lease_payload,
+        lease: Some(ucc_contracts::LeaseSpec {
+            scope: ucc_contracts::LeaseScope::SessionBound,
+            ttl_ms: Some(30_000),
+        }),
+    })
+    .unwrap();
+    let lease_resp_str = backend.execute_action_json(
+        &lease_req,
+        ":1.modeb-client",
+        None,
+        ucc_contracts::PrivilegeLevel::ManageHardware,
+        true,
+    );
+    let lease_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&lease_resp_str).expect("valid ExecuteActionResponseDto");
+    assert!(
+        matches!(lease_resp.outcome, ucc_contracts::ActionOutcome::Applied { .. }),
+        "session client must acquire temporary profile lease through live entrypoint: {lease_resp:?}"
+    );
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "80"
+    );
+
+    backend.on_client_disconnected(":1.modeb-client");
+
+    // 2. Profile recovery after session drop restores base profile and keeps TxJournal clean & DAG-valid.
+    let active_after_drop: ucc_core::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(
+        active_after_drop.id, "modeb-base",
+        "abrupt session disconnect must recover base profile"
+    );
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "45",
+        "hardware brightness must be restored to base profile after session disconnect"
+    );
+    let clean_replay = backend.tx_journal().replay_and_recover().unwrap();
+    assert!(
+        clean_replay.unresolved_tx_ids.is_empty(),
+        "live profile apply + session-drop recovery must leave zero unresolved journal txs"
+    );
+    // Verify every per-(tx_id, op_id) transition written to tx_journal.json strictly follows WriteState DAG.
+    let mut prev_state_by_tx: std::collections::BTreeMap<(u64, u64), ucc_contracts::WriteState> =
+        std::collections::BTreeMap::new();
+    for (tx_id, entry) in &clean_replay.valid_entries {
+        if let Some(&prev) = prev_state_by_tx.get(&(*tx_id, entry.op_id.0)) {
+            assert!(
+                prev == entry.state || prev.can_transition_to(entry.state),
+                "live journal violated WriteState 1-hop DAG: tx={tx_id} {prev:?} -> {:?}",
+                entry.state
+            );
+        }
+        prev_state_by_tx.insert((*tx_id, entry.op_id.0), entry.state);
+    }
+
+    // 3. Final journal write failure (ENOSPC after hardware brightness write):
+    //    must return false, suppress ProfileChanged, preserve active_profile, latch durability_unknown,
+    //    and leave an unresolved record on TxJournal::replay_and_recover().
+    let mut sig_rx = backend.subscribe_signals();
+    while sig_rx.try_recv().is_ok() {}
+    let settings_before = backend.get_settings_json();
+
+    hooked_sysfs.arm_enospc.store(true, Ordering::Release);
+    assert!(
+        !backend.set_active_profile("modeb-temp"),
+        "final journal write failure must fail closed (return false)"
+    );
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "80",
+        "hardware brightness write occurred before final journal write failure"
+    );
+    let active_after_fail: ucc_core::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(
+        active_after_fail.id, "modeb-base",
+        "active_profile must not advance when final journal persistence fails"
+    );
+    assert_eq!(
+        backend.get_settings_json(),
+        settings_before,
+        "in-memory settings must not commit when final journal persistence fails"
+    );
+    let mut emitted_profile_changed = 0usize;
+    while let Ok(ev) = sig_rx.try_recv() {
+        if matches!(ev, DbusSignalEvent::ProfileChanged { .. }) {
+            emitted_profile_changed += 1;
+        }
+    }
+    assert_eq!(
+        emitted_profile_changed, 0,
+        "ProfileChanged must not be emitted on final journal write failure"
+    );
+    assert!(backend.facade().is_profile_journal_blocked());
+    let unresolved_replay = backend.tx_journal().replay_and_recover().unwrap();
+    assert_eq!(
+        unresolved_replay.unresolved_tx_ids.len(),
+        1,
+        "final journal write failure must leave 1 unresolved tx for restart recovery"
+    );
+    backend.tx_journal().set_inject_enospc(false);
+    assert!(
+        !backend.set_active_profile("modeb-base"),
+        "latched durability_unknown must block subsequent mutations until recovery"
     );
 }

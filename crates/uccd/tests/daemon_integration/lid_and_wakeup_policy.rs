@@ -589,25 +589,34 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         .await
         .unwrap());
 
-    // Sensor collection off stops periodic CpuTemp history sampling
+    // Sensor collection off stops periodic CpuTemp history sampling.
+    // Confirm the flag transition via D-Bus barrier, then observe across one full 1s worker
+    // sampling cadence (real-time negative contract: zero new CpuTemp samples appended).
     proxy
         .set_sensor_data_collection_status(false)
         .await
         .unwrap();
+    assert!(!proxy.get_sensor_data_collection_status().await.unwrap());
     let before_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
         .unwrap()
         .into_iter()
         .find(|(m, _)| *m == MetricId::CpuTemp)
         .map(|(_, v)| v.len())
         .unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let after_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
-        .unwrap()
-        .into_iter()
-        .find(|(m, _)| *m == MetricId::CpuTemp)
-        .map(|(_, v)| v.len())
-        .unwrap_or(0);
-    assert_eq!(before_pts, after_pts);
+    let observe_deadline = tokio::time::Instant::now() + Duration::from_millis(1100);
+    while tokio::time::Instant::now() < observe_deadline {
+        let current_pts = decode_history_binary(&proxy.get_monitor_data_since(0).await.unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| *m == MetricId::CpuTemp)
+            .map(|(_, v)| v.len())
+            .unwrap_or(0);
+        assert_eq!(
+            before_pts, current_pts,
+            "periodic CpuTemp history sampling must remain stopped while sensor collection is off"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // Lightbar with positive charging & backlight sysfs checks (`M8-REVIEW-11`, `M8-REVIEW-12`)
     drop(proxy);

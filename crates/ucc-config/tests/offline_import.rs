@@ -1021,3 +1021,119 @@ fn ha11_merge_tcc_table_pump_accepts_finite_float_temp_and_rejects_non_finite() 
     });
     assert!(merge_tcc(&float_speed, &json!({}), &json!([]), &BTreeMap::new()).is_err());
 }
+
+#[test]
+fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
+    let points = vec![
+        TccFanPoint { temp: 0, speed: 0 },
+        TccFanPoint {
+            temp: 100,
+            speed: 100,
+        },
+    ];
+    let mut presets = BTreeMap::new();
+    presets.insert(
+        "Silent".to_string(),
+        TccFanPreset {
+            table_cpu: points.clone(),
+            table_gpu: points,
+        },
+    );
+
+    // Valid boundary values pass on global, TCC profile, and explicit profile
+    let valid_tcc_profile = json!({
+        "id": "tcc-ok",
+        "name": "TCC OK",
+        "fan": { "useControl": true, "fanProfile": "Silent" },
+        "chargeStartThreshold": 20,
+        "chargeEndThreshold": 100,
+        "nvidiaCTGPOffset": 1000,
+        "nvidiaDynamicBoostW": 25
+    });
+    let valid_explicit = json!({
+        "chargeStartThreshold": 95,
+        "chargeEndThreshold": 100,
+        "profiles": {
+            "explicit-ok": {
+                "id": "explicit-ok",
+                "name": "Explicit OK",
+                "charging": { "startThreshold": 20, "endThreshold": 80 },
+                "nvidiaCTGPOffset": 0,
+                "nvidiaDynamicBoostW": 0
+            }
+        }
+    });
+    let (merged, _) = merge_tcc(
+        &valid_explicit,
+        &json!({}),
+        &json!([valid_tcc_profile]),
+        &presets,
+    )
+    .expect("valid boundary charging thresholds and GPU bounds must pass");
+    assert_eq!(merged["chargeStartThreshold"], json!(95));
+    assert_eq!(
+        merged["profiles"]["tcc-ok"]["nvidiaDynamicBoostW"],
+        json!(25)
+    );
+
+    // Invalid global charging thresholds (via tcc_settings or settings)
+    for bad_global in [
+        json!({ "chargeStartThreshold": 19, "chargeEndThreshold": 80 }),
+        json!({ "chargeStartThreshold": 96, "chargeEndThreshold": 100 }),
+        json!({ "chargeStartThreshold": 20, "chargeEndThreshold": 19 }),
+        json!({ "chargeStartThreshold": 20, "chargeEndThreshold": 101 }),
+        json!({ "chargeStartThreshold": 80, "chargeEndThreshold": 80 }),
+        json!({ "chargeStartThreshold": 85, "chargeEndThreshold": 75 }),
+    ] {
+        assert!(
+            merge_tcc(&bad_global, &json!({}), &json!([]), &presets).is_err(),
+            "merge_tcc must reject invalid global settings {bad_global}"
+        );
+        assert!(
+            merge_tcc(&json!({}), &bad_global, &json!([]), &presets).is_err(),
+            "merge_tcc must reject invalid tcc_settings {bad_global}"
+        );
+    }
+
+    // Invalid TCC profile charging thresholds and GPU bounds
+    for bad_fields in [
+        json!({ "chargeStartThreshold": 5, "chargeEndThreshold": 15 }),
+        json!({ "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
+        json!({ "chargeStartThreshold": 80, "chargeEndThreshold": 80 }),
+        json!({ "charging": { "startThreshold": 10, "endThreshold": 80 } }),
+        json!({ "nvidiaCTGPOffset": -1 }),
+        json!({ "nvidiaCTGPOffset": 1001 }),
+        json!({ "nvidiaDynamicBoostW": -1 }),
+        json!({ "nvidiaDynamicBoostW": 26 }),
+    ] {
+        let mut prof = json!({
+            "id": "tcc-bad",
+            "name": "TCC Bad",
+            "fan": { "useControl": true, "fanProfile": "Silent" }
+        });
+        for (k, v) in bad_fields.as_object().unwrap() {
+            prof[k] = v.clone();
+        }
+        assert!(
+            merge_tcc(&json!({}), &json!({}), &json!([prof]), &presets).is_err(),
+            "merge_tcc must reject TCC profile with {bad_fields}"
+        );
+    }
+
+    // Invalid explicit profile charging thresholds and GPU bounds
+    for bad_explicit_prof in [
+        json!({ "id": "exp-bad", "chargeStartThreshold": 5, "chargeEndThreshold": 15 }),
+        json!({ "id": "exp-bad", "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
+        json!({ "id": "exp-bad", "charging": { "startThreshold": 90, "endThreshold": 80 } }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": -5 }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": 1001 }),
+        json!({ "id": "exp-bad", "nvidiaDynamicBoostW": -1 }),
+        json!({ "id": "exp-bad", "nvidiaDynamicBoostW": 26 }),
+    ] {
+        let settings = json!({ "profiles": { "exp-bad": bad_explicit_prof } });
+        assert!(
+            merge_tcc(&settings, &json!({}), &json!([]), &presets).is_err(),
+            "merge_tcc must reject explicit profile {bad_explicit_prof}"
+        );
+    }
+}

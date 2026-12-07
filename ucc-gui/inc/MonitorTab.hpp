@@ -53,6 +53,7 @@
 #include <string_view>
 #include <vector>
 #include <functional>
+#include "AsyncOpSlot.hpp"
 
 namespace ucc
 {
@@ -385,8 +386,9 @@ private:
   int         m_lastAxisWindowSeconds = 0;
   int         m_lastAxisStackIndex = -1;
   bool        m_monitoringActive = false;
-  bool        m_fetchPending = false;
-  unsigned    m_fetchGeneration = 0;
+  AsyncOpSlot m_fetchOp;
+  AsyncOpSlot m_maxPowerOp;
+  AsyncOpSlot m_cpuTopoOp;
   qint64      m_lastTimestamp = 0;    ///< Last fetched timestamp (ms since epoch)
   int         m_windowSeconds = 300;  ///< Visible time window (default 5 min)
   bool        m_unifiedSeriesActive = false;  ///< Shadow series created?

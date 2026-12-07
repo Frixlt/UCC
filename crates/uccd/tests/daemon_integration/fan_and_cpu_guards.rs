@@ -494,8 +494,20 @@ async fn m8_recheck_releasing_a_well_known_name_keeps_power_requests_for_the_con
         .unwrap());
     assert_eq!(proxy.get_power_state().await.unwrap(), "power_ac");
     app.release_name(ephemeral_name).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let bus = zbus::fdo::DBusProxy::new(&app).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bus
+            .name_has_owner(ephemeral_name.try_into().unwrap())
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral well-known name release was not observed on D-Bus within timeout");
+    // D-Bus round-trip barrier ensures the daemon has processed pending bus traffic.
+    let _ = proxy.get_power_policy_json().await.unwrap();
     let connected = bus
         .name_has_owner(app.unique_name().unwrap().as_str().try_into().unwrap())
         .await

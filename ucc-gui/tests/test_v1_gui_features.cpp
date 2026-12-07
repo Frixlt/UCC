@@ -280,8 +280,8 @@ private slots:
     ucc::ProfileManager profileManager( &client );
     ucc::DashboardTab dashboard( &monitor, &profileManager, true );
 
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, quint64( 0 ) );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, quint64( 0 ) );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, quint64( 0 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, quint64( 0 ) );
 
     // Detach disconnected client so updateWaterCoolerStatus() exercises async polling
     // and generation-split transitions on the isolated offscreen bus.
@@ -293,8 +293,8 @@ private slots:
     // without advancing enableGen so an in-flight startup IsWaterCoolerEnabled reply is not discarded.
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox != nullptr );
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableGen;
-    const quint64 readGenAfterShow = dashboard.m_waterCoolerReadGen;
+    const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableOp.gen;
+    const quint64 readGenAfterShow = dashboard.m_waterCoolerReadOp.gen;
     QCOMPARE( enableGenAfterShow, quint64( 0 ) );
     QVERIFY( readGenAfterShow >= quint64( 1 ) );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
@@ -302,35 +302,35 @@ private slots:
     // Enabling invalidates stale IsWaterCoolerEnabled reads (m_waterCoolerEnableGen) and starts a status poll.
     dashboard.setWaterCoolerEnabled( true );
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow );
+    QVERIFY( dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, enableGenAfterShow + quint64( 1 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, readGenAfterShow + quint64( 1 ) );
 
-    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadGen) and enable reads (m_waterCoolerEnableGen).
+    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadOp) and enable reads (m_waterCoolerEnableOp).
     dashboard.onConnectionStatusChanged( false );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 2 ) );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, readGenAfterShow + quint64( 2 ) );
+    QCOMPARE( dashboard.m_waterCoolerEnableOp.gen, enableGenAfterShow + quint64( 2 ) );
 
     // Start a fresh poll while enabled, then immediately disable before the queued poll replies run.
     // Stale poll responses must be discarded and must not clobber the newer disabled state.
-    const quint64 pollGenBeforeDisable = dashboard.m_waterCoolerReadGen;
-    const quint64 enableGenBeforeDisable = dashboard.m_waterCoolerEnableGen;
+    const quint64 pollGenBeforeDisable = dashboard.m_waterCoolerReadOp.gen;
+    const quint64 enableGenBeforeDisable = dashboard.m_waterCoolerEnableOp.gen;
     dashboard.setWaterCoolerEnabled( true );
-    QVERIFY( dashboard.m_waterCoolerReadPending );
+    QVERIFY( dashboard.m_waterCoolerReadOp.busy );
 
     dashboard.setWaterCoolerEnabled( false );
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerReadGen, pollGenBeforeDisable + quint64( 1 ) );
-    QVERIFY( dashboard.m_waterCoolerEnableGen > enableGenBeforeDisable );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
+    QCOMPARE( dashboard.m_waterCoolerReadOp.gen, pollGenBeforeDisable + quint64( 2 ) );
+    QVERIFY( dashboard.m_waterCoolerEnableOp.gen > enableGenBeforeDisable );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 
     // Drain queued D-Bus batch callbacks from the superseded poll.
     QTest::qWait( 50 );
     QCoreApplication::processEvents();
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
-    QVERIFY( !dashboard.m_waterCoolerReadPending );
+    QVERIFY( !dashboard.m_waterCoolerReadOp.busy );
     QVERIFY( !dashboard.m_waterCoolerConnected );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
   }

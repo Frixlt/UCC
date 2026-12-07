@@ -1032,12 +1032,17 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     let json_b = serde_json::to_string(&p_b).unwrap();
 
     let barrier = Arc::new(Barrier::new(6));
+    // Post-storm barrier guarantees that after the suspend/resume worker finishes in the
+    // Running state (paired suspend+resume cycles), every mutator executes at least one
+    // deterministic post-resume mutation regardless of OS thread scheduling under CI load.
+    let post_resume_barrier = Arc::new(Barrier::new(4));
     let successes = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
         let ok = Arc::clone(&successes);
         let ja = json_a.clone();
         let jb = json_b.clone();
@@ -1048,12 +1053,17 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
                     ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            post.wait();
+            if b.apply_profile(&ja) {
+                ok.fetch_add(1, Ordering::Relaxed);
+            }
         }));
     }
 
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
         let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
@@ -1062,6 +1072,10 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
                     ok.fetch_add(1, Ordering::Relaxed);
                 }
                 b.reconcile_power_state(false);
+            }
+            post.wait();
+            if b.set_manual_power_mode("auto") {
+                ok.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -1080,6 +1094,7 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
         let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
@@ -1092,23 +1107,30 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
                 }
                 let _ = b.get_settings_json();
             }
+            post.wait();
+            if b.set_charge_start_threshold(40) {
+                ok.fetch_add(1, Ordering::Relaxed);
+            }
         }));
     }
 
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
         handles.push(thread::spawn(move || {
             bar.wait();
-            for i in 0..15 {
-                if i % 2 == 0 {
-                    b.on_system_suspend();
-                } else {
-                    b.on_system_resume();
-                }
+            // Always execute paired suspend -> resume cycles so the backend returns to
+            // Running rather than exiting stranded in Suspended state.
+            for _ in 0..8 {
+                b.on_system_suspend();
+                let _ = b.tick_fans_once();
+                let _ = b.get_fan_data_cpu();
+                b.on_system_resume();
                 let _ = b.tick_fans_once();
                 let _ = b.get_fan_data_cpu();
             }
+            post.wait();
         }));
     }
 
@@ -1211,16 +1233,52 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
         CoolerSuspending,
         ShuttingDown,
         JournalBlocked,
+        ReadOnlyPreview,
     }
 
-    let cases = [
-        ("ec_poisoned", BlockedState::EcPoisoned),
-        ("cooler_suspending", BlockedState::CoolerSuspending),
-        ("shutting_down", BlockedState::ShuttingDown),
-        ("journal_blocked", BlockedState::JournalBlocked),
-    ];
+    struct PreviewEnvGuard;
+    impl Drop for PreviewEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("UCC_READ_ONLY_PREVIEW");
+        }
+    }
 
-    for (label, state) in cases {
+    let is_preview_child = std::env::var_os("UCC_TEST_RCA_GATE_PREVIEW_CHILD").is_some();
+    let cases: &[(&str, BlockedState)] = if is_preview_child {
+        &[("read_only_preview", BlockedState::ReadOnlyPreview)]
+    } else {
+        &[
+            ("ec_poisoned", BlockedState::EcPoisoned),
+            ("cooler_suspending", BlockedState::CoolerSuspending),
+            ("shutting_down", BlockedState::ShuttingDown),
+            ("journal_blocked", BlockedState::JournalBlocked),
+            ("read_only_preview", BlockedState::ReadOnlyPreview),
+        ]
+    };
+
+    for &(label, state) in cases {
+        if matches!(state, BlockedState::ReadOnlyPreview) && !is_preview_child {
+            // Isolate process-wide `UCC_READ_ONLY_PREVIEW` env mutation in a single-test subprocess
+            // so concurrent tests in this binary never observe transient read-only preview state.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rca_ssot_mutation_gate_blocks_mutators_across_blocked_states",
+                    "--nocapture",
+                ])
+                .env("UCC_TEST_RCA_GATE_PREVIEW_CHILD", "1")
+                .env_remove("UCC_READ_ONLY_PREVIEW")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label}: subprocess failed: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("1 passed"),
+                "{label}: subprocess must actually execute (got stdout: {stdout})"
+            );
+            continue;
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = Arc::new(MockSysfs::new());
         sysfs.set_file(
@@ -1234,6 +1292,31 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             "500",
         );
         sysfs.set_file(tmp.path().join("sys/devices/platform/uniwill/fn_lock"), "0");
+        sysfs.set_file(
+            tmp.path().join("sys/class/power_supply/BAT0/charge_type"),
+            "Custom",
+        );
+        sysfs.set_file(
+            tmp.path().join(
+                "sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profiles_available",
+            ),
+            "high_capacity balanced stationary",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profile"),
+            "balanced",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_priority/charging_priorities_available"),
+            "charge_battery performance",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_priority/charging_priority"),
+            "charge_battery",
+        );
 
         let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
         backend.activate_hardware();
@@ -1279,25 +1362,42 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             backend.set_display_brightness(60),
             "{label}: baseline set_display_brightness must succeed"
         );
+        assert!(
+            backend.set_charge_start_threshold(45),
+            "{label}: baseline set_charge_start_threshold must succeed"
+        );
+        assert!(
+            backend.set_charge_end_threshold(85),
+            "{label}: baseline set_charge_end_threshold must succeed"
+        );
 
         // Induce the blocked state under test.
-        match state {
+        let _preview_guard = match state {
             BlockedState::EcPoisoned => {
                 backend
                     .facade()
                     .arbiter()
                     .mark_domain_poisoned(HardwareDomain::Ec);
+                None
             }
             BlockedState::CoolerSuspending => {
                 backend.on_system_suspend();
+                None
             }
             BlockedState::ShuttingDown => {
                 backend.begin_shutdown();
+                None
             }
             BlockedState::JournalBlocked => {
                 backend.facade().mark_journal_durability_unknown();
+                None
             }
-        }
+            BlockedState::ReadOnlyPreview => {
+                std::env::set_var("UCC_READ_ONLY_PREVIEW", "1");
+                assert!(ucc_config::is_read_only_preview());
+                Some(PreviewEnvGuard)
+            }
+        };
 
         // Verify check_mutation_gate across all three policies.
         match state {
@@ -1373,6 +1473,23 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
                     "{label}: UnderHwLock must reject when journal is blocked"
                 );
             }
+            BlockedState::ReadOnlyPreview => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Err("Daemon is running in read-only preview mode"),
+                    "{label}: PreLock must reject in read-only preview mode"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("Daemon is running in read-only preview mode"),
+                    "{label}: PreLockWithJournal must reject in read-only preview mode"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Ok(()),
+                    "{label}: UnderHwLock checks lifecycle/journal state after PreLock preview gate"
+                );
+            }
         }
 
         // Clear hardware journal before probing D-Bus mutators so we also verify zero EC writes.
@@ -1406,13 +1523,65 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             !backend.delete_custom_profile("rca-gate-prof"),
             "{label}: delete_custom_profile must be blocked"
         );
-        if !matches!(state, BlockedState::EcPoisoned) {
-            assert!(
-                !backend.delete_custom_keyboard_profile("rca-gate-kb"),
-                "{label}: delete_custom_keyboard_profile must be blocked"
-            );
-        }
+        assert!(
+            !backend.delete_custom_keyboard_profile("rca-gate-kb"),
+            "{label}: delete_custom_keyboard_profile must be blocked"
+        );
+        assert!(
+            !backend.enable_water_cooler(true),
+            "{label}: enable_water_cooler must be blocked"
+        );
+        assert!(
+            !backend.set_charge_type("Standard"),
+            "{label}: set_charge_type must be blocked"
+        );
+        assert!(
+            !backend.set_charging_profile("stationary"),
+            "{label}: set_charging_profile must be blocked"
+        );
+        assert!(
+            !backend.set_charging_priority("performance"),
+            "{label}: set_charging_priority must be blocked"
+        );
+        assert!(
+            !backend.set_charge_start_threshold(50),
+            "{label}: set_charge_start_threshold must be blocked"
+        );
+        assert!(
+            !backend.set_charge_end_threshold(90),
+            "{label}: set_charge_end_threshold must be blocked"
+        );
+        assert!(
+            !backend.set_mux_boot_mode("dgpu"),
+            "{label}: set_mux_boot_mode must be blocked"
+        );
+        assert!(
+            !backend.set_nvidia_power_offset(15),
+            "{label}: set_nvidia_power_offset must be blocked"
+        );
 
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+                )
+                .ok()
+                .map(|s| s.trim().to_string()),
+            Some("45".to_string()),
+            "{label}: blocked set_charge_start_threshold must not mutate sysfs"
+        );
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+                )
+                .ok()
+                .map(|s| s.trim().to_string()),
+            Some("85".to_string()),
+            "{label}: blocked set_charge_end_threshold must not mutate sysfs"
+        );
         assert!(
             platform.journal().is_empty(),
             "{label}: blocked mutators must not issue EC writes; journal: {:?}",
@@ -1421,4 +1590,89 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
 
         backend.shutdown();
     }
+}
+
+#[test]
+fn barrier_repro_suspend_blocks_admission_and_resume_restores_mutations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/online"), "1");
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+    backend.activate_hardware();
+
+    let mut p_a = default_office_profile();
+    p_a.charging.start_threshold = Some(45);
+    p_a.charging.end_threshold = Some(85);
+    let json_a = serde_json::to_string(&p_a).unwrap();
+
+    // Reproduce the exact CI schedule where suspend completes before mutators run:
+    // Phase 1 (suspended): admission MUST deterministically reject 100% of mutations (0 successes).
+    // Phase 2 (resumed): admission MUST deterministically permit mutations (>0 successes).
+    let b_after_suspend = Arc::new(Barrier::new(2));
+    let b_after_suspended_attempts = Arc::new(Barrier::new(2));
+    let b_after_resume = Arc::new(Barrier::new(2));
+    let suspended_ok = Arc::new(AtomicUsize::new(0));
+    let resumed_ok = Arc::new(AtomicUsize::new(0));
+
+    let b1 = Arc::clone(&backend);
+    let s1 = Arc::clone(&b_after_suspend);
+    let s2 = Arc::clone(&b_after_suspended_attempts);
+    let s3 = Arc::clone(&b_after_resume);
+    let lifecycle_thread = thread::spawn(move || {
+        b1.on_system_suspend();
+        s1.wait();
+        s2.wait();
+        b1.on_system_resume();
+        s3.wait();
+    });
+
+    let b2 = Arc::clone(&backend);
+    let m1 = Arc::clone(&b_after_suspend);
+    let m2 = Arc::clone(&b_after_suspended_attempts);
+    let m3 = Arc::clone(&b_after_resume);
+    let susp_cnt = Arc::clone(&suspended_ok);
+    let res_cnt = Arc::clone(&resumed_ok);
+    let mutator_thread = thread::spawn(move || {
+        m1.wait();
+        if b2.apply_profile(&json_a) {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_manual_power_mode("ac") {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_charge_start_threshold(35) {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        m2.wait();
+        m3.wait();
+        if b2.apply_profile(&json_a) {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_manual_power_mode("ac") {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_charge_start_threshold(35) {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    lifecycle_thread.join().unwrap();
+    mutator_thread.join().unwrap();
+
+    assert_eq!(
+        suspended_ok.load(Ordering::Relaxed),
+        0,
+        "admission must deterministically block all mutations while suspended"
+    );
+    assert!(
+        resumed_ok.load(Ordering::Relaxed) >= 2,
+        "mutations must deterministically succeed once resumed (got {})",
+        resumed_ok.load(Ordering::Relaxed)
+    );
+    backend.shutdown();
 }

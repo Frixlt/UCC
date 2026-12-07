@@ -928,6 +928,20 @@ fn check_payload_size(req_id: u64, param_name: &str, payload: &str) -> Result<()
     Ok(())
 }
 
+fn check_identifier_size(req_id: u64, param_name: &str, value: &str) -> Result<(), IpcResponse> {
+    if value.len() > MAX_IPC_IDENTIFIER_BYTES {
+        let actual = value.len();
+        return Err(IpcResponse::failure(
+            req_id,
+            format!(
+                "param '{param_name}' ('{}') exceeds max length of {MAX_IPC_IDENTIFIER_BYTES} bytes ({actual})",
+                truncate_error_value(value)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Dispatches a transport-agnostic [`IpcRequest`] onto [`UccdBackend`] with caller authorization.
 ///
 /// Privileged hardware mutations (`ManageHardware`: TDP, `fan.useControl == false`, charging
@@ -1689,13 +1703,8 @@ fn dispatch_inner(
             let Some(display) = str_param(p, "display") else {
                 return IpcResponse::failure(req.id, "missing string param 'display'");
             };
-            if display.len() > MAX_IPC_IDENTIFIER_BYTES {
-                return IpcResponse::failure(
-                    req.id,
-                    format!(
-                        "param 'display' exceeds max length of {MAX_IPC_IDENTIFIER_BYTES} bytes"
-                    ),
-                );
+            if let Err(resp) = check_identifier_size(req.id, "display", display) {
+                return resp;
             }
             if display.trim().is_empty() {
                 return IpcResponse::failure(req.id, "param 'display' must not be empty");
@@ -2184,10 +2193,14 @@ fn dispatch_inner(
             let Some(offset) = i32_param(p, "offset") else {
                 return IpcResponse::failure(req.id, "missing int param 'offset'");
             };
-            if !(-1000..=1000).contains(&offset) {
+            if !crate::NVIDIA_POWER_OFFSET_RANGE.contains(&offset) {
                 return IpcResponse::failure(
                     req.id,
-                    format!("NVIDIA power offset {offset} out of range -1000..=1000"),
+                    format!(
+                        "NVIDIA power offset {offset} out of range {}..={}",
+                        crate::NVIDIA_POWER_OFFSET_MIN_W,
+                        crate::NVIDIA_POWER_OFFSET_MAX_W
+                    ),
                 );
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_nvidia_power_offset(offset)))
@@ -2196,7 +2209,7 @@ fn dispatch_inner(
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
-            if let Err(resp) = check_payload_size(req.id, "action", action) {
+            if let Err(resp) = check_identifier_size(req.id, "action", action) {
                 return resp;
             }
             if !is_valid_mode_button_action(action) {
@@ -2218,13 +2231,13 @@ fn dispatch_inner(
             let Some(key) = str_param(p, "key") else {
                 return IpcResponse::failure(req.id, "missing string param 'key'");
             };
-            if let Err(resp) = check_payload_size(req.id, "key", key) {
+            if let Err(resp) = check_identifier_size(req.id, "key", key) {
                 return resp;
             }
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
-            if let Err(resp) = check_payload_size(req.id, "action", action) {
+            if let Err(resp) = check_identifier_size(req.id, "action", action) {
                 return resp;
             }
             if !is_valid_hotkey_id(key) {

@@ -12,9 +12,9 @@ use std::sync::Arc;
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{
-    default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
-    MockUinputEmitter, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformWrite,
-    PowerDeviceController, Sysfs, TelemetryConfig,
+    default_process_runner, DeviceCapabilities, DeviceVendor, MockClock, MockPlatformBackend,
+    MockSysfs, MockUinputEmitter, PlatformBackend, PlatformBackendKind, PlatformCapabilities,
+    PlatformWrite, PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 use uccd::{
@@ -50,6 +50,15 @@ fn build_test_backend_with(
     caps: PlatformCapabilities,
     sysfs: Arc<MockSysfs>,
 ) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
+    build_test_backend_with_clock(tmp, caps, sysfs, None)
+}
+
+fn build_test_backend_with_clock(
+    tmp: &Path,
+    caps: PlatformCapabilities,
+    sysfs: Arc<MockSysfs>,
+    clock: Option<Arc<MockClock>>,
+) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
     sysfs.set_file(
         tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
         "3200000",
@@ -84,7 +93,7 @@ fn build_test_backend_with(
     }));
 
     let config_path = tmp.join("settings.json");
-    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+    let backend = LiveUccdBackend::new(UccdDependencies {
         device_name: "Test Uniwill 0x1A".into(),
         platform: platform.clone(),
         sysfs: sysfs.clone(),
@@ -102,7 +111,11 @@ fn build_test_backend_with(
             tmp.join("bin"),
         ),
         lid_policy: LidPolicyConfig::default(),
-    }));
+    });
+    let backend = match clock {
+        Some(clock) => Arc::new(backend.with_clock(clock)),
+        None => Arc::new(backend),
+    };
     (backend, platform)
 }
 
@@ -560,15 +573,20 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
     sysfs.set_file(rapl_dir.join("energy_uj"), "10000000\n");
     sysfs.set_file(rapl_dir.join("max_energy_range_uj"), "262143328850\n");
 
-    let (backend, _platform) =
-        build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+    let clock = Arc::new(MockClock::new());
+    let (backend, _platform) = build_test_backend_with_clock(
+        tmp.path(),
+        default_uniwill_caps(),
+        Arc::clone(&sysfs),
+        Some(Arc::clone(&clock)),
+    );
 
     // Poll 0 seeds the initial RAPL baseline (power_w is None on first sample).
     let s0 = backend.poll_telemetry_once();
     assert!(s0.cpu.power_w.is_none());
 
-    // Poll 1 after a short interval produces a valid CPU power reading.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    // Poll 1 after a deterministic 25 ms MockClock advance produces a valid 20 W CPU power reading.
+    clock.advance(std::time::Duration::from_millis(25));
     sysfs.set_file(rapl_dir.join("energy_uj"), "10500000\n");
     let s1 = backend.poll_telemetry_once();
     assert!(
@@ -576,14 +594,14 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
         "pre-suspend telemetry poll must compute CPU RAPL power once baseline is seeded"
     );
 
-    // Simulate suspend, a plausible (+5 J => ~200 W over 25 ms, well below the 1000 W cap)
+    // Simulate suspend, a plausible (+5 J => 200 W over 25 ms, well below the 1000 W cap)
     // counter jump during sleep so a missing reset produces Some(...) instead of being masked.
     backend.on_system_suspend();
     sysfs.set_file(rapl_dir.join("energy_uj"), "15500000\n");
     backend.on_system_resume();
 
     // First post-resume poll must re-baseline cleanly (None) instead of reporting a bogus spike.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    clock.advance(std::time::Duration::from_millis(25));
     let s2 = backend.poll_telemetry_once();
     assert!(
         s2.cpu.power_w.is_none(),
@@ -592,7 +610,7 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
     );
 
     // Subsequent poll re-establishes normal delta power reporting.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    clock.advance(std::time::Duration::from_millis(25));
     sysfs.set_file(rapl_dir.join("energy_uj"), "16000000\n");
     let s3 = backend.poll_telemetry_once();
     assert!(

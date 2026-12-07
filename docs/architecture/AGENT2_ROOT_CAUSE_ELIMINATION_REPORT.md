@@ -42,8 +42,8 @@ Following Rounds 13–16 cold-eyes audits (R1–R10 from scratch), Agent 2 trans
 ### RC-2 — Unified Qt Async Lifecycle (`ucc-gui`)
 - **Broken Invariant:** 14 separate `m_*Gen` counters and 8 `m_*Busy`/`m_*InProgress` flags were manually managed across `MainWindow`, `KeyboardTab`, `FanControlTab`, `LightbarTab`, and `CpuCoreSelectionWidget`, producing 9 of 27 findings in Round 16 (stale callback overwrites, unreset busy flags on disconnect, dirty-state clobbering).
 - **Systemic Fix:**
-  - Created compact header-only `ucc-gui/inc/AsyncOpSlot.hpp` (`AsyncOpSlot`: generation fencing, `connectionEpoch` support, busy state, `begin()`, `beginRead()`, `isCurrent()`, `finish()`, `reset()`).
-  - Deployed **20** `AsyncOpSlot` instances across `MainWindow.hpp/.cpp` (7), `FanControlTab.hpp/.cpp` (6), `LightbarTab.hpp/.cpp` (5), and `CpuCoreSelectionWidget.hpp` (2), backed by centralized `resetAllAsyncOpsOnDisconnect()` in `MainWindow` and `FanControlTab`.
+  - Created compact header-only `ucc-gui/inc/AsyncOpSlot.hpp` (`AsyncOpSlot`: separate write/read generation fencing, `connEpoch` overloads, busy state, `begin()`, `beginRead()`, `isCurrent()`, `isCurrentRead()`, `finish()`, `reset()`).
+  - Deployed **32** `AsyncOpSlot` instances post-Round-17 across `MainWindow` (9), `FanControlTab` (6), `DashboardTab` (5), `LightbarTab`/`LogoTab` (4), `MonitorTab` (3), `HardwareTab` (2), `CpuCoreSelectionWidget` (1), `PowerDevicesTab` (1), and `BatterySettingsWidget` (1) (correcting the earlier Wave RCA tally that had overcounted `#include` lines), backed by centralized disconnect/owner-change reconnect resets.
 - **Automated Regression Gate:** `asyncOpSlotDisconnectAndDirtyInvariants()` in `tests/test_gui_regressions.cpp`.
 
 ### RC-3 — Cross-Platform Parity (Windows / Linux)
@@ -56,14 +56,14 @@ Following Rounds 13–16 cold-eyes audits (R1–R10 from scratch), Agent 2 trans
 
 ### RC-4 — Unified Contract and Policy Layer (`ucc-dbus`, `uccd`, `ucc-config`)
 - **Systemic Fixes Applied:**
-  - Unified SSOT constants `MAX_JSON_PAYLOAD_BYTES` (`256 KiB`) and `MAX_IDENTIFIER_BYTES` (`256`) in `crates/ucc-dbus/src/lib.rs`, referenced by both `interface.rs` and `ipc.rs`.
+  - Unified SSOT constants `MAX_JSON_PAYLOAD_BYTES` (`256 KiB`) and `MAX_IDENTIFIER_BYTES` (**`64`**) in `crates/ucc-dbus/src/lib.rs`, referenced by both `interface.rs` and `ipc.rs`.
   - Exposed SSOT `method_privilege(method: &str) -> Option<PrivilegeLevel>` across `ucc-dbus`, preserving payload-sensitive privilege elevation in M16 `ExecuteActionJSON`.
-  - Harmonized GPU power offset bounds (`NVIDIA_POWER_OFFSET_MIN_W = -50`, `NVIDIA_POWER_OFFSET_MAX_W = 100`) across `ucc-dbus/src/interface.rs` and `uccd/src/backend/nvml_cache.rs`.
+  - Harmonized GPU power offset bounds via the SSOT `NVIDIA_POWER_OFFSET_RANGE` (`-50..=100 W`) in `crates/ucc-dbus/src/lib.rs`, shared across `crates/ucc-dbus/src/interface.rs`, `crates/ucc-dbus/src/ipc.rs`, and `crates/uccd/src/backend/nvml_cache.rs`.
 - **Automated Regression Gate:** `rca_dbus_and_ipc_privilege_and_method_parity` in `crates/ucc-dbus/tests/dbus_introspection_parity.rs` and `rca_ssot_symlink_rejection_across_persistence_and_import` in `crates/ucc-config/tests/config_security.rs`.
 
 ### RC-5 — Deterministic Test Infrastructure
 - **Systemic Fixes Applied:**
-  - Replaced tight wall-clock thresholds (`100..210 ms`) and unsynchronized `sleep`/`QTest::qWait` calls with channel/barrier synchronization and `QTRY_VERIFY_WITH_TIMEOUT` / `QTRY_COMPARE_WITH_TIMEOUT` across `uccd`, `ucc-dbus`, and `tests/test_gui_audit/*`.
+  - Scoped deterministic synchronization across `uccd`, `ucc-dbus`, `tests/test_gui_regressions.cpp`, and `tests/test_gui_audit/*`: replaced tight wall-clock thresholds and unsynchronized `sleep`/`QTest::qWait` calls with channel/barrier waits, `QTest::qWaitForWindowExposed`, and `QTRY_VERIFY_WITH_TIMEOUT` / `QTRY_COMPARE_WITH_TIMEOUT` on observable daemon/widget state (while retaining bounded intentional waits where debounce/polling intervals are directly under test).
   - Enforced CI fail-closed (`CI` / `GITHUB_ACTIONS` alongside `UCC_REQUIRE_*`) instead of silent `return;` / `QSKIP` in `ucc-config`, `libucc-dbus`, and `tests/test_gui_*`.
   - Implemented `HA09-2` thermal watchdog test using deterministic `MockClock` (zero `sleep`).
 
@@ -88,10 +88,18 @@ Compatibility verified against `origin/ha/agent1-core-v1.2.0` (`95708101`): zero
   - `sh -n debian/ucc.postinst debian/ucc.postrm` — PASS
   - `cargo fmt --all -- --check` — PASS
   - `cargo clippy -p ucc-config -p ucc-dbus -p ucc-cli -p ucc-desktop -p ucc-session-agent -p uccd --all-targets -- -D warnings` — PASS (0 warnings)
-  - Rust test suites (`ucc-config`, `ucc-cli`, `ucc-desktop`, `ucc-session-agent`, `ucc-dbus`, `uccd` — 280 tests) — PASS
+  - Rust test suites across 6 crates (`ucc-config`, `ucc-cli`, `ucc-desktop`, `ucc-session-agent`, `ucc-dbus`, `uccd` — `718+` tests total; `uccd` alone has `280+` tests) — PASS
   - `cargo run -p xtask -- phase3-check` — PASS (`UCCD_FACADE_COMPLEXITY`: 11 fields `<= 12`)
   - CMake Debug (`-DBUILD_GUI=ON -DBUILD_TESTS=ON`) + CTest (`27/27`) — PASS
 - **Handoff to Agent 4 (CI / Windows Runners):**
   1. **Windows MSVC & GNU Cross-Check (`RC-3` BLOCKED locally):** Run `cargo check --target x86_64-pc-windows-msvc` / `x86_64-pc-windows-gnu` and native Windows Named Pipe ACL/impersonation + `FILE_ATTRIBUTE_REPARSE_POINT` tests on a Windows runner.
   2. **GNOME Async Test (`test_gnome_async`):** Install `gjs` on Linux CI runner so `test_gnome_async` executes unconditionally.
-  3. **Post-Wave RCA Gate:** Full independent cold-eyes Round 17 (`R1–R10` from scratch) will verify zero remaining P0–P3 findings and zero regressions across all 10 subzones.
+  3. **Post-Wave RCA Gate:** Full independent cold-eyes Round 17 (`R1–R10` from scratch) completed and closed below.
+
+### Round 17 Cold-Eyes Audit Closure (`P0=0 P1=13 P2=17 P3=11`, 41 Findings)
+
+Round 17 audited all 10 subzones from scratch (`41` findings: `0` P0, `13` P1, `17` P2, `11` P3) and closed all items with systemic guard hardening:
+- **Daemon & Mutation Gate (`uccd`):** Closed remaining `check_mutation_gate` / EC-poison / shutdown / journal-durability edge cases and tightened thermal/cooling safety invariants.
+- **D-Bus & IPC Contract Parity (`ucc-dbus`):** Enforced SSOT bounds (`MAX_IDENTIFIER_BYTES = 64`, `NVIDIA_POWER_OFFSET_RANGE = -50..=100 W`) and privilege/input validation parity across `interface.rs`, `ipc.rs`, and `nvml_cache.rs`.
+- **Qt Async Lifecycle (`ucc-gui`):** Split `AsyncOpSlot` write vs. read generations (`isCurrent` / `isCurrentRead` plus `connEpoch` overloads) so concurrent reads cannot invalidate in-flight writes or strand `busy`, expanded `AsyncOpSlot` coverage to 32 slots across 9 widgets/tabs, and hardened disconnect/owner-change reconnect resets.
+- **Deterministic Test Suites & Docs:** Eliminated remaining unsynchronized `QTest::qWait` / timing races in `tests/test_gui_audit/*` and `tests/test_gui_regressions.cpp`, expanded `AsyncOpSlot` and tab disconnect/reconnect regression tests, and reconciled all report counts and SSOT references.

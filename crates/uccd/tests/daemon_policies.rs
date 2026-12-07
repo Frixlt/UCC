@@ -862,6 +862,13 @@ fn water_cooler_led_mode_and_pump_bounds_validation() {
 /// - HA09-2: Thermal sensor watchdog wired across `facade.rs`, `cooling.rs`, and `orchestrator.rs`
 #[test]
 fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
+    fn strip_line_comments(src: &str) -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn extract_fn_slice<'a>(src: &'a str, fn_name: &str) -> Option<&'a str> {
         let needle = format!("fn {fn_name}(");
         let start = src.find(&needle)?;
@@ -889,16 +896,65 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         rhs.parse::<i32>().ok()
     }
 
+    fn assert_token_gated_by_cfg_unix(src: &str, token: &str, path_label: &str) {
+        let stripped = strip_line_comments(src);
+        let mut depth: usize = 0;
+        let mut pending_cfg_unix = false;
+        let mut cfg_unix_depths: Vec<usize> = Vec::new();
+        let mut found = 0usize;
+
+        for (line_idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[cfg(unix)]") {
+                pending_cfg_unix = true;
+            }
+            if line.contains(token) {
+                found += 1;
+                assert!(
+                    pending_cfg_unix || !cfg_unix_depths.is_empty(),
+                    "RC-3: `{token}` at {path_label}:{} must be gated under `#[cfg(unix)]`",
+                    line_idx + 1
+                );
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        if pending_cfg_unix {
+                            cfg_unix_depths.push(depth);
+                            pending_cfg_unix = false;
+                        }
+                    }
+                    '}' => {
+                        while cfg_unix_depths.last().is_some_and(|&d| d == depth) {
+                            cfg_unix_depths.pop();
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    ';' if pending_cfg_unix => {
+                        pending_cfg_unix = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            found > 0,
+            "RC-3: expected `{token}` to appear under `#[cfg(unix)]` in {path_label}"
+        );
+    }
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // 1. RC-1: No mutation gateway bypasses in `crates/uccd/src/backend/dbus_impl.rs`.
     let dbus_impl_path = manifest_dir.join("src/backend/dbus_impl.rs");
-    let dbus_impl_src = std::fs::read_to_string(&dbus_impl_path)
+    let dbus_impl_raw = std::fs::read_to_string(&dbus_impl_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", dbus_impl_path.display()));
+    let dbus_impl_src = strip_line_comments(&dbus_impl_raw);
     let gate_calls = dbus_impl_src.matches("check_mutation_gate").count();
     assert!(
-        gate_calls >= 25,
-        "RC-1: expected at least 25 `check_mutation_gate` calls in dbus_impl.rs, found {gate_calls}"
+        gate_calls >= 62,
+        "RC-1: expected at least 62 non-comment `check_mutation_gate` calls in dbus_impl.rs, found {gate_calls}"
     );
 
     let impl_start = dbus_impl_src
@@ -907,25 +963,79 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
     let impl_body = &dbus_impl_src[impl_start..];
 
     const PROTECTED_MUTATORS: &[&str] = &[
-        "set_display_brightness",
-        "set_webcam",
-        "set_fn_lock_status",
-        "set_charge_type",
-        "set_charging_profile",
-        "set_charging_priority",
-        "set_charge_start_threshold",
-        "set_charge_end_threshold",
         "set_mux_boot_mode",
-        "set_hotkey_action",
+        "set_webcam",
+        "set_display_brightness",
+        "set_power_device_settings_json",
+        "scan_power_devices",
+        "set_lightbar_settings_json",
+        "trigger_lightbar_animation",
+        "trigger_lightbar_notification",
+        "set_manual_power_mode",
+        "unregister_power_request_with_sender",
+        "set_fan_profile_cpu",
+        "set_fan_profile_dgpu",
+        "apply_fan_profiles",
+        "revert_fan_profiles",
+        "add_custom_profile",
         "save_custom_profile",
         "delete_custom_profile",
+        "update_custom_profile",
+        "set_fan_profile",
+        "set_state_map",
+        "set_batch_state_map",
+        "set_keyboard_backlight_states_json",
         "save_custom_keyboard_profile",
         "delete_custom_keyboard_profile",
         "save_custom_fan_profile",
         "delete_custom_fan_profile",
+        "set_charging_profile",
+        "set_charging_priority",
+        "set_charge_start_threshold",
+        "set_charge_end_threshold",
+        "set_charge_type",
+        "set_fn_lock_status",
+        "set_sensor_data_collection_status",
+        "set_dgpu_d0_metrics",
+        "set_nvidia_power_offset",
+        "enable_water_cooler",
+        "set_water_cooler_fan_speed",
+        "set_water_cooler_pump_voltage",
+        "set_water_cooler_led_color",
+        "turn_off_water_cooler_led",
+        "turn_off_water_cooler_fan",
+        "turn_off_water_cooler_pump",
+        "set_water_cooler_auto_control",
+        "set_monitor_history_horizon",
+        "set_mode_button_action",
+        "set_hotkey_action",
     ];
 
-    for &mutator in PROTECTED_MUTATORS {
+    // Explicit allowlist for non-mutating queries, disconnect cleanup, and thin delegating wrappers
+    // whose target methods enforce their own lifecycle/arbiter/facade mutation gates.
+    const MUTATION_GATE_ALLOWLIST: &[&str] = &[
+        "set_display_refresh_rate",
+        "tuxedo_wmi_available",
+        "fan_hwmon_available",
+        "webcam_sw_available",
+        "consume_mode_reapply_pending",
+        "register_power_request",
+        "register_power_request_with_sender",
+        "unregister_power_request",
+        "set_temp_profile",
+        "set_active_profile",
+        "apply_profile",
+        "odm_profiles_available",
+        "odm_power_limits_json",
+        "on_client_disconnected",
+        "revoke_disconnected_client_fast",
+        "execute_action_json",
+        "execute_action_json_with_remaining_budget",
+        "execute_action_json_with_deadline",
+        "dispatch_m16_domain_command",
+    ];
+
+    let is_gated = |mutator: &str| -> bool {
         let fn_body = extract_fn_slice(impl_body, mutator).unwrap_or_else(|| {
             panic!("RC-1: mutator `{mutator}` not found in `impl UccdBackend for LiveUccdBackend`")
         });
@@ -934,13 +1044,40 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         let delegated_gated = fn_body.contains(&format!("self.{delegated_impl_name}("))
             && extract_fn_slice(&dbus_impl_src, &delegated_impl_name)
                 .is_some_and(|impl_fn| impl_fn.contains("check_mutation_gate"));
+        directly_gated || delegated_gated
+    };
+
+    for &mutator in PROTECTED_MUTATORS {
         assert!(
-            directly_gated || delegated_gated,
+            is_gated(mutator),
             "RC-1: mutator `{mutator}` in `impl UccdBackend for LiveUccdBackend` must invoke `check_mutation_gate`"
         );
     }
 
-    // 2. RC-3: Windows Cargo.toml guard (`nix` only under `[target.'cfg(unix)'.dependencies]`).
+    // Enumerate every `fn` in `impl UccdBackend for LiveUccdBackend` so newly added mutators
+    // cannot silently bypass `check_mutation_gate`.
+    for line in impl_body.lines() {
+        let Some(rest) = line.strip_prefix("    fn ") else {
+            continue;
+        };
+        let Some(fn_name) = rest.split('(').next() else {
+            continue;
+        };
+        if fn_name.starts_with("get_")
+            || fn_name.starts_with("is_")
+            || fn_name.starts_with("has_")
+            || MUTATION_GATE_ALLOWLIST.contains(&fn_name)
+        {
+            continue;
+        }
+        assert!(
+            is_gated(fn_name),
+            "RC-1: enumerated mutator `{fn_name}` in `impl UccdBackend for LiveUccdBackend` must invoke `check_mutation_gate` (or be explicitly allowlisted)"
+        );
+    }
+
+    // 2. RC-3: Windows Cargo.toml guard (`nix` only under `[target.'cfg(unix)'.dependencies]`)
+    // and `#[cfg(unix)]` source guards for Unix-only symbols (`nix::libc::EBUSY`, `OwnedFd`).
     let cargo_toml_path = manifest_dir.join("Cargo.toml");
     let cargo_toml_src = std::fs::read_to_string(&cargo_toml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", cargo_toml_path.display()));
@@ -975,17 +1112,41 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "RC-3: `nix` must be declared under `[target.'cfg(unix)'.dependencies]` in crates/uccd/Cargo.toml"
     );
 
-    // 3. RC-4 / HA09-5: SSOT GPU power offset bounds (`-50..=100`, no legacy `-1000..=1000`).
+    let cpu_rs_path = manifest_dir.join("src/backend/cpu.rs");
+    let cpu_rs_src = std::fs::read_to_string(&cpu_rs_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cpu_rs_path.display()));
+    assert_token_gated_by_cfg_unix(
+        &cpu_rs_src,
+        "nix::libc::EBUSY",
+        "crates/uccd/src/backend/cpu.rs",
+    );
+
+    // 3. RC-4 / HA09-5: SSOT GPU power offset bounds (`NVIDIA_POWER_OFFSET_RANGE`, `-50..=100`, no legacy `-1000..=1000`).
     let interface_path = manifest_dir.join("../ucc-dbus/src/interface.rs");
     let interface_src = std::fs::read_to_string(&interface_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", interface_path.display()));
+    let ipc_path = manifest_dir.join("../ucc-dbus/src/ipc.rs");
+    let ipc_src = std::fs::read_to_string(&ipc_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ipc_path.display()));
     let nvml_cache_path = manifest_dir.join("src/backend/nvml_cache.rs");
     let nvml_cache_src = std::fs::read_to_string(&nvml_cache_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", nvml_cache_path.display()));
 
     assert!(
+        strip_line_comments(&interface_src).contains("NVIDIA_POWER_OFFSET_RANGE"),
+        "RC-4 / HA09-5: crates/ucc-dbus/src/interface.rs must reference `NVIDIA_POWER_OFFSET_RANGE`"
+    );
+    assert!(
+        strip_line_comments(&ipc_src).contains("NVIDIA_POWER_OFFSET_RANGE"),
+        "RC-4 / HA09-5: crates/ucc-dbus/src/ipc.rs must reference `NVIDIA_POWER_OFFSET_RANGE`"
+    );
+    assert!(
         !interface_src.contains("-1000..=1000"),
         "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/ucc-dbus/src/interface.rs"
+    );
+    assert!(
+        !ipc_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/ucc-dbus/src/ipc.rs"
     );
     assert!(
         !nvml_cache_src.contains("-1000..=1000"),
@@ -1013,6 +1174,12 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
     let orchestrator_path = manifest_dir.join("src/orchestrator.rs");
     let orchestrator_src = std::fs::read_to_string(&orchestrator_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", orchestrator_path.display()));
+
+    assert_token_gated_by_cfg_unix(
+        &orchestrator_src,
+        "OwnedFd",
+        "crates/uccd/src/orchestrator.rs",
+    );
 
     assert!(
         facade_src.contains("record_thermal_sample")

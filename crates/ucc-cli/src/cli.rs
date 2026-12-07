@@ -637,11 +637,11 @@ pub enum ChargingAction {
     /// Set battery charge start and end thresholds (percent)
     #[command(visible_alias = "set_thresholds")]
     SetThresholds {
-        /// Start charging threshold % (0-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
+        /// Start charging threshold % (20-95)
+        #[arg(value_parser = clap::value_parser!(i32).range(20..=95))]
         start: i32,
-        /// End / stop charging threshold % (1-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(1..=100))]
+        /// End / stop charging threshold % (20-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(20..=100))]
         end: i32,
     },
 }

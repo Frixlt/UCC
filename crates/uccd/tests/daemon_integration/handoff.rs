@@ -545,7 +545,10 @@ async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnec
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // D-Bus round-trip barrier on the daemon's bus connection ensures the disconnect
+    // NameOwnerChanged broadcast has been flushed before unblocking the authorizer.
+    let _ = observer_api.get_power_policy_json().await.unwrap();
+    tokio::task::yield_now().await;
     let _ = release.send(());
     tokio::time::timeout(Duration::from_secs(2), auth_done_rx)
         .await

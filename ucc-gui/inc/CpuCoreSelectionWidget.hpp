@@ -47,7 +47,7 @@ public:
   void reloadTopology() {
     const quint64 gen=m_topologyOp.beginRead();
     readUccdAsync(this,"GetCpuTopologyJSON",{},[this,gen](std::optional<QVariant> reply){
-      if(!m_topologyOp.isCurrent(gen)) return;
+      if(!m_topologyOp.isCurrentRead(gen)) return;
       const QJsonArray topology=reply ? QJsonDocument::fromJson(reply->toString().toUtf8()).array() : QJsonArray{};
       if((!reply.has_value() || topology.isEmpty()) && m_available) return;
       setTopology(topology);

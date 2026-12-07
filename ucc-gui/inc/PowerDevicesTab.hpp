@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QVector>
 #include <array>
+#include "AsyncOpSlot.hpp"
 #include "UccdClient.hpp"
 
 namespace ucc {
@@ -46,8 +47,7 @@ private:
   QLabel *m_status = nullptr;
   QLineEdit *m_search = nullptr;
   QPushButton *m_save = nullptr,*m_scan = nullptr;
-  quint64 m_generation = 0;
-  bool m_busy = false;
+  AsyncOpSlot m_op;
   bool m_available = false;
 };
 }

@@ -1582,7 +1582,7 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         Ok(m) => m,
         Err(_) => return Ok(0),
     };
-    if !dir_meta.file_type().is_dir() {
+    if is_reparse_point_or_symlink(&dir_meta) || !dir_meta.file_type().is_dir() {
         return Ok(0);
     }
 
@@ -1656,7 +1656,7 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if is_reparse_point_or_symlink(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             let Some(pid) = extract_temp_pid(&name_str) else {

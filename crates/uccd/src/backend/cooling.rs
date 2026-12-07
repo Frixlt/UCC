@@ -821,6 +821,56 @@ impl LiveUccdBackend {
         serde_json::from_value::<Vec<FanPoint>>(val).ok()
     }
 
+    /// Confirmed-cycle contract for kernel dead-man lease renewal (`A1-RC-004`).
+    ///
+    /// Returns `true` ONLY when:
+    /// 1. `thermal_safety` is `Normal` (not `SensorInvalid` / `Emergency`),
+    /// 2. This cycle obtained a fresh valid temperature reading (`1..=150°C`), including
+    ///    the primary CPU fan sensor when `num_fans > 0`, and
+    /// 3. When manual/curve fan control is `enabled`, the cycle did NOT fall back to
+    ///    failsafe auto (`!tick.fallback_auto`) and every channel with a calculated target
+    ///    has a confirmed applied speed in `tick.speeds_percent`.
+    pub fn cooling_cycle_confirms_deadman_renewal(
+        enabled: bool,
+        num_fans: usize,
+        tick: &FanTickSnapshot,
+        thermal_safety: ucc_daemon_core::ThermalSafetyState,
+    ) -> bool {
+        if thermal_safety != ucc_daemon_core::ThermalSafetyState::Normal {
+            return false;
+        }
+        let fresh_sensor_ok = if num_fans > 0 {
+            tick.temps_c
+                .first()
+                .copied()
+                .flatten()
+                .is_some_and(|t| (1..=150).contains(&t))
+        } else {
+            tick.temps_c
+                .iter()
+                .flatten()
+                .any(|&t| (1..=150).contains(&t))
+        };
+        if !fresh_sensor_ok {
+            return false;
+        }
+        if enabled {
+            if tick.fallback_auto {
+                return false;
+            }
+            let any_calculated = tick.calculated_speeds.iter().any(Option::is_some);
+            if !any_calculated {
+                return false;
+            }
+            for (idx, calc) in tick.calculated_speeds.iter().enumerate() {
+                if calc.is_some() && tick.speeds_percent.get(idx).copied().flatten().is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
         if self.shutting_down.load(Ordering::SeqCst)
@@ -840,11 +890,6 @@ impl LiveUccdBackend {
                 });
         }
         let ts = super::unix_ms();
-        if !self.is_vendor_unsupported() && !ucc_config::is_read_only_preview() {
-            if let Err(err) = self.platform.heartbeat_deadman() {
-                tracing::warn!(%err, "Kernel dead-man watchdog heartbeat failed");
-            }
-        }
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
@@ -910,6 +955,13 @@ impl LiveUccdBackend {
         }
         let thermal_safety = self.facade.evaluate_sensor_watchdog_with(|| {
             let mut fc = self.lock_mutex(&self.fan_controller);
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+            {
+                tick.fallback_auto = true;
+                return;
+            }
             if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
                 warn!(
                     %err,
@@ -926,6 +978,12 @@ impl LiveUccdBackend {
         ) {
             tick.fallback_auto = true;
         }
+
+        // A1-RC-004: Kernel dead-man lease renewal is performed exclusively inside
+        // `FanController::tick_cancellable` via `PlatformBackend::heartbeat_deadman_with_proof`
+        // after a confirmed fresh sensor read and confirmed fan-write outcome (never before
+        // sensor reads or via raw `heartbeat_deadman()`). When `enabled` is false (including
+        // `SensorInvalid` / `Emergency` thermal override block), no `ThermalCycleProof` is minted.
 
         let num_fans = tick
             .speeds_percent
@@ -1056,6 +1114,9 @@ impl LiveUccdBackend {
     }
 
     fn current_wc_control_temp_c(&self) -> i32 {
+        if self.facade.is_manual_thermal_override_blocked() {
+            return 0;
+        }
         let (has_tick, fallback_auto, primary_cpu_unreadable, tick_temp) = {
             let latest = self.read_rw(&self.latest_fans);
             match latest.as_ref() {

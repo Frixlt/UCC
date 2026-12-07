@@ -94,7 +94,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     connect(mode.brightness,QOverload<int>::of(&QSpinBox::valueChanged),this,markDirty);
     connect(mode.color,QOverload<int>::of(&QComboBox::currentIndexChanged),this,markDirty);
   }
-  connect(reloadButton,&QPushButton::clicked,this,&LightbarTab::reload);
+  connect(reloadButton,&QPushButton::clicked,this,[this]{reload(false);});
   connect(m_save,&QPushButton::clicked,this,&LightbarTab::save);
   connect(m_test,&QPushButton::clicked,this,[this] {
     if(readOnlyPreview || m_op.busy || m_testOp.busy || !m_client || !m_client->isConnected()) return;
@@ -110,10 +110,10 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   });
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) {resetAsyncOps();reload();}
+      if(connected) {resetAsyncOps();reload(false);}
       else {resetAsyncOps();m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload(true);});
     connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_op.busy) showStatus();});
   }
   reload();
@@ -165,7 +165,7 @@ void LightbarTab::applyStatusObject(const QJsonObject &status) {
     text += QStringLiteral(" · ") + status[QStringLiteral("error")].toString();
   setStatusText(text);
 }
-void LightbarTab::reload() {
+void LightbarTab::reload(bool preserveDirty) {
   if(m_op.busy) return;
   if(!m_client || !m_client->isConnected()) {
     setControlsEnabled(false);
@@ -176,8 +176,9 @@ void LightbarTab::reload() {
   m_statusOp.reset();
   const auto gen=m_op.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
-    [this,gen](const QVariantMap &values) {
-      if(!m_op.isCurrent(gen)) return;
+    [this,gen,preserveDirty](const QVariantMap &values) {
+      if(!m_op.isCurrentRead(gen)) return;
+      if(preserveDirty && m_dirty) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetLightbarSettingsJSON"));
       const auto doc=(settingsIt!=values.constEnd())
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
@@ -287,7 +288,7 @@ void LightbarTab::showStatus() {
   const auto statusGen=m_statusOp.beginRead();
   const auto opGen=m_op.gen;
   readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,statusGen,opGen](std::optional<QVariant> val) {
-    if(!m_statusOp.isCurrent(statusGen) || !m_op.isCurrent(opGen) || m_op.busy) return;
+    if(!m_statusOp.isCurrentRead(statusGen) || opGen!=m_op.gen || m_op.busy) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
     applyStatusObject(status);
   });
@@ -336,14 +337,14 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   auto markDirty=[this]{if(!m_updatingUi) m_dirty=true;};
   connect(m_enabled,&QCheckBox::toggled,this,markDirty);
   connect(m_brightness,QOverload<int>::of(&QSpinBox::valueChanged),this,markDirty);
-  connect(reloadButton,&QPushButton::clicked,this,&LogoTab::reload);
+  connect(reloadButton,&QPushButton::clicked,this,[this]{reload(false);});
   connect(m_save,&QPushButton::clicked,this,&LogoTab::save);
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) {m_op.reset();reload();}
+      if(connected) {m_op.reset();reload(false);}
       else {m_op.reset();m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload(true);});
   }
   reload();
 }
@@ -383,7 +384,7 @@ void LogoTab::applyStatusObject(const QJsonObject &status) {
   setStatusText(text);
 }
 
-void LogoTab::reload() {
+void LogoTab::reload(bool preserveDirty) {
   if(m_op.busy) return;
   if(!m_client || !m_client->isConnected()) {
     setControlsEnabled(false);
@@ -392,8 +393,9 @@ void LogoTab::reload() {
   }
   const auto gen=m_op.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
-    [this,gen](const QVariantMap &values) {
-      if(!m_op.isCurrent(gen)) return;
+    [this,gen,preserveDirty](const QVariantMap &values) {
+      if(!m_op.isCurrentRead(gen)) return;
+      if(preserveDirty && m_dirty) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetLightbarSettingsJSON"));
       const auto doc=(settingsIt!=values.constEnd())
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())

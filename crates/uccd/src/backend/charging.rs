@@ -2149,6 +2149,8 @@ impl LiveUccdBackend {
                             } else {
                                 degraded_rollback = Some("EC charge threshold write failed");
                             }
+                        } else {
+                            degraded_rollback = Some("EC charge threshold write failed");
                         }
                         Err(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
@@ -2171,6 +2173,8 @@ impl LiveUccdBackend {
                                     degraded_rollback =
                                         Some("EC charge threshold readback mismatch");
                                 }
+                            } else {
+                                degraded_rollback = Some("EC charge threshold readback mismatch");
                             }
                             Err(ActionError::retryable(
                                 ActionErrorCode::HardwareUnavailable,
@@ -2205,6 +2209,9 @@ impl LiveUccdBackend {
                                         degraded_rollback =
                                             Some("failed to persist charge threshold pair");
                                     }
+                                } else {
+                                    degraded_rollback =
+                                        Some("failed to persist charge threshold pair");
                                 }
                                 Err(ActionError::retryable(
                                     ActionErrorCode::HardwareUnavailable,
@@ -2303,7 +2310,10 @@ impl LiveUccdBackend {
     }
 
     fn restore_ec_charge_pair_hardware(&self, prev_start: u8, prev_end: u8) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return false;
         }
         if self

@@ -1433,12 +1433,8 @@ std::optional< int > UccdClient::getGpuTemperature()
 
 std::optional< int > UccdClient::getGpuFrequency()
 {
-  const auto obj = readJsonObject( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ) );
-  if ( !obj )
-    return std::nullopt;
-
-  const auto readNonNegative = [&obj]( QLatin1String key ) -> std::optional< int > {
-    const QJsonValue v = obj->value( key );
+  const auto readNonNegative = []( const QJsonObject &obj, QLatin1String key ) -> std::optional< int > {
+    const QJsonValue v = obj.value( key );
     if ( !v.isDouble() )
       return std::nullopt;
     const double d = v.toDouble();
@@ -1450,9 +1446,19 @@ std::optional< int > UccdClient::getGpuFrequency()
     return static_cast< int >( rounded );
   };
 
-  if ( auto freq = readNonNegative( QLatin1String( "coreFrequency" ) ) )
-    return freq;
-  return readNonNegative( QLatin1String( "coreFreq" ) );
+  for ( const QString &method : { QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "GetIGpuInfoValuesJSON" ) } )
+  {
+    const auto obj = readJsonObject( m_interface.get(), method );
+    if ( !obj )
+      continue;
+
+    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFrequency" ) ) )
+      return freq;
+    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFreq" ) ) )
+      return freq;
+  }
+
+  return std::nullopt;
 }
 
 std::optional< double > UccdClient::getCpuPower()

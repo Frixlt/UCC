@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 use std::sync::Arc;
+use ucc_contracts::{ActionPayload, ActionRequest, CoreCommand, CONTRACT_VERSION};
 use ucc_dbus::{
-    method_privilege, register_uccd_service, required_access_level, AllowAllAuthorizer,
-    DefaultUccdBackend, IpcRequest, PrivilegeLevel, MAX_IDENTIFIER_BYTES, MAX_IPC_FRAME_BYTES,
-    MAX_JSON_PAYLOAD_BYTES,
+    dispatch_json_rpc_authorized, method_privilege, register_uccd_service, required_access_level,
+    AllowAllAuthorizer, DefaultUccdBackend, IpcAccessLevel, IpcRequest, PrivilegeLevel,
+    MAX_IDENTIFIER_BYTES, MAX_IPC_FRAME_BYTES, MAX_JSON_PAYLOAD_BYTES, NVIDIA_POWER_OFFSET_MAX_W,
+    NVIDIA_POWER_OFFSET_MIN_W, NVIDIA_POWER_OFFSET_RANGE,
 };
 use zbus::{connection::Builder, fdo::IntrospectableProxy};
 
@@ -157,19 +159,25 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     assert_eq!(primary_methods.len(), 135);
 
     for method in &primary_methods {
-        let priv_level = method_privilege(method);
-        assert!(
-            priv_level.is_some(),
-            "D-Bus method '{method}' is missing from SSOT method_privilege() table"
-        );
+        let priv_level = method_privilege(method).unwrap_or_else(|| {
+            panic!("D-Bus method '{method}' is missing from SSOT method_privilege() table")
+        });
+        let expected_ipc_level = match priv_level {
+            PrivilegeLevel::Read => IpcAccessLevel::Read,
+            PrivilegeLevel::Control => IpcAccessLevel::Control,
+            PrivilegeLevel::ManageHardware | PrivilegeLevel::ManagePlugins => {
+                IpcAccessLevel::ManageHardware
+            }
+        };
         let req = IpcRequest {
             id: 1,
             method: method.clone(),
             params: serde_json::Value::Null,
         };
-        assert!(
-            required_access_level(&req).is_some(),
-            "D-Bus method '{method}' is missing from IPC required_access_level()"
+        assert_eq!(
+            required_access_level(&req),
+            Some(expected_ipc_level),
+            "IPC required_access_level() for '{method}' must match SSOT method_privilege() tier"
         );
     }
 
@@ -262,5 +270,122 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
             "Method '{method}' must require Control (never degrade to Read)"
         );
         assert_ne!(level, Some(PrivilegeLevel::Read));
+    }
+
+    // 5. Verify M16 read-only vs ExecuteActionJSON payload elevation over IPC.
+    // Note: ActionPayload::Core only defines mutating commands (Control vs ManageHardware);
+    // read-only M16 endpoints are GetCapabilitiesJSON / GetActiveLeasesJSON / GetDiagnosticsJSON.
+    for read_method in [
+        "GetCapabilitiesJSON",
+        "GetActiveLeasesJSON",
+        "GetDiagnosticsJSON",
+    ] {
+        let req = IpcRequest {
+            id: 400,
+            method: read_method.to_string(),
+            params: serde_json::json!({}),
+        };
+        assert_eq!(
+            required_access_level(&req),
+            Some(IpcAccessLevel::Read),
+            "M16 read method '{read_method}' must classify as Read"
+        );
+    }
+
+    let control_payload = ActionPayload::Core(CoreCommand::SetActiveProfile {
+        profile_id: "default_custom_profile".to_string(),
+    });
+    let control_action = ActionRequest {
+        id: control_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: control_payload,
+        lease: None,
+    };
+    let control_exec_req = IpcRequest {
+        id: 401,
+        method: "ExecuteActionJSON".to_string(),
+        params: serde_json::json!({
+            "requestJson": serde_json::to_string(&control_action).unwrap()
+        }),
+    };
+    assert_eq!(
+        required_access_level(&control_exec_req),
+        Some(IpcAccessLevel::Control),
+        "benign ExecuteActionJSON payload must classify as Control"
+    );
+
+    let hw_payload = ActionPayload::Core(CoreCommand::SetNvidiaPowerOffset { offset_watts: 10 });
+    let hw_action = ActionRequest {
+        id: hw_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: hw_payload,
+        lease: None,
+    };
+    let hw_exec_req = IpcRequest {
+        id: 402,
+        method: "ExecuteActionJSON".to_string(),
+        params: serde_json::json!({
+            "requestJson": serde_json::to_string(&hw_action).unwrap()
+        }),
+    };
+    assert_eq!(
+        required_access_level(&hw_exec_req),
+        Some(IpcAccessLevel::ManageHardware),
+        "privileged hardware ExecuteActionJSON payload must elevate to ManageHardware"
+    );
+
+    let malformed_exec_req = IpcRequest {
+        id: 403,
+        method: "ExecuteActionJSON".to_string(),
+        params: serde_json::json!({ "requestJson": "{malformed" }),
+    };
+    assert_eq!(
+        required_access_level(&malformed_exec_req),
+        Some(IpcAccessLevel::ManageHardware),
+        "malformed ExecuteActionJSON payload must fail closed to ManageHardware"
+    );
+
+    // 6. Verify SSOT NVIDIA power offset range and IPC boundary enforcement.
+    assert_eq!(NVIDIA_POWER_OFFSET_MIN_W, -50);
+    assert_eq!(NVIDIA_POWER_OFFSET_MAX_W, 100);
+    assert_eq!(NVIDIA_POWER_OFFSET_RANGE, -50..=100);
+
+    let backend = DefaultUccdBackend::new();
+    for rejected_offset in [-51, 101] {
+        let req = IpcRequest {
+            id: 500,
+            method: "SetNVIDIAPowerOffset".to_string(),
+            params: serde_json::json!({ "offset": rejected_offset }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+        assert!(
+            !resp.ok,
+            "IPC SetNVIDIAPowerOffset must reject out-of-range offset {rejected_offset}"
+        );
+        let err = resp.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("-50..=100"),
+            "IPC SetNVIDIAPowerOffset error must report -50..=100 range, got: {err}"
+        );
+    }
+    for accepted_offset in [-50, 100] {
+        let req = IpcRequest {
+            id: 501,
+            method: "SetNVIDIAPowerOffset".to_string(),
+            params: serde_json::json!({ "offset": accepted_offset }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+        assert!(
+            resp.ok,
+            "IPC SetNVIDIAPowerOffset must accept in-range offset {accepted_offset}: {:?}",
+            resp.error
+        );
+        assert_eq!(resp.result, Some(serde_json::json!(true)));
     }
 }

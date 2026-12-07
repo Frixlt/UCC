@@ -45,6 +45,11 @@ pub use proxy::{UccdLegacyProxy, UccdProxy};
 pub const MAX_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
 /// Single source of truth for the maximum byte length of short D-Bus / IPC identifiers (64 bytes).
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
+/// Single source of truth for the allowed NVIDIA cTGP power offset range in watts (`-50..=100`).
+pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = -50;
+pub const NVIDIA_POWER_OFFSET_MAX_W: i32 = 100;
+pub const NVIDIA_POWER_OFFSET_RANGE: std::ops::RangeInclusive<i32> =
+    NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W;
 
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
 pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";

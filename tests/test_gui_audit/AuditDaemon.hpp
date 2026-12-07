@@ -46,7 +46,7 @@ class AuditDaemon : public QDBusVirtualObject {
   QJsonArray writes;
   QJsonObject reads,completedReads;
   QString runtimeProfile,lastAppliedProfile,lastDeviceSettings,lastLightbar,driverHealth;
-  bool failReads=false,failControl=false;
+  bool failReads=false,failControl=false,legacyLightbar=false;
   bool visualFixture=false;
   bool coolerAuto=false;
   bool coolerEnabled=false;
@@ -109,6 +109,7 @@ public:
     if(method=="GetDriverHealthJSON") {bus.send(msg.createReply(driverHealth.isEmpty() ? QString("{\"healthy\":true}") : driverHealth));return true;}
     if(method=="TestRuntimeProfile") {runtimeProfile=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;}
     if(method=="TestFailControl") {failControl=msg.arguments().value(0).toBool();bus.send(msg.createReply(true));return true;}
+    if(method=="TestLegacyLightbar") {legacyLightbar=msg.arguments().value(0).toBool();bus.send(msg.createReply(true));return true;}
     if(method=="TestLastLightbar") {bus.send(msg.createReply(lastLightbar));return true;}
     if(method=="TestLastPowerDevices") {bus.send(msg.createReply(lastDeviceSettings));return true;}
     if(method=="TestLastAppliedProfile") {bus.send(msg.createReply(lastAppliedProfile));return true;}
@@ -135,7 +136,7 @@ public:
     else if (chargeWindowTest && method=="GetChargeStartThreshold") {result=chargeStart;}
     else if (chargeWindowTest && method=="GetChargeEndThreshold") {result=chargeEnd;}
     else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads},{"completedReads",completedReads},{"inFlight",inFlight},{"maxInFlight",maxInFlight}}).toJson());
-    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;profileReadDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
+    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;legacyLightbar=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;profileReadDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
     else if (method=="TestDelayApply") { applyDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDelayReads") { readDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDelayProfileReads") { profileReadDelayMs=msg.arguments().value(0).toInt();result=true; }
@@ -149,7 +150,8 @@ public:
       });
       return true;
     }
-    else if (method=="TriggerLightbarAnimation" || method=="ScanPowerDevices" || method.startsWith("Register") || method.startsWith("Unregister") || method.startsWith("Set") || method.startsWith("TurnOff") || method=="EnableWaterCooler" || method.startsWith("Apply") || method.startsWith("Save") || method.startsWith("Delete") || method.startsWith("Revert")) {
+    else if (method=="TriggerLightbarNotification" && legacyLightbar) {bus.send(msg.createErrorReply(QDBusError::UnknownMethod,"Legacy daemon does not implement TriggerLightbarNotification"));return true;}
+    else if (method=="TriggerLightbarAnimation" || method=="TriggerLightbarNotification" || method=="ScanPowerDevices" || method.startsWith("Register") || method.startsWith("Unregister") || method.startsWith("Set") || method.startsWith("TurnOff") || method=="EnableWaterCooler" || method.startsWith("Apply") || method.startsWith("Save") || method.startsWith("Delete") || method.startsWith("Revert")) {
       if(failControl) {bus.send(msg.createReply(false));return true;}
       if(method=="SaveCustomProfile") customProfile=lastSavedProfile=msg.arguments().value(0).toString();
       if(method=="SetChargingProfile") chargingMode=msg.arguments().value(0).toString();

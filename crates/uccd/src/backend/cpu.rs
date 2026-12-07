@@ -11,6 +11,19 @@ use tracing::{debug, warn};
 use ucc_core::UccProfile;
 use ucc_hardware::{parse_cpu_range_list, CpuTopology, Sysfs, MAX_REAPPLY_ATTEMPTS};
 
+fn is_ebusy_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::ResourceBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() == Some(nix::libc::EBUSY) {
+            return true;
+        }
+    }
+    false
+}
+
 impl LiveUccdBackend {
     pub(super) fn read_whitespace_tokens(&self, path: &Path) -> Vec<String> {
         self.sysfs
@@ -383,8 +396,7 @@ impl LiveUccdBackend {
             let write_res = self.sysfs.write(&path, &prev);
             self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = write_res {
-                let is_ebusy = e.kind() == std::io::ErrorKind::ResourceBusy
-                    || e.raw_os_error() == Some(nix::libc::EBUSY);
+                let is_ebusy = is_ebusy_error(&e);
                 let gov_is_performance = is_epp
                     && path
                         .parent()
@@ -606,9 +618,7 @@ impl LiveUccdBackend {
                                 .sysfs
                                 .write(&epp_path, &cpu.energy_performance_preference)
                             {
-                                if err.raw_os_error() == Some(nix::libc::EBUSY)
-                                    || err.kind() == std::io::ErrorKind::ResourceBusy
-                                {
+                                if is_ebusy_error(&err) {
                                     if cpu.governor == "performance" {
                                         debug!(
                                             "EPP '{}' locked by performance governor on {}; skipping",
@@ -864,9 +874,7 @@ impl LiveUccdBackend {
             return false;
         }
         if let Err(err) = self.sysfs.write(path, target) {
-            if err.kind() == std::io::ErrorKind::ResourceBusy
-                || err.raw_os_error() == Some(nix::libc::EBUSY)
-            {
+            if is_ebusy_error(&err) {
                 warn!(
                     "Ignoring EBUSY while restoring CPU EPP node {}; continuing",
                     path.display()

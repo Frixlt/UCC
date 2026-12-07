@@ -352,10 +352,10 @@ pub async fn run_charging(
         }
         ChargingAction::SetThresholds { start, end } => {
             client.ensure_writable(json_mode)?;
-            if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
+            if !(20..=95).contains(start) || !(20..=100).contains(end) || *start >= *end {
                 return Err(err_json(
                     &format!(
-                        "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                        "invalid charging thresholds ({start}, {end}): expected start (20..=95) and end (20..=100) with start < end"
                     ),
                     json_mode,
                     1,

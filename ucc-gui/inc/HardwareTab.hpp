@@ -23,6 +23,8 @@
 #include <QDBusServiceWatcher>
 #include <optional>
 
+#include "AsyncOpSlot.hpp"
+
 namespace ucc
 {
 
@@ -64,7 +66,8 @@ private:
     bool m_updatingFromMonitor = false;
     bool m_webcamSWAvailable = false;
     bool m_fnLockSupported = false;
-    quint64 m_capsGeneration = 0;
+    AsyncOpSlot m_ownerProbeOp;
+    AsyncOpSlot m_capsOp;
 
     std::optional< int > m_pendingBrightnessTarget;
     std::optional< bool > m_pendingWebcamTarget;

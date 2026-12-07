@@ -3285,7 +3285,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 offset: i32,
             ) -> bool {
-                if !(-50..=100).contains(&offset) {
+                if !crate::NVIDIA_POWER_OFFSET_RANGE.contains(&offset) {
                     tracing::debug!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
                     return false;
                 }

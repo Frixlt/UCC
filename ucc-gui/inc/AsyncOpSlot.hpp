@@ -23,31 +23,32 @@ namespace ucc
   struct AsyncOpSlot
   {
     quint64 gen = 0;
+    quint64 readGen = 0;
     quint64 epoch = 0;
     bool busy = false;
 
     quint64 begin()
     {
       busy = true;
+      ++readGen;
       return ++gen;
     }
 
     quint64 begin( quint64 connEpoch )
     {
       epoch = connEpoch;
-      busy = true;
-      return ++gen;
+      return begin();
     }
 
     quint64 beginRead()
     {
-      return ++gen;
+      return ++readGen;
     }
 
     quint64 beginRead( quint64 connEpoch )
     {
       epoch = connEpoch;
-      return ++gen;
+      return ++readGen;
     }
 
     bool isCurrent( quint64 g ) const
@@ -58,6 +59,16 @@ namespace ucc
     bool isCurrent( quint64 g, quint64 connEpoch ) const
     {
       return g == gen && connEpoch == epoch;
+    }
+
+    bool isCurrentRead( quint64 g ) const
+    {
+      return g != 0 && g == readGen;
+    }
+
+    bool isCurrentRead( quint64 g, quint64 connEpoch ) const
+    {
+      return g != 0 && g == readGen && connEpoch == epoch;
     }
 
     void finish( quint64 g )
@@ -76,13 +87,13 @@ namespace ucc
     {
       busy = false;
       ++gen;
+      ++readGen;
     }
 
     void reset( quint64 connEpoch )
     {
       epoch = connEpoch;
-      busy = false;
-      ++gen;
+      reset();
     }
   };
 } // namespace ucc

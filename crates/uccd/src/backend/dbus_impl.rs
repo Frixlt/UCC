@@ -514,6 +514,12 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let prev_hw = self.platform.read_webcam().ok();
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
+        {
+            return false;
+        }
         if !self.set_webcam_internal(enabled) {
             return false;
         }
@@ -867,6 +873,13 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let ok = self.write_rw(&self.power_policy).set_manual_mode(mode_val);
         if ok {
             self.reconcile_power_state(false);
@@ -902,6 +915,13 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let owner = if sender.is_empty() { "local" } else { sender };
         let ok = {
             let mut policy = self.write_rw(&self.power_policy);
@@ -1960,6 +1980,8 @@ impl UccdBackend for LiveUccdBackend {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .map_err(str::to_string)?;
             self.sysfs
                 .write(&path, if status { "1" } else { "0" })
                 .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
@@ -1989,6 +2011,8 @@ impl UccdBackend for LiveUccdBackend {
             }
         } else {
             let prev_val = self.platform.read_fn_lock().ok();
+            self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .map_err(str::to_string)?;
             self.platform.set_fn_lock(status).map_err(|e| match e {
                 ucc_hardware::PlatformError::Unsupported(_) => {
                     "Fn-Lock control is not supported on this device".to_string()
@@ -3007,6 +3031,13 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let owner = if sender.is_empty() { "local" } else { sender };
         let ok = {
             let _disc_guard = if owner.starts_with(':') {

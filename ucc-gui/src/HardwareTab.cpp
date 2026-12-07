@@ -102,14 +102,17 @@ void HardwareTab::connectSignals()
         | QDBusServiceWatcher::WatchForOwnerChange,
       this );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]( const QString & ) {
+    m_ownerProbeOp.reset();
     m_daemonConnected = true;
     refreshCapabilities();
   } );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]( const QString & ) {
+    m_ownerProbeOp.reset();
     handleDaemonDisconnected();
   } );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
            [this]( const QString &, const QString &oldOwner, const QString &newOwner ) {
+    m_ownerProbeOp.reset();
     if ( newOwner.isEmpty() )
     {
       handleDaemonDisconnected();
@@ -133,10 +136,13 @@ void HardwareTab::connectSignals()
         QStringLiteral( "org.freedesktop.DBus" ),
         QStringLiteral( "NameHasOwner" ) );
     msg << dbusService();
+    const quint64 probeGen = m_ownerProbeOp.beginRead();
     auto *watcher = new QDBusPendingCallWatcher( bus.asyncCall( msg, 1500 ), this );
-    connect( watcher, &QDBusPendingCallWatcher::finished, this, [this]( QDBusPendingCallWatcher *w ) {
+    connect( watcher, &QDBusPendingCallWatcher::finished, this, [this, probeGen]( QDBusPendingCallWatcher *w ) {
       const QDBusPendingReply< bool > reply = *w;
       w->deleteLater();
+      if ( !m_ownerProbeOp.isCurrentRead( probeGen ) )
+        return;
       if ( reply.isValid() && reply.value() && !m_daemonConnected )
       {
         m_daemonConnected = true;
@@ -174,7 +180,8 @@ void HardwareTab::initializeFromMonitor()
 void HardwareTab::handleDaemonDisconnected()
 {
   m_daemonConnected = false;
-  ++m_capsGeneration;
+  m_ownerProbeOp.reset();
+  m_capsOp.reset();
   m_webcamSWAvailable = false;
   m_fnLockSupported = false;
   m_pendingBrightnessTarget.reset();
@@ -192,13 +199,13 @@ void HardwareTab::refreshCapabilities()
 {
   if ( !m_daemonConnected )
     return;
-  const auto gen = ++m_capsGeneration;
+  const quint64 gen = m_capsOp.beginRead();
   readUccdBatch( this,
     { QStringLiteral( "WebcamSWAvailable" ),
       QStringLiteral( "GetFnLockSupported" ),
       QStringLiteral( "GetDisplayBrightness" ) },
     [this, gen]( const QVariantMap &caps ) {
-      if ( gen != m_capsGeneration || !m_daemonConnected )
+      if ( !m_capsOp.isCurrentRead( gen ) || !m_daemonConnected )
         return;
       m_webcamSWAvailable = caps.value( QStringLiteral( "WebcamSWAvailable" ), false ).toBool();
       m_fnLockSupported = caps.value( QStringLiteral( "GetFnLockSupported" ), false ).toBool();

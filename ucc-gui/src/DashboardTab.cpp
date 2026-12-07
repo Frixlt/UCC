@@ -112,9 +112,9 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
     const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
     if ( daemonAvailable )
     {
-      const quint64 gen = ++m_waterCoolerEnableGen;
+      const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, "IsWaterCoolerEnabled", {}, [this, gen]( std::optional<QVariant> value ) {
-        if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
@@ -128,7 +128,7 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
 
 void DashboardTab::setWaterCoolerSupported( bool supported )
 {
-  ++m_waterCoolerEnableGen;
+  m_waterCoolerEnableOp.reset();
   m_waterCoolerSupported = supported;
   if ( m_waterCoolerHeader )
     m_waterCoolerHeader->setVisible( supported );
@@ -144,9 +144,9 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
     const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
     if ( daemonAvailable )
     {
-      const quint64 gen = ++m_waterCoolerEnableGen;
+      const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-        if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
@@ -187,12 +187,11 @@ void DashboardTab::refreshDriverHealth()
     setDriverHealth(unavailableDriverHealth());
     return;
   }
-  if(m_driverHealthPending || !isVisible() || (window() && window()->isMinimized())) return;
-  m_driverHealthPending=true;
-  const quint64 gen=m_driverHealthReadGen;
+  if(m_driverHealthOp.busy || !isVisible() || (window() && window()->isMinimized())) return;
+  const quint64 gen=m_driverHealthOp.begin();
   readUccdAsync(this,"GetDriverHealthJSON",{},[this,gen](std::optional<QVariant> value){
-    if(gen!=m_driverHealthReadGen) return;
-    m_driverHealthPending=false;
+    if(!m_driverHealthOp.isCurrent(gen)) return;
+    m_driverHealthOp.finish(gen);
     if(m_uccdClient && !m_uccdClient->isConnected()) return;
     const auto status=value ? QJsonDocument::fromJson(value->toString().toUtf8()).object() : QJsonObject{};
     setDriverHealth(status.contains("healthy") ? status : unavailableDriverHealth());
@@ -381,12 +380,11 @@ void DashboardTab::setupUI()
     if(readOnlyPreview){m_previewFanEdited=true;return;}
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int speed=m_waterCoolerFanSelector->itemData(index).toInt();
-    m_wcFanWriteBusy=true;
-    const quint64 gen=++m_wcFanWriteGen;
+    const quint64 gen=m_wcFanWriteOp.begin();
     m_waterCoolerFanSelector->setEnabled(false);
     auto onDone=[this,speed,gen](bool applied,const QString &){
-      if(gen!=m_wcFanWriteGen) return;
-      m_wcFanWriteBusy=false;
+      if(!m_wcFanWriteOp.isCurrent(gen)) return;
+      m_wcFanWriteOp.finish(gen);
       m_waterCoolerFanSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
         m_waterCoolerAutoControl=speed<0;
@@ -405,12 +403,11 @@ void DashboardTab::setupUI()
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
     const QString label=m_waterCoolerPumpSelector->itemText(index);
-    m_wcPumpWriteBusy=true;
-    const quint64 gen=++m_wcPumpWriteGen;
+    const quint64 gen=m_wcPumpWriteOp.begin();
     m_waterCoolerPumpSelector->setEnabled(false);
     m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){
-      if(gen!=m_wcPumpWriteGen) return;
-      m_wcPumpWriteBusy=false;
+      if(!m_wcPumpWriteOp.isCurrent(gen)) return;
+      m_wcPumpWriteOp.finish(gen);
       m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
         m_waterCoolerAutoControl=false;
@@ -499,7 +496,7 @@ void DashboardTab::connectSignals()
   connect( m_waterCoolerEnableCheckBox, &QCheckBox::toggled,
            this, [this]() {
              if ( readOnlyPreview ) return;
-             ++m_waterCoolerEnableGen;
+             m_waterCoolerEnableOp.reset();
              emit waterCoolerEnableChanged( m_waterCoolerEnableCheckBox->isChecked() );
            } );
 
@@ -572,21 +569,19 @@ void DashboardTab::updateWaterCoolerStatus()
   const bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
   if ( !wcEnabled )
   {
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
+    m_waterCoolerReadOp.reset();
     m_waterCoolerConnected = false;
     if ( m_waterCoolerFanSelector )
-      m_waterCoolerFanSelector->setEnabled( readOnlyPreview && !m_wcFanWriteBusy );
+      m_waterCoolerFanSelector->setEnabled( readOnlyPreview && !m_wcFanWriteOp.busy );
     if ( m_waterCoolerPumpSelector )
-      m_waterCoolerPumpSelector->setEnabled( readOnlyPreview && !m_wcPumpWriteBusy );
+      m_waterCoolerPumpSelector->setEnabled( readOnlyPreview && !m_wcPumpWriteOp.busy );
     emitStatus( QStringLiteral("Disabled") );
     setWCStatus( false );
     return;
   }
 
-  if ( m_waterCoolerReadPending ) return;
-  m_waterCoolerReadPending = true;
-  const quint64 gen = m_waterCoolerReadGen;
+  if ( m_waterCoolerReadOp.busy ) return;
+  const quint64 gen = m_waterCoolerReadOp.begin();
   static const QStringList kWcMethods = {
     QStringLiteral("GetWaterCoolerAvailable"),
     QStringLiteral("GetWaterCoolerConnected"),
@@ -595,8 +590,8 @@ void DashboardTab::updateWaterCoolerStatus()
     QStringLiteral("GetWaterCoolerPumpLevel")
   };
   readUccdBatch(this, kWcMethods, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
-    if (gen != m_waterCoolerReadGen) return;
-    m_waterCoolerReadPending = false;
+    if (!m_waterCoolerReadOp.isCurrent(gen)) return;
+    m_waterCoolerReadOp.finish(gen);
     if (!isVisible() || (window() && window()->isMinimized()) || !m_waterCoolerSupported ||
         (m_uccdClient && !m_uccdClient->isConnected()) ||
         !values.contains("GetWaterCoolerAvailable") || !values.contains("GetWaterCoolerConnected")) return;
@@ -609,13 +604,13 @@ void DashboardTab::updateWaterCoolerStatus()
     const QString comboTip = readOnlyPreview
       ? QStringLiteral("Preview: selection is not applied to hardware")
       : QStringLiteral("Selection applies immediately; manual values turn off automatic fan and pump control");
-    m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteBusy);
+    m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteOp.busy);
     QString fanTip = comboTip;
-    m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteBusy);
+    m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteOp.busy);
     if (m_waterCoolerPumpSelector->toolTip() != comboTip)
       m_waterCoolerPumpSelector->setToolTip(comboTip);
     if (const auto fanIt = values.constFind(QStringLiteral("GetWaterCoolerFanSpeed"));
-        !m_wcFanWriteBusy && !m_previewFanEdited && fanIt != values.cend()) {
+        !m_wcFanWriteOp.busy && !m_previewFanEdited && fanIt != values.cend()) {
       const int speed = fanIt.value().toInt();
       const int index = m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
       if (m_waterCoolerFanSelector->currentIndex() != index)
@@ -634,7 +629,7 @@ void DashboardTab::updateWaterCoolerStatus()
     if (m_waterCoolerFanSelector->toolTip() != fanTip)
       m_waterCoolerFanSelector->setToolTip(fanTip);
     if (const auto pumpIt = values.constFind(QStringLiteral("GetWaterCoolerPumpLevel"));
-        !m_wcPumpWriteBusy && !m_previewPumpEdited && pumpIt != values.cend()) {
+        !m_wcPumpWriteOp.busy && !m_previewPumpEdited && pumpIt != values.cend()) {
       const int index = m_waterCoolerPumpSelector->findData(pumpIt.value().toInt());
       if (m_waterCoolerPumpSelector->currentIndex() != index)
         m_waterCoolerPumpSelector->setCurrentIndex(index);
@@ -1033,7 +1028,7 @@ void DashboardTab::onDGpuClockOffsetsChanged()
 
 void DashboardTab::setWaterCoolerEnabled( bool enabled )
 {
-  ++m_waterCoolerEnableGen;
+  m_waterCoolerEnableOp.reset();
   if ( !m_waterCoolerEnableCheckBox )
     return;
   {
@@ -1054,19 +1049,16 @@ void DashboardTab::setWaterCoolerEnableBusy( bool busy )
 
 void DashboardTab::onConnectionStatusChanged( bool connected )
 {
+  m_wcFanWriteOp.reset();
+  m_wcPumpWriteOp.reset();
+  m_wcEnableBusy = false;
+  m_waterCoolerEnableOp.reset();
+  m_waterCoolerReadOp.reset();
+  m_driverHealthOp.reset();
+
   if ( !connected )
   {
-    ++m_wcFanWriteGen;
-    m_wcFanWriteBusy = false;
-    ++m_wcPumpWriteGen;
-    m_wcPumpWriteBusy = false;
-    m_wcEnableBusy = false;
-    ++m_waterCoolerEnableGen;
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
     updateWaterCoolerPolling();
-    ++m_driverHealthReadGen;
-    m_driverHealthPending = false;
     if ( m_driverHealthTimer )
       m_driverHealthTimer->stop();
     setDriverHealth( unavailableDriverHealth() );
@@ -1106,19 +1098,15 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
       m_waterCoolerPumpSelector->setEnabled( true );
   }
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
-  ++m_waterCoolerReadGen;
-  m_waterCoolerReadPending = false;
-  ++m_driverHealthReadGen;
-  m_driverHealthPending = false;
   if ( daemonAvailable && isVisible() && m_driverHealthTimer && !m_driverHealthTimer->isActive() )
     m_driverHealthTimer->start( 5000 );
   refreshDriverHealth();
   if ( daemonAvailable && m_waterCoolerSupported )
   {
     updateWaterCoolerPolling();
-    const quint64 gen = ++m_waterCoolerEnableGen;
+    const quint64 gen = m_waterCoolerEnableOp.beginRead();
     readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-      if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+      if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || !m_waterCoolerSupported ||
            ( m_uccdClient && !m_uccdClient->isConnected() ) )
         return;
       if ( value )

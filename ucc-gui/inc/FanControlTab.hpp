@@ -174,8 +174,7 @@ private:
   int m_currentBlue = 0;
 
   bool m_autoControl = true;
-  bool m_waterCoolerReadPending = false;
-  quint64 m_waterCoolerReadGen = 0;
+  AsyncOpSlot m_waterCoolerReadOp;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
 

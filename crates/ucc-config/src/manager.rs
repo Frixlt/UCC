@@ -192,6 +192,35 @@ pub struct ConfigManager {
     custom_path: Option<PathBuf>,
 }
 
+fn validate_charging_thresholds(
+    start: Option<u8>,
+    end: Option<u8>,
+    context: &str,
+) -> Result<(), ConfigError> {
+    if let Some(start) = start {
+        if !(20..=95).contains(&start) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge start threshold: {start} not in 20..=95"
+            )));
+        }
+    }
+    if let Some(end) = end {
+        if !(20..=100).contains(&end) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge end threshold: {end} not in 20..=100"
+            )));
+        }
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        if start >= end {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge thresholds: start ({start}) >= end ({end})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ConfigManager {
     /// Creates a new ConfigManager using standard path resolution.
     pub fn new() -> Self {
@@ -336,8 +365,13 @@ impl ConfigManager {
     /// Validates unified configuration invariants including global charging thresholds and profile structures.
     pub fn validate_settings(settings: &UccSettings) -> Result<(), ConfigError> {
         Self::validate_global_settings(settings)?;
-        for profile in settings.profiles.values() {
+        for (key, profile) in &settings.profiles {
             profile.validate()?;
+            validate_charging_thresholds(
+                profile.charging.start_threshold,
+                profile.charging.end_threshold,
+                &format!("profile '{key}'"),
+            )?;
         }
         Ok(())
     }
@@ -352,7 +386,17 @@ impl ConfigManager {
         let total_profiles = settings.profiles.len();
         let mut invalid_unreferenced = Vec::new();
         for (key, profile) in &settings.profiles {
-            if let Err(err) = profile.validate() {
+            let validation_res = profile
+                .validate()
+                .map_err(ConfigError::from)
+                .and_then(|()| {
+                    validate_charging_thresholds(
+                        profile.charging.start_threshold,
+                        profile.charging.end_threshold,
+                        &format!("profile '{key}'"),
+                    )
+                });
+            if let Err(err) = validation_res {
                 let is_referenced = settings.state_map.values().any(|v| {
                     v == key
                         || (!profile.id.is_empty() && v == &profile.id)
@@ -361,7 +405,7 @@ impl ConfigManager {
                             .is_some_and(|resolved| std::ptr::eq(resolved, profile))
                 });
                 if is_referenced {
-                    return Err(err.into());
+                    return Err(err);
                 }
                 invalid_unreferenced.push((key.clone(), err));
             }
@@ -370,7 +414,7 @@ impl ConfigManager {
         // remains in the catalog; otherwise fail so backup recovery / schema checks trigger.
         if !invalid_unreferenced.is_empty() && invalid_unreferenced.len() == total_profiles {
             if let Some((_, first_err)) = invalid_unreferenced.into_iter().next() {
-                return Err(first_err.into());
+                return Err(first_err);
             }
         } else {
             for (key, err) in invalid_unreferenced {
@@ -386,30 +430,11 @@ impl ConfigManager {
     }
 
     fn validate_global_settings(settings: &UccSettings) -> Result<(), ConfigError> {
-        if let Some(start) = settings.charge_start_threshold {
-            if !(20..=95).contains(&start) {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid charge start threshold: {start} not in 20..=95"
-                )));
-            }
-        }
-        if let Some(end) = settings.charge_end_threshold {
-            if !(20..=100).contains(&end) {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid charge end threshold: {end} not in 20..=100"
-                )));
-            }
-        }
-        if let (Some(start), Some(end)) = (
+        validate_charging_thresholds(
             settings.charge_start_threshold,
             settings.charge_end_threshold,
-        ) {
-            if start >= end {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid global charge thresholds: start ({start}) >= end ({end})"
-                )));
-            }
-        }
+            "global",
+        )?;
         if let Some(ref ct) = settings.charge_type {
             if !ct.trim().is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
                 return Err(ConfigError::Validation(format!(

@@ -176,7 +176,9 @@ void GuiAudit::sidebarNavigationPreservesPages() {
     window.statusBar()->showMessage("Keyboard profile 'Main' saved");
     auto labels=footer->findChildren<QLabel *>("sidebarStatusText");QVERIFY(labels.size()>=3);
     for(auto theme:{ucc::FluentTheme::Mode::Light,ucc::FluentTheme::Mode::Dark}) {
-      ucc::FluentTheme::setMode(theme,false);QTest::qWait(20);
+      ucc::FluentTheme::setMode(theme,false);
+      QTRY_COMPARE_WITH_TIMEOUT(labels.first()->palette().color(QPalette::WindowText),ucc::FluentTheme::colors().secondary,2000);
+      QCoreApplication::processEvents();
       for(auto *label:labels) {
         QCOMPARE(label->font(),labels.first()->font());
         QCOMPARE(label->font().pixelSize(),12);
@@ -314,8 +316,12 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
     const auto restore=qScopeGuard([&]{if(wasSet) qputenv("UCC_REDUCED_MOTION",previous);else qunsetenv("UCC_REDUCED_MOTION");});
     qputenv("UCC_REDUCED_MOTION","1");
     ucc::MainWindow window;window.resize(1280,900);window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
-    navigation->setCurrentRow(1);QTest::qWait(50);
+    auto *pages=window.findChild<QTabWidget*>("pages");QVERIFY(pages);
+    navigation->setCurrentRow(1);
+    QTRY_COMPARE_WITH_TIMEOUT(pages->currentIndex(),1,2000);
+    QCoreApplication::processEvents();
     auto *overlay=window.findChild<QWidget*>("pageEntranceOverlay");QVERIFY(overlay);
     QVERIFY(!overlay->isVisible());
     qputenv("UCC_REDUCED_MOTION","0");

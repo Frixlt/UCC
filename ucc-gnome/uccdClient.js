@@ -28,6 +28,7 @@ const BUS_NAME    = 'com.uniwill.uccd';
 const OBJECT_PATH = '/com/uniwill/uccd';
 const IFACE_NAME  = 'com.uniwill.uccd';
 const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpeed']);
+const MAX_CONCURRENT_READS = 4;
 
 /**
  * Asynchronous D-Bus wrapper; daemon delays must never block GNOME Shell.
@@ -46,6 +47,9 @@ export class UccdClient {
         this._generation = 0;
         this._pendingReads = new Map();
         this._pendingWrites = new Map();
+        this._inFlightReads = 0;
+        this._readQueue = [];
+        this._drainingReadQueue = false;
     }
 
     get connected() { return this._connected; }
@@ -93,6 +97,7 @@ export class UccdClient {
                 this._cancellable.cancel();
                 this._cancellable = new Gio.Cancellable();
                 this._generation++;
+                this._cancelQueuedReads();
                 this._connected = true;
                 cb?.(true);
             },
@@ -101,6 +106,7 @@ export class UccdClient {
                 this._connected = false;
                 this._generation++;
                 this._cancellable.cancel();
+                this._cancelQueuedReads();
                 cb?.(false);
             },
         );
@@ -108,35 +114,101 @@ export class UccdClient {
 
     // Low-level helpers
 
+    _cancelQueuedReads() {
+        const queued = this._readQueue.splice(0);
+        for (const entry of queued) {
+            entry.resolve(null);
+        }
+    }
+
+    _dispatchRequest(method, args, signature, voidResult, cancellable, generation, resolve, onComplete) {
+        const failed = voidResult ? false : null;
+        let completed = false;
+        const finish = value => {
+            if (completed) return;
+            completed = true;
+            onComplete?.();
+            resolve(value);
+        };
+
+        if (this._destroyed || !this._connected || !this._bus ||
+            generation !== this._generation || cancellable.is_cancelled()) {
+            finish(failed);
+            return;
+        }
+
+        try {
+            const params = args !== null
+                ? new GLib.Variant(`(${signature})`, args) : null;
+            const timeoutMs = voidResult ? 35000 : 2000;
+            this._bus.call(
+                BUS_NAME, OBJECT_PATH, IFACE_NAME, method, params, null,
+                Gio.DBusCallFlags.NO_AUTO_START, timeoutMs, cancellable,
+                (connection, asyncResult) => {
+                    try {
+                        const result = connection.call_finish(asyncResult);
+                        if (this._destroyed || !this._connected ||
+                            generation !== this._generation ||
+                            cancellable.is_cancelled()) {
+                            finish(failed);
+                            return;
+                        }
+                        const value = result && result.n_children() > 0
+                            ? result.get_child_value(0).recursiveUnpack() : null;
+                        finish(voidResult ? value !== false : value);
+                    } catch (_e) { finish(failed); }
+                },
+            );
+        } catch (_e) { finish(failed); }
+    }
+
+    _startQueuedRead(entry) {
+        this._inFlightReads++;
+        this._dispatchRequest(
+            entry.method, entry.args, entry.signature, false,
+            entry.cancellable, entry.generation, entry.resolve,
+            () => {
+                this._inFlightReads = Math.max(0, this._inFlightReads - 1);
+                this._drainReadQueue();
+            },
+        );
+    }
+
+    _drainReadQueue() {
+        if (this._drainingReadQueue) return;
+        this._drainingReadQueue = true;
+        try {
+            while (this._inFlightReads < MAX_CONCURRENT_READS && this._readQueue.length > 0) {
+                const next = this._readQueue.shift();
+                if (this._destroyed || !this._connected || !this._bus ||
+                    next.generation !== this._generation || next.cancellable.is_cancelled()) {
+                    next.resolve(null);
+                    continue;
+                }
+                this._startQueuedRead(next);
+            }
+        } finally {
+            this._drainingReadQueue = false;
+        }
+    }
+
     /** Return a promise; cancellation and daemon disappearance discard stale replies. */
     _request(method, args, signature, voidResult = false) {
         if (!this._connected || !this._bus) return Promise.resolve(voidResult ? false : null);
         const cancellable = this._cancellable;
         const generation = this._generation;
+        if (voidResult) {
+            return new Promise(resolve => {
+                this._dispatchRequest(method, args, signature, true, cancellable, generation, resolve, null);
+            });
+        }
         return new Promise(resolve => {
-            const failed = voidResult ? false : null;
-            try {
-                const params = args !== null
-                    ? new GLib.Variant(`(${signature})`, args) : null;
-                const timeoutMs = voidResult ? 35000 : 2000;
-                this._bus.call(
-                    BUS_NAME, OBJECT_PATH, IFACE_NAME, method, params, null,
-                    Gio.DBusCallFlags.NONE, timeoutMs, cancellable,
-                    (connection, asyncResult) => {
-                        try {
-                            const result = connection.call_finish(asyncResult);
-                            if (!this._connected || generation !== this._generation ||
-                                cancellable.is_cancelled()) {
-                                resolve(failed);
-                                return;
-                            }
-                            const value = result && result.n_children() > 0
-                                ? result.get_child_value(0).recursiveUnpack() : null;
-                            resolve(voidResult ? value !== false : value);
-                        } catch (_e) { resolve(failed); }
-                    },
-                );
-            } catch (_e) { resolve(failed); }
+            const entry = {method, args, signature, cancellable, generation, resolve};
+            if (this._inFlightReads < MAX_CONCURRENT_READS) {
+                this._startQueuedRead(entry);
+            } else {
+                this._readQueue.push(entry);
+            }
         });
     }
 
@@ -407,6 +479,7 @@ export class UccdClient {
         this._generation++;
         this._busCancellable.cancel();
         this._cancellable.cancel();
+        this._cancelQueuedReads();
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;

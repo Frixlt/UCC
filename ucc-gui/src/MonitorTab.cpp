@@ -149,12 +149,13 @@ void MonitorTab::initializeMaxPowerFromHardware()
     return;
   }
 
+  const auto gen = m_maxPowerOp.beginRead();
   QPointer< MonitorTab > self( this );
   readUccdBatch( this,
     { QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
       QStringLiteral( "ODMPowerLimitsJSON" ) },
-    [this, self]( const QVariantMap &data ) {
-      if ( !self )
+    [this, self, gen]( const QVariantMap &data ) {
+      if ( !self || !m_maxPowerOp.isCurrentRead( gen ) )
         return;
 
       int maxGpuTgp = 0;
@@ -405,8 +406,7 @@ void MonitorTab::setMonitoringActive( bool active )
   m_monitoringActive = active;
   syncFrameTimer();
   updateMonitorStatus();
-  ++m_fetchGeneration;
-  m_fetchPending = false;
+  m_fetchOp.reset();
   if ( active )
   {
     if ( !m_paused )
@@ -567,15 +567,15 @@ void MonitorTab::setupUI()
     connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
       syncFrameTimer();
       updateMonitorStatus();
+      m_fetchOp.reset();
+      m_maxPowerOp.reset();
+      m_cpuTopoOp.reset();
       if (connected) {
         if (m_coreTypes.isEmpty())
           fetchCpuTopology();
         initializeMaxPowerFromHardware();
         if (m_monitoringActive && !m_paused)
           fetchData();
-      } else {
-        ++m_fetchGeneration;
-        m_fetchPending = false;
       }
     });
   }
@@ -710,8 +710,7 @@ void MonitorTab::setupUI()
 void MonitorTab::setTimeWindow( int seconds )
 {
   m_windowSeconds = std::clamp( seconds, 60, 1800 );
-  ++m_fetchGeneration;
-  m_fetchPending = false;
+  m_fetchOp.reset();
 
   // Update the main window status bar
   if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
@@ -2438,7 +2437,10 @@ void MonitorTab::setupCoreLoadCard()
 
 void MonitorTab::fetchCpuTopology()
 {
-  readUccdAsync( this, QStringLiteral( "GetCpuTopologyJSON" ), {}, [this]( std::optional< QVariant > reply ) {
+  const auto gen = m_cpuTopoOp.beginRead();
+  readUccdAsync( this, QStringLiteral( "GetCpuTopologyJSON" ), {}, [this, gen]( std::optional< QVariant > reply ) {
+    if ( !m_cpuTopoOp.isCurrentRead( gen ) )
+      return;
     if ( !reply )
       return;
     const QJsonArray arr = QJsonDocument::fromJson( reply->toString().toUtf8() ).array();
@@ -2594,11 +2596,10 @@ void MonitorTab::sampleAndUpdateCoreLoad()
 
 void MonitorTab::fetchData()
 {
-  if (!m_client || m_paused || !m_monitoringActive || m_fetchPending) return;
+  if (!m_client || m_paused || !m_monitoringActive || m_fetchOp.busy) return;
   sampleAndUpdateCoreLoad();
   if (!m_client->isConnected()) return;
-  m_fetchPending = true;
-  const auto generation = m_fetchGeneration;
+  const auto generation = m_fetchOp.begin();
   // Query with a small overlap window so late samples from asynchronous daemon producers
   // (e.g. fan ticks vs CPU/GPU telemetry polls) are never skipped by a single global cursor (`TA-19`).
   static constexpr qint64 kFetchOverlapMs = 2000;
@@ -2607,8 +2608,8 @@ void MonitorTab::fetchData()
     : 0;
   readUccdAsync(this, "GetMonitorDataSince", {QVariant::fromValue<qlonglong>(fetchSince)},
     [this, generation](std::optional<QVariant> result) {
-      if (generation != m_fetchGeneration) return;
-      m_fetchPending = false;
+      if (!m_fetchOp.isCurrent(generation)) return;
+      m_fetchOp.finish(generation);
       if (!m_monitoringActive || m_paused ||
           !result || result->toByteArray().isEmpty()) return;
       applyBinaryData(result->toByteArray());

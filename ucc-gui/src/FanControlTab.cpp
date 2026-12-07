@@ -73,9 +73,8 @@ void FanControlTab::hideEvent( QHideEvent *event )
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
-  m_waterCoolerReadPending = true;
-  const quint64 gen = m_waterCoolerReadGen;
+  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadOp.busy) return;
+  const quint64 gen = m_waterCoolerReadOp.begin();
   static const QStringList kWcPollMethods = {
     QStringLiteral("GetWaterCoolerConnected"),
     QStringLiteral("GetWaterCoolerPumpLevel"),
@@ -83,8 +82,8 @@ void FanControlTab::pollWaterCoolerStatus()
   };
   readUccdBatch(this, kWcPollMethods,
     [this, gen](const QVariantMap &values) {
-      if (gen != m_waterCoolerReadGen) return;
-      m_waterCoolerReadPending = false;
+      if (!m_waterCoolerReadOp.isCurrent(gen)) return;
+      m_waterCoolerReadOp.finish(gen);
       if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() ||
           (m_uccdClient && !m_uccdClient->isConnected()) || !values.contains("GetWaterCoolerConnected")) return;
       if (!values.value("GetWaterCoolerConnected").toBool()) { onDisconnected(); return; }
@@ -700,8 +699,7 @@ void FanControlTab::resetAllAsyncOpsOnDisconnect()
   m_wcLedOp.reset();
   m_renameOp.reset();
   m_mutationBusy = false;
-  ++m_waterCoolerReadGen;
-  m_waterCoolerReadPending = false;
+  m_waterCoolerReadOp.reset();
 }
 
 void FanControlTab::onConnectionStatusChanged( bool connected )
@@ -774,6 +772,14 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     }
     return;
   }
+
+  const bool wasEnableBusy = m_wcEnableOp.busy;
+  const bool wasRenameBusy = m_renameOp.busy;
+  resetAllAsyncOpsOnDisconnect();
+  if ( wasRenameBusy )
+    emit renameBusyChanged( false );
+  if ( wasEnableBusy )
+    emit waterCoolerEnableBusyChanged( false );
 
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview );
@@ -1094,8 +1100,7 @@ void FanControlTab::updateWaterCoolerPolling()
       m_waterCoolerPollTimer->stop();
     }
   } else {
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
+    m_waterCoolerReadOp.reset();
     m_waterCoolerPollTimer->stop();
     onDisconnected();
   }

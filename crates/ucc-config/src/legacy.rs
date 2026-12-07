@@ -219,6 +219,14 @@ impl SettingsManager {
         {
             settings.charge_end_threshold = Some(i);
         }
+        if validate_legacy_charging_thresholds(
+            settings.charge_start_threshold,
+            settings.charge_end_threshold,
+        )
+        .is_err()
+        {
+            return None;
+        }
 
         // Parse ycbcr420Workaround array matching C++ structure
         if let Some(ycbcr) = parsed.get("ycbcr420Workaround").and_then(|v| v.as_array()) {
@@ -364,6 +372,10 @@ impl SettingsManager {
         if let Some(ref ct) = settings.charge_type {
             map.insert("chargeType".to_string(), serde_json::json!(ct));
         }
+        validate_legacy_charging_thresholds(
+            settings.charge_start_threshold,
+            settings.charge_end_threshold,
+        )?;
         if let Some(st) = settings.charge_start_threshold {
             map.insert("chargeStartThreshold".to_string(), serde_json::json!(st));
         }
@@ -458,4 +470,32 @@ impl SettingsManager {
 
         UccProfile::new("", "")
     }
+}
+
+fn validate_legacy_charging_thresholds(
+    start: Option<i32>,
+    end: Option<i32>,
+) -> Result<(), ConfigError> {
+    if let Some(st) = start {
+        if !(20..=95).contains(&st) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge start threshold: {st} not in 20..=95"
+            )));
+        }
+    }
+    if let Some(et) = end {
+        if !(20..=100).contains(&et) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge end threshold: {et} not in 20..=100"
+            )));
+        }
+    }
+    if let (Some(st), Some(et)) = (start, end) {
+        if st >= et {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge thresholds: start ({st}) >= end ({et})"
+            )));
+        }
+    }
+    Ok(())
 }

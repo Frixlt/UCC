@@ -313,6 +313,7 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
 
 struct SlowControlAuthorizer {
     delayed: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl Authorizer for SlowControlAuthorizer {
@@ -323,10 +324,13 @@ impl Authorizer for SlowControlAuthorizer {
         action: AuthAction,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         let delayed = Arc::clone(&self.delayed);
+        let release = Arc::clone(&self.release);
         Box::pin(async move {
             if matches!(action, AuthAction::Control | AuthAction::ManageHardware) {
                 delayed.store(true, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                // Hold until explicitly released by the test (with a generous safety timeout)
+                // so concurrent read completion ordering is proven deterministically without CI jitter.
+                let _ = tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
             }
             true
         })
@@ -341,12 +345,14 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let conn = zbus::Connection::session().await.unwrap();
     let bus_name = next_bus_name("slow_auth");
     let delayed = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
         bus_name.clone(),
         backend,
         Arc::new(SlowControlAuthorizer {
             delayed: Arc::clone(&delayed),
+            release: Arc::clone(&release),
         }),
         false,
     )
@@ -380,12 +386,21 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         "slow auth branch must have entered before measuring concurrent read latency"
     );
     let t0 = Instant::now();
-    assert!(!read_proxy.get_device_name().await.unwrap().is_empty());
+    let device_name = tokio::time::timeout(Duration::from_secs(2), read_proxy.get_device_name())
+        .await
+        .expect("read RPC timed out while slow control auth was held")
+        .unwrap();
+    assert!(!device_name.is_empty());
     assert!(
-        t0.elapsed() < Duration::from_millis(150),
+        !slow_task.is_finished(),
+        "read RPC must complete while slow control auth is still blocked"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
         "read RPC blocked behind slow control auth ({:?})",
         t0.elapsed()
     );
+    release.notify_waiters();
     assert!(slow_task.await.unwrap().unwrap());
     assert!(
         delayed.load(Ordering::SeqCst),
@@ -491,11 +506,24 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
         .await
         .unwrap();
     let t0 = Instant::now();
-    assert!(light_proxy
-        .set_lightbar_settings_json(&json!({ "managed": false, "mode": "solid" }).to_string(),)
-        .await
-        .unwrap());
-    assert!(t0.elapsed() < Duration::from_millis(250));
+    let light_ok = tokio::time::timeout(
+        Duration::from_secs(2),
+        light_proxy
+            .set_lightbar_settings_json(&json!({ "managed": false, "mode": "solid" }).to_string()),
+    )
+    .await
+    .expect("independent lightbar RPC timed out while charging lane was saturated")
+    .unwrap();
+    assert!(light_ok);
+    assert!(
+        sat.iter().all(|h| !h.is_finished()),
+        "independent lightbar lane must complete while saturated charging lane is still blocked"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "independent lightbar lane stalled under charging overload ({:?})",
+        t0.elapsed()
+    );
 
     let overflow_proxy = UccdProxy::builder(&conn)
         .destination(bus_name)

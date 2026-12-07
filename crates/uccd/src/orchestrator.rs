@@ -948,17 +948,8 @@ impl DaemonRuntime {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let snap = tel_backend.poll_telemetry_once();
-                                let cpu_temp = snap
-                                    .cpu
-                                    .temp_c
-                                    .filter(|t| ucc_daemon_core::is_valid_temperature_c(*t));
-                                let gpu_temp = snap
-                                    .dgpu
-                                    .as_ref()
-                                    .filter(|g| !g.is_sleeping && !g.from_cache)
-                                    .and_then(|g| g.temp_c)
-                                    .or_else(|| snap.igpu.as_ref().and_then(|g| g.temp_c))
-                                    .filter(|t| ucc_daemon_core::is_valid_temperature_c(*t));
+                                let cpu_temp = snap.cpu.temp_c;
+                                let gpu_temp = snap.igpu.as_ref().and_then(|g| g.temp_c);
                                 if cpu_temp.is_some() || gpu_temp.is_some() {
                                     tel_backend
                                         .facade()
@@ -1658,12 +1649,15 @@ impl DaemonRuntime {
                 }));
             }
 
-            let logind_conn = connection.clone();
-            let logind_backend = Arc::clone(&backend);
-            let mut logind_stop = stop_rx;
-            tasks.push(tokio::spawn(async move {
-                run_logind_monitor_loop(logind_conn, logind_backend, &mut logind_stop).await;
-            }));
+            #[cfg(unix)]
+            {
+                let logind_conn = connection.clone();
+                let logind_backend = Arc::clone(&backend);
+                let mut logind_stop = stop_rx;
+                tasks.push(tokio::spawn(async move {
+                    run_logind_monitor_loop(logind_conn, logind_backend, &mut logind_stop).await;
+                }));
+            }
         }
 
         Ok(Some(Self {
@@ -1857,6 +1851,7 @@ impl DaemonRuntime {
     }
 }
 
+#[cfg(unix)]
 async fn next_backend_signal(
     rx: Option<&mut broadcast::Receiver<DbusSignalEvent>>,
 ) -> Result<DbusSignalEvent, broadcast::error::RecvError> {
@@ -1866,6 +1861,7 @@ async fn next_backend_signal(
     rx.recv().await
 }
 
+#[cfg(unix)]
 async fn next_signal_opt(
     stream: Option<&mut std::pin::Pin<Box<zbus::proxy::SignalStream<'_>>>>,
 ) -> Option<zbus::Message> {
@@ -1875,6 +1871,7 @@ async fn next_signal_opt(
     std::future::poll_fn(|cx| s.as_mut().poll_next(cx)).await
 }
 
+#[cfg(unix)]
 fn has_invalidated_property(
     msg: &zbus::Message,
     expected_iface: &str,
@@ -1893,6 +1890,7 @@ fn has_invalidated_property(
     iface == expected_iface && invalidated.iter().any(|p| p == expected_prop)
 }
 
+#[cfg(unix)]
 fn extract_lid_closed_change(
     msg: &zbus::Message,
     expected_iface: &str,
@@ -1910,14 +1908,17 @@ fn extract_lid_closed_change(
     bool::try_from(val).ok()
 }
 
+#[cfg(unix)]
 const LOGIND_DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(unix)]
 enum DbusCallOutcome<T> {
     Stopped,
     TimedOut,
     Done(T),
 }
 
+#[cfg(unix)]
 async fn await_dbus_or_stop<F, T>(stop_rx: &mut watch::Receiver<bool>, fut: F) -> DbusCallOutcome<T>
 where
     F: std::future::Future<Output = T>,
@@ -1935,6 +1936,7 @@ where
     }
 }
 
+#[cfg(unix)]
 async fn acquire_sleep_delay_inhibitor(
     login_proxy: &zbus::Proxy<'_>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -1966,6 +1968,7 @@ async fn acquire_sleep_delay_inhibitor(
     }
 }
 
+#[cfg(unix)]
 async fn sync_lid_inhibitor(
     login_proxy: &zbus::Proxy<'_>,
     backend: &Arc<LiveUccdBackend>,
@@ -2003,6 +2006,7 @@ async fn sync_lid_inhibitor(
     false
 }
 
+#[cfg(unix)]
 async fn seed_lid_state_blocking(
     backend: &Arc<LiveUccdBackend>,
     closed: bool,
@@ -2025,6 +2029,7 @@ async fn seed_lid_state_blocking(
     }
 }
 
+#[cfg(unix)]
 async fn handle_lid_change(
     login_proxy: &zbus::Proxy<'_>,
     backend: &Arc<LiveUccdBackend>,
@@ -2106,6 +2111,7 @@ async fn handle_lid_change(
     }
 }
 
+#[cfg(unix)]
 /// Best-effort systemd-logind & UPower monitor handling `PrepareForSleep` resume notifications,
 /// `handle-lid-switch` inhibitor coordination (`ISSUE-03`), and lid keyboard/cooler lighting (`M8.10`).
 async fn run_logind_monitor_loop(
@@ -2133,6 +2139,7 @@ async fn run_logind_monitor_loop(
     }
 }
 
+#[cfg(unix)]
 async fn run_logind_monitor_session(
     connection: &zbus::Connection,
     backend: &Arc<LiveUccdBackend>,

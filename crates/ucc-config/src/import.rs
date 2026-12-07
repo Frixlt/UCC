@@ -837,12 +837,98 @@ pub fn merge_tcc(
     result_map.insert("profiles".to_string(), Value::Object(merged_profiles));
     result_map.insert("customFanProfiles".to_string(), Value::Object(custom_fans));
 
+    let global_start =
+        parse_merge_tcc_threshold(&result_map, "chargeStartThreshold", 20, 95, "global")?;
+    let global_end =
+        parse_merge_tcc_threshold(&result_map, "chargeEndThreshold", 20, 100, "global")?;
+    validate_merge_tcc_charging_pair(global_start, global_end, "global")?;
+
+    if let Some(Value::Object(profiles_map)) = result_map.get("profiles") {
+        for (key, prof_val) in profiles_map {
+            let prof_obj = require_object(prof_val, "Invalid merged profile object")?;
+            validate_merge_tcc_profile_bounds(key, prof_obj)?;
+        }
+    }
+
     let report = json!({
         "profiles": Value::Object(report_profiles),
         "runtimeCooling": "UCC filtering, hysteresis and critical-temperature overrides",
     });
 
     Ok((Value::Object(result_map), report))
+}
+
+fn parse_merge_tcc_threshold(
+    map: &Map<String, Value>,
+    key: &str,
+    min: i64,
+    max: i64,
+    context: &str,
+) -> Result<Option<i64>, ConfigError> {
+    let Some(val) = map.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let n = require_strict_int(val, &format!("Invalid {context} {key}"))?;
+    if !(min..=max).contains(&n) {
+        return Err(ConfigError::Validation(format!(
+            "Invalid {context} {key}: {n} not in {min}..={max}"
+        )));
+    }
+    Ok(Some(n))
+}
+
+fn validate_merge_tcc_charging_pair(
+    start: Option<i64>,
+    end: Option<i64>,
+    context: &str,
+) -> Result<(), ConfigError> {
+    if let (Some(s), Some(e)) = (start, end) {
+        if s >= e {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge thresholds: start ({s}) >= end ({e})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_tcc_profile_bounds(
+    profile_key: &str,
+    profile: &Map<String, Value>,
+) -> Result<(), ConfigError> {
+    let ctx = format!("profile '{profile_key}'");
+    let flat_start = parse_merge_tcc_threshold(profile, "chargeStartThreshold", 20, 95, &ctx)?;
+    let flat_end = parse_merge_tcc_threshold(profile, "chargeEndThreshold", 20, 100, &ctx)?;
+    validate_merge_tcc_charging_pair(flat_start, flat_end, &ctx)?;
+
+    if let Some(charging_val) = profile.get("charging").filter(|v| !v.is_null()) {
+        let charging_obj =
+            require_object(charging_val, &format!("Invalid {ctx} charging section"))?;
+        let nested_start = parse_merge_tcc_threshold(charging_obj, "startThreshold", 20, 95, &ctx)?;
+        let nested_end = parse_merge_tcc_threshold(charging_obj, "endThreshold", 20, 100, &ctx)?;
+        validate_merge_tcc_charging_pair(nested_start, nested_end, &ctx)?;
+        let eff_start = flat_start.or(nested_start);
+        let eff_end = flat_end.or(nested_end);
+        validate_merge_tcc_charging_pair(eff_start, eff_end, &ctx)?;
+    }
+
+    if let Some(val) = profile.get("nvidiaCTGPOffset").filter(|v| !v.is_null()) {
+        let ctgp = require_strict_int(val, &format!("Invalid {ctx} nvidiaCTGPOffset"))?;
+        if !(0..=1000).contains(&ctgp) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {ctx} nvidiaCTGPOffset: {ctgp} not in 0..=1000"
+            )));
+        }
+    }
+    if let Some(val) = profile.get("nvidiaDynamicBoostW").filter(|v| !v.is_null()) {
+        let boost = require_strict_int(val, &format!("Invalid {ctx} nvidiaDynamicBoostW"))?;
+        if !(0..=25).contains(&boost) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {ctx} nvidiaDynamicBoostW: {boost} not in 0..=25"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_and_normalize_display_refresh_rate(

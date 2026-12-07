@@ -2309,13 +2309,13 @@ impl LiveUccdBackend {
                 match save_res {
                     Ok(Some(_)) => {
                         self.has_persisted_config.store(true, Ordering::Release);
-                        *self.write_rw(&self.settings) = candidate;
                         if let Some(jg) = journal_tx_guard.as_deref_mut() {
                             if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
                                 drop(cfg_mgr_guard);
                                 return ApplyOutcome::OutcomeUnknown;
                             }
                         }
+                        *self.write_rw(&self.settings) = candidate;
                     }
                     Ok(None) => {
                         drop(cfg_mgr_guard);
@@ -3359,26 +3359,26 @@ struct DurableProfileJournalGuard<'a> {
     facade: &'a crate::facade::UccdFacade,
     tx_id: u64,
     entry: ucc_contracts::JournalEntry,
-    finished: bool,
+    inner: Option<ucc_daemon_core::JournalTransactionGuard<'a>>,
 }
 
 impl DurableProfileJournalGuard<'_> {
-    /// Persists a durable unresolved `Dispatched` fence before replacing `settings.json` so
-    /// journal write failures abort before rename and post-fence rename/fsync failures remain
-    /// unresolved across daemon restarts (`#57`, `#76`).
+    /// Persists a durable unresolved `Dispatched` fence via shared
+    /// `ucc_daemon_core::JournalTransactionGuard::mark_dispatched` before replacing
+    /// `settings.json` so journal write failures abort before rename and post-fence
+    /// rename/fsync failures remain unresolved across daemon restarts (`#57`, `#76`, `A1-RC-002`).
     fn record_in_flight(&mut self) -> bool {
-        if self.finished {
+        let Some(ref mut guard) = self.inner else {
+            return true;
+        };
+        if guard.is_dispatched() {
             return true;
         }
         if self.facade.is_profile_journal_blocked() {
             return false;
         }
-        self.entry.state = ucc_contracts::WriteState::Dispatched;
         let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = self
-            .journal
-            .append_durable_batch(self.tx_id, std::slice::from_ref(&self.entry))
-        {
+        if let Err(err) = guard.mark_dispatched() {
             io_state.1 = false;
             drop(io_state);
             warn!(
@@ -3389,21 +3389,74 @@ impl DurableProfileJournalGuard<'_> {
             self.facade.mark_journal_durability_unknown();
             false
         } else {
+            self.entry.state = ucc_contracts::WriteState::Dispatched;
             true
         }
     }
 
     fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
-        if self.finished {
+        use ucc_contracts::WriteState;
+        let Some(mut guard) = self.inner.take() else {
             return true;
-        }
-        self.finished = true;
-        self.entry.state = final_state;
+        };
         let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = self
-            .journal
-            .append_durable_batch(self.tx_id, std::slice::from_ref(&self.entry))
-        {
+
+        // Enforce 1-hop `WriteState::can_transition_to` DAG transitions before calling
+        // `JournalTransactionGuard::finish_all_with_state` (`A1-RC-002` / `C05`).
+        let needs_dispatch = !guard.is_dispatched()
+            && !matches!(
+                final_state,
+                WriteState::ConfirmedNotApplied | WriteState::Superseded
+            );
+        if needs_dispatch {
+            if let Err(err) = guard.mark_dispatched() {
+                io_state.1 = false;
+                drop(io_state);
+                warn!(
+                    tx_id = self.tx_id,
+                    error = %err,
+                    "Failed to persist Dispatched transition before terminal TxJournal record; latching durability_unknown"
+                );
+                self.facade.mark_journal_durability_unknown();
+                return false;
+            }
+        }
+
+        let intermediate_states: &[WriteState] = match (guard.is_dispatched(), final_state) {
+            (true, WriteState::Superseded) => &[WriteState::OutcomeUnknown],
+            (
+                true,
+                WriteState::Compensated
+                | WriteState::CompensationFailed
+                | WriteState::CompensationUnknown
+                | WriteState::CompensationConflict,
+            ) => &[WriteState::OutcomeUnknown, WriteState::CompensationPending],
+            _ => &[],
+        };
+        if !intermediate_states.is_empty() {
+            let inter_batch: Vec<ucc_contracts::JournalEntry> = intermediate_states
+                .iter()
+                .map(|&st| {
+                    let mut e = self.entry.clone();
+                    e.state = st;
+                    e
+                })
+                .collect();
+            if let Err(err) = self.journal.append_durable_batch(self.tx_id, &inter_batch) {
+                io_state.1 = false;
+                drop(io_state);
+                warn!(
+                    tx_id = self.tx_id,
+                    error = %err,
+                    "Failed to persist intermediate TxJournal DAG transition; latching durability_unknown"
+                );
+                self.facade.mark_journal_durability_unknown();
+                return false;
+            }
+        }
+
+        self.entry.state = final_state;
+        if let Err(err) = guard.finish_all_with_state(final_state) {
             io_state.1 = false;
             drop(io_state);
             warn!(
@@ -3438,12 +3491,13 @@ impl DurableProfileJournalGuard<'_> {
 
 impl Drop for DurableProfileJournalGuard<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            // W2-R2 P1-2: Do NOT synthesize `Compensated` on panic unwind; leave the `NotStarted`
-            // intent unresolved so startup crash recovery detects the incomplete transaction.
+        if self.inner.is_some() {
+            // W2-R2 P1-2 / A1-RC-002: Do NOT synthesize `Compensated` on panic unwind;
+            // dropping `self.inner` leaves the durable `NotStarted`/`Dispatched` intent
+            // unresolved on disk so startup crash recovery detects the incomplete tx.
             warn!(
                 tx_id = self.tx_id,
-                "DurableProfileJournalGuard dropped unfinished (unwind); leaving NotStarted intent unresolved"
+                "DurableProfileJournalGuard dropped unfinished (unwind); leaving intent unresolved"
             );
             self.facade.mark_journal_durability_unknown();
         }
@@ -3465,7 +3519,7 @@ impl LiveUccdBackend {
             target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
             state: ucc_contracts::WriteState::NotStarted,
         };
-        {
+        let guard = {
             let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
             if !io_state.1 {
                 if let Some(parent) = self.tx_journal.path().parent() {
@@ -3488,23 +3542,28 @@ impl LiveUccdBackend {
                 }
                 io_state.1 = true;
             }
-            if let Err(err) = self
-                .tx_journal
-                .append_durable_batch(tx_id, std::slice::from_ref(&entry))
-            {
-                io_state.1 = false;
-                warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
-                return None;
-            }
+            let guard = match ucc_daemon_core::JournalTransactionGuard::begin(
+                self.tx_journal.as_ref(),
+                tx_id,
+                vec![entry.clone()],
+            ) {
+                Ok(g) => g,
+                Err(err) => {
+                    io_state.1 = false;
+                    warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
+                    return None;
+                }
+            };
             io_state.0 = io_state.0.saturating_add(1);
-        }
+            guard
+        };
         Some(DurableProfileJournalGuard {
             journal: self.tx_journal.as_ref(),
             io_lock: &self.tx_journal_io_lock,
             facade: self.facade.as_ref(),
             tx_id,
             entry,
-            finished: false,
+            inner: Some(guard),
         })
     }
 }

@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -56,6 +57,7 @@
 #include "SysfsNode.hpp"
 #include "HardwareTab.hpp"
 #include "KeyboardVisualizerWidget.hpp"
+#include "LightbarTab.hpp"
 #include "MonitorTab.hpp"
 #include "SystemMonitor.hpp"
 #include "UccdClient.hpp"
@@ -1174,42 +1176,96 @@ private slots:
   }
 
   void asyncOpSlotDisconnectAndDirtyInvariants() {
-    // 1. Verify AsyncOpSlot state machine semantics (begin / beginRead / isCurrent / finish / reset).
+    // 1. Verify AsyncOpSlot state machine semantics (write vs read generations, busy, reset, and connEpoch).
     ucc::AsyncOpSlot slot;
-    QCOMPARE(slot.gen, quint64(0));
-    QVERIFY(!slot.busy);
-    QVERIFY(slot.isCurrent(0));
-
-    const quint64 g1 = slot.begin();
-    QCOMPARE(g1, quint64(1));
-    QVERIFY(slot.busy);
-    QVERIFY(slot.isCurrent(g1));
-    QVERIFY(!slot.isCurrent(0));
-
-    const quint64 g2 = slot.beginRead();
-    QCOMPARE(g2, quint64(2));
-    QVERIFY(slot.busy);
-    QVERIFY(slot.isCurrent(g2));
-    QVERIFY(!slot.isCurrent(g1));
-
-    // Stale finish must not clear busy.
-    slot.finish(g1);
-    QVERIFY(slot.busy);
-    slot.finish(g2);
     QVERIFY(!slot.busy);
 
-    const quint64 g3 = slot.begin();
-    QCOMPARE(g3, quint64(3));
-    QVERIFY(slot.busy);
+    // beginRead() on an idle slot must leave busy == false.
+    const quint64 r0 = slot.beginRead();
+    QVERIFY(!slot.busy);
+    QVERIFY(slot.isCurrentRead(r0));
 
-    // Disconnect reset invalidates in-flight generation and clears busy.
+    // begin() starts a write, marks busy == true, and fences prior reads.
+    const quint64 w1 = slot.begin();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r0));
+
+    // beginRead() while busy == true must NOT invalidate the in-flight write's gen or strand busy == true.
+    const quint64 r1 = slot.beginRead();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(slot.isCurrentRead(r1));
+    const quint64 r2 = slot.beginRead();
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r1));
+    QVERIFY(slot.isCurrentRead(r2));
+    slot.finish(w1);
+    QVERIFY(!slot.busy);
+
+    // Stale write finish must not clear busy of a newer write; new write fences prior reads.
+    const quint64 w2 = slot.begin();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w2));
+    QVERIFY(!slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r2));
+    slot.finish(w1);
+    QVERIFY(slot.busy);
+    slot.finish(w2);
+    QVERIFY(!slot.busy);
+
+    // Disconnect reset invalidates both in-flight writes and reads and clears busy.
+    const quint64 w3 = slot.begin();
+    const quint64 r3 = slot.beginRead();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w3));
+    QVERIFY(slot.isCurrentRead(r3));
     slot.reset();
     QVERIFY(!slot.busy);
-    QVERIFY(!slot.isCurrent(g3));
-    QCOMPARE(slot.gen, quint64(4));
-    slot.finish(g3);
+    QVERIFY(!slot.isCurrent(w3));
+    QVERIFY(!slot.isCurrentRead(r3));
+    slot.finish(w3);
     QVERIFY(!slot.busy);
-    QCOMPARE(slot.gen, quint64(4));
+
+    // Verify connEpoch overloads: begin(epoch), beginRead(epoch), isCurrent(g, epoch),
+    // isCurrentRead(g, epoch), finish(g, epoch), and reset(epoch).
+    ucc::AsyncOpSlot epochSlot;
+    const quint64 ew1 = epochSlot.begin(10);
+    QVERIFY(epochSlot.busy);
+    QVERIFY(epochSlot.isCurrent(ew1, 10));
+    QVERIFY(!epochSlot.isCurrent(ew1, 9));
+    QVERIFY(!epochSlot.isCurrent(ew1, 11));
+
+    const quint64 er1 = epochSlot.beginRead(10);
+    QVERIFY(epochSlot.busy);
+    QVERIFY(epochSlot.isCurrent(ew1, 10));
+    QVERIFY(epochSlot.isCurrentRead(er1, 10));
+    QVERIFY(!epochSlot.isCurrentRead(er1, 11));
+
+    // Wrong epoch finish must not clear busy; matching epoch finish clears busy.
+    epochSlot.finish(ew1, 9);
+    QVERIFY(epochSlot.busy);
+    epochSlot.finish(ew1, 10);
+    QVERIFY(!epochSlot.busy);
+
+    // beginRead(epoch) on an idle slot keeps busy == false and tracks the new epoch.
+    const quint64 er2 = epochSlot.beginRead(11);
+    QVERIFY(!epochSlot.busy);
+    QVERIFY(epochSlot.isCurrentRead(er2, 11));
+    QVERIFY(!epochSlot.isCurrentRead(er2, 10));
+
+    // reset(newEpoch) invalidates in-flight write and read across old and new epochs.
+    const quint64 ew2 = epochSlot.begin(11);
+    const quint64 er3 = epochSlot.beginRead(11);
+    QVERIFY(epochSlot.busy);
+    epochSlot.reset(12);
+    QVERIFY(!epochSlot.busy);
+    QVERIFY(!epochSlot.isCurrent(ew2, 11));
+    QVERIFY(!epochSlot.isCurrent(ew2, 12));
+    QVERIFY(!epochSlot.isCurrentRead(er3, 11));
+    QVERIFY(!epochSlot.isCurrentRead(er3, 12));
+    epochSlot.finish(ew2, 11);
+    QVERIFY(!epochSlot.busy);
 
     // 2. Verify MainWindow disconnect resets all async op slots/flags while preserving dirty user edits.
     control(QStringLiteral("TestVisualFixture"));
@@ -1237,14 +1293,12 @@ private slots:
     const quint64 applyGen = window.m_applyOp.begin();
     const quint64 fanApplyGen = window.m_fanApplyOp.begin();
     const quint64 fanMutGen = window.m_fanMutationOp.begin();
+    const quint64 fanLoadGen = window.m_fanProfileLoadOp.beginRead();
     const quint64 powerGen = window.m_powerModeOp.begin();
     const quint64 muxGen = window.m_muxOp.begin();
     const quint64 modeBtnGen = window.m_modeButtonOp.begin();
-    window.m_saveInProgress = true;
-    const quint64 saveGen = ++window.m_saveGen;
-    window.m_keyboardSaveInProgress = true;
-    window.m_keyboardDeleteInProgress = true;
-    const quint64 kbSaveGen = ++window.m_keyboardSaveGen;
+    const quint64 saveGen = window.m_saveOp.begin();
+    const quint64 kbMutGen = window.m_keyboardMutationOp.begin();
     window.m_capabilitiesInFlight = true;
     const quint64 capGen = ++window.m_capabilitiesGen;
 
@@ -1254,25 +1308,82 @@ private slots:
     QVERIFY(!window.m_applyOp.busy && !window.m_applyOp.isCurrent(applyGen));
     QVERIFY(!window.m_fanApplyOp.busy && !window.m_fanApplyOp.isCurrent(fanApplyGen));
     QVERIFY(!window.m_fanMutationOp.busy && !window.m_fanMutationOp.isCurrent(fanMutGen));
+    QVERIFY(!window.m_fanProfileLoadOp.isCurrentRead(fanLoadGen));
     QVERIFY(!window.m_powerModeOp.busy && !window.m_powerModeOp.isCurrent(powerGen));
     QVERIFY(!window.m_muxOp.busy && !window.m_muxOp.isCurrent(muxGen));
     QVERIFY(!window.m_modeButtonOp.busy && !window.m_modeButtonOp.isCurrent(modeBtnGen));
-    QVERIFY(!window.m_saveInProgress && window.m_saveGen != saveGen);
-    QVERIFY(!window.m_keyboardSaveInProgress && !window.m_keyboardDeleteInProgress && window.m_keyboardSaveGen != kbSaveGen);
+    QVERIFY(!window.m_saveOp.busy && !window.m_saveOp.isCurrent(saveGen));
+    QVERIFY(!window.m_keyboardMutationOp.busy && !window.m_keyboardMutationOp.isCurrent(kbMutGen));
     QVERIFY(!window.m_capabilitiesInFlight && window.m_capabilitiesGen != capGen);
     QVERIFY(window.m_pendingApplyWatcher.isNull());
     QVERIFY(window.m_pendingFanApplyWatcher.isNull());
 
-    // Dirty edits must survive disconnect and subsequent reconnect without being clobbered.
+    // Dirty edits must survive disconnect and subsequent reconnect (including completed async reconnect reads).
     QVERIFY(window.m_profileChanged);
     QVERIFY(window.m_keyboardProfileDirty);
     QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
 
     window.onUccdConnectionChanged(true);
-    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(!window.m_capabilitiesInFlight && window.m_systemInfoLoaded, 3000);
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
     QVERIFY(window.m_profileChanged);
     QVERIFY(window.m_keyboardProfileDirty);
     QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
+
+    // 3. Verify FanControlTab and LightbarTab disconnect / owner-change reconnect resets via public API/signals.
+    QVERIFY(window.m_fanControlTab != nullptr);
+    window.m_fanControlTab->setMutationBusy(true);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(false);
+    QCoreApplication::processEvents();
+    QVERIFY(!window.m_fanControlTab->isRenameBusy());
+    window.m_fanControlTab->updateButtonStates(false);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.m_capabilitiesInFlight && window.m_systemInfoLoaded, 3000);
+    if (!ucc::readOnlyPreview)
+      QTRY_VERIFY_WITH_TIMEOUT(window.m_fanControlTab->copyButton()->isEnabled(), 2000);
+
+    // Direct disconnect/owner-change reset clears mutation-busy state cleanly.
+    window.m_fanControlTab->setMutationBusy(true);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    window.m_fanControlTab->resetAllAsyncOpsOnDisconnect();
+    window.m_fanControlTab->updateButtonStates(true);
+    QVERIFY(!window.m_fanControlTab->isRenameBusy());
+    if (!ucc::readOnlyPreview)
+      QVERIFY(window.m_fanControlTab->copyButton()->isEnabled());
+
+    // LightbarTab disconnect and direct owner-change reconnect reload cleanly.
+    ucc::LightbarTab lightbar(window.m_UccdClient.get());
+    auto *lbSave = lightbar.findChild<QPushButton *>(QStringLiteral("saveLightbar"));
+    auto *lbStatus = lightbar.findChild<QLabel *>(QStringLiteral("lightbarStatus"));
+    auto *lbUsb = lightbar.findChild<QSpinBox *>(QStringLiteral("lightbarBrightness_type_c"));
+    QVERIFY(lbSave != nullptr && lbStatus != nullptr && lbUsb != nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+
+    lbUsb->setValue(77);
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(false);
+    QCoreApplication::processEvents();
+    QVERIFY(!lbSave->isEnabled());
+    QCOMPARE(lbStatus->text(), QStringLiteral("Lightbar status unavailable"));
+
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(lbSave->isEnabled());
+
+    // Owner-change reconnect (connectionStatusChanged(true) without prior false) also resets and reloads.
+    lbUsb->setValue(88);
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(lbSave->isEnabled());
   }
 };
 

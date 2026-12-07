@@ -418,3 +418,158 @@ fn rca_ssot_symlink_rejection_across_persistence_and_import() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r5_1_profile_charging_thresholds_enforce_20_95_and_20_100_bounds() {
+    use ucc_config::ConfigError;
+
+    let cases: &[(Option<u8>, Option<u8>, &str)] = &[
+        (Some(5), Some(15), "start < 20 and end < 20"),
+        (Some(19), Some(80), "start == 19 (< 20)"),
+        (Some(98), Some(100), "start == 98 (> 95)"),
+        (Some(20), Some(19), "end == 19 (< 20)"),
+        (Some(80), Some(80), "start == end"),
+        (Some(90), Some(70), "start > end"),
+    ];
+
+    for &(start, end, label) in cases {
+        let mut settings = ucc_config::create_default_settings();
+        let active_key = settings
+            .state_map
+            .values()
+            .next()
+            .cloned()
+            .expect("default settings have at least one active profile");
+        let prof = settings
+            .profiles
+            .get_mut(&active_key)
+            .expect("active profile exists");
+        prof.charging.start_threshold = start;
+        prof.charging.end_threshold = end;
+
+        let err = ConfigManager::validate_settings(&settings)
+            .expect_err(&format!("validate_settings must reject {label}"));
+        assert!(
+            matches!(
+                err,
+                ConfigError::Validation(_) | ConfigError::CoreValidation(_)
+            ),
+            "expected Validation/CoreValidation error for {label}, got {err:?}"
+        );
+
+        let dir = unique_temp_dir("prof_charge_bounds");
+        let path = dir.join("settings.json");
+        let raw = serde_json::to_string_pretty(&settings).unwrap();
+        fs::write(&path, raw).unwrap();
+
+        let load_err = ConfigManager::load_from_path(&path).expect_err(&format!(
+            "load_from_path must reject referenced profile with {label}"
+        ));
+        assert!(
+            matches!(
+                load_err,
+                ConfigError::Validation(_) | ConfigError::CoreValidation(_)
+            ),
+            "expected Validation/CoreValidation error on load for {label}, got {load_err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Unreferenced profile with out-of-range charging thresholds is quarantined during load
+    // when healthy profiles remain, while validate_settings still rejects it.
+    let dir = unique_temp_dir("prof_charge_quarantine");
+    let path = dir.join("settings.json");
+    let mut base = serde_json::to_value(ucc_config::create_default_settings()).unwrap();
+    base["profiles"]["bad-charge-unreferenced"] = json!({
+        "id": "bad-charge-unreferenced",
+        "name": "Bad Charge Unreferenced",
+        "cpu": { "governor": "powersave" },
+        "fan": { "useControl": true },
+        "chargeStartThreshold": 5,
+        "chargeEndThreshold": 15
+    });
+    fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+
+    let loaded = ConfigManager::load_from_path(&path).expect(
+        "load_from_path should quarantine unreferenced profile with out-of-range thresholds",
+    );
+    assert!(
+        !loaded.profiles.contains_key("bad-charge-unreferenced"),
+        "unreferenced invalid-charging profile must be quarantined"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r5_4_legacy_settings_manager_enforces_charging_threshold_bounds() {
+    use ucc_config::{ConfigError, SettingsManager, TccSettings};
+
+    let dir = unique_temp_dir("legacy_charge_bounds");
+    let primary = dir.join("settings");
+    let backup = dir.join("settings.bak");
+    let mgr = SettingsManager::new(&primary);
+
+    // Invalid thresholds return None from parse_settings_json
+    for bad_json in [
+        r#"{"chargeStartThreshold": 5, "chargeEndThreshold": 80}"#,
+        r#"{"chargeStartThreshold": 98, "chargeEndThreshold": 100}"#,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 15}"#,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 105}"#,
+        r#"{"chargeStartThreshold": 80, "chargeEndThreshold": 80}"#,
+        r#"{"chargeStartThreshold": 90, "chargeEndThreshold": 60}"#,
+    ] {
+        assert!(
+            mgr.parse_settings_json(bad_json).is_none(),
+            "parse_settings_json must return None for {bad_json}"
+        );
+    }
+
+    // Invalid primary triggers backup recovery in read_settings
+    fs::write(
+        &primary,
+        r#"{"chargeStartThreshold": 5, "chargeEndThreshold": 15}"#,
+    )
+    .unwrap();
+    fs::write(
+        &backup,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 80}"#,
+    )
+    .unwrap();
+    let recovered = mgr
+        .read_settings()
+        .expect("read_settings should recover from backup when primary has invalid thresholds");
+    assert_eq!(recovered.charge_start_threshold, Some(40));
+    assert_eq!(recovered.charge_end_threshold, Some(80));
+
+    // settings_to_json and write_settings return Err(ConfigError::Validation(_))
+    for (start, end) in [
+        (Some(5), Some(80)),
+        (Some(96), Some(100)),
+        (Some(20), Some(19)),
+        (Some(20), Some(101)),
+        (Some(80), Some(80)),
+        (Some(85), Some(70)),
+    ] {
+        let s = TccSettings {
+            charge_start_threshold: start,
+            charge_end_threshold: end,
+            ..Default::default()
+        };
+        let json_err = mgr
+            .settings_to_json(&s)
+            .expect_err("settings_to_json must reject out-of-range thresholds");
+        assert!(
+            matches!(json_err, ConfigError::Validation(_)),
+            "expected Validation error from settings_to_json, got {json_err:?}"
+        );
+        let write_err = mgr
+            .write_settings(&s)
+            .expect_err("write_settings must reject out-of-range thresholds");
+        assert!(
+            matches!(write_err, ConfigError::Validation(_)),
+            "expected Validation error from write_settings, got {write_err:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

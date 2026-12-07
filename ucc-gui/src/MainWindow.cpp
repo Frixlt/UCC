@@ -340,7 +340,7 @@ void MainWindow::setupUI()
     if (m_closing) return;
     const quint64 gen = m_powerModeOp.beginRead();
     readUccdAsync(this, QStringLiteral("GetPowerPolicyJSON"), {}, [this, gen, showPowerPolicy](std::optional<QVariant> val) {
-      if (m_closing || !m_powerModeOp.isCurrent(gen) || m_powerModeOp.busy || !val) return;
+      if (m_closing || !m_powerModeOp.isCurrentRead(gen) || m_powerModeOp.busy || !val) return;
       showPowerPolicy(val->toString());
     });
   };
@@ -1384,7 +1384,7 @@ void MainWindow::connectSignals()
 
   connect( m_profileManager.get(), &ProfileManager::activeProfileChanged,
            this, [this]() {
-    if ( m_initializing || m_profileChanged || m_saveInProgress ) return;  // defer to init or preserve in-progress edits
+    if ( m_initializing || m_profileChanged || m_saveOp.busy ) return;  // defer to init or preserve in-progress edits
     qDebug() << "activeProfileChanged signal received, updating UI";
     const QString activeId = m_profileManager->activeProfileId();
     loadProfileDetails( activeId );
@@ -1424,7 +1424,7 @@ void MainWindow::connectSignals()
       return;
     syncKeyboardVisualizerLayout();
     updateConnectionStatusLabel();
-    const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
+    const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveOp.busy;
     reloadFanProfiles( !willReloadProfile );
     if ( willReloadProfile )
     {
@@ -2139,7 +2139,7 @@ void MainWindow::refreshMuxState()
   }
   readUccdAsync( this, QStringLiteral( "GetMuxStateJSON" ), {},
     [this, gen]( std::optional< QVariant > val ) {
-      if ( m_closing || !m_muxOp.isCurrent( gen ) || m_muxOp.busy || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
+      if ( m_closing || !m_muxOp.isCurrentRead( gen ) || m_muxOp.busy || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
         return;
       const auto doc = val ? QJsonDocument::fromJson( val->toString().toUtf8() ) : QJsonDocument();
       const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
@@ -2208,7 +2208,7 @@ void MainWindow::refreshModeButtonAction()
   }
   m_UccdClient->getHotkeyActionsJsonAsync( this,
     [this, gen]( const std::optional< std::string > &rawJson, const QString &error ) {
-      if ( m_closing || !m_modeButtonOp.isCurrent( gen ) || m_modeButtonOp.busy || !m_modeButtonStatusLabel )
+      if ( m_closing || !m_modeButtonOp.isCurrentRead( gen ) || m_modeButtonOp.busy || !m_modeButtonStatusLabel )
         return;
       if ( !rawJson )
       {
@@ -2360,7 +2360,7 @@ void MainWindow::refreshKeyboardLightingState()
   // Reload keyboard profiles and reflect the active profile selection without pushing stale
   // profile brightness/colors over live hardware state.
   reloadKeyboardProfiles();
-  if ( !m_keyboardProfileDirty && !m_keyboardSaveInProgress )
+  if ( !m_keyboardProfileDirty && !m_keyboardMutationOp.busy )
   {
     const QString liveKbId = m_profileManager->activeKeyboardProfileId();
     if ( !selectComboByData( m_keyboardProfileCombo, liveKbId ) )
@@ -2425,7 +2425,7 @@ void MainWindow::onProfileIndexChanged( int index )
 void MainWindow::onAllProfilesChanged()
 {
   const QString prevId = m_profileCombo ? m_profileCombo->currentData().toString() : QString();
-  const bool keepUnsavedEdits = ( m_saveInProgress || m_profileChanged ) && !prevId.isEmpty();
+  const bool keepUnsavedEdits = ( m_saveOp.busy || m_profileChanged ) && !prevId.isEmpty();
 
   // Block combo signals to prevent cascading loadProfileDetails calls
   // while we repopulate the list.
@@ -2563,7 +2563,7 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
 
 void MainWindow::onActiveProfileIndexChanged()
 {
-  if ( m_profileChanged || m_saveInProgress )
+  if ( m_profileChanged || m_saveOp.busy )
   {
     updateButtonStates();
     return;
@@ -2598,11 +2598,11 @@ void MainWindow::onCpuCoresChanged( int value )
 
 void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force )
 {
-  if ( !force && ( m_keyboardProfileDirty || m_keyboardSaveInProgress || m_keyboardDeleteInProgress ) )
+  if ( !force && ( m_keyboardProfileDirty || m_keyboardMutationOp.busy ) )
     return;
 
   selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
-  if ( !m_profileChanged && !m_saveInProgress
+  if ( !m_profileChanged && !m_saveOp.busy
        && m_profileManager
        && m_currentLoadedProfile == m_profileManager->activeProfileId() )
     selectComboByData( m_profileKeyboardProfileCombo, keyboardProfileId );
@@ -2692,7 +2692,7 @@ void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
   const bool selectedInTab = m_fanControlTab
       && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
-  if ( !m_profileChanged && !m_saveInProgress
+  if ( !m_profileChanged && !m_saveOp.busy
        && m_profileManager
        && m_currentLoadedProfile == m_profileManager->activeProfileId() )
     selectComboByData( m_profileFanProfileCombo, fanProfileId );
@@ -2768,7 +2768,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   {
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || m_saveInProgress || !value )
+        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || m_saveOp.busy || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
@@ -2969,7 +2969,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       const int reqMaxKHz = cpuObj.contains( "scalingMaxFrequency" ) ? cpuObj["scalingMaxFrequency"].toInt( -1 ) : -1;
       readUccdAsync( this, QStringLiteral( "GetCpuFrequencyLimitsJSON" ), {},
         [this, loadGen, reqMinKHz, reqMaxKHz]( std::optional< QVariant > value ) {
-          if ( m_closing || !value )
+          if ( m_closing || loadGen != m_profileLoadGen || !m_UccdClient || !m_UccdClient->isConnected() || !value )
             return;
           const QJsonDocument limDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
           if ( !limDoc.isObject() || limDoc.object().isEmpty() )
@@ -2978,15 +2978,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           m_cpuMinFreqKHz = limitsObj["min"].toInt( 400000 );
           m_cpuMaxFreqKHz = limitsObj["max"].toInt( 6000000 );
           m_cpuFreqLimitsLoaded = true;
-          if ( loadGen != m_profileLoadGen )
-            return;
           const QSignalBlocker bMin( m_minFrequencySlider );
           const QSignalBlocker bMax( m_maxFrequencySlider );
           m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( !m_profileChanged && !m_saveInProgress )
+          if ( !m_profileChanged && !m_saveOp.busy )
           {
             if ( reqMinKHz >= 0 )
               m_minFrequencySlider->setValue( reqMinKHz );
@@ -3178,7 +3176,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   {
     readUccdAsync( this, QStringLiteral( "GetPowerDeviceSettingsJSON" ), {},
       [this, loadGen, hasKbdOverride, hasWcOverride]( std::optional< QVariant > value ) {
-        if ( m_closing || !value )
+        if ( m_closing || loadGen != m_profileLoadGen || !m_UccdClient || !m_UccdClient->isConnected() || !value )
           return;
         const auto pdDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
         if ( !pdDoc.isObject() || pdDoc.object().isEmpty() )
@@ -3189,7 +3187,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
           m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
         m_lidDefaultsLoaded = true;
-        if ( loadGen != m_profileLoadGen || m_profileChanged || m_saveInProgress )
+        if ( m_profileChanged || m_saveOp.busy )
           return;
         if ( m_profileLidOffKbd && !hasKbdOverride )
         {
@@ -3394,7 +3392,7 @@ void MainWindow::applyHwpDynamicBoostSupported( bool supported )
   if ( m_hwpDynamicBoostCheckBox )
   {
     m_hwpDynamicBoostCheckBox->setVisible( supported );
-    if ( supported && !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    if ( supported && !m_profileChanged && !m_saveOp.busy && !m_currentLoadedProfile.isEmpty() && m_profileManager )
     {
       const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile );
       const QJsonObject cpuObj = profObj ? profObj->value( "cpu" ).toObject() : QJsonObject();
@@ -3427,7 +3425,7 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
     const QSignalBlocker bSlider( m_cpuMaxTempSlider );
     m_cpuMaxTempSlider->setMinimum( m_tccMinC );
     m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
-    if ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    if ( !m_profileChanged && !m_saveOp.busy && !m_currentLoadedProfile.isEmpty() && m_profileManager )
     {
       const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile );
       const QJsonObject cpuObj = profObj ? profObj->value( "cpu" ).toObject() : QJsonObject();
@@ -3547,7 +3545,7 @@ void MainWindow::fetchStartupCapabilities()
     }
 
     const std::optional< QJsonObject > loadedProfileObj =
-      ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+      ( !m_profileChanged && !m_saveOp.busy && !m_currentLoadedProfile.isEmpty() && m_profileManager )
         ? m_profileManager->profileObjectById( m_currentLoadedProfile )
         : std::nullopt;
 
@@ -3559,7 +3557,7 @@ void MainWindow::fetchStartupCapabilities()
         m_cpuCoreCountLoaded = true;
         const QSignalBlocker blocker( m_cpuCoresSlider );
         m_cpuCoresSlider->setMaximum( nCores );
-        if ( !m_profileChanged && !m_saveInProgress )
+        if ( !m_profileChanged && !m_saveOp.busy )
         {
           int targetCores = nCores;
           if ( loadedProfileObj )
@@ -3786,6 +3784,7 @@ void MainWindow::updateCtgpVisibility()
 void MainWindow::markChanged()
 {
   m_profileChanged = true;
+  ++m_profileDirtyGen;
   updateButtonStates();
 }
 
@@ -3799,15 +3798,15 @@ void MainWindow::updateButtonStates( void)
   if ( m_applyButton )
     m_applyButton->setEnabled( canMutate && !m_applyOp.busy && !m_pendingApplyWatcher );
   if ( m_copyProfileButton )
-    m_copyProfileButton->setEnabled( canMutate && !m_saveInProgress );
+    m_copyProfileButton->setEnabled( canMutate && !m_saveOp.busy );
   if ( m_removeProfileButton )
   {
     const bool isCustom = m_profileManager && m_profileCombo
                           && m_profileManager->isCustomProfile( m_profileCombo->currentData().toString() );
-    m_removeProfileButton->setEnabled( canMutate && isCustom && !m_saveInProgress );
+    m_removeProfileButton->setEnabled( canMutate && isCustom && !m_saveOp.busy );
   }
   if ( m_saveButton )
-    m_saveButton->setEnabled( canMutate && !m_saveInProgress );
+    m_saveButton->setEnabled( canMutate && !m_saveOp.busy );
 
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
@@ -4041,7 +4040,7 @@ void MainWindow::onApplyClicked()
       updateButtonStates();
       if ( !ok )
       {
-        if ( m_profileManager && !m_profileChanged && !m_saveInProgress )
+        if ( m_profileManager && !m_profileChanged && !m_saveOp.busy )
         {
           const QString activeId = m_profileManager->activeProfileId();
           if ( m_profileCombo )
@@ -4077,7 +4076,7 @@ void MainWindow::onApplyClicked()
 
 void MainWindow::onSaveClicked()
 {
-  if ( readOnlyPreview || m_saveInProgress || !m_profileManager || !m_profileCombo )
+  if ( readOnlyPreview || m_saveOp.busy || !m_profileManager || !m_profileCombo )
     return;
 
   const QString profileId = m_profileCombo->currentData().toString();
@@ -4106,17 +4105,18 @@ void MainWindow::onSaveClicked()
     return;
   }
 
-  m_saveInProgress = true;
-  const quint64 saveGen = ++m_saveGen;
-  m_profileChanged = false;
+  const quint64 saveGen = m_saveOp.begin();
+  const quint64 savedDirtyGen = m_profileDirtyGen;
   updateButtonStates();
 
-  auto finishSave = [this, profileId, saveGen]( bool ok, const QString &err ) {
-    if ( m_closing || saveGen != m_saveGen )
+  auto finishSave = [this, profileId, saveGen, savedDirtyGen]( bool ok, const QString &err ) {
+    if ( m_closing || !m_saveOp.isCurrent( saveGen ) )
       return;
-    m_saveInProgress = false;
+    m_saveOp.finish( saveGen );
     if ( ok )
     {
+      if ( m_profileDirtyGen == savedDirtyGen )
+        m_profileChanged = false;
       statusBar()->showMessage( QStringLiteral( "Profile saved successfully" ) );
     }
     else
@@ -4136,7 +4136,7 @@ void MainWindow::onSaveClicked()
   {
     m_profileManager->saveProfileAsync( buildProfileJSON(), this,
       [this, saveGen, stateMapUpdates, finishSave]( bool ok, const QString &err ) {
-        if ( m_closing || saveGen != m_saveGen )
+        if ( m_closing || !m_saveOp.isCurrent( saveGen ) )
           return;
         if ( !ok || stateMapUpdates.empty() || !m_profileManager )
         {
@@ -4160,7 +4160,7 @@ void MainWindow::onSaveFanProfilesClicked()
 
 void MainWindow::onCopyProfileClicked()
 {
-  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+  if ( readOnlyPreview || m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
   if ( !m_profileManager || !m_profileCombo )
     return;
@@ -4196,15 +4196,14 @@ void MainWindow::onCopyProfileClicked()
   // Set new name
   obj["name"] = newName;
 
-  m_saveInProgress = true;
-  const quint64 saveGen = ++m_saveGen;
+  const quint64 saveGen = m_saveOp.begin();
   updateButtonStates();
 
   // Save asynchronously
   QString newJson = QJsonDocument(obj).toJson(QJsonDocument::Compact);
   m_profileManager->saveProfileAsync(newJson, this, [this, current, newId, newName, saveGen](bool ok, const QString &err) {
-    if (m_closing || saveGen != m_saveGen) return;
-    m_saveInProgress = false;
+    if (m_closing || !m_saveOp.isCurrent(saveGen)) return;
+    m_saveOp.finish(saveGen);
     updateButtonStates();
     if (!ok) {
       const QString msg = err.isEmpty() ? QStringLiteral("Failed to copy profile.") : err;
@@ -4223,7 +4222,7 @@ void MainWindow::onCopyProfileClicked()
 
 void MainWindow::onRemoveProfileClicked()
 {
-  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+  if ( readOnlyPreview || m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
   QString currentProfile = m_profileCombo->currentText();
   QString currentProfileId = m_profileCombo->currentData().toString();
@@ -4243,17 +4242,16 @@ void MainWindow::onRemoveProfileClicked()
     QMessageBox::Yes | QMessageBox::No
   );
   if ( !self || m_closing ) return;
-  if ( m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+  if ( m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
 
   if (reply == QMessageBox::Yes) {
-    m_saveInProgress = true;
-    const quint64 saveGen = ++m_saveGen;
+    const quint64 saveGen = m_saveOp.begin();
     updateButtonStates();
     m_profileManager->deleteProfileAsync(currentProfileId, this,
       [this, saveGen, currentProfile](bool ok, const QString &err) {
-        if (m_closing || saveGen != m_saveGen) return;
-        m_saveInProgress = false;
+        if (m_closing || !m_saveOp.isCurrent(saveGen)) return;
+        m_saveOp.finish(saveGen);
         updateButtonStates();
         if (ok) {
           statusBar()->showMessage( QString("Profile '%1' removed").arg(currentProfile) );
@@ -4274,7 +4272,7 @@ void MainWindow::onProfileComboRenamed()
   if ( idx < 0 ) return;
 
   QString oldName = m_profileCombo->itemText( idx );
-  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() ) {
+  if ( readOnlyPreview || m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() ) {
     m_profileCombo->setEditText( oldName );
     return;
   }
@@ -4311,16 +4309,15 @@ void MainWindow::onProfileComboRenamed()
   QJsonObject obj = *objOpt;
   obj["name"] = newName;
 
-  m_saveInProgress = true;
-  const quint64 saveGen = ++m_saveGen;
+  const quint64 saveGen = m_saveOp.begin();
   updateButtonStates();
 
   // Save with new name asynchronously (ProfileManager matches by ID and updates the name)
   QJsonDocument out( obj );
   m_profileManager->saveProfileAsync( QString::fromUtf8( out.toJson( QJsonDocument::Compact ) ), this,
     [this, saveGen, profileId, oldName, newName]( bool ok, const QString &err ) {
-      if ( m_closing || saveGen != m_saveGen ) return;
-      m_saveInProgress = false;
+      if ( m_closing || !m_saveOp.isCurrent( saveGen ) ) return;
+      m_saveOp.finish( saveGen );
       updateButtonStates();
       if ( !ok ) {
         if ( m_profileCombo && m_profileCombo->currentData().toString() == profileId )
@@ -4370,7 +4367,7 @@ void MainWindow::onKeyboardProfileComboRenamed()
     return;
   }
 
-  if ( m_keyboardSaveInProgress || m_keyboardDeleteInProgress ) {
+  if ( m_keyboardMutationOp.busy ) {
     m_keyboardProfileCombo->setEditText( oldName );
     statusBar()->showMessage( QStringLiteral( "Keyboard profile operation in progress; rename skipped" ), 3000 );
     return;
@@ -4383,14 +4380,13 @@ void MainWindow::onKeyboardProfileComboRenamed()
     return;
   }
 
-  m_keyboardSaveInProgress = true;
-  const quint64 saveGen = ++m_keyboardSaveGen;
+  const quint64 saveGen = m_keyboardMutationOp.begin();
   updateKeyboardProfileButtonStates();
 
   m_profileManager->renameKeyboardProfileAsync( keyboardProfileId, newName, this,
     [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
-      if ( m_closing || saveGen != m_keyboardSaveGen ) return;
-      m_keyboardSaveInProgress = false;
+      if ( m_closing || !m_keyboardMutationOp.isCurrent( saveGen ) ) return;
+      m_keyboardMutationOp.finish( saveGen );
       updateKeyboardProfileButtonStates();
       if ( !m_keyboardProfileCombo ) return;
       if ( ok ) {
@@ -4587,6 +4583,7 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
     updateButtonStates();
   };
 
+  const quint64 gen = m_fanProfileLoadOp.beginRead();
   if ( m_profileManager )
   {
     if ( const auto cached = m_profileManager->cachedFanProfile( fanProfileId ) )
@@ -4595,8 +4592,9 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
       return;
     }
     m_profileManager->fetchBuiltinFanProfileAsync( fanProfileId, this,
-      [this, fanProfileId, applyJson]( const QString &json ) {
-        if ( m_closing || !m_fanControlTab )
+      [this, fanProfileId, gen, applyJson]( const QString &json ) {
+        if ( m_closing || !m_fanControlTab || !m_fanProfileLoadOp.isCurrentRead( gen )
+             || !m_UccdClient || !m_UccdClient->isConnected() )
           return;
         if ( m_fanControlTab->fanProfileCombo()
              && m_fanControlTab->fanProfileCombo()->currentData().toString() != fanProfileId )
@@ -4685,13 +4683,10 @@ void MainWindow::resetAllAsyncOpsOnDisconnect()
   }
 
   m_fanMutationOp.reset();
+  m_fanProfileLoadOp.reset();
 
-  ++m_saveGen;
-  m_saveInProgress = false;
-
-  ++m_keyboardSaveGen;
-  m_keyboardSaveInProgress = false;
-  m_keyboardDeleteInProgress = false;
+  m_saveOp.reset();
+  m_keyboardMutationOp.reset();
 
   m_muxOp.reset();
   m_modeButtonOp.reset();
@@ -4729,6 +4724,8 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     resetAllAsyncOpsOnDisconnect();
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
+    m_cpuFreqLimitsLoaded = false;
+    m_lidDefaultsLoaded = false;
 
     if ( wasMuxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
     {
@@ -4768,6 +4765,10 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     return;
   }
 
+  // Reset in-flight mutations on reconnect (including owner-change reconnects without a disconnect signal)
+  m_saveOp.reset();
+  m_keyboardMutationOp.reset();
+
   // Re-query capabilities that are only set at startup
   fetchStartupCapabilities();
 
@@ -4779,7 +4780,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     m_cpuCoreSelection->reloadTopology();
 
   // Repopulate driver-reported option lists
-  const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
+  const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveOp.busy;
   if ( !m_initializing )
     reloadFanProfiles( !willReloadProfile );
   populateGovernorCombo();

@@ -314,15 +314,13 @@ namespace ucc
 
     // Change tracking
     bool m_profileChanged = false;
+    quint64 m_profileDirtyGen = 0;
     QString m_currentLoadedProfile;
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
-    bool m_saveInProgress = false;
-    quint64 m_saveGen = 0;
+    AsyncOpSlot m_saveOp;
     bool m_keyboardProfileDirty = false;
-    bool m_keyboardSaveInProgress = false;
-    quint64 m_keyboardSaveGen = 0;
-    bool m_keyboardDeleteInProgress = false;
+    AsyncOpSlot m_keyboardMutationOp;
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;
@@ -330,6 +328,7 @@ namespace ucc
     QPointer<QDBusPendingCallWatcher> m_pendingFanApplyWatcher;
     AsyncOpSlot m_fanApplyOp;
     AsyncOpSlot m_fanMutationOp;
+    AsyncOpSlot m_fanProfileLoadOp;
     bool m_initializing = true;  // true during constructor, prevents hardware writes
 
     // Device capability flags (queried from daemon at startup)

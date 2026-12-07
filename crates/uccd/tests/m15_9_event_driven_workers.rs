@@ -208,14 +208,16 @@ async fn m15_9_telemetry_status_toggle_and_shutdown_are_non_blocking() {
         .await
         .unwrap();
 
-    // Ensure the D-Bus runtime is servicing requests and yield so background workers
-    // enter their event-driven wait loops before toggling telemetry status.
-    let _ = proxy
-        .get_sensor_data_collection_status()
-        .await
-        .expect("initial GetSensorDataCollectionStatus should succeed");
+    // Confirm the D-Bus runtime is servicing requests and yield to let background workers
+    // park on their event-driven wake channels without a blind wall-clock sleep.
+    assert!(
+        proxy
+            .get_sensor_data_collection_status()
+            .await
+            .expect("initial GetSensorDataCollectionStatus should succeed"),
+        "sensor data collection should default to enabled"
+    );
     tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Toggling SetSensorDataCollectionStatus over D-Bus updates state and wakes the telemetry worker.
     proxy

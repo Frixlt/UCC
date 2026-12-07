@@ -1183,7 +1183,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.webcam_sw_available_impl()
@@ -1287,6 +1287,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_resume_reconcile()
             || self.facade.is_profile_journal_blocked()
         {
             return;
@@ -1472,6 +1473,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_resume_reconcile()
             || self.facade.is_profile_journal_blocked()
         {
             return;
@@ -2879,11 +2881,21 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
+                || !self.facade.allows_resume_reconcile()
                 || self.facade.is_profile_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
+                if !self.facade.allows_resume_reconcile()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                {
+                    self.lightbar_resume_pending.store(true, Ordering::SeqCst);
+                }
             } else {
                 let lid_closed = self.is_lid_closed();
                 let _ = lb.set_lid_closed(lid_closed);
@@ -2908,6 +2920,7 @@ impl LiveUccdBackend {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && self.facade.allows_resume_reconcile()
                         && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -2919,6 +2932,14 @@ impl LiveUccdBackend {
                         } else {
                             self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                         }
+                    } else if !self.facade.allows_resume_reconcile()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                    {
+                        self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                     }
                 }
                 if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
@@ -2928,10 +2949,38 @@ impl LiveUccdBackend {
                 self.keyboard_resume_pending.store(true, Ordering::SeqCst);
             }
         }
+        let mut deferred_usb_sleep_charging = false;
+        let mut deferred_fn_lock = false;
+        let mut deferred_mode_button_ec = false;
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
-            self.restore_usb_sleep_charging_from_settings();
-            self.restore_fn_lock_from_settings();
-            self.sync_mode_button_ec_enable(false);
+            if self.facade.allows_resume_reconcile() {
+                self.restore_usb_sleep_charging_from_settings();
+                if !self.facade.allows_resume_reconcile() {
+                    deferred_usb_sleep_charging = true;
+                }
+            } else {
+                deferred_usb_sleep_charging = true;
+            }
+        }
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            if self.facade.allows_resume_reconcile() {
+                self.restore_fn_lock_from_settings();
+                if !self.facade.allows_resume_reconcile() {
+                    deferred_fn_lock = true;
+                }
+            } else {
+                deferred_fn_lock = true;
+            }
+        }
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            if self.facade.allows_resume_reconcile() {
+                self.sync_mode_button_ec_enable(false);
+                if !self.facade.allows_resume_reconcile() {
+                    deferred_mode_button_ec = true;
+                }
+            } else {
+                deferred_mode_button_ec = true;
+            }
         }
         // #55: Prune expired power requests and TempProfile leases BEFORE power reconciliation
         // and BEFORE opening external mutations via mark_running().
@@ -2985,6 +3034,7 @@ impl LiveUccdBackend {
                     let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && self.facade.allows_resume_reconcile()
                         && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -3008,6 +3058,7 @@ impl LiveUccdBackend {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && self.facade.allows_resume_reconcile()
                         && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
@@ -3033,6 +3084,24 @@ impl LiveUccdBackend {
                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
                 self.blank_lid_lighting();
+            }
+            if deferred_usb_sleep_charging
+                && !self.write_aborted_by_shutdown()
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            {
+                self.restore_usb_sleep_charging_from_settings();
+            }
+            if deferred_fn_lock
+                && !self.write_aborted_by_shutdown()
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            {
+                self.restore_fn_lock_from_settings();
+            }
+            if deferred_mode_button_ec
+                && !self.write_aborted_by_shutdown()
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            {
+                self.sync_mode_button_ec_enable(false);
             }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).
@@ -3062,6 +3131,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_resume_reconcile()
             || self.facade.is_profile_journal_blocked()
         {
             return;

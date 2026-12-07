@@ -23,7 +23,7 @@ private:
   void setControlsEnabled(bool enabled);
   void setStatusText(const QString &text);
   void applyStatusObject(const QJsonObject &status);
-  void reload();
+  void reload(bool preserveDirty = false);
   QJsonObject collect() const;
   void save();
   void showStatus();
@@ -52,7 +52,7 @@ private:
   void setControlsEnabled(bool enabled);
   void setStatusText(const QString &text);
   void applyStatusObject(const QJsonObject &status);
-  void reload();
+  void reload(bool preserveDirty = false);
   void save();
   UccdClient *m_client;
   QCheckBox *m_enabled = nullptr;

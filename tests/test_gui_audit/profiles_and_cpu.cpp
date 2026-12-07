@@ -296,15 +296,16 @@ void GuiAudit::asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler() {
     auto *nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
     auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names);
     QTRY_VERIFY_WITH_TIMEOUT(names->count()>0,3000);
-    control("TestDelayApply",{350});
+    control("TestDelayApply",{600});
+    const auto resetDelay = qScopeGuard([&] { control("TestDelayApply", {0}); });
     QElapsedTimer timer;timer.start();
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked",Qt::DirectConnection));
-    QTest::qWait(40);
+    QTRY_VERIFY_WITH_TIMEOUT(window.statusBar()->currentMessage().startsWith(QStringLiteral("Applying profile:")),1000);
     const qint64 t0=timer.elapsed();
     window.close();
     QCoreApplication::processEvents();
-    QVERIFY2(timer.elapsed()-t0<250,"closeEvent must not block waiting on slow ApplyProfile");
-    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains("ApplyProfile"),1500);
+    QVERIFY2(timer.elapsed()-t0<450,"closeEvent must not block waiting on slow ApplyProfile");
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains("ApplyProfile"),2500);
     QCoreApplication::processEvents();
     QVERIFY2(!stats()["writes"].toArray().contains("EnableWaterCooler"),"Closed MainWindow must not dispatch late EnableWaterCooler after ApplyProfile finishes");
   }

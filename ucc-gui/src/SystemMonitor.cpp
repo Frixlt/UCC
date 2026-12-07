@@ -44,7 +44,12 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     {
       qInfo() << "[SystemMonitor] uccd reconnected — refreshing metrics";
       ++m_monitorGeneration;
+      ++m_controlWriteGen;
       m_metricsPending = false;
+      m_brightnessPending = m_webcamPending = m_fnLockPending = false;
+      m_queuedBrightness = -1;
+      m_queuedWebcamEnabled.reset();
+      m_queuedFnLock.reset();
       m_controlsAge.invalidate();
       refreshAll();
       if ( m_monitoringActive )

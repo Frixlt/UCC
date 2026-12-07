@@ -34,8 +34,15 @@ void GuiAudit::dashboardWaterCoolerSelectors() {
     QCOMPARE(fan->currentText(),QString("40%"));
     QCOMPARE(pump->currentText(),QString("11 V"));
     QVERIFY(stats().value("writes").toArray().isEmpty());
+    const auto completedBefore=stats().value("completedReads").toObject();
+    const int fanDoneBefore=completedBefore.value("GetWaterCoolerFanSpeed").toInt();
+    const int pumpDoneBefore=completedBefore.value("GetWaterCoolerPumpLevel").toInt();
     tab.show();tab.setWaterCoolerEnabled(true);tab.refreshWaterCoolerStatus();
-    QTest::qWait(1700);
+    QTRY_VERIFY_WITH_TIMEOUT(
+      stats().value("completedReads").toObject().value("GetWaterCoolerFanSpeed").toInt()>fanDoneBefore
+      && stats().value("completedReads").toObject().value("GetWaterCoolerPumpLevel").toInt()>pumpDoneBefore,
+      2500);
+    QCoreApplication::processEvents();
     QCOMPARE(fan->currentText(),QString("40%"));
     QCOMPARE(pump->currentText(),QString("11 V"));
     QVERIFY(stats().value("writes").toArray().isEmpty());

@@ -28,6 +28,8 @@
 #include <QComboBox>
 #include <QJsonObject>
 
+#include "AsyncOpSlot.hpp"
+
 class TestV1GuiFeatures;
 
 namespace ucc
@@ -115,12 +117,10 @@ private slots:
     ProfileManager *m_profileManager;
     UccdClient *m_uccdClient = nullptr;
     // DBus interface for water cooler status
-    bool m_waterCoolerReadPending = false;
-    quint64 m_waterCoolerReadGen = 0;
+    AsyncOpSlot m_waterCoolerReadOp;
     QTimer *m_waterCoolerPollTimer = nullptr;
 
-    bool m_driverHealthPending = false;
-    quint64 m_driverHealthReadGen = 0;
+    AsyncOpSlot m_driverHealthOp;
     QTimer *m_driverHealthTimer = nullptr;
     QLabel *m_driverHealthBanner = nullptr;
 
@@ -159,11 +159,9 @@ private slots:
     QComboBox *m_waterCoolerPumpSelector = nullptr;
     bool m_previewFanEdited = false;
     bool m_previewPumpEdited = false;
-    bool m_wcFanWriteBusy = false;
-    quint64 m_wcFanWriteGen = 0;
-    bool m_wcPumpWriteBusy = false;
-    quint64 m_wcPumpWriteGen = 0;
-    quint64 m_waterCoolerEnableGen = 0;
+    AsyncOpSlot m_wcFanWriteOp;
+    AsyncOpSlot m_wcPumpWriteOp;
+    AsyncOpSlot m_waterCoolerEnableOp;
     QString m_lastEmittedWaterCoolerStatus;
     bool m_wcEnableBusy = false;
     bool m_waterCoolerAutoControl = true;
