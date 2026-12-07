@@ -46,7 +46,7 @@
 | **P05** | `C05` | 11-state `WriteState` graph is a strict DAG (0 cycles), all states reachable from `NotStarted`, `is_terminal` == out-degree 0, `TxJournal` rejects backwards regressions | `ucc-core/src/execution.rs:100-145`, `journal.rs:410-445` | **VERIFIED** (`ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness`, 11×11 Floyd-Warshall + journal test) |
 | **P06** | `C05` | `StateStore` RYW + stale P4 telemetry guard rejects every stale `(committed_gen, committed_at_ns, sample_started_at_ns, sampled_gen)` tuple | `state.rs:656-760` | **VERIFIED** (`ha01_p6_state_store_ryw_and_stale_p4_exhaustive`, exhaustive 72-tuple Cartesian product) |
 | **P07** | `C01`, `C02`, `C06` | `LeaseManager` strict priority lattice (`Safety > HardwareKey > User > Auto > Plugin`), session anti-resurrection, expired lease `renew()` rejected | `lease.rs:34-445`, `lease_ops.rs:38-121` | **VERIFIED** (`ha01_p7_lease_priority_lattice_anti_resurrection_and_expired_renew`) |
-| **P08** | `C06` | `IdempotencyCache` FIFO boundedness (64/principal, 512 global), digest conflict detection, bounded waiter timeout (`MAX_ACTION_DEADLINE_MS`) | `idempotency.rs:10-275`, `executor.rs:547-615` | **VERIFIED** (`executor_eventbus_and_controllers.rs` + `executor.rs:597-620`) |
+| **P08** | `C06` | `IdempotencyCache` FIFO boundedness (64/principal, 512 global), digest conflict detection, bounded waiter timeout (`MAX_ACTION_DEADLINE_MS`) | `idempotency.rs:10-275`, `executor.rs:541-599` | **VERIFIED** (`executor_eventbus_and_controllers.rs` + `executor.rs:541-599`) |
 | **P09** | `C04`, `C05` | `ProfileTxEngine` never performs blind rollback on `OutcomeUnknown`; reverse-order compensation on confirmed failure; stale generation short-circuit | `tx.rs:110-590` | **VERIFIED** (`tx_fault_matrix_and_journal.rs` + `ha05_m04`) |
 | **P10** | `C05` | `TxJournal` append+`fsync` precedes hardware write; torn-tail recovery uses `set_len` (no `O_TRUNC`); schema downgrade fails closed | `journal.rs:215-405` | **VERIFIED** (`tx_fault_matrix_and_journal.rs`) |
 | **P11** | `C03`, `C04` | P0 `LifecycleCoordinator::shutdown` executes M16 triad (`set_pwup(false, 0) -> set_mode_enable(false) -> set_fans_auto()`) within bounded latency | `lifecycle.rs:298-495` | **VERIFIED** (`ha01_p3_p4_p11_p12`, `p0_barrier_and_lifecycle.rs`) |
@@ -68,7 +68,7 @@ Analyzed **15 single and combined failure modes** across Agent 1's 5 crates.
 | **FM-03** | Thermal sensor reads `NaN`/`0`/`>150°C` or stalls `> 3s` | Fan stops or runs at low duty while overheating | `FanController::tick_cancellable` fails closed to `set_fans_auto()`; `TelemetryStore` 3s watchdog latches `SensorInvalid` (`telemetry.rs:310-335`); `CoolerController` latches `overheat_override` (`cooler.rs:1100`) | **MITIGATED IN CORE** (Wiring in `uccd`: see Handoff Agent 2 `HA09-2`) |
 | **FM-04** | Sudden thermal spike (`50°C -> 90°C`) on `0%` fan curve | EWMA lag permits `0%` fan duty for 2+ ticks | **FIXED (`HA09-1`)** at `2647286`: `CRITICAL_TEMPERATURE_C = 80` (`SAFE-HW-003`) and `manage_critical_temperature(raw_temp.max(effective_temp), speed)` in `ucc-core/src/cooling.rs` | **FIXED & TESTED** (`ha09_1`) |
 | **FM-05** | `TempProfile` lease expires during blocking hardware I/O + I/O fails | Rollback resurrects expired lease via stale pre-I/O `now_ns` | **FIXED (`HA-02-P2-01`)** at `2647286`: re-samples `self.clock.awake_now().as_nanos()` post-I/O before commit/rollback in `executor_dispatch.rs` | **FIXED & TESTED** (`ha02_combined_fault_lease_expiry_during_hw_io_does_not_resurrect`) |
-| **FM-06** | Duplicate `idempotency_key` arrives with `deadline_ms: None` while first call hangs | Waiter blocks indefinitely on `idempotency_cv` | **FIXED (`HA-07`)** at `2647286`: bounded `wait_timeout(..., MAX_ACTION_DEADLINE_MS)` in `executor.rs:597-620` returning retryable `DeadlineExceeded` | **FIXED** |
+| **FM-06** | Duplicate `idempotency_key` arrives with `deadline_ms: None` while first call hangs | Waiter blocks indefinitely on `idempotency_cv` | **FIXED (`HA-07`)** at `2647286`: bounded `wait_timeout(..., MAX_ACTION_DEADLINE_MS)` in `executor.rs:541-599` returning retryable `DeadlineExceeded` | **FIXED** |
 | **FM-07** | `TxJournal` ENOSPC / power loss mid-append (torn tail) | Corrupt journal blocks restart or loses tx | `append_durable_batch` truncates via `set_len` on error; replay truncates torn EOF line without `O_TRUNC` (`journal.rs:343-399`) | **MITIGATED & TESTED** |
 | **FM-08** | Corrupted journal reorders records backwards (valid checksum) | State regresses (`ConfirmedApplied -> Dispatched`) | **FIXED (`HA-01-P1`)** at `2647286`: transitive `WriteState` DAG validation rejects illegal regressions (`journal.rs:410-430`) | **FIXED & TESTED** (`ha01_p5`) |
 | **FM-09** | `ProfileTxEngine` step returns `OutcomeUnknown` (timeout/I/O ambiguity) | Blind rollback corrupts unknown hardware state | Engine marks `OutcomeUnknown`, forbids `RolledBack`, sets `unknown_outcome_epoch` (`tx.rs:244-590`, `state.rs:656`) | **MITIGATED & TESTED** |
@@ -99,7 +99,7 @@ Level 0 (Ingress Serialization):
     │      ├── ActionExecutor::idempotency (paired with idempotency_cv)
     │      └── CapabilityRegistry::writer_lock (ArcSwap readers are lock-free)
     └──> Level 2 (Hardware Execution):
-           └── HardwareArbiter::domains[i].queue (`Arc<(Mutex<DomainQueue>, Condvar)>`; NEVER held across task `op()` execution!)
+           └── HardwareArbiter::executors[i].queue (`Arc<(Mutex<DomainQueue>, Condvar)>`; NEVER held across task `op()` execution!)
                  └── Level 3 (Backend Transport Locks — acquired only inside worker `op()`):
                        ├── UwccBackend::ec_rmw_lock -> UwccBackend::deadman_lease
                        ├── FanWorkerHandle::io_lock (independent of FanWorkerHandle::shared)
@@ -190,7 +190,7 @@ Level 0 (Ingress Serialization):
   - **D11** (timeout poison latching): `(T, F, F)` started non-EC task timeout poisons domain
   - **D13 & D14** (`required_privilege`): `ctgpOffset` & `nvidiaCTGPOffset` aliases; `AcquireLease(TempProfile)` extra-key smuggling; non-bool `enableWaterCooler` & `manualFanSpeed == 0`
   - **D16** (`LeaseManager` core spoofing & release auth): all 4 `is_core` vectors (`(T,T,T)`, `(F,T,T)`, `(T,F,T)`, `(T,T,F)`) isolated via core-only quota; `Zone1Core` vs non-core admin vs non-owner release matrix
-- **Structural Dead-Condition Note (D15b):** `ActionPayload::is_read_only_preview_exempt()` (`ucc-contracts/src/action.rs:419-421`) is `pub const fn -> false`, making the `!is_read_only_preview_exempt()` arm in `executor.rs:498` identically `true` in v1.2.0 (intentional placeholder for future read-only exempt commands).
+- **Structural Dead-Condition Note (D15b):** `ActionPayload::is_read_only_preview_exempt()` (`ucc-contracts/src/action.rs:419-421`) is `pub const fn -> false`, making the `!is_read_only_preview_exempt()` arm in `executor.rs:499-500` identically `true` in v1.2.0 (intentional placeholder for future read-only exempt commands).
 
 ---
 
@@ -202,7 +202,7 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 | :--- | :--- | :--- | :--- |
 | **Arbiter `P0` queue** (per domain × 6) | `arbiter_queue.rs:97-115`, `arbiter.rs:622-665` | `p0_limit = 64` (**FIXED P2**) | Returns `ArbiterError::QueueFull` after pruning aborted tasks |
 | **Arbiter `P1–P4` queues** (per domain × 6) | `arbiter_queue.rs:104-112` | `P1: 8`, `P2: 32`, `P3: 8`, `P4: 4` (max 312 global) | `P1`/`P4`: `QueueFull`; `P2`: coalesce; `P3`: evict oldest |
-| **Idempotency waiter** (`deadline_ms: None`) | `executor.rs:597-620` | `MAX_ACTION_DEADLINE_MS` (`30 s`) (**FIXED P2**) | Returns retryable `ActionErrorCode::DeadlineExceeded` |
+| **Idempotency waiter** (`deadline_ms: None`) | `executor.rs:541-599` | `MAX_ACTION_DEADLINE_MS` (`30 s`) (**FIXED P2**) | Returns retryable `ActionErrorCode::DeadlineExceeded` |
 | **Idempotency cache** | `idempotency.rs:10-12` | `64` / principal, `512` global | FIFO eviction of completed; `QueueFull` if all `InFlight` |
 | **EventBus channels** | `event_bus.rs:59-62` | `State: 256`, `Edge: 64`, `Stream: 1`, `Safety: 1` | Lag drop / `EdgeEmitError::Full` / monotonic overwrite |
 | **Lease quotas & tombstones** | `lease_types.rs:50-58`, `lease.rs:17` | `64` non-core, `8`/principal, `8` core reserved, `4096` revoked sessions | `QuotaExceeded` / LRU tombstone eviction |

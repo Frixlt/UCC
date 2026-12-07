@@ -163,13 +163,11 @@ impl ActionExecutor {
                     st.desired.revisions.display_gen =
                         st.desired.revisions.display_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st
-                        .applied
-                        .committed_at_ns
-                        .max(self.clock.awake_now().as_nanos());
+                    let commit_ns = self.clock.awake_now().as_nanos();
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
                     st.observed.ec_live.display_brightness = Observation::write_through(
                         percent,
-                        now_ns,
+                        commit_ns,
                         "write_through",
                         st.desired.revisions.display_gen,
                     );
@@ -196,13 +194,11 @@ impl ActionExecutor {
                     st.desired.revisions.power_devices_gen =
                         st.desired.revisions.power_devices_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st
-                        .applied
-                        .committed_at_ns
-                        .max(self.clock.awake_now().as_nanos());
+                    let commit_ns = self.clock.awake_now().as_nanos();
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
                     st.observed.ec_live.webcam_enabled = Observation::write_through(
                         enabled,
-                        now_ns,
+                        commit_ns,
                         "write_through",
                         st.desired.revisions.power_devices_gen,
                     );
@@ -229,13 +225,11 @@ impl ActionExecutor {
                     st.desired.revisions.power_devices_gen =
                         st.desired.revisions.power_devices_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st
-                        .applied
-                        .committed_at_ns
-                        .max(self.clock.awake_now().as_nanos());
+                    let commit_ns = self.clock.awake_now().as_nanos();
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
                     st.observed.ec_live.fn_lock_enabled = Observation::write_through(
                         enabled,
-                        now_ns,
+                        commit_ns,
                         "write_through",
                         st.desired.revisions.power_devices_gen,
                     );
