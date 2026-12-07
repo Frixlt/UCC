@@ -536,3 +536,60 @@ fn c_uapi_header_and_shim_constants_match_rust_validation() {
         "acpi_shim.c must reference shared UAPI bounds from uwcc.h"
     );
 }
+
+#[test]
+fn r7_integer_overflow_malformed_hex_cli_help_conflicts_and_write_check_e2e() {
+    let base = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
+
+    for (needle, bad_val) in [
+        ("fan_duty_max_raw = 200", "fan_duty_max_raw = 256"),
+        ("ec_read_addr_min = 0x0400", "ec_read_addr_min = 0x10000"),
+        (
+            "pwbt_max_eighth_watts = 2400",
+            "pwbt_max_eighth_watts = 0x1_0000_0000",
+        ),
+        (
+            "deadman_max_gen_jump = 1000000",
+            "deadman_max_gen_jump = 0x1_0000_0000_0000_0000",
+        ),
+        ("smrw_max_len = 64", "smrw_max_len = -1"),
+        ("ec_read_addr_min = 0x0400", "ec_read_addr_min = 0x"),
+        ("ec_read_addr_min = 0x0400", "ec_read_addr_min = 0x_1"),
+        ("ec_read_addr_min = 0x0400", "ec_read_addr_min = 0xGG"),
+    ] {
+        let mutated = base.replacen(needle, bad_val, 1);
+        assert_ne!(mutated, base, "test needle `{needle}` must match");
+        assert!(
+            parse_hardware_spec(&mutated).is_err(),
+            "malformed/overflow value `{bad_val}` must fail closed"
+        );
+    }
+
+    let bin = env!("CARGO_BIN_EXE_ucc-spec-gen");
+    for bad in [
+        &["--write", "--help"][..],
+        &["--help", "--unknown"][..],
+        &["--help", "--help"][..],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(bad)
+            .output()
+            .expect("spawn ucc-spec-gen");
+        assert!(!out.status.success(), "CLI args {bad:?} must fail closed");
+    }
+
+    let tmp = TempDirGuard::new("cli-write-e2e");
+    let spec_dst = tmp.path().join(DEFAULT_SPEC_REL);
+    std::fs::create_dir_all(spec_dst.parent().unwrap()).unwrap();
+    std::fs::write(&spec_dst, &base).unwrap();
+    let out_w = std::process::Command::new(bin)
+        .args(["--write", "--repo-root", tmp.path().to_str().unwrap()])
+        .output()
+        .expect("spawn --write");
+    assert!(out_w.status.success(), "CLI --write failed: {:?}", out_w);
+    let out_c = std::process::Command::new(bin)
+        .args(["--check", "--repo-root", tmp.path().to_str().unwrap()])
+        .output()
+        .expect("spawn --check");
+    assert!(out_c.status.success(), "CLI --check failed: {:?}", out_c);
+}

@@ -528,6 +528,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Serializable deterministic SplitMix64 PRNG keyed by `(seed, stream_label)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetRng {
     pub state: u64,
     pub calls: u64,

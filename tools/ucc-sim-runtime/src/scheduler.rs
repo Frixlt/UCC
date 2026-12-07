@@ -154,6 +154,17 @@ impl SchedulerState {
         if self.max_same_time_microsteps == 0 {
             return Err("invalid SchedulerState: max_same_time_microsteps must be > 0".to_owned());
         }
+        if !self.solver.abs_tol.is_finite()
+            || self.solver.abs_tol <= 0.0
+            || !self.solver.rel_tol.is_finite()
+            || self.solver.rel_tol <= 0.0
+            || self.solver.max_iters == 0
+        {
+            return Err(
+                "invalid SchedulerState: solver tolerances must be finite > 0 and max_iters > 0"
+                    .to_owned(),
+            );
+        }
         if self.same_time_count > self.max_same_time_microsteps {
             return Err(format!(
                 "invalid SchedulerState: same_time_count {} exceeds max_same_time_microsteps {}",

@@ -17,7 +17,13 @@ impl<'de> serde::de::Visitor<'de> for CanonicalF64Visitor {
     }
 
     fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
-        Ok(if v == 0.0 { 0.0 } else { v })
+        Ok(if v.is_nan() {
+            f64::from_bits(CANONICAL_QNAN_BITS)
+        } else if v == 0.0 {
+            0.0
+        } else {
+            v
+        })
     }
 
     fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {

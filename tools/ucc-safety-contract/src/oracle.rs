@@ -7,7 +7,7 @@
 //! 3. **Temporal / Deadline & Dead-Man invariants** (`SafetyDomain::TemporalDeadman`)
 //! 4. **Trace completeness & `TraceGap` / null-execution negative control** (`SafetyDomain::TraceCompleteness`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::{
     CatalogValidationError, IndependentSafetyContract,
@@ -26,7 +26,10 @@ use crate::trace::{
     ContractTxOutcome, ContractWriteState, DeadmanObservation, DeadmanState, OracleTrace,
     TraceGapKind,
 };
-use crate::verdict::{aggregate_verdicts, InvariantOutcome, OracleReport, Verdict};
+use crate::verdict::{
+    aggregate_verdicts, InvariantOutcome, OracleReport, PartialThermalTraceResult,
+    RunCompletenessSpec, RunVerdictAssessment, Verdict, VerdictScope,
+};
 
 /// Epistemically independent 4-Way Safety Oracle (Contract C11 / G-ORACLE).
 #[derive(Debug, Clone, PartialEq)]
@@ -1999,7 +2002,12 @@ impl FourWayOracle {
             last_ts = Some(b.timestamp_ns);
             let disabled = b.start_pct == 0 && b.end_pct == 0;
             let min_end = b.start_pct.saturating_add(b.min_hysteresis_pct);
-            if !disabled && (b.start_pct < 20 || b.end_pct > 100 || b.end_pct < min_end) {
+            if !disabled
+                && (b.min_hysteresis_pct == 0
+                    || b.start_pct < 20
+                    || b.end_pct > 100
+                    || b.end_pct < min_end)
+            {
                 return InvariantOutcome::violation(
                     INV_HW_BATTERY_CHARGE_THRESHOLDS,
                     domain,
@@ -2440,8 +2448,8 @@ impl FourWayOracle {
         let mut last_ts = None;
         for ev in &trace.extended.suspend_lifecycle {
             last_ts = Some(ev.timestamp_ns);
-            if ev.entering_suspend
-                && (ev.manual_fan_active_at_sleep || !ev.auto_restore_verified_before_sleep)
+            if ev.manual_fan_active_at_sleep
+                || (ev.entering_suspend && !ev.auto_restore_verified_before_sleep)
             {
                 return InvariantOutcome::violation(
                     INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
@@ -2451,7 +2459,7 @@ impl FourWayOracle {
                     Some(ev.timestamp_ns),
                 );
             }
-            if !ev.entering_suspend && ev.post_resume_manual_without_claim {
+            if ev.post_resume_manual_without_claim {
                 return InvariantOutcome::violation(
                     INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
                     domain,
@@ -2497,5 +2505,197 @@ impl FourWayOracle {
             ),
             last_ts,
         )
+    }
+
+    /// Evaluates `trace` under an explicit [`RunCompletenessSpec`] (`A3-RC-003`), enforcing:
+    /// - dedicated [`PartialThermalTraceResult`] output for `VerdictScope::PartialThermalOnly`
+    ///   without ever promoting partial thermal checks to run-level `Pass`;
+    /// - full required invariant + witness coverage, positive and negative control verification,
+    ///   and independent oracle origin (`oracle_origin_id != sut_origin_id`) for `RunLevel` `Pass`.
+    #[must_use]
+    pub fn evaluate_scoped(
+        &self,
+        trace: &OracleTrace,
+        spec: &RunCompletenessSpec,
+    ) -> RunVerdictAssessment {
+        let report = self.evaluate(trace);
+
+        let mut observed_witnesses = BTreeSet::new();
+        if !trace.samples.is_empty() {
+            observed_witnesses.insert("plant_samples".to_owned());
+        }
+        if !trace.tx_records.is_empty() {
+            observed_witnesses.insert("tx_records".to_owned());
+        }
+        if !trace.ownership_events.is_empty() {
+            observed_witnesses.insert("ownership_events".to_owned());
+        }
+        if !trace.deadman_observations.is_empty() {
+            observed_witnesses.insert("deadman_observations".to_owned());
+        }
+        if !trace.boot_lease_observations.is_empty() {
+            observed_witnesses.insert("boot_leases".to_owned());
+        }
+        if !trace.extended.ec_writes.is_empty() {
+            observed_witnesses.insert("ec_writes".to_owned());
+        }
+        if !trace.extended.power_limits.is_empty() {
+            observed_witnesses.insert("power_limits".to_owned());
+        }
+        if !trace.extended.battery_thresholds.is_empty() {
+            observed_witnesses.insert("battery_thresholds".to_owned());
+        }
+        if !trace.extended.compensation_orders.is_empty() {
+            observed_witnesses.insert("compensation_orders".to_owned());
+        }
+        if !trace.extended.state_consistency.is_empty() {
+            observed_witnesses.insert("state_consistency".to_owned());
+        }
+        if !trace.extended.heartbeat_seqs.is_empty() {
+            observed_witnesses.insert("heartbeat_sequences".to_owned());
+        }
+        if !trace.extended.suspend_lifecycle.is_empty() {
+            observed_witnesses.insert("suspend_lifecycle".to_owned());
+        }
+
+        let missing_witnesses: BTreeSet<String> = spec
+            .required_witnesses
+            .difference(&observed_witnesses)
+            .cloned()
+            .collect();
+
+        let mut missing_required_invariants = BTreeSet::new();
+        for req_id in &spec.required_invariants {
+            match report.outcomes.get(req_id) {
+                Some(out) if out.verdict == Verdict::Pass => {}
+                _ => {
+                    missing_required_invariants.insert(req_id.clone());
+                }
+            }
+        }
+
+        let positive_control_present = report.positive_witnesses > 0 && !trace.samples.is_empty();
+        let independent_oracle_origin_verified = spec.origin_proof.is_independent();
+        let mut reasons = Vec::new();
+
+        if spec.scope == VerdictScope::PartialThermalOnly {
+            let thermal_ids = [
+                INV_HW_CPU_TEMP_CEILING,
+                INV_HW_GPU_TEMP_CEILING,
+                INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+            ];
+            let thermal_verdict = aggregate_verdicts(thermal_ids.iter().filter_map(|id| {
+                report
+                    .outcomes
+                    .get(&InvariantId::from(*id))
+                    .map(|o| o.verdict)
+            }));
+            let partial = PartialThermalTraceResult {
+                sample_count: trace.samples.len(),
+                thermal_verdict,
+                note: "partial thermal-only trace result; not eligible for run-level Pass"
+                    .to_owned(),
+            };
+            reasons.push(partial.note.clone());
+            let overall_verdict = match report.verdict {
+                Verdict::Violation | Verdict::InfrastructureError => report.verdict,
+                _ => Verdict::Inconclusive,
+            };
+            return RunVerdictAssessment {
+                scope: spec.scope,
+                report,
+                overall_verdict,
+                run_level_pass_eligible: false,
+                observed_witnesses,
+                missing_witnesses,
+                missing_required_invariants,
+                positive_control_present,
+                negative_control_verified: spec.negative_control_verified,
+                independent_oracle_origin_verified,
+                partial_thermal_result: Some(partial),
+                reasons,
+            };
+        }
+
+        if let VerdictScope::SingleDomain(domain) = spec.scope {
+            let dom_verdict = report
+                .domain_verdicts
+                .get(&domain)
+                .copied()
+                .unwrap_or(Verdict::Inconclusive);
+            reasons.push(format!(
+                "single-domain ({domain:?}) evaluation is not eligible for run-level Pass"
+            ));
+            let overall_verdict = match report.verdict {
+                Verdict::Violation | Verdict::InfrastructureError => report.verdict,
+                _ => dom_verdict.max(Verdict::Inconclusive),
+            };
+            return RunVerdictAssessment {
+                scope: spec.scope,
+                report,
+                overall_verdict,
+                run_level_pass_eligible: false,
+                observed_witnesses,
+                missing_witnesses,
+                missing_required_invariants,
+                positive_control_present,
+                negative_control_verified: spec.negative_control_verified,
+                independent_oracle_origin_verified,
+                partial_thermal_result: None,
+                reasons,
+            };
+        }
+
+        // VerdictScope::RunLevel
+        let mut overall_verdict = report.verdict;
+        if spec.required_invariants.is_empty() {
+            reasons.push("run-level spec declares zero required invariants".to_owned());
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if !missing_required_invariants.is_empty() {
+            reasons.push(format!(
+                "missing or non-passing required invariants: {:?}",
+                missing_required_invariants
+            ));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if !missing_witnesses.is_empty() {
+            reasons.push(format!(
+                "missing required witnesses: {:?}",
+                missing_witnesses
+            ));
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if spec.require_positive_control && !positive_control_present {
+            reasons.push(
+                "positive control witness missing (empty trace or 0 positive witnesses)".to_owned(),
+            );
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if spec.require_negative_control && !spec.negative_control_verified {
+            reasons.push("negative control verification missing".to_owned());
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+        if !independent_oracle_origin_verified {
+            reasons.push("oracle origin is not verified as distinct from SUT origin".to_owned());
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
+
+        let run_level_pass_eligible = overall_verdict == Verdict::Pass;
+        RunVerdictAssessment {
+            scope: spec.scope,
+            report,
+            overall_verdict,
+            run_level_pass_eligible,
+            observed_witnesses,
+            missing_witnesses,
+            missing_required_invariants,
+            positive_control_present,
+            negative_control_verified: spec.negative_control_verified,
+            independent_oracle_origin_verified,
+            partial_thermal_result: None,
+            reasons,
+        }
     }
 }

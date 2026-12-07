@@ -78,8 +78,8 @@ pub use scheduler::{
     SimEventPayload, SimPhase,
 };
 pub use snapshot::{
-    OracleState, SessionState, WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES,
-    WORLD_SNAPSHOT_SCHEMA_VERSION,
+    CheckpointCompleteness, OracleState, SessionState, SnapshotInspection, WorldSnapshot,
+    MAX_SNAPSHOT_JSON_BYTES, WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION, WORLD_SNAPSHOT_SCHEMA_VERSION,
 };
 pub use solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
 pub use trace::{

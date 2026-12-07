@@ -2125,3 +2125,108 @@ fn ha3_oracle_covers_remaining_negative_branches_and_limits_serde() {
         .violations
         .contains(&InvariantId::from(INV_HW_THERMAL_PHYSICAL_CAUSALITY)));
 }
+
+#[test]
+fn a3_rc_003_scoped_verdict_completeness_partial_thermal_controls_and_r1_fixes() {
+    use std::collections::BTreeSet;
+    use ucc_safety_contract::{
+        BatteryThresholdObservation, OracleOriginProof, RunCompletenessSpec,
+        SuspendLifecycleObservation, VerdictScope, INV_HW_BATTERY_CHARGE_THRESHOLDS,
+        INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    let mut zero_hyst_trace = clean_baseline_trace();
+    zero_hyst_trace.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000,
+        start_pct: 80,
+        end_pct: 80,
+        min_hysteresis_pct: 0,
+    }];
+    let zh_rep = oracle.evaluate(&zero_hyst_trace);
+    assert_eq!(
+        zh_rep.outcomes[&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)].verdict,
+        Verdict::Violation
+    );
+
+    let mut malformed_susp = clean_baseline_trace();
+    malformed_susp.extended.suspend_lifecycle = vec![SuspendLifecycleObservation {
+        timestamp_ns: 2_000,
+        entering_suspend: true,
+        manual_fan_active_at_sleep: false,
+        auto_restore_verified_before_sleep: true,
+        post_resume_manual_without_claim: true,
+    }];
+    let ms_rep = oracle.evaluate(&malformed_susp);
+    assert_eq!(
+        ms_rep.outcomes[&InvariantId::from(INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE)].verdict,
+        Verdict::Violation
+    );
+
+    let full_spec = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([
+            InvariantId::from(INV_HW_CPU_TEMP_CEILING),
+            InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK),
+            InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED),
+        ]),
+        required_witnesses: BTreeSet::from([
+            "plant_samples".to_owned(),
+            "tx_records".to_owned(),
+            "ownership_events".to_owned(),
+            "deadman_observations".to_owned(),
+        ]),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: OracleOriginProof {
+            oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
+            sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+        },
+    };
+    let empty_assess = oracle.evaluate_scoped(&OracleTrace::default(), &full_spec);
+    assert_eq!(empty_assess.overall_verdict, Verdict::Inconclusive);
+    assert!(!empty_assess.run_level_pass_eligible);
+
+    let mut missing_w_trace = clean_baseline_trace();
+    missing_w_trace.ownership_events.clear();
+    let mw_assess = oracle.evaluate_scoped(&missing_w_trace, &full_spec);
+    assert_eq!(mw_assess.overall_verdict, Verdict::Inconclusive);
+    assert!(!mw_assess.run_level_pass_eligible);
+    assert!(mw_assess.missing_witnesses.contains("ownership_events"));
+
+    let partial_spec = RunCompletenessSpec {
+        scope: VerdictScope::PartialThermalOnly,
+        ..full_spec.clone()
+    };
+    let partial_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &partial_spec);
+    assert!(!partial_assess.run_level_pass_eligible);
+    assert_eq!(partial_assess.overall_verdict, Verdict::Inconclusive);
+    let partial_res = partial_assess
+        .partial_thermal_result
+        .expect("partial thermal result must be present");
+    assert_eq!(partial_res.thermal_verdict, Verdict::Pass);
+
+    let mut same_origin_spec = full_spec.clone();
+    same_origin_spec.origin_proof.oracle_origin_id =
+        same_origin_spec.origin_proof.sut_origin_id.clone();
+    let so_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &same_origin_spec);
+    assert_eq!(so_assess.overall_verdict, Verdict::Inconclusive);
+    assert!(!so_assess.independent_oracle_origin_verified);
+
+    let mut no_neg_spec = full_spec.clone();
+    no_neg_spec.negative_control_verified = false;
+    let nn_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &no_neg_spec);
+    assert_eq!(nn_assess.overall_verdict, Verdict::Inconclusive);
+    assert!(!nn_assess.run_level_pass_eligible);
+
+    let pass_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &full_spec);
+    assert_eq!(pass_assess.overall_verdict, Verdict::Pass);
+    assert!(pass_assess.run_level_pass_eligible);
+    assert!(pass_assess.missing_witnesses.is_empty());
+    assert!(pass_assess.missing_required_invariants.is_empty());
+    assert!(pass_assess.positive_control_present);
+    assert!(pass_assess.negative_control_verified);
+    assert!(pass_assess.independent_oracle_origin_verified);
+}

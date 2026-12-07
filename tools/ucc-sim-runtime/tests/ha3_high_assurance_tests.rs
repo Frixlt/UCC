@@ -12,10 +12,11 @@
 //!   byte-ceiling DoS rejection, and `seq` monotonicity checks.
 
 use ucc_sim_runtime::{
-    ActuatorChange, AwakeInstant, BlackBoxConfig, BlackBoxRingBuffer, DetRng, FaultKind,
-    FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue, SimEventPayload, SimPhase,
-    SimRuntime, SimTrace, TimestampedActuatorEvent, TracePrivacyClass, TxOutcome, Verdict,
-    WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES, MAX_TRACE_JSON_BYTES,
+    ActuatorChange, AwakeInstant, BlackBoxConfig, BlackBoxRingBuffer, CheckpointCompleteness,
+    DetRng, FaultKind, FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue,
+    SimEventPayload, SimPhase, SimRuntime, SimTrace, TimestampedActuatorEvent, TracePrivacyClass,
+    TxOutcome, Verdict, WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES, MAX_TRACE_JSON_BYTES,
+    WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION,
 };
 
 #[test]
@@ -80,7 +81,7 @@ fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
         0xF662_5D04_8F6E_38B1,
     ];
     const EXPECTED_SNAPSHOT_DIGEST: &str =
-        "af4ba85eb1e2e9475ebf4a981221c205a36f687e838a3f472e2d6853bbb39892";
+        "df67aa34516f1004a4edfcbd14f17941224ea38a49a8c5551f1701476d0b28a8";
     assert_eq!(seq_a.as_slice(), &EXPECTED_RNG_KAT);
 
     let d1 = run_scenario();
@@ -308,10 +309,24 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
         rt.faults
             .add_rule(None, FaultPoint::BeforeStart, FaultKind::Enospc, Some(1));
         let snap = rt.snapshot();
-        let restored = SimRuntime::try_restore(&snap).expect("restore valid snapshot");
+        let mut restored = SimRuntime::try_restore(&snap).expect("restore valid snapshot");
         assert_eq!(
             snap.digest_sha256_hex(),
             restored.snapshot().digest_sha256_hex()
+        );
+        assert_eq!(
+            restored
+                .faults
+                .check_fault("fan_duty:0", FaultPoint::BeforeStart, 1_000),
+            Some(FaultKind::Enospc),
+            "restored one-shot Enospc rule must fire once"
+        );
+        assert_eq!(
+            restored
+                .faults
+                .check_fault("fan_duty:0", FaultPoint::BeforeStart, 2_000),
+            None,
+            "restored one-shot Enospc rule must deactivate after firing"
         );
     }
 }
@@ -430,4 +445,189 @@ fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
         );
     }
     assert_eq!(log.last().map(|f| f.seq), Some(19_999));
+}
+
+#[test]
+fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_chained_continuation(
+) {
+    // 1. Compound MF-01 verification in a single SimRuntime:
+    //    Step 1 (FanDuty(0)) commits, Step 2 (pl1) times out at BeforeStart, and LIFO compensation
+    //    on FanDuty(0) hits EcThermalOverride -> must report CompensationConflict, never Committed/RolledBack.
+    {
+        let mut rt = SimRuntime::new(0xA301_0001, "a3_rc_001_mf01_compound");
+        rt.faults.add_rule(
+            Some(
+                ResourceKey::Custom("pl1".to_owned())
+                    .canonical_label()
+                    .into_owned(),
+            ),
+            FaultPoint::BeforeStart,
+            FaultKind::Timeout,
+            Some(1),
+        );
+        rt.faults.add_rule(
+            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
+            Some(1),
+        );
+        let steps = [
+            ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(60),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::Custom("pl1".to_owned()),
+                target_value: ResourceValue::Text("performance".to_owned()),
+            },
+        ];
+        let deadline = OpDeadline::Awake(AwakeInstant(5_000_000_000));
+        let outcome = rt.execute_profile_tx(&steps, deadline);
+        assert!(
+            !matches!(outcome.outcome, TxOutcome::Committed | TxOutcome::RolledBack),
+            "compound timeout + rollback EcThermalOverride must never claim Committed/RolledBack, got {outcome:?}"
+        );
+    }
+
+    // 2. Chained deterministic continuation across multiple sequential checkpoints (snap1 -> restore -> snap2 -> restore)
+    let mut continuous = SimRuntime::new(0xA301_0002, "a3_rc_001_chained");
+    continuous.black_box = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(64 * 1024, false));
+    continuous
+        .schedule(
+            1_000_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 500_000_000,
+                power_w: 75.0,
+            },
+        )
+        .unwrap();
+    continuous
+        .schedule(
+            2_000_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 500_000_000,
+                power_w: 90.0,
+            },
+        )
+        .unwrap();
+    continuous
+        .schedule(
+            3_000_000_000,
+            SimPhase::OracleAudit,
+            0,
+            2,
+            SimEventPayload::OracleAudit,
+        )
+        .unwrap();
+    let _ = continuous.run_until(4_000_000_000);
+    let expected_final_digest = continuous.snapshot().digest_sha256_hex();
+
+    let mut stepped = SimRuntime::new(0xA301_0002, "a3_rc_001_chained");
+    stepped.black_box = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(64 * 1024, false));
+    stepped
+        .schedule(
+            1_000_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 500_000_000,
+                power_w: 75.0,
+            },
+        )
+        .unwrap();
+    stepped
+        .schedule(
+            2_000_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 500_000_000,
+                power_w: 90.0,
+            },
+        )
+        .unwrap();
+    stepped
+        .schedule(
+            3_000_000_000,
+            SimPhase::OracleAudit,
+            0,
+            2,
+            SimEventPayload::OracleAudit,
+        )
+        .unwrap();
+    let _ = stepped.run_until(1_500_000_000);
+    let snap1_json = serde_json::to_string(&stepped.snapshot()).unwrap();
+    let insp1 = WorldSnapshot::inspect_json(&snap1_json).expect("v2 inspect");
+    assert_eq!(insp1.completeness, CheckpointCompleteness::Complete);
+    assert!(insp1.continuation_allowed);
+
+    let mut resumed1 = SimRuntime::try_restore(&WorldSnapshot::from_json(&snap1_json).unwrap())
+        .expect("restore snap1");
+    let _ = resumed1.run_until(2_500_000_000);
+    let snap2_json = serde_json::to_string(&resumed1.snapshot()).unwrap();
+    let mut resumed2 = SimRuntime::try_restore(&WorldSnapshot::from_json(&snap2_json).unwrap())
+        .expect("restore snap2");
+    let _ = resumed2.run_until(4_000_000_000);
+    assert_eq!(
+        resumed2.snapshot().digest_sha256_hex(),
+        expected_final_digest,
+        "chained multi-checkpoint continuation must be bit-identical to uninterrupted run"
+    );
+
+    // 3. Negative control: missing plant_state on non-zero state fails closed in from_json and try_restore
+    let mut missing_plant = stepped.snapshot();
+    missing_plant.plant_state = None;
+    assert!(
+        SimRuntime::try_restore(&missing_plant).is_err(),
+        "try_restore must fail closed when plant_state is missing"
+    );
+    let missing_plant_json = serde_json::to_string(&missing_plant).unwrap();
+    assert!(
+        WorldSnapshot::from_json(&missing_plant_json).is_err(),
+        "from_json must fail closed when v2 plant_state is missing"
+    );
+
+    // 4. Negative control: legacy v1 partial snapshot is inspectable with honest LegacyPartial status
+    //    and strictly forbidden for deterministic continuation.
+    let mut legacy = stepped.snapshot();
+    legacy.schema_version = WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION;
+    legacy.plant_state = None;
+    legacy.replay_state = None;
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    let legacy_insp = WorldSnapshot::inspect_json(&legacy_json).expect("legacy v1 inspect");
+    assert!(!legacy_insp.continuation_allowed);
+    assert!(matches!(
+        legacy_insp.completeness,
+        CheckpointCompleteness::LegacyPartial { ref missing_sections }
+            if missing_sections.iter().any(|s| s == "plant_state")
+                && missing_sections.iter().any(|s| s == "replay_state")
+    ));
+    assert!(
+        WorldSnapshot::from_json(&legacy_json).is_err(),
+        "from_json must reject legacy v1 partial snapshot"
+    );
+    assert!(
+        SimRuntime::try_restore(&legacy_insp.snapshot).is_err(),
+        "try_restore must reject legacy v1 partial snapshot"
+    );
+
+    // 5. Negative control: duplicate scheduler event keys in snapshot queue fail closed
+    let mut dup_snap = stepped.snapshot();
+    if let Some(ev) = dup_snap.scheduler_state.queue.first().cloned() {
+        dup_snap.scheduler_state.queue.push(ev);
+        assert!(
+            SimRuntime::try_restore(&dup_snap).is_err(),
+            "try_restore must reject duplicate scheduler queue keys"
+        );
+    }
 }

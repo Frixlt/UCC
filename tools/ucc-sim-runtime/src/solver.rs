@@ -41,6 +41,7 @@ pub(crate) fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
 
 /// Failure returned by `BackwardEulerSolver` on non-convergence or non-finite values.
 #[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SolverError {
     #[error("solver non-convergence after {iter} iterations (residual={residual:?}): {reason}")]
     SolverNonConvergence {
@@ -57,6 +58,7 @@ pub enum SolverError {
 
 /// Structured reasons for `Verdict::InfrastructureError` (Contract C11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum InfraErrorReason {
     SolverNonConvergence {
         reason: String,
@@ -80,6 +82,7 @@ pub enum InfraErrorReason {
 
 /// Simulation / oracle verdict taxonomy (Contract C11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Verdict {
     Pass,
     Violation { reasons: Vec<String> },
@@ -108,6 +111,7 @@ impl From<SolverError> for Verdict {
 
 /// Deterministic implicit Backward Euler solver (`y_{n+1} = y_n + dt * f(t_{n+1}, y_{n+1})`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackwardEulerSolver {
     #[serde(
         serialize_with = "crate::math::serialize_canonical_f64",

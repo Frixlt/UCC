@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Wave HA3-09: Verifier & Safety-Contract Mutation Suite (15 categories across 3 classes).
 //!
 //! Covers all 15 HA3-09 categories across 3 target classes:

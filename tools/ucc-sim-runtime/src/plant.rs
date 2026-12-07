@@ -60,6 +60,7 @@ pub enum ThermalNode {
 
 /// Parametric adversarial environment / hardware degradation profiles (`G-PLANT`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AdversarialProfile {
     /// Nominal cooling and ambient environment.
     Nominal,
@@ -190,6 +191,7 @@ impl ActuatorChange {
 /// Timestamped actuator event emitted by an EC/controller step for multi-rate
 /// integration splitting (`C08` / `ADR-15b`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimestampedActuatorEvent {
     pub boot_ns: u64,
     pub change: ActuatorChange,
@@ -197,6 +199,7 @@ pub struct TimestampedActuatorEvent {
 
 /// Physical RC parameters of the coupled two-node (CPU + dGPU) + shared heatsink plant.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalPlantParams {
     /// CPU die thermal capacitance (J/K).
     #[serde(
@@ -280,7 +283,7 @@ impl ThermalPlantParams {
         }
     }
 
-    fn validate(&self) -> Result<(), SolverError> {
+    pub(crate) fn validate(&self) -> Result<(), SolverError> {
         let positive_fields = [
             ("c_cpu_j_per_k", self.c_cpu_j_per_k),
             ("c_gpu_j_per_k", self.c_gpu_j_per_k),
@@ -318,6 +321,7 @@ impl ThermalPlantParams {
 
 /// Output summary of a single or multi-rate thermal plant advancement.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlantStepOutput {
     #[serde(
         serialize_with = "crate::math::serialize_canonical_f64",
@@ -350,6 +354,7 @@ pub struct PlantStepOutput {
 /// Evaluation of the Contract `C03` safety margin inequality:
 /// `T_deadman + latency_to_safe + uncertainty < thermal_margin`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalMarginReport {
     #[serde(
         serialize_with = "crate::math::serialize_canonical_f64",
@@ -382,6 +387,7 @@ pub struct ThermalMarginReport {
 
 /// Coupled 2-node (CPU + dGPU) + shared heatsink adversarial thermal plant envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdversarialPlantEnvelope {
     pub params: ThermalPlantParams,
     #[serde(
@@ -1227,6 +1233,13 @@ impl AdversarialPlantEnvelope {
                 } else {
                     1.0
                 };
+                if !cpu_frac.is_finite() || !gpu_frac.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite thermal margin interpolation fraction".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
                 let (frac, node) = match (cpu_hit, gpu_hit) {
                     (true, true) if cpu_frac <= gpu_frac => (cpu_frac, ThermalNode::Cpu),
                     (true, true) => (gpu_frac, ThermalNode::Gpu),
@@ -1234,7 +1247,15 @@ impl AdversarialPlantEnvelope {
                     (false, true) => (gpu_frac, ThermalNode::Gpu),
                     (false, false) => unreachable!(),
                 };
-                elapsed_s = canonicalize_f64(elapsed_s + dt * frac);
+                let next_elapsed_hit = canonicalize_f64(elapsed_s + dt * frac);
+                if !next_elapsed_hit.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite thermal margin elapsed_s".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                elapsed_s = next_elapsed_hit;
                 critical_node = Some(node);
                 break;
             }

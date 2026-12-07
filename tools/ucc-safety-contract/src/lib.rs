@@ -42,4 +42,7 @@ pub use trace::{
     SuspendLifecycleObservation, ThermalCausalityConfig, TraceGap, TraceGapKind, TraceMetadata,
     TxAuditRecord,
 };
-pub use verdict::{aggregate_verdicts, InvariantOutcome, OracleReport, Verdict};
+pub use verdict::{
+    aggregate_verdicts, InvariantOutcome, OracleOriginProof, OracleReport,
+    PartialThermalTraceResult, RunCompletenessSpec, RunVerdictAssessment, Verdict, VerdictScope,
+};

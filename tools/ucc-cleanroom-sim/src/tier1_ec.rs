@@ -507,7 +507,11 @@ impl Tier1EcModel {
                     },
                 });
             }
-        } else if !completes_factory_reload && !is_factory_magic && effective_next != cur {
+        } else if !completes_factory_reload
+            && !is_factory_magic
+            && !is_latched_factory_trigger
+            && effective_next != cur
+        {
             events.push(TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::XramWrite {
@@ -590,7 +594,9 @@ impl Tier1EcModel {
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
                     self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
-                ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END if ramfan_latched => {
+                ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END
+                    if ramfan_latched && !is_factory_magic && !is_latched_factory_trigger =>
+                {
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
                     self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
@@ -742,6 +748,7 @@ impl Tier1EcModel {
         self.write_ramfan_table_internal(table)?;
         self.pending_ramfan_magic_0 = false;
         self.pending_ramfan_magic_1 = false;
+        self.pending_ramfan_trigger = None;
         self.ramfan_cpu_step = 0;
         self.ramfan_gpu_step = 0;
 
