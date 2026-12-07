@@ -1713,15 +1713,61 @@ fn r6_w5_1_partial_boot_sample_after_s3_does_not_flap_sensor_invalid() {
     assert_eq!(state2, ThermalSafetyState::SensorInvalid);
     assert_eq!(escalations.load(Ordering::SeqCst), 1);
 
-    // 4. Fresh GPU sample at post-trip boot timestamp recovers cleanly to Normal.
+    // 3b. Zero boot_id fails closed and must NOT exit SensorInvalid.
     let _ = telemetry.publish_sample_with_boot(
         TelemetrySampleInput {
-            sample_started_at_ns: 10_300_000_000,
+            sample_started_at_ns: 10_210_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: Some(50.0),
+            ..Default::default()
+        },
+        BootTimestamp::new([0u8; 16], 70_210_000_000),
+    );
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::SensorInvalid,
+        "zero boot_id sample must fail closed and not exit SensorInvalid"
+    );
+
+    // 3c. Mixed awake-only publish_sample must NOT bypass active boot-clock watchdog.
+    let _ = telemetry.publish_sample(TelemetrySampleInput {
+        sample_started_at_ns: 10_220_000_000,
+        cpu_temp_c: Some(50.0),
+        gpu_temp_c: Some(50.0),
+        ..Default::default()
+    });
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::SensorInvalid,
+        "awake-only publish_sample must not bypass active boot-clock watchdog"
+    );
+
+    // 3d. Exact SENSOR_WATCHDOG_TIMEOUT_NS boundary (CPU at 70.1s, GPU at 73.1s -> delta == 3.0s)
+    // must NOT recover (matches BootTimestamp::is_expired_relative_to >= semantics).
+    let _ = telemetry.publish_sample_with_boot(
+        TelemetrySampleInput {
+            sample_started_at_ns: 10_250_000_000,
             cpu_temp_c: None,
             gpu_temp_c: Some(50.0),
             ..Default::default()
         },
-        BootTimestamp::new(boot_id, 70_300_000_000),
+        BootTimestamp::new(boot_id, 73_100_000_000),
+    );
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::SensorInvalid,
+        "exact SENSOR_WATCHDOG_TIMEOUT_NS delta on omitted CPU must stay SensorInvalid"
+    );
+
+    // 4. Fresh CPU sample at 73.2s (GPU was refreshed at 73.1s -> delta 0.1s < 3.0s) recovers cleanly.
+    let _ = telemetry.publish_sample_with_boot(
+        TelemetrySampleInput {
+            sample_started_at_ns: 10_300_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: None,
+            ..Default::default()
+        },
+        BootTimestamp::new(boot_id, 73_200_000_000),
     );
     assert_eq!(
         store.load().observed.thermal_safety,

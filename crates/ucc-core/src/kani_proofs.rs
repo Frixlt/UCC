@@ -13,8 +13,9 @@ use crate::execution::{
 };
 use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage};
 
-/// Proves that `WriteState::OutcomeUnknown` and `WriteState::PartiallyApplied` never
-/// produce `TxOutcome::RolledBack` in `compute_tx_outcome`, and that terminal states
+/// Proves that any `WriteState` with `!allows_rolled_back_outcome()` (including
+/// `OutcomeUnknown`, `CompensationUnknown`, `CompensationFailed`, `CompensationConflict`)
+/// never produces `TxOutcome::RolledBack` in `compute_tx_outcome`, and that terminal states
 /// have no outgoing transitions.
 #[kani::proof]
 fn verify_write_state_dag_and_outcome_unknown_never_rolled_back() {
@@ -29,11 +30,7 @@ fn verify_write_state_dag_and_outcome_unknown_never_rolled_back() {
         assert!(!state.can_transition_to(next));
     }
 
-    if matches!(
-        state,
-        WriteState::OutcomeUnknown | WriteState::PartiallyApplied
-    ) {
-        assert!(!state.allows_rolled_back_outcome());
+    if !state.allows_rolled_back_outcome() {
         let entry = JournalEntry {
             op_id: OpId(1),
             resource: ResourceKey::new("fan_duty_0"),
@@ -61,30 +58,34 @@ fn verify_pump_voltage_v12_always_rejected() {
 
     let temp: u8 = kani::any();
     let level: u8 = kani::any();
-    let point_res = PumpPoint::new(temp, level).validate();
+    let point_res = PumpPoint::new(i32::from(temp), level).validate();
     if level == 4 {
         assert!(point_res.is_err());
     }
 }
 
-/// Proves that `FanCurve::get_speed_for_temp` never panics and always stays within `0..=100`
-/// for arbitrary valid 2-point curves and arbitrary temperatures.
+/// Proves that `FanCurve::get_speed_for_temp` never panics and always stays within
+/// `s0..=s1` (and `0..=100`) for arbitrary strictly monotonic 2-point curves and temperatures.
 #[kani::proof]
 fn verify_fan_curve_interpolation_bounds() {
     let t0: u8 = kani::any();
     let t1: u8 = kani::any();
     let s0: u8 = kani::any();
     let s1: u8 = kani::any();
-    kani::assume(t0 <= t1 && t1 <= 120);
+    kani::assume(t0 < t1 && t1 <= 120);
     kani::assume(s0 <= s1 && s1 <= 100);
 
-    let curve = FanCurve::new(vec![FanPoint::new(t0, s0), FanPoint::new(t1, s1)]);
+    let curve = FanCurve::new(vec![
+        FanPoint::new(i32::from(t0), s0),
+        FanPoint::new(i32::from(t1), s1),
+    ])
+    .expect("strictly monotonic 2-point curve must validate");
     let temp_c: i32 = kani::any();
     kani::assume((-40..=150).contains(&temp_c));
     let speed = curve.get_speed_for_temp(temp_c);
     assert!(speed <= 100);
-    assert!(speed >= s0);
-    assert!(speed <= s1);
+    assert!(speed >= i32::from(s0));
+    assert!(speed <= i32::from(s1));
 }
 
 /// Proves that `BootTimestamp::is_expired_relative_to` fails closed (`true`) whenever

@@ -368,31 +368,41 @@ impl TelemetryStore {
                             | Observation::Unknown
                             | Observation::Unsupported => true,
                         };
-                        let mut boot_unsafe = false;
-                        if let Some(bts) = boot_ts.filter(|b| b.boot_id != [0u8; 16]) {
+                        let boot_unsafe = {
                             let guard = boot_clock_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            let tripped_boot = guard.watchdog_tripped_boot_ts;
-                            let boot_pre_trip = tripped_boot.is_some_and(|tb| {
-                                tb.boot_id == bts.boot_id && bts.boot_ns < tb.boot_ns
-                            });
-                            let boot_sensor_unsafe = |last: Option<BootTimestamp>| match last {
-                                Some(prev) if prev.boot_id == bts.boot_id => {
-                                    bts.boot_ns.saturating_sub(prev.boot_ns)
-                                        > SENSOR_WATCHDOG_TIMEOUT_NS
-                                        || tripped_boot.is_some_and(|tb| {
-                                            tb.boot_id == bts.boot_id && prev.boot_ns < tb.boot_ns
-                                        })
+                            match boot_ts {
+                                Some(bts) if bts.boot_id != [0u8; 16] => {
+                                    let tripped_boot = guard.watchdog_tripped_boot_ts;
+                                    let boot_pre_trip = tripped_boot.is_some_and(|tb| {
+                                        tb.boot_id == bts.boot_id && bts.boot_ns < tb.boot_ns
+                                    });
+                                    let boot_sensor_unsafe =
+                                        |last: Option<BootTimestamp>| match last {
+                                            Some(prev) if prev.boot_id == bts.boot_id => {
+                                                bts.boot_ns.saturating_sub(prev.boot_ns)
+                                                    >= SENSOR_WATCHDOG_TIMEOUT_NS
+                                                    || tripped_boot.is_some_and(|tb| {
+                                                        tb.boot_id == bts.boot_id
+                                                            && prev.boot_ns < tb.boot_ns
+                                                    })
+                                            }
+                                            _ => true,
+                                        };
+                                    let omitted_boot_unsafe = (sample.cpu_temp_c.is_none()
+                                        && cpu_seen
+                                        && boot_sensor_unsafe(guard.last_cpu_boot_ts))
+                                        || (sample.gpu_temp_c.is_none()
+                                            && gpu_seen
+                                            && boot_sensor_unsafe(guard.last_gpu_boot_ts));
+                                    boot_pre_trip || omitted_boot_unsafe
                                 }
-                                _ => true,
-                            };
-                            let omitted_boot_unsafe = (sample.cpu_temp_c.is_none()
-                                && cpu_seen
-                                && boot_sensor_unsafe(guard.last_cpu_boot_ts))
-                                || (sample.gpu_temp_c.is_none()
-                                    && gpu_seen
-                                    && boot_sensor_unsafe(guard.last_gpu_boot_ts));
-                            boot_unsafe = boot_pre_trip || omitted_boot_unsafe;
-                        }
+                                Some(_) => true,
+                                None => {
+                                    guard.watchdog_tripped_boot_ts.is_some()
+                                        || guard.watchdog_boot_deadline.is_some()
+                                }
+                            }
+                        };
                         let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
                             && cpu_seen
                             && obs_unsafe(&obs.cpu_temp_c))

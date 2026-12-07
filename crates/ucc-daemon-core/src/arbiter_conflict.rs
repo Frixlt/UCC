@@ -26,7 +26,7 @@ use crate::state::HardwareHealth;
 /// isomorphism with `docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla`.
 pub(super) const OWNERSHIP_TAG_SHIFT: u32 = 62;
 pub(super) const P0_LATCH_BIT: u64 = 1u64 << 61;
-pub(super) const EPOCH_MASK: u64 = P0_LATCH_BIT - 1;
+pub(crate) const EPOCH_MASK: u64 = P0_LATCH_BIT - 1;
 
 const TAG_FREE: u64 = 0;
 const TAG_CLAIMED: u64 = 1;
@@ -42,7 +42,7 @@ pub(super) const TASK_STARTED: u8 = 1;
 pub(super) const TASK_ABORTED: u8 = 2;
 
 #[inline]
-pub(super) const fn pack_ownership_epoch(
+pub(crate) const fn pack_ownership_epoch(
     ownership: OwnershipState,
     p0_latch: bool,
     epoch: u64,
@@ -58,7 +58,7 @@ pub(super) const fn pack_ownership_epoch(
 }
 
 #[inline]
-pub(super) const fn unpack_ownership_epoch(packed: u64) -> (OwnershipState, bool, u64) {
+pub(crate) const fn unpack_ownership_epoch(packed: u64) -> (OwnershipState, bool, u64) {
     let epoch = packed & EPOCH_MASK;
     let p0_latch = (packed & P0_LATCH_BIT) != 0;
     let ownership = match packed >> OWNERSHIP_TAG_SHIFT {

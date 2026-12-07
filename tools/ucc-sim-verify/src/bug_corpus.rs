@@ -310,16 +310,20 @@ fn check_bug_04_pwbt_eighth_watts(inject_bug: bool) -> Result<(), String> {
 
     let transport = Arc::new(MockUwccTransport::new());
     let backend = UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
-    let (_min_w, max_w) = backend.read_ctgp_limits();
+    let (min_w, max_w) = backend.read_ctgp_limits();
 
     if inject_bug {
-        // Out-of-bounds wattage (> 300 W) must be rejected by production UwccBackend AND 1/8 W validator.
+        // Out-of-bounds wattage (> 300 W / > 2400 eighth-watts) must be rejected by production
+        // UwccBackend, UwccTransport::set_gpu_power (1/8 W ceiling 2400), AND ec_regs validator.
         let prod_rejected = backend.set_ctgp(301).is_err();
+        let transport_rejected = transport
+            .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, 2500)
+            .is_err();
         let reg_res = validate_pwbt_eighth_watts(2500u16);
         if let Err(err) = reg_res {
-            if prod_rejected {
+            if prod_rejected && transport_rejected {
                 return Err(format!(
-                    "BUG-04 caught by production UwccBackend::set_ctgp(301) and PWBT validator: {err:?}"
+                    "BUG-04 caught by UwccBackend::set_ctgp(301), UwccTransport::set_gpu_power(2500), and PWBT validator: {err:?}"
                 ));
             }
         }
@@ -340,9 +344,22 @@ fn check_bug_04_pwbt_eighth_watts(inject_bug: bool) -> Result<(), String> {
             _ => None,
         })
         .ok_or_else(|| "production UwccBackend::set_ctgp did not emit PWBT ioctl".to_string())?;
+    let expected_eighth = u16::try_from((max_w - min_w) * 8)
+        .map_err(|_| "expected 1/8 W offset overflowed u16".to_string())?;
+    if pwbt_eighth != expected_eighth {
+        return Err(format!(
+            "BUG-04 caught: UwccBackend emitted PWBT {pwbt_eighth} != expected 1/8 W value {expected_eighth}"
+        ));
+    }
     validate_pwbt_eighth_watts(pwbt_eighth)
         .map(|_| ())
         .map_err(|e| format!("BUG-04 caught: PWBT value {pwbt_eighth}: {e:?}"))?;
+    // Verify production transport accepts the exact 300 W (2400 eighth-watts) boundary.
+    transport
+        .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, 2400)
+        .map_err(|e| {
+            format!("production UwccTransport rejected valid 2400 (300 W) boundary: {e}")
+        })?;
     validate_pwbt_eighth_watts(2400u16)
         .map(|_| ())
         .map_err(|e| format!("BUG-04 boundary 2400 (300 W) failed: {e:?}"))
@@ -686,16 +703,9 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
     );
     if !inject_bug {
         collector.reset_energy_baselines();
-        let after_resume = collector.poll(t0 + Duration::from_secs(1), 2_000);
-        if let Some(dgpu) = after_resume.dgpu {
-            if dgpu.from_cache {
-                return Err(
-                    "BUG-12 caught: TelemetryCollector served stale cached dGPU sample after reset_energy_baselines"
-                        .to_string(),
-                );
-            }
-        }
     }
+    let after_resume = collector.poll(t0 + Duration::from_secs(1), 2_000);
+    let telemetry_stale = after_resume.dgpu.as_ref().is_some_and(|d| d.from_cache);
 
     // 2. NVML power limit cache invalidation model:
     let mut cache = NvmlPowerLimitCache::new(115);
@@ -703,9 +713,25 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
     if !inject_bug {
         cache.invalidate_on_resume_or_ac_change();
     }
-
     let read_limit = cache.read_power_limit_w();
-    if read_limit != cache.hardware_limit_w() {
+    let nvml_stale = read_limit != cache.hardware_limit_w();
+
+    if inject_bug {
+        if telemetry_stale && nvml_stale {
+            return Err(format!(
+                "BUG-12 caught: TelemetryCollector served stale cached dGPU sample AND NVML returned stale cached limit {read_limit} W != hardware {} W",
+                cache.hardware_limit_w()
+            ));
+        }
+        return Ok(());
+    }
+    if telemetry_stale {
+        return Err(
+            "BUG-12 caught: TelemetryCollector served stale cached dGPU sample after reset_energy_baselines"
+                .to_string(),
+        );
+    }
+    if nvml_stale {
         return Err(format!(
             "BUG-12 caught: NVML returned stale cached limit {read_limit} W != hardware {} W",
             cache.hardware_limit_w()
