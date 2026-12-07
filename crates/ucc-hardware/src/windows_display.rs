@@ -426,7 +426,7 @@ mod win32 {
             }
         }
 
-        fn to_spec(&self) -> DisplayModeSpec {
+        fn to_spec(self) -> DisplayModeSpec {
             DisplayModeSpec {
                 width: self.dm_pels_width,
                 height: self.dm_pels_height,
