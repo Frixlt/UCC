@@ -746,8 +746,68 @@ fn p1_fan_controller_write_failsafe_backoff_auto_recovers_and_reads_measured_spe
     assert_eq!(s4.speeds_percent, vec![Some(62), Some(58)]);
 }
 
+#[test]
+fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
+    use std::time::Duration;
+    use ucc_core::{FanPoint, FanProfile};
+    use ucc_hardware::fan_controller::{spawn_fan_worker, FanWorkerConfig};
+    use ucc_hardware::platform::{MockPlatformBackend, PlatformWrite};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    let backend = Arc::new(MockPlatformBackend::uniwill_default());
+    backend.set_fan_temp(0, 65);
+    backend.set_fan_temp(1, 60);
+    let profile = FanProfile {
+        table_cpu: vec![FanPoint::new(40, 60)],
+        table_gpu: vec![FanPoint::new(40, 50)],
+        ..Default::default()
+    };
+
+    let worker = rt.block_on(async {
+        let worker = spawn_fan_worker(
+            Arc::clone(&backend) as _,
+            FanWorkerConfig {
+                profile,
+                fan_control_enabled: true,
+                same_speed: false,
+                temporary_curves: None,
+            },
+            Duration::from_millis(15),
+        );
+        for _ in 0..200 {
+            if worker.latest_snapshot().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            worker.latest_snapshot().is_some(),
+            "fan worker must complete at least one tick before drop"
+        );
+        worker
+    });
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test must drop FanWorkerHandle outside Tokio runtime to exercise synchronous restore"
+    );
+    backend.clear_journal();
+
+    // Drop outside Tokio runtime without shutdown().await -> Drop must synchronously call set_fans_auto().
+    drop(worker);
+    assert!(
+        backend.journal().contains(&PlatformWrite::SetFansAuto),
+        "Dropping FanWorkerHandle outside Tokio runtime without shutdown() must synchronously call set_fans_auto()"
+    );
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 #[tokio::test]
-async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
+async fn p1_fan_worker_drop_inside_tokio_runtime_restores_fans_auto() {
     use std::time::Duration;
     use ucc_core::{FanPoint, FanProfile};
     use ucc_hardware::fan_controller::{spawn_fan_worker, FanWorkerConfig};
@@ -784,10 +844,16 @@ async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
     );
     backend.clear_journal();
 
-    // Drop without calling shutdown().await -> Drop must synchronously call set_fans_auto().
+    // Drop inside Tokio runtime offloads set_fans_auto() to spawn_blocking; await completion with bounded wait.
     drop(worker);
+    for _ in 0..200 {
+        if backend.journal().contains(&PlatformWrite::SetFansAuto) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         backend.journal().contains(&PlatformWrite::SetFansAuto),
-        "Dropping FanWorkerHandle without shutdown() must synchronously call set_fans_auto()"
+        "Dropping FanWorkerHandle inside Tokio runtime must restore set_fans_auto() via spawn_blocking"
     );
 }
