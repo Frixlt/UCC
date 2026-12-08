@@ -1,0 +1,941 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Wave 4 deterministic integration tests targeting remaining uncovered branches
+//! in `crates/xtask/src/arch_check.rs`. All filesystem tests operate strictly
+//! inside `tempfile::TempDir` with zero mutation of the real repository.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use xtask::arch_check::{
+    check_clock_hygiene, check_kernel_validation_bounds, check_no_sim_deps_in_prod_lock,
+    check_safety_contract_citations, check_safety_contract_isolation,
+    check_safety_contract_manifest_content, load_workspace_inventory, run_baseline_check,
+    run_semantic_clippy_check, validate_kernel_validation_content, KernelSafetyBounds,
+    CLOCK_HYGIENE_TARGETS, KERNEL_VALIDATION_REL_PATH, PERF_BASELINE_SPEC_REL_PATH,
+    SAFETY_CONTRACT_MANIFEST_REL_PATH, SAFETY_CONTRACT_SRC_REL_PATH, VALIDATION_GEN_REL_PATH,
+};
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&path, content).expect("write fixture file");
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &Path, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).expect("create symlink parent");
+    }
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+}
+
+#[cfg(unix)]
+struct ChmodGuard {
+    path: PathBuf,
+    orig_mode: u32,
+}
+
+#[cfg(unix)]
+impl ChmodGuard {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = fs::metadata(path)
+            .expect("read original metadata")
+            .permissions()
+            .mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+        Self {
+            path: path.to_path_buf(),
+            orig_mode,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChmodGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.orig_mode));
+    }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    // Root bypasses DAC 0o000 permission checks on Linux; skip permission-error assertions if root.
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+fn scaffold_clock_hygiene_dirs(root: &Path) {
+    for rel in CLOCK_HYGIENE_TARGETS {
+        fs::create_dir_all(root.join(rel)).expect("create clock hygiene target dir");
+    }
+}
+
+#[test]
+fn clock_hygiene_preprocessor_generics_comments_and_closures() {
+    let tmp = TempDir::new().expect("tempdir");
+    scaffold_clock_hygiene_dirs(tmp.path());
+
+    // 1. Leading closure at byte 0 hits `p == 0` in closure detection and flags Instant::now().
+    write_file(
+        tmp.path(),
+        "crates/ucc-hardware/src/byte0_closure.rs",
+        "|_x: ()| std::time::Instant::now();\n",
+    );
+
+    // 2. Preprocessor edge cases in non-masked code and directly `#[cfg(test)]`-annotated items:
+    //    - raw string, byte string, c-string inside `<...>` generic lookahead
+    //    - `=>` and `&&` / `||` inside `<...>` lookahead (both depth 0 and nested)
+    //    - `//` line comment and nested `/* /* */ */` block comment after `>`
+    //    - `->` and `as` after `>` in generic lookahead
+    //    - vertical tab `\x0B` and comment between `#` and `[` in attributes
+    //    - nested block comment after `else` in `#[cfg(test)] if ... else`
+    //    - nested `[` `]` inside attribute before closure `|`
+    //    - closure param parser: escaped quote `\"`, unmatched `]`, unmatched `>`, unclosed `|`
+    let complex_src = concat!(
+        "use std::time::Instant;\n",
+        "#\x0C[allow(dead_code)]\n",
+        "# /* comment */ [allow(unused)]\n",
+        "#[cfg(test)]\n",
+        "const A: Foo<{ r#\"hello\"# }, { b\"xy\" }, { c\"z\" }> // line comment\n",
+        "    /* outer /* inner */ */ -> () = ();\n",
+        "pub fn prod_generics_and_cfg_items() {\n",
+        "    let _ = match 1 {\n",
+        "        _ if a < b => c > d,\n",
+        "        _ => 0,\n",
+        "    };\n",
+        "    #[cfg(test)] const _B1: bool = a < b && c > d;\n",
+        "    #[cfg(test)] const _B2: bool = match 1 { _ if a < b => c > d, _ => false };\n",
+        "    #[cfg(test)] const _B3: usize = (x < T > as usize);\n",
+        "    #[cfg(test)] const _B4: Foo<{ match x { _ => 1 } }> = ();\n",
+        "    let _ = a < b || c > d;\n",
+        "    let _ = Foo<{ match x { _ => 1 } }> as usize;\n",
+        "    let _ = x < T > as usize;\n",
+        "    let _ = Foo<Bar> // trailing line comment\n",
+        "        /* outer /* inner */ */ -> ();\n",
+        "    #[cfg(test)]\n",
+        "    if true {\n",
+        "        let _ = Instant::now();\n",
+        "    } /* outer /* inner */ */ else {\n",
+        "        let _ = Instant::now();\n",
+        "    }\n",
+        "    let _c1 = #[cfg(all(foo[bar]))] |#[doc = \"a\\\"b\"] x: i32| x;\n",
+        "    let _c2 = a | b ];\n",
+        "    let _c3 = a | b >;\n",
+        "    let _ch = '\\n;\n",
+        "    let _ = Instant::now();\n",
+        "}\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/ucc-hardware/src/complex.rs",
+        complex_src,
+    );
+
+    // 3. Unclosed `|` at EOF to hit the fallthrough `false` in `has_matching_closure_pipe_params`.
+    write_file(
+        tmp.path(),
+        "crates/ucc-hardware/src/unclosed_pipe.rs",
+        "fn f() { let _ = a | b",
+    );
+
+    let report = check_clock_hygiene(tmp.path());
+    assert!(!report.passed, "expected Instant::now() violations");
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.file.ends_with("byte0_closure.rs")),
+        "expected byte0_closure.rs violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.file.ends_with("complex.rs")),
+        "expected complex.rs prod_generics_and_cfg_items violation: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn clock_hygiene_qualified_turbofish_aliases_and_fs_errors() {
+    // Part A: Qualified turbofish `<Instant as Trait>::sub::<...>::now()`, deep generic alias
+    // chains, missing generic args, default-arg merging, and raw-ident / malformed type/use items.
+    let tmp = TempDir::new().expect("tempdir");
+    scaffold_clock_hygiene_dirs(tmp.path());
+
+    let alias_src = r#"
+use std::time::Instant;
+use std::time::r#Instant as RawAlias;
+use <invalid_use_tree>;
+type ();
+
+// Deep transparent generic chain (>16 levels) to exercise depth guard in finalize_generic_alias_apps.
+type G0<T> = G1<T>;
+type G1<T> = G2<T>;
+type G2<T> = G3<T>;
+type G3<T> = G4<T>;
+type G4<T> = G5<T>;
+type G5<T> = G6<T>;
+type G6<T> = G7<T>;
+type G7<T> = G8<T>;
+type G8<T> = G9<T>;
+type G9<T> = G10<T>;
+type G10<T> = G11<T>;
+type G11<T> = G12<T>;
+type G12<T> = G13<T>;
+type G13<T> = G14<T>;
+type G14<T> = G15<T>;
+type G15<T> = G16<T>;
+type G16<T> = G17<T>;
+type G17<T> = G18<T>;
+type G18<T> = T;
+type DeepInstant = G0<Instant>;
+type DeepDefault<T = G0<Instant>> = T;
+
+// Two same-name aliases where the second supplies a default type.
+type SameName<T> = T;
+type SameName<T = Instant> = T;
+type WrapSame<T> = SameName<T>;
+type WrapSame<T = Instant> = SameName<T>;
+
+// Missing generic argument & unparseable default type.
+type PairSecond<A, B> = B;
+type MissingArg = PairSecond<Instant>;
+type BadDefault<T = ()> = T;
+
+pub fn turbofish_hits() {
+    let _ = <Instant as Trait>::sub::<fn() -> (), [u8; 1], { 1 }, Foo<Bar>>::now();
+    let _ = <Instant as Trait>::sub::<)>::now();
+    let _ = <Instant as Trait>::sub::<]>::now();
+    let _ = <Instant as Trait>::sub::<}>::now();
+    let _ = <Instant as Trait>::sub::<;>::now();
+    let _ = RawAlias::now();
+}
+"#;
+    write_file(tmp.path(), "crates/ucc-hardware/src/aliases.rs", alias_src);
+
+    let report = check_clock_hygiene(tmp.path());
+    assert!(!report.passed);
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert!(
+        report.violations.len() >= 2,
+        "expected turbofish and RawAlias violations, got: {:?}",
+        report.violations
+    );
+
+    // Part B: 0 Rust files under existing target directories fails closed.
+    let empty_tmp = TempDir::new().expect("tempdir");
+    scaffold_clock_hygiene_dirs(empty_tmp.path());
+    let empty_report = check_clock_hygiene(empty_tmp.path());
+    assert!(!empty_report.passed);
+    assert!(
+        empty_report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("scanned 0 Rust files")),
+        "expected 0 Rust files error, got: {:?}",
+        empty_report.error
+    );
+
+    // Part C: Parent directory exists (`crates/ucc-hardware`) but final `src` segment is missing.
+    let missing_final = TempDir::new().expect("tempdir");
+    scaffold_clock_hygiene_dirs(missing_final.path());
+    fs::remove_dir_all(missing_final.path().join("crates/ucc-hardware/src")).expect("remove src");
+    let missing_report = check_clock_hygiene(missing_final.path());
+    assert!(!missing_report.passed);
+    assert!(
+        missing_report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("target path missing")),
+        "expected target path missing error, got: {:?}",
+        missing_report.error
+    );
+
+    // Part D: Unreadable `.rs` file and unreadable intermediate directory (Unix non-root).
+    #[cfg(unix)]
+    if !is_root() {
+        let perm_tmp = TempDir::new().expect("tempdir");
+        scaffold_clock_hygiene_dirs(perm_tmp.path());
+        let unreadable_rs = perm_tmp.path().join("crates/ucc-hardware/src/secret.rs");
+        fs::write(&unreadable_rs, "pub fn ok() {}\n").expect("write secret.rs");
+        {
+            let _guard = ChmodGuard::set(&unreadable_rs, 0o000);
+            let r = check_clock_hygiene(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error.as_deref().is_some_and(|e| e.contains("secret.rs")),
+                "expected unreadable rs error, got: {:?}",
+                r.error
+            );
+        }
+
+        // Unreadable intermediate directory (`crates`) hits intermediate `symlink_metadata` Err.
+        let crates_dir = perm_tmp.path().join("crates");
+        {
+            let _guard = ChmodGuard::set(&crates_dir, 0o000);
+            let r = check_clock_hygiene(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error.as_deref().is_some_and(|e| {
+                    e.contains("symlink_metadata failed") || e.contains("Permission denied")
+                }),
+                "expected intermediate symlink_metadata error, got: {:?}",
+                r.error
+            );
+        }
+    }
+}
+
+#[test]
+fn sim_deps_and_baseline_toml_escapes_globs_and_fs_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Inline workspace table with escaped quote & nested braces, unknown array escape,
+    //    trailing `*` glob, missing glob bases, multiline basic/literal strings, and invalid
+    //    unicode escapes `\uD800` and `\U00110000`.
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        concat!(
+            "workspace = { extra = { a = \"b\\\"c\" }, members = [\"crates/foo*\", \"crates/\\a\", \"missing_dir/*\", \"missing_deep/**\"], exclude = [\"/\"] }\n",
+            "[package]\n",
+            "name = \"root\"\n",
+            "desc1 = \"\"\"line1\\n\\t\\uD800\\U00110000\"\"\"\"\n",
+            "desc2 = '''raw\\backslash'''\n",
+        ),
+    );
+    write_file(
+        tmp.path(),
+        "crates/foo/Cargo.toml",
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "Cargo.lock",
+        "[[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/custom-tool/Cargo.toml",
+        "[package]\nname = \"tool\\a\"\nversion = \"0.1.0\"\n",
+    );
+
+    let sim_report = check_no_sim_deps_in_prod_lock(tmp.path());
+    assert!(
+        sim_report.passed,
+        "clean lock with custom tool should pass: {:?}",
+        sim_report
+    );
+
+    // 2. `specs` as a regular file instead of a directory hits intermediate non-dir in
+    //    `check_path_no_symlinks` during `run_baseline_check`.
+    write_file(tmp.path(), "specs", "not a directory\n");
+    let base_report = run_baseline_check(tmp.path());
+    assert!(!base_report.passed);
+    assert!(!base_report.errors.is_empty());
+
+    // 3. Symlinked `tools/Cargo.toml` rejected by `discover_tools_package_names`.
+    #[cfg(unix)]
+    {
+        let sym_tmp = TempDir::new().expect("tempdir");
+        write_file(
+            sym_tmp.path(),
+            "Cargo.lock",
+            "[[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+        );
+        let real_manifest = sym_tmp.path().join("real_tools.toml");
+        fs::write(&real_manifest, "[workspace]\nmembers = []\n").expect("write real manifest");
+        make_symlink(&real_manifest, &sym_tmp.path().join("tools/Cargo.toml"));
+
+        let r = check_no_sim_deps_in_prod_lock(sym_tmp.path());
+        assert!(!r.passed);
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink is forbidden")),
+            "expected symlink forbidden error, got: {:?}",
+            r.error
+        );
+    }
+
+    // 4. Unreadable directories for `tools`, `specs`, `debian`, and glob base dirs (Unix non-root).
+    #[cfg(unix)]
+    if !is_root() {
+        let perm_tmp = TempDir::new().expect("tempdir");
+        write_file(
+            perm_tmp.path(),
+            "Cargo.lock",
+            "[[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(perm_tmp.path().join("tools")).expect("create tools");
+        {
+            let _guard = ChmodGuard::set(&perm_tmp.path().join("tools"), 0o000);
+            let r = check_no_sim_deps_in_prod_lock(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error.as_deref().is_some_and(|e| {
+                    e.contains("symlink_metadata failed") || e.contains("Permission denied")
+                }),
+                "expected tools permission error, got: {:?}",
+                r.error
+            );
+        }
+
+        // Unreadable `specs` and `debian` during `run_baseline_check`.
+        write_file(
+            perm_tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"locked_star/*\", \"locked_deep/**\"]\n",
+        );
+        fs::create_dir_all(perm_tmp.path().join("locked_star")).expect("create locked_star");
+        fs::create_dir_all(perm_tmp.path().join("locked_deep")).expect("create locked_deep");
+        write_file(perm_tmp.path(), PERF_BASELINE_SPEC_REL_PATH, "{}\n");
+        write_file(
+            perm_tmp.path(),
+            "debian/changelog",
+            "ucc (1.0.0-1) unstable;\n",
+        );
+
+        {
+            let _g1 = ChmodGuard::set(&perm_tmp.path().join("specs"), 0o000);
+            let _g2 = ChmodGuard::set(&perm_tmp.path().join("debian"), 0o000);
+            let _g3 = ChmodGuard::set(&perm_tmp.path().join("locked_star"), 0o000);
+            let _g4 = ChmodGuard::set(&perm_tmp.path().join("locked_deep"), 0o000);
+            let r = run_baseline_check(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                !r.errors.is_empty(),
+                "expected filesystem errors in baseline report"
+            );
+        }
+    }
+}
+
+#[test]
+fn safety_contract_isolation_manifest_and_fs_errors() {
+    // 1. Missing `tools/ucc-safety-contract/Cargo.toml` fails closed.
+    let missing_tmp = TempDir::new().expect("tempdir");
+    let r_missing = check_safety_contract_isolation(missing_tmp.path());
+    assert!(!r_missing.passed);
+    assert!(
+        r_missing
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Missing or unreadable")),
+        "expected missing manifest error, got: {:?}",
+        r_missing.error
+    );
+
+    // 2. Clean isolation with `target/` skip_dir, multibyte UTF-8 before `/../` in include_str!,
+    //    `include_str!` at EOF, and partial-ident prefix before forbidden ident.
+    let tmp = TempDir::new().expect("tempdir");
+    write_file(
+        tmp.path(),
+        SAFETY_CONTRACT_MANIFEST_REL_PATH,
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/target/ignored.rs",
+        "pub fn ignored() { use std::fs; }\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub const A: &str = include_str!(\"абв/../Cargo.toml\");\npub const my_std_foo: u32 = 1;\n// include_str!\n",
+    );
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/eof_include.rs",
+        "pub const B: &str = include_str!",
+    );
+    let r_eof = check_safety_contract_isolation(tmp.path());
+    assert!(
+        !r_eof.passed,
+        "expected include_str! at EOF violation: {:?}",
+        r_eof
+    );
+
+    // 3. `check_safety_contract_manifest_content` edge cases:
+    //    - bare `dependencies = "scalar"` (hits L6520 inline dependency table fallback)
+    //    - inline table `dependencies = { serde = "1" }`
+    //    - `toml_inline_has_key` / `toml_inline_key_values_all_false` nested `{}` / `[]`,
+    //      escaped quotes `\"`, dotted key `build.sub = false`, trailing whitespace EOF
+    let manifest_cases = concat!(
+        "dependencies = \"scalar\"\n",
+        "[package]\n",
+        "name = \"ucc-safety-contract\"\n",
+        "dependencies = { serde = \"1\" }\n",
+        "package = { empty = {}, arr = [], nested = { a = \"x\\\"y\", b = [1, 2] }, build = { k = \"v\\\"q\", z = [1] } }\n",
+        "package = { build = false, extra = [ { k = 1 } ] }\n",
+        "package = { build.sub = false }\n",
+        "package = { build = false, ",
+    );
+    let manifest_violations = check_safety_contract_manifest_content(manifest_cases);
+    assert!(
+        manifest_violations
+            .iter()
+            .filter(|v| v.contains("inline dependency table"))
+            .count()
+            >= 2,
+        "expected both inline dependency table violations: {:?}",
+        manifest_violations
+    );
+
+    // 4. Symlinked `tools/ucc-safety-contract/src` hits `check_path_no_symlinks` Err branch.
+    #[cfg(unix)]
+    {
+        let sym_tmp = TempDir::new().expect("tempdir");
+        write_file(
+            sym_tmp.path(),
+            SAFETY_CONTRACT_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        let real_src = sym_tmp.path().join("real_src");
+        fs::create_dir_all(&real_src).expect("create real_src");
+        make_symlink(
+            &real_src,
+            &sym_tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH),
+        );
+
+        let r = check_safety_contract_isolation(sym_tmp.path());
+        assert!(!r.passed);
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains(SAFETY_CONTRACT_SRC_REL_PATH)),
+            "expected symlinked src error, got: {:?}",
+            r.error
+        );
+    }
+
+    // 5. Unreadable manifest, unreadable `src`, and unreadable `tools/Cargo.toml` (Unix non-root).
+    #[cfg(unix)]
+    if !is_root() {
+        let perm_tmp = TempDir::new().expect("tempdir");
+        write_file(
+            perm_tmp.path(),
+            SAFETY_CONTRACT_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            perm_tmp.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const X: u32 = 1;\n",
+        );
+        write_file(
+            perm_tmp.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"ucc-safety-contract\"]\n",
+        );
+
+        // Unreadable existing `tools/ucc-safety-contract/Cargo.toml` hits `read_to_string` Err.
+        {
+            let _guard = ChmodGuard::set(
+                &perm_tmp.path().join(SAFETY_CONTRACT_MANIFEST_REL_PATH),
+                0o000,
+            );
+            let r = check_safety_contract_isolation(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Missing or unreadable")),
+                "expected unreadable manifest error, got: {:?}",
+                r.error
+            );
+        }
+
+        {
+            let _guard =
+                ChmodGuard::set(&perm_tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
+            let r = check_safety_contract_isolation(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Permission denied")),
+                "expected unreadable src error, got: {:?}",
+                r.error
+            );
+        }
+
+        {
+            let _guard = ChmodGuard::set(&perm_tmp.path().join("tools/Cargo.toml"), 0o000);
+            let r = check_safety_contract_isolation(perm_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Failed reading tools/Cargo.toml")),
+                "expected unreadable tools/Cargo.toml error, got: {:?}",
+                r.error
+            );
+        }
+    }
+}
+
+#[test]
+fn safety_contract_citations_escapes_shorthand_and_types() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. `use core::include;` at the very beginning of the file (no preceding `;` or `}`).
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/a_include_import.rs",
+        "use core::include;\npub const X: u32 = 1;\n",
+    );
+
+    // 2. Escapes, unclosed strings, invalid terminators, type annotations, struct shorthand contexts.
+    let citations_src = r#"
+# /* comment */ [allow(unused)]
+pub enum SafetySource { PhysicalLimit }
+pub struct Inv { pub source: SafetySource, pub citation: &'static str }
+
+pub fn decl_sites(
+    citation: String,
+    citation: std::string::String,
+    citation: Cow<'static, str>,
+    citation: std::borrow::Cow<'static, str>,
+    citation: Cow<'static,
+) {
+    let _ = [citation,];
+    for x in Inv { source: SafetySource::PhysicalLimit, citation } {}
+    let _ = match 1 {
+        a if (x([1], { 2 })) && Inv { source: SafetySource::PhysicalLimit, citation } => 0,
+        _ => 1,
+    };
+    let _ = bar([1], (a => b), Inv { source: SafetySource::PhysicalLimit, citation });
+    let _bad_escapes = Inv {
+        source: SafetySource::PhysicalLimit,
+        citation: "\xZZ\u{110000}\u{123",
+    };
+    let _bad_term = Inv {
+        source: SafetySource::PhysicalLimit,
+        citation: String::from("ok") + "extra",
+    };
+    let _unclosed_str = Inv {
+        source: SafetySource::PhysicalLimit,
+        citation: "unclosed
+    };
+}
+"#;
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/b_citations.rs",
+        citations_src,
+    );
+
+    // 3. Unclosed raw string, malformed attribute before citation, top-level citation, and citation at EOF.
+    write_file(
+        tmp.path(),
+        "tools/ucc-safety-contract/src/c_eof.rs",
+        "citation: &str;\nlet _ = [citation: &str];\n#[attr citation: r#\"unclosed\ncitation",
+    );
+
+    let report = check_safety_contract_citations(tmp.path());
+    assert!(!report.passed);
+    assert!(
+        report.violations.iter().any(|v| v.contains("include")),
+        "expected include import violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report.violations.len() >= 3,
+        "expected multiple citation violations: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn kernel_validation_bounds_and_source_edge_cases() {
+    let bounds = KernelSafetyBounds::default();
+
+    // 1. Struct literal edge cases (`enclosing_open_brace`, `trailing_ident_before`,
+    //    `parse_all_rust_field_u64`), malformed `ec_write_clear_mask` body,
+    //    3x duplicate const (`ConstScanState::Err`), and `UWCC_DEADMAN_DEFAULT_MS` out of bounds.
+    let src = concat!(
+        "{ timeout_ms: 1000 }\n",
+        "timeout_ms: 1000;\n",
+        "const _: () = ({ timeout_ms: 1000 });\n",
+        "const _: () = { my_timeout_ms: 1000; timeout_ms::foo; };\n",
+        "const D: DeadmanConfig = DeadmanConfig { a: { 1 }, timeout_ms: 1000 };\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",
+        "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",
+        "pub const UWCC_DEADMAN_MIN_MS: u64 = 5000;\n",
+        "pub const UWCC_DEADMAN_MAX_MS: u64 = 30000;\n",
+        "pub const UWCC_DEADMAN_DEFAULT_MS: u64 = 500;\n",
+        "pub fn ec_write_clear_mask(reg: u8) -> u8 { match reg }\n",
+        "pub fn no_parens { }\n",
+        "pub fn unclosed() {\n",
+    );
+    let violations = validate_kernel_validation_content(src, bounds);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("outside")),
+        "expected UWCC_DEADMAN_DEFAULT_MS out-of-range violation: {:?}",
+        violations
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("ec_write_clear_mask")),
+        "expected ec_write_clear_mask violation: {:?}",
+        violations
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("UWCC_FAN_DUTY_MAX_RAW")),
+        "expected duplicate UWCC_FAN_DUTY_MAX_RAW violation: {:?}",
+        violations
+    );
+
+    // 2. Re-exported `UWCC_DEADMAN_DEFAULT_MS` from `validation_gen.rs` outside `[min..=max]`.
+    let reexport_tmp = TempDir::new().expect("tempdir");
+    write_file(
+        reexport_tmp.path(),
+        VALIDATION_GEN_REL_PATH,
+        concat!(
+            "pub const UWCC_SMRW_MAX_LEN: u64 = 64;\n",
+            "pub const UWCC_SMRW_TABLE_LIMIT: u64 = 256;\n",
+            "pub const UWCC_PWUP_MAX_LEVEL: u64 = 7;\n",
+            "pub const UWCC_PWBT_MAX_WATTS: u64 = 300;\n",
+            "pub const UWCC_PWDB_MAX_WATTS: u64 = 100;\n",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 200;\n",
+            "pub const UWCC_DEADMAN_MIN_MS: u64 = 5000;\n",
+            "pub const UWCC_DEADMAN_MAX_MS: u64 = 30000;\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u64 = 500;\n",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;\n",
+            "pub const EC_READ_ADDR_MIN: u64 = 0x0400;\n",
+            "pub const EC_READ_ADDR_MAX: u64 = 0x18FF;\n",
+            "pub const UWCC_MUX_MODE_MIN: u64 = 0;\n",
+            "pub const UWCC_MUX_MODE_MAX: u64 = 1;\n",
+        ),
+    );
+    write_file(
+        reexport_tmp.path(),
+        KERNEL_VALIDATION_REL_PATH,
+        concat!(
+            "pub use crate::validation_gen::{\n",
+            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
+            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
+            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,\n",
+            "    UWCC_DEADMAN_MAX_GEN_JUMP, EC_READ_ADDR_MIN, EC_READ_ADDR_MAX,\n",
+            "    UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,\n",
+            "};\n",
+        ),
+    );
+    write_file(
+        reexport_tmp.path(),
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub const PLACEHOLDER: u64 = 1;\n",
+    );
+    let r_reexport = check_kernel_validation_bounds(reexport_tmp.path());
+    assert!(!r_reexport.passed);
+    assert!(
+        r_reexport
+            .violations
+            .iter()
+            .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("outside")),
+        "expected re-exported UWCC_DEADMAN_DEFAULT_MS out-of-range violation: {:?}",
+        r_reexport.violations
+    );
+
+    // 3. Unreadable `validation_gen.rs` and unreadable `tools/ucc-safety-contract/src`
+    //    in `check_kernel_validation_bounds` (Unix non-root).
+    #[cfg(unix)]
+    if !is_root() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_file(
+            tmp.path(),
+            VALIDATION_GEN_REL_PATH,
+            "pub const X: u64 = 1;\n",
+        );
+        write_file(
+            tmp.path(),
+            KERNEL_VALIDATION_REL_PATH,
+            "pub const X: u64 = 1;\n",
+        );
+        write_file(
+            tmp.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const X: u64 = 1;\n",
+        );
+
+        {
+            let _guard = ChmodGuard::set(&tmp.path().join(VALIDATION_GEN_REL_PATH), 0o000);
+            let r = check_kernel_validation_bounds(tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
+                "expected validation_gen.rs error, got: {:?}",
+                r.error
+            );
+        }
+
+        // Symlinked `validation_gen.rs` and `tools/ucc-safety-contract/src` hit Err branches.
+        {
+            let sym_tmp = TempDir::new().expect("tempdir");
+            write_file(
+                sym_tmp.path(),
+                KERNEL_VALIDATION_REL_PATH,
+                "pub const X: u64 = 1;\n",
+            );
+            let real_gen = sym_tmp.path().join("real_gen.rs");
+            fs::write(&real_gen, "pub const X: u64 = 1;\n").expect("write real_gen");
+            make_symlink(&real_gen, &sym_tmp.path().join(VALIDATION_GEN_REL_PATH));
+            let r = check_kernel_validation_bounds(sym_tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
+                "expected symlinked validation_gen.rs error, got: {:?}",
+                r.error
+            );
+
+            let sym_tmp2 = TempDir::new().expect("tempdir");
+            write_file(
+                sym_tmp2.path(),
+                KERNEL_VALIDATION_REL_PATH,
+                "pub const X: u64 = 1;\n",
+            );
+            write_file(
+                sym_tmp2.path(),
+                VALIDATION_GEN_REL_PATH,
+                "pub const X: u64 = 1;\n",
+            );
+            let real_src = sym_tmp2.path().join("real_sc_src");
+            fs::create_dir_all(&real_src).expect("create real_sc_src");
+            make_symlink(
+                &real_src,
+                &sym_tmp2.path().join(SAFETY_CONTRACT_SRC_REL_PATH),
+            );
+            let r2 = check_kernel_validation_bounds(sym_tmp2.path());
+            assert!(!r2.passed);
+            assert!(
+                r2.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(SAFETY_CONTRACT_SRC_REL_PATH)),
+                "expected symlinked safety-contract src error, got: {:?}",
+                r2.error
+            );
+        }
+
+        {
+            let _guard = ChmodGuard::set(&tmp.path().join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
+            let r = check_kernel_validation_bounds(tmp.path());
+            assert!(!r.passed);
+            assert!(
+                r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Permission denied")),
+                "expected safety-contract src error, got: {:?}",
+                r.error
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_inventory_and_semantic_clippy_edge_cases() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Workspace with member outside workspace root (`../outside_crate`).
+    let ws_root = tmp.path().join("ws");
+    write_file(
+        &ws_root,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"../outside_crate\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "outside_crate/Cargo.toml",
+        "[package]\nname = \"outside-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(tmp.path(), "outside_crate/src/lib.rs", "pub fn hi() {}\n");
+
+    let inv_err = load_workspace_inventory(&ws_root.join("Cargo.toml"))
+        .expect_err("workspace member outside workspace_root must fail");
+    assert!(
+        inv_err.contains("outside workspace root") || inv_err.contains("not hierarchically below"),
+        "unexpected inventory error: {inv_err}"
+    );
+
+    // 2. `run_semantic_clippy_check` edge cases:
+    //    - `Component::CurDir` (`.`) in `clippy_conf_dir`
+    //    - symlinked `target_dir`
+    //    - `target_dir` under an unreadable parent directory (Unix non-root)
+    let clippy_ws = tmp.path().join("clippy_ws");
+    write_file(
+        &clippy_ws,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&clippy_ws, "src/lib.rs", "pub fn ok() {}\n");
+    write_file(&clippy_ws, "clippy.toml", "disallowed-types = []\n");
+
+    #[cfg(unix)]
+    {
+        let real_target = tmp.path().join("real_target");
+        fs::create_dir_all(&real_target).expect("create real_target");
+        let sym_target = tmp.path().join("sym_target");
+        make_symlink(&real_target, &sym_target);
+
+        let err = run_semantic_clippy_check(
+            &clippy_ws.join("Cargo.toml"),
+            &clippy_ws.join("."),
+            &[],
+            &sym_target,
+        )
+        .expect_err("symlinked target_dir must fail");
+        assert!(
+            err.contains("target_dir symlink is forbidden"),
+            "unexpected symlink target_dir error: {err}"
+        );
+
+        if !is_root() {
+            let locked_parent = tmp.path().join("locked_parent");
+            fs::create_dir_all(&locked_parent).expect("create locked_parent");
+            let _guard = ChmodGuard::set(&locked_parent, 0o000);
+            let err = run_semantic_clippy_check(
+                &clippy_ws.join("Cargo.toml"),
+                &clippy_ws,
+                &[],
+                &locked_parent.join("target"),
+            )
+            .expect_err("target_dir under unreadable parent must fail");
+            assert!(
+                err.contains("symlink_metadata failed for target_dir"),
+                "unexpected unreadable target_dir error: {err}"
+            );
+        }
+    }
+}
