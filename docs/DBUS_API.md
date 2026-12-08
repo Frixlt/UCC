@@ -507,13 +507,24 @@
 ```json
 {
   "healthy": true,
-  "kernel": "6.12.10-arch1-1",
+  "kernel": "7.3.8-1-cachyos",
+  "platformBackend": "uwcc",
+  "startupState": "ready",
+  "deadman_supported": true,
+  "deadman_status": "supported",
+  "deadman_warning": "",
+  "runningUccdVersion": "1.2.0",
+  "installedUccdVersion": "unknown",
+  "loadedDriverSrcversion": "3D2C8485BA15095DC88E996",
+  "installedDriverSrcversion": "unknown",
+  "pendingRestart": false,
+  "pendingReboot": false,
   "issues": [],
   "message": ""
 }
 ```
 
-При наличии проблем `healthy` равен `false`, `issues` содержит массив описаний, `message` формируется в виде многострочной сводки с указанием версии ядра.
+При наличии проблем `healthy` равен `false`, `issues` содержит массив описаний, `message` формируется в виде многострочной сводки с указанием версии ядра. На бэкенде `uwcc` диагностика RGB-клавиатуры и Lightbar проверяет как sysfs LED-интерфейсы (`/sys/class/leds/rgb:*`), так и активные нативные `hidraw`-контроллеры (`keyboard_ctrl` / `lightbar_ctrl`); поля `pendingRestart` и `pendingReboot` отслеживают несовпадение запущенной и установленной на диске версий `uccd` / `uwcc_rs`.
 
 ### 5.9. Бинарный формат `GetMonitorDataSince`
 

@@ -112,15 +112,16 @@ QWidget *createAboutPage(QWidget *parent) {
   entry(credits,"UCC Revorked","Qt/C++ interface, profiles, monitoring, cooling and Mechrevo integration by noteMASTER11.","GPL-3.0-or-later","https://github.com/noteMASTER11/UCC-Revorked");
   entry(credits,"Uniwill Control Center","Original UCC project by nanomatters; the foundation of this fork.","GPL-3.0-or-later","https://github.com/nanomatters/ucc");
   auto *divider = new QFrame;divider->setFrameShape(QFrame::HLine);credits->addWidget(divider);
-  entry(credits,"TUXEDO Control Center","TUXEDO IO hardware access layer. © 2019–2022 TUXEDO Computers GmbH.","GPL-3.0-or-later","https://github.com/tuxedocomputers/tuxedo-control-center");
-  entry(credits,"tuxedo-drivers","Separately installed kernel drivers used for hardware control.","GPL-2.0-or-later","https://github.com/tuxedocomputers/tuxedo-drivers");
+  entry(credits,"uwcc-rs (uwcc-dkms)","Native Rust-for-Linux kernel driver (/dev/uwcc) for Uniwill EC/WMI/hwmon and dead-man safety.","GPL-2.0-only","https://github.com/Frixlt/UCC");
+  entry(credits,"TUXEDO Control Center","Legacy TUXEDO IO UAPI header (tuxedo_io_ioctl.h). © 2019–2022 TUXEDO Computers GmbH.","GPL-3.0-or-later","https://github.com/tuxedocomputers/tuxedo-control-center");
+  entry(credits,"tuxedo-drivers","Optional separately installed legacy kernel drivers for hardware control.","GPL-2.0-or-later","https://github.com/tuxedocomputers/tuxedo-drivers");
 
   layout->addWidget(text("Architecture & open-source components","cardTitle"));
   auto *dependencies = card(layout);auto *components = qobject_cast<QVBoxLayout*>(dependencies->layout());
   entry(components,"Rust / Tokio / zbus","System daemon (uccd), D-Bus IPC, CLI, tray applet, and Wayland session agent.","MIT / Apache-2.0","https://www.rust-lang.org/");
-  entry(components,"BlueZ & btleplug","Bluetooth Low Energy water cooler control managed directly inside uccd.","GPL-2.0+ / MIT / Apache-2.0","https://github.com/bluez/bluez");
+  entry(components,"BlueZ (via zbus)","Bluetooth Low Energy water cooler control via system BlueZ D-Bus inside uccd.","GPL-2.0+ / LGPL-2.1+","https://github.com/bluez/bluez");
   entry(components,"Qt 6 & Qt Charts","Desktop interface (ucc-gui), live telemetry charts, and curve editors.","LGPL-3.0 / GPL-3.0","https://doc.qt.io/qt-6/qtcharts-index.html#licenses");
-  entry(components,"systemd / libudev","System service lifecycle, lid/sleep inhibition, and device discovery.","libudev: LGPL-2.1+","https://github.com/systemd/systemd");
+  entry(components,"systemd / udev","System service lifecycle, lid/sleep inhibition, and udev device rules.","LGPL-2.1-or-later","https://github.com/systemd/systemd");
   entry(components,"Polkit","Authorization between desktop clients and uccd.","LGPL-2.0-or-later","https://gitlab.freedesktop.org/polkit/polkit");
 #ifdef UCC_HAS_X11_BLUR
   entry(components,"XCB","X11 window integration and compositor blur request.","MIT / X11","https://xcb.freedesktop.org/");

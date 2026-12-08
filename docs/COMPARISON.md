@@ -1,6 +1,6 @@
 # Сравнение `ucc-rusted` с альтернативными инструментами управления оборудованием
 
-Документ содержит фактическое сопоставление `ucc-rusted` с семью существующими проектами управления ноутбуками, системами охлаждения и видеокартами в Linux (и смежных платформах). Сравнение основано на исходном коде `ucc-rusted` (`v1.1.3`) и публичной документации рассматриваемых проектов.
+Документ содержит фактическое сопоставление `ucc-rusted` с семью существующими проектами управления ноутбуками, системами охлаждения и видеокартами в Linux (и смежных платформах). Сравнение основано на исходном коде `ucc-rusted` (`v1.2.0`) и публичной документации рассматриваемых проектов.
 
 **Ограничение применимости**: `ucc-rusted` проверен на основной аппаратной конфигурации MECHREVO `X6AR55xY` (шасси Uniwill `0x1A`, Intel/NVIDIA Optimus + внешняя СЖО `LCT22002`, Hyprland). Синтетические тесты покрывают бизнес-логику, контракты D-Bus и изоляцию sysfs, но не заменяют аппаратную проверку на всех моделях линейки Uniwill/Clevo.
 
@@ -101,11 +101,11 @@
 
 ---
 
-## Сравнение `ucc-rusted 1.1.3` и `Frixit Control Center 0.3.0`
+## Сравнение `ucc-rusted 1.2.0` и `Frixit Control Center 0.3.0`
 
-Переход от `0.3.0` (гибридный форк C++/Qt6 + Python) к `1.1.3` (`ucc-rusted`) полностью переводит фоновый стек, автоматизацию и драйверный слой на Rust при сохранении совместимости D-Bus и пользовательских профилей:
+Переход от `0.3.0` (гибридный форк C++/Qt6 + Python) к `1.2.0` (`ucc-rusted`) полностью переводит фоновый стек, автоматизацию и драйверный слой на Rust при сохранении совместимости D-Bus и пользовательских профилей:
 
-| Критерий | `Frixit Control Center 0.3.0` | `ucc-rusted 1.1.3` |
+| Критерий | `Frixit Control Center 0.3.0` | `ucc-rusted 1.2.0` |
 | --- | --- | --- |
 | **Стек runtime** | C++20 / Qt6 (`uccd`, `ucc-cli`, `ucc-tray`, `ucc-session-agent`) + Python-скрипты в `contrib/` | 12-крейтовый Rust workspace (`MSRV 1.89`, edition `2021`): 7 runtime-бинарников + `xtask` (всего 8); устаревшие Python-скрипты в `contrib/` и legacy C++ runtime удалены |
 | **GUI и системный трей** | Qt6 GUI + опциональный KDE Plasma-апплет (`ucc-tray`, KF6/QML) + дополнительный Qt-трей | Автономный C++20 `Qt6::Widgets` + `Qt6::Charts` GUI (0 зависимостей `KF6`/`QML`/`Qt6Bluetooth`/`libucc-dbus.so`, проверяется `scripts/check_gui_ldd.sh` и `test_gui_ldd_invariants`); Rust SNI-трей `ucc-desktop-tray` (`ksni`) |
@@ -115,7 +115,7 @@
 | **Тестовое покрытие** | 38 CTest-целей | 1 440+ Rust-тестов + 21 `no_std`-тест `uwcc-rs` + 28 CTest-целей (6 Python-наборов, 5 шардов GUI-аудита, `libucc_dbus_async`, `test_gui_rust_e2e`, `test_rust_uccd_interop`, `test_gui_ldd_invariants`) |
 | **Сборка и дистрибуция** | Arch `PKGBUILD` (`frixit-control-center`) | Arch `PKGBUILD` (`ucc-rusted` + `uwcc-dkms`), `debian/`, `ucc.spec`, `flake.nix`, воспроизводимый `make dist` с vendored-зависимостями, CycloneDX `SBOM.json` и `RELEASE_MANIFEST.json` |
 
-## Текущие ограничения `ucc-rusted` (`1.1.3`)
+## Текущие ограничения `ucc-rusted` (`1.2.0`)
 
 Для объективной оценки границ применимости:
 1. **Требования к ядру для `uwcc-rs` и fallback `tuxedo-drivers-dkms`**: встроенный Rust-драйвер `kernel/uwcc-rs/` (`/dev/uwcc`) реализует `SMRW`, `PWUP`, `PWBT`/`PWDB`, `MXDS`/`MXDM`, `RamFan 1.5` и D3cold-безопасный `hwmon`, но требует ядро Linux с включённым Rust-for-Linux (`7.3+`, `LLVM=1`). На системах без поддержки Rust в ядре `uccd` работает через совместимый fallback `tuxedo-drivers-dkms` (`/dev/tuxedo_io`).
