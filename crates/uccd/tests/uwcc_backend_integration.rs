@@ -689,3 +689,91 @@ fn uwcc_mux_prefers_uniwill_oem_magic_efivar_and_falls_back_on_mismatch() {
     assert_eq!(fallback["pendingBootMode"], "dgpu_only");
     assert_eq!(fallback["coldRebootRequired"], true);
 }
+
+#[test]
+fn uwcc_driver_health_accepts_hidraw_keyboard_and_lightbar_without_sysfs_leds() {
+    use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities};
+
+    let build_with_lighting = |lighting: Arc<MockLightingTransport>| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(tmp.path().join("sys/module/uwcc_rs/version"), "1.2.0");
+        sysfs.set_file(tmp.path().join("dev/uwcc"), "");
+        sysfs.set_file(
+            tmp.path().join("sys/class/dmi/id/board_name"),
+            "YAOSHI Series-X6AR55xY",
+        );
+        sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+            transport,
+            None,
+            Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+        ));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "MECHREVO YAOSHI Series-X6AR55xY".to_string(),
+            platform,
+            sysfs,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        });
+        backend.activate_hardware();
+        (tmp, backend)
+    };
+
+    let hid_lighting = Arc::new(MockLightingTransport::new());
+    hid_lighting.set_keyboard_caps(Some(KeyboardCapabilities {
+        zones: 126,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: (0..126).collect(),
+    }));
+    hid_lighting.set_lightbar_caps(Some(LightbarCapabilities {
+        zones: 4,
+        max_brightness: 255,
+    }));
+    let (_tmp_ok, backend_ok) = build_with_lighting(hid_lighting);
+    let health_ok: Value =
+        serde_json::from_str(&backend_ok.get_driver_health_json()).expect("valid driver health");
+    assert_eq!(health_ok["healthy"], true, "unexpected issues: {health_ok}");
+    assert_eq!(health_ok["issues"], serde_json::json!([]));
+
+    let (_tmp_missing, backend_missing) =
+        build_with_lighting(Arc::new(MockLightingTransport::new()));
+    let health_missing: Value = serde_json::from_str(&backend_missing.get_driver_health_json())
+        .expect("valid driver health");
+    assert_eq!(health_missing["healthy"], false);
+    let issues = health_missing["issues"]
+        .as_array()
+        .expect("issues must be an array");
+    assert!(
+        issues
+            .iter()
+            .any(|v| v.as_str() == Some("Не обнаружен драйвер RGB-клавиатуры ITE 8291.")),
+        "expected missing keyboard diagnostic, got: {health_missing}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|v| v.as_str() == Some("Не обнаружен аппаратный интерфейс Lightbar.")),
+        "expected missing lightbar diagnostic, got: {health_missing}"
+    );
+}

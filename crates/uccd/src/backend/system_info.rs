@@ -719,23 +719,27 @@ impl LiveUccdBackend {
                 "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
             ) {
                 let leds_dir = self.sys_root.join("sys/class/leds");
-                let has_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
+                let has_sysfs_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
                     entries.iter().any(|p| {
                         p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.starts_with("rgb:kbd_backlight"))
                     })
                 });
+                let has_kbd = has_sysfs_kbd
+                    || (is_uwcc && self.lock_mutex(&self.keyboard_ctrl).is_available());
                 if !has_kbd {
                     issues.push("Не обнаружен драйвер RGB-клавиатуры ITE 8291.".to_string());
                 }
-                if !self
+                let has_sysfs_lightbar = self
                     .sysfs
                     .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
-                    && !self
+                    || self
                         .sysfs
-                        .exists(&leds_dir.join("lightbar/multi_intensity"))
-                {
+                        .exists(&leds_dir.join("lightbar/multi_intensity"));
+                let has_lightbar = has_sysfs_lightbar
+                    || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
+                if !has_lightbar {
                     issues.push("Не обнаружен аппаратный интерфейс Lightbar.".to_string());
                 }
             }

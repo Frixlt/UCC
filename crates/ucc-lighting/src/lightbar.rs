@@ -1142,6 +1142,10 @@ impl LightbarController {
         self.flash_off
     }
 
+    pub fn is_available(&self) -> bool {
+        self.caps.is_some()
+    }
+
     pub fn settings(&self) -> &LightbarSettings {
         &self.config
     }
