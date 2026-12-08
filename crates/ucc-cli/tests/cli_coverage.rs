@@ -31,7 +31,7 @@ impl Drop for TempDir {
     }
 }
 use ucc_cli::run_cli;
-use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
+use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, DenyAllAuthorizer, UccdBackend};
 use zbus::zvariant::OwnedValue;
 
 struct RichMockBackend {
@@ -687,4 +687,130 @@ async fn lifecycle_export_and_import_error_and_text_paths() {
         0
     );
     assert!(dst_cfg.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(RichMockBackend::new());
+    let svc_ok = unique_service_name("cli_cov_sig");
+    let _conn_ok = connect_on_bus(&daemon.address, &svc_ok).await;
+    register_uccd_service(
+        &_conn_ok,
+        Arc::clone(&backend),
+        Arc::new(AllowAllAuthorizer),
+    )
+    .await
+    .expect("register service");
+
+    // 1. Send SIGTERM to `ucc-cli run --profile ... -- sleep 10` to exercise signal forwarding & restore
+    #[cfg(unix)]
+    {
+        let mut child = common::cli_command_on_bus(&daemon.address, &svc_ok)
+            .args([
+                "run",
+                "--profile",
+                "__ucc_default_performance__",
+                "--",
+                "sleep",
+                "10",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ucc-cli run");
+        // Wait briefly until profile switch is observed
+        for _ in 0..40 {
+            if !backend.set_profile_calls.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let pid = child.id().to_string();
+        let kill_status = std::process::Command::new("kill")
+            .args(["-s", "TERM", &pid])
+            .status()
+            .expect("kill -TERM");
+        assert!(kill_status.success());
+        let exit = child.wait().expect("wait child");
+        assert_eq!(exit.code(), Some(143));
+        let calls = backend.set_profile_calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "__ucc_default_office__"),
+            "expected previous profile restore after SIGTERM; calls={calls:?}"
+        );
+    }
+
+    // 2. run --profile when active profile is missing or has empty id
+    *backend.active_profile_json.lock().unwrap() = "".to_string();
+    assert!(!run_cli_on_bus(
+        &daemon.address,
+        &svc_ok,
+        &[
+            "run",
+            "--profile",
+            "__ucc_default_performance__",
+            "--",
+            "true",
+        ],
+    )
+    .status
+    .success());
+    *backend.active_profile_json.lock().unwrap() = json!({"id": ""}).to_string();
+    assert!(!run_cli_on_bus(
+        &daemon.address,
+        &svc_ok,
+        &[
+            "run",
+            "--profile",
+            "__ucc_default_performance__",
+            "--",
+            "true",
+        ],
+    )
+    .status
+    .success());
+
+    // 3. Denied service exercises access-denied RPC error paths in client.rs & fan.rs
+    let svc_deny = unique_service_name("cli_cov_deny");
+    let _conn_deny = connect_on_bus(&daemon.address, &svc_deny).await;
+    register_uccd_service(
+        &_conn_deny,
+        Arc::clone(&backend),
+        Arc::new(DenyAllAuthorizer),
+    )
+    .await
+    .expect("register denied service");
+
+    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["status"]);
+    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["charging"]);
+    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "list"]);
+    assert!(
+        !run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "get", "balanced"])
+            .status
+            .success()
+    );
+    assert!(!run_cli_on_bus(
+        &daemon.address,
+        &svc_deny,
+        &["profile", "set", "p1", "--for", "10ms"]
+    )
+    .status
+    .success());
+
+    // 4. Import save error (destination is a directory) & empty run command
+    let tmp = TempDir::new().expect("tempdir");
+    let valid_cfg = tmp.path().join("valid.json");
+    std::fs::write(&valid_cfg, r#"{"fanControlEnabled": true}"#).unwrap();
+    assert_ne!(
+        run_cli([
+            "ucc-cli",
+            "import",
+            valid_cfg.to_str().unwrap(),
+            "--config",
+            tmp.path().to_str().unwrap(),
+        ])
+        .await,
+        0
+    );
 }
