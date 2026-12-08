@@ -25,7 +25,11 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join(format!("{prefix}_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
