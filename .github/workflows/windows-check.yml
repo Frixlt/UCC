@@ -23,7 +23,7 @@ jobs:
     steps:
       - name: Checkout PR merge commit for diff inspection
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Detect PKGBUILD _release_sha256-only PR
@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -72,7 +72,7 @@ jobs:
         if: needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
