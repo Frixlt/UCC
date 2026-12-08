@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "AsyncOpSlot.hpp"
+#include "AsyncRead.hpp"
 #include "FanControlTab.hpp"
 #include "FanCurveEditorWidget.hpp"
 #include "FluentTheme.hpp"
@@ -94,6 +95,10 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   QString m_lastHotkeySetKey;
   QString m_lastHotkeySetAction;
   bool m_visualFixture = false;
+  int m_readDelayMs = 0;
+  int m_currentConcurrentReads = 0;
+  int m_maxConcurrentReads = 0;
+  bool m_failGovEpp = false;
 
   QString currentSettingsJson() const {
     if (!m_settingsJson.isEmpty()) {
@@ -149,6 +154,10 @@ public:
       m_lastHotkeySetKey.clear();
       m_lastHotkeySetAction.clear();
       m_visualFixture = false;
+      m_readDelayMs = 0;
+      m_currentConcurrentReads = 0;
+      m_maxConcurrentReads = 0;
+      m_failGovEpp = false;
       bus.send(msg.createReply(true));
       return true;
     }
@@ -233,6 +242,18 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("TestReadDelayMs")) {
+      m_readDelayMs = msg.arguments().value(0).toInt();
+      m_currentConcurrentReads = 0;
+      m_maxConcurrentReads = 0;
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestFailGovernorEpp")) {
+      m_failGovEpp = msg.arguments().value(0).toBool();
+      bus.send(msg.createReply(true));
+      return true;
+    }
     if (method == QStringLiteral("TestStats")) {
       QJsonObject stats{
           {"writes", m_writes},
@@ -243,8 +264,34 @@ public:
           {"lastHotkeySetKey", m_lastHotkeySetKey},
           {"lastHotkeySetAction", m_lastHotkeySetAction},
           {"wcPollCount", m_wcPollCount},
+          {"maxConcurrentReads", m_maxConcurrentReads},
       };
       bus.send(msg.createReply(QString::fromUtf8(QJsonDocument(stats).toJson(QJsonDocument::Compact))));
+      return true;
+    }
+
+    if (method == QStringLiteral("GetAvailableGovernors") ||
+        method == QStringLiteral("GetAvailableEPPs")) {
+      if (m_failGovEpp) {
+        bus.send(msg.createErrorReply(QDBusError::AccessDenied, QStringLiteral("concurrent Read limit exceeded")));
+        return true;
+      }
+      const QString payload = (method == QStringLiteral("GetAvailableGovernors"))
+          ? QStringLiteral(R"(["performance","powersave"])")
+          : QStringLiteral(R"(["default","performance","balance_performance","power"])");
+      if (m_readDelayMs > 0) {
+        ++m_currentConcurrentReads;
+        if (m_currentConcurrentReads > m_maxConcurrentReads)
+          m_maxConcurrentReads = m_currentConcurrentReads;
+        msg.setDelayedReply(true);
+        QTimer::singleShot(m_readDelayMs, [this, bus, msg, payload]() {
+          if (m_currentConcurrentReads > 0)
+            --m_currentConcurrentReads;
+          bus.send(msg.createReply(payload));
+        });
+      } else {
+        bus.send(msg.createReply(payload));
+      }
       return true;
     }
 
@@ -1544,6 +1591,102 @@ private slots:
 
     QTRY_VERIFY_WITH_TIMEOUT(fanSlider->isEnabled(), 3000);
     QCOMPARE(fanSlider->value(), 60);
+  }
+
+  void testGlobalAsyncReadConcurrencyCapAndConsumerCleanup() {
+    control(QStringLiteral("TestReadDelayMs"), {40});
+
+    int completedDirect = 0;
+    int validJsonReplies = 0;
+    constexpr int kDirectCalls = 18;
+    for (int i = 0; i < kDirectCalls; ++i) {
+      const QString method = (i % 2 == 0)
+          ? QStringLiteral("GetAvailableGovernors")
+          : QStringLiteral("GetAvailableEPPs");
+      ucc::readUccdAsync(this, method, {}, [&completedDirect, &validJsonReplies](std::optional<QVariant> val) {
+        ++completedDirect;
+        if (val && QJsonDocument::fromJson(val->toString().toUtf8()).isArray())
+          ++validJsonReplies;
+      });
+    }
+
+    int completedBatches = 0;
+    for (int b = 0; b < 2; ++b) {
+      ucc::readUccdBatch(
+          this,
+          {QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs"),
+           QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs")},
+          [&completedBatches](const QVariantMap &values) {
+            if (values.size() >= 2)
+              ++completedBatches;
+          });
+    }
+
+    // Queue reads on a short-lived consumer and delete it immediately to ensure
+    // mid-flight and queued slot releases never stall the global scheduler.
+    auto *ephemeral = new QObject(this);
+    for (int j = 0; j < 4; ++j) {
+      ucc::readUccdAsync(ephemeral, QStringLiteral("GetAvailableGovernors"), {}, [](std::optional<QVariant>) {});
+    }
+    delete ephemeral;
+
+    // Issue one more read after ephemeral deletion to prove slots were cleanly freed.
+    bool trailingDone = false;
+    ucc::readUccdAsync(this, QStringLiteral("GetAvailableEPPs"), {}, [&trailingDone](std::optional<QVariant> val) {
+      trailingDone = val.has_value();
+    });
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        completedDirect == kDirectCalls && completedBatches == 2 && trailingDone, 5000);
+    QCOMPARE(validJsonReplies, kDirectCalls);
+    const int maxConcurrent = stats()["maxConcurrentReads"].toInt();
+    QVERIFY2(maxConcurrent > 0 && maxConcurrent <= ucc::detail::kMaxGlobalAsyncReadsInFlight,
+             qPrintable(QStringLiteral("Expected 1 <= maxConcurrentReads <= %1, got %2")
+                            .arg(ucc::detail::kMaxGlobalAsyncReadsInFlight)
+                            .arg(maxConcurrent)));
+  }
+
+  void testEmptyGovernorAndEppCombosRecoverOnProfileLoad() {
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([
+              {"id":"prof-a","name":"Profile A","cpu":{"governor":"performance","energyPerformancePreference":"balance_performance"}},
+              {"id":"prof-b","name":"Profile B","cpu":{"governor":"powersave","energyPerformancePreference":"power"}}
+            ])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"prof-a","name":"Profile A"})")});
+    control(QStringLiteral("TestFailGovernorEpp"), {true});
+
+    ucc::MainWindow window;
+    window.resize(1280, 960);
+    window.show();
+
+    auto *nav = window.findChild<QListWidget *>(QStringLiteral("navigation"));
+    QVERIFY(nav != nullptr);
+    nav->setCurrentRow(1);
+
+    auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
+    QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("prof-b")) >= 0, 3000);
+
+    auto *govCombo = window.findChild<QComboBox *>(QStringLiteral("cpuGovernor"));
+    auto *eppCombo = window.findChild<QComboBox *>(QStringLiteral("cpuEpp"));
+    QVERIFY(govCombo != nullptr);
+    QVERIFY(eppCombo != nullptr);
+    QTest::qWait(150);
+    QCOMPARE(govCombo->count(), 0);
+    QCOMPARE(eppCombo->count(), 0);
+
+    // Clear simulated Polkit Read-limit failure and switch profile: loadProfileDetails()
+    // must automatically recover both empty dropdowns and select Profile B's values.
+    control(QStringLiteral("TestFailGovernorEpp"), {false});
+    const int idxB = profileCombo->findData(QStringLiteral("prof-b"));
+    QVERIFY(idxB >= 0);
+    profileCombo->setCurrentIndex(idxB);
+
+    QTRY_VERIFY_WITH_TIMEOUT(govCombo->count() >= 2 && eppCombo->count() >= 4, 3000);
+    QCOMPARE(govCombo->currentData().toString(), QStringLiteral("powersave"));
+    QCOMPARE(eppCombo->currentData().toString(), QStringLiteral("power"));
   }
 };
 

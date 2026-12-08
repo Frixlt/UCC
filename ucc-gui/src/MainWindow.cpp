@@ -1215,6 +1215,7 @@ void MainWindow::setupProfilesPage()
 
   QLabel *maxPerfLabel = new QLabel( "CPU Governor" );
   m_governorCombo = new QComboBox();
+  m_governorCombo->setObjectName( QStringLiteral( "cpuGovernor" ) );
   m_governorCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
   m_governorCombo->setMinimumContentsLength( 10 );
   m_governorCombo->setMinimumWidth( 160 );
@@ -1224,6 +1225,7 @@ void MainWindow::setupProfilesPage()
 
   QLabel *eppLabel = new QLabel( "Energy Performance Preference" );
   m_eppCombo = new QComboBox();
+  m_eppCombo->setObjectName( QStringLiteral( "cpuEpp" ) );
   m_eppCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
   m_eppCombo->setMinimumContentsLength( 10 );
   m_eppCombo->setMinimumWidth( 180 );
@@ -2982,6 +2984,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       else
         m_governorCombo->setCurrentIndex( 0 ); // default to first
     }
+    if ( m_governorCombo && m_governorCombo->count() == 0 && !m_closing && m_UccdClient && m_UccdClient->isConnected() )
+      populateGovernorCombo();
 
     if ( cpuObj.contains( "energyPerformancePreference" ) && m_eppCombo )
     {
@@ -2990,6 +2994,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       else
         m_eppCombo->setCurrentIndex( 0 );
     }
+    if ( m_eppCombo && m_eppCombo->count() == 0 && !m_closing && m_UccdClient && m_UccdClient->isConnected() )
+      populateEppCombo();
 
     // Apply cached hardware frequency limits immediately (fetched asynchronously on startup)
     m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
