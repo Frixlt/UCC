@@ -1,9 +1,9 @@
 %global _hardened_build 1
-%global dist_version 1.1.3
+%global dist_version 1.2.0
 
 Name:           ucc
 Epoch:          1
-Version:        1.1.3
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later
@@ -211,5 +211,8 @@ fi
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css
 
 %changelog
+* Mon Dec 07 2026 frixit <05mba0622@gmail.com> - 1:1.2.0-1
+- Release 1.2.0-1: Phase 3 M16 core & arbiter, M15.9 event-driven runtime & UccdFacade, Windows GNU/MSVC CI port, full simulation stand & interactive UI, and hybrid post-quantum E6 verification.
+
 * Thu Dec 03 2026 frixit <05mba0622@gmail.com> - 1:1.1.3-1
 - Release 1.1.3-1: kernel dead-man switch, Clock Tier-1 & ExecutionPorts, simulation stand, HardwareSpec SSOT, and Hyprland refresh-rate switching.

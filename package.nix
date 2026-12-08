@@ -16,7 +16,7 @@
   makeBinaryWrapper,
   tuxedo-drivers ? null,
   src ? ./., # default to the source tree containing this file
-  version ? "1.1.3",
+  version ? "1.2.0",
 }:
 
 let
