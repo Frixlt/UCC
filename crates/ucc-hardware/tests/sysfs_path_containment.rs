@@ -244,3 +244,31 @@ fn w5_11_custom_root_aliases_resolving_to_slash_are_marked_production() {
     fs::create_dir(&custom_dir).unwrap();
     assert!(!SysfsRoot::custom(&custom_dir).is_production());
 }
+
+#[test]
+fn w8_04_sysfs_resolve_rejects_dangling_symlink_in_custom_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom_root = dir.path().join("sandbox");
+    fs::create_dir(&custom_root).unwrap();
+
+    let outside_missing = dir.path().join("outside_missing_file");
+    let outside_missing_dir = dir.path().join("outside_missing_dir");
+    std::os::unix::fs::symlink(&outside_missing, custom_root.join("dangling_leaf")).unwrap();
+    std::os::unix::fs::symlink(&outside_missing_dir, custom_root.join("dangling_dir")).unwrap();
+
+    let sysfs = SysfsRoot::custom(&custom_root);
+    assert!(
+        matches!(
+            sysfs.resolve("/dangling_leaf"),
+            Err(ucc_hardware::sysfs::SysfsError::UnsafePath(_))
+        ),
+        "SysfsRoot::resolve must reject dangling symlink leaf in custom root"
+    );
+    assert!(
+        matches!(
+            sysfs.resolve("/dangling_dir/nested_file"),
+            Err(ucc_hardware::sysfs::SysfsError::UnsafePath(_))
+        ),
+        "SysfsRoot::resolve must reject dangling symlink intermediate directory in custom root"
+    );
+}

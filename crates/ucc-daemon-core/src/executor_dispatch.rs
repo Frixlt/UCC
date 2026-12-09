@@ -636,6 +636,7 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
             });
+            let mut reconcile_failed = false;
             if committed_profile {
                 self.publish_profile_applied(temp_id.clone(), rev);
             } else if needs_hw_apply
@@ -643,26 +644,39 @@ impl ActionExecutor {
                     .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
                     .is_err()
             {
+                reconcile_failed = true;
                 self.mark_reconcile_partial_degraded();
             }
+            let post_snap = self.state_store.load();
+            let (final_rev, final_effective_id) = if !committed_profile && needs_hw_apply {
+                (
+                    post_snap.published_revision,
+                    post_snap.desired.active_profile_id.clone(),
+                )
+            } else {
+                (rev, temp_id)
+            };
             let data = json!({
                 "profile_id": profile_id,
-                "effective_profile_id": temp_id,
+                "effective_profile_id": final_effective_id,
                 "deferred_by_temp_lease": true,
             });
-            let post_snap = self.state_store.load();
-            if needs_hw_apply && post_snap.applied.mode_reapply_pending {
+            let partial_degraded = !committed_profile
+                && needs_hw_apply
+                && (reconcile_failed
+                    || post_snap.transition_status == TransitionStatus::PartialDegraded);
+            if needs_hw_apply && (post_snap.applied.mode_reapply_pending || partial_degraded) {
                 return ActionOutcome::PartiallyApplied {
                     details: json!({
-                        "generation": rev,
-                        "mode_reapply_pending": true,
+                        "generation": final_rev,
+                        "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
                         "transition_status": post_snap.transition_status.as_str(),
                         "data": data,
                     }),
                 };
             }
             return ActionOutcome::Applied {
-                generation: rev,
+                generation: final_rev,
                 data,
             };
         }

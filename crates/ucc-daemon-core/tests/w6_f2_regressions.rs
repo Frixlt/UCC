@@ -730,3 +730,253 @@ fn w7_04_finish_temp_profile_acquire_reports_post_reconcile_generation_and_profi
         other => panic!("expected Applied with post-reconcile state, got {other:?}"),
     }
 }
+
+// ===========================================================================
+// W8-01: Failed post-I/O TempProfile reconciliation returns PartiallyApplied
+// (not Applied), and SetActiveProfile returns post-reconcile generation/profile.
+// ===========================================================================
+#[test]
+fn w8_01_temp_profile_reconcile_failure_returns_partially_applied_and_fresh_data() {
+    struct FailReconcilePort {
+        clock: Arc<MockDeterministicClock>,
+        fail_clear: std::sync::atomic::AtomicBool,
+    }
+    impl ActionHardwarePort for FailReconcilePort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.clock.advance_awake(std::time::Duration::from_secs(2));
+            self.clock.advance_boot(std::time::Duration::from_secs(2));
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            if self.fail_clear.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "simulated clear_temp_profile failure during reconcile",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let store = running_store();
+    let _ = store.commit_transition(|st| {
+        *st.transition_status = ucc_daemon_core::state::TransitionStatus::Converged;
+    });
+    let lease_mgr = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x81; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    let port = Arc::new(FailReconcilePort {
+        clock: Arc::clone(&clock),
+        fail_clear: std::sync::atomic::AtomicBool::new(true),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&lease_mgr),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        port,
+    );
+
+    // Case A: finish_temp_profile_acquire -> lease expires mid-I/O, clear_temp_profile fails.
+    let resp = exec.execute(make_env(
+        801,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+        }),
+    ));
+    assert!(
+        matches!(resp.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "failed post-I/O reconcile must return PartiallyApplied, got {:?}",
+        resp.outcome
+    );
+    assert_eq!(
+        store.load().transition_status,
+        ucc_daemon_core::state::TransitionStatus::PartialDegraded
+    );
+
+    // Case B: dispatch_set_active_profile with overriding TempProfile that expires mid-I/O
+    // and fails reconciliation -> must also return PartiallyApplied, not Applied.
+    let _ = lease_mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::Safety,
+                principal: core_auth().principal,
+                session: None,
+                ttl_ms: Some(500),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "turbo" }),
+            },
+            clock.awake_now().as_nanos(),
+            clock.boot_now(),
+        )
+        .expect("acquire temp profile lease");
+    let resp_active = exec.execute(make_env(
+        802,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        None,
+    ));
+    assert!(
+        matches!(resp_active.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "SetActiveProfile with failed post-I/O reconcile must return PartiallyApplied, got {:?}",
+        resp_active.outcome
+    );
+}
+
+// ===========================================================================
+// W8-02: TelemetryStore must ignore zero boot_id in record_boot_timestamp so a
+// valid last_boot_timestamp is never overwritten by [0u8; 16].
+// ===========================================================================
+#[test]
+fn w8_02_record_boot_timestamp_ignores_zero_boot_id() {
+    use ucc_daemon_core::telemetry::{TelemetrySampleInput, TelemetryStore};
+
+    let store = running_store();
+    let telemetry = TelemetryStore::new(store);
+    let valid_boot_id = [0x42; 16];
+
+    let sample_valid = TelemetrySampleInput {
+        sample_started_at_ns: 1_000_000_000,
+        sampled_committed_gen: 0,
+        cancelled: false,
+        cpu_temp_c: Some(55.0),
+        gpu_temp_c: Some(50.0),
+        cpu_power_draw_w: None,
+        gpu_power_draw_w: None,
+        fan_rpms: vec![2000],
+        pl1_w: None,
+    };
+    telemetry.publish_sample_with_boot(
+        sample_valid,
+        BootTimestamp::new(valid_boot_id, 5_000_000_000),
+    );
+    assert_eq!(
+        telemetry.last_boot_timestamp(),
+        Some(BootTimestamp::new(valid_boot_id, 5_000_000_000))
+    );
+
+    let sample_zero = TelemetrySampleInput {
+        sample_started_at_ns: 2_000_000_000,
+        sampled_committed_gen: 0,
+        cancelled: false,
+        cpu_temp_c: Some(56.0),
+        gpu_temp_c: Some(51.0),
+        cpu_power_draw_w: None,
+        gpu_power_draw_w: None,
+        fan_rpms: vec![2100],
+        pl1_w: None,
+    };
+    telemetry.publish_sample_with_boot(sample_zero, BootTimestamp::new([0u8; 16], 100));
+    assert_eq!(
+        telemetry.last_boot_timestamp(),
+        Some(BootTimestamp::new(valid_boot_id, 5_000_000_000)),
+        "zero boot_id must not overwrite valid last_boot_timestamp"
+    );
+}
+
+// ===========================================================================
+// W8-03: TempFanCurves acquire/release reconciles immediately if lease expires
+// during blocking hardware I/O.
+// ===========================================================================
+#[test]
+fn w8_03_temp_fan_curves_post_io_expiry_reconciles_immediately() {
+    struct ExpiringFanPort {
+        clock: Arc<MockDeterministicClock>,
+        ops: Mutex<Vec<String>>,
+    }
+    impl ActionHardwarePort for ExpiringFanPort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            command: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            match command {
+                CoreCommand::ApplyFanProfiles { .. } => {
+                    self.ops.lock().unwrap().push("apply".to_string());
+                    // Advance clock mid-I/O so the 500ms TempFanCurves lease expires.
+                    self.clock.advance_awake(std::time::Duration::from_secs(2));
+                    self.clock.advance_boot(std::time::Duration::from_secs(2));
+                    Ok(json!({}))
+                }
+                CoreCommand::RevertFanProfiles => {
+                    self.ops.lock().unwrap().push("revert".to_string());
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    let store = running_store();
+    let lease_mgr = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x83; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    let port = Arc::new(ExpiringFanPort {
+        clock: Arc::clone(&clock),
+        ops: Mutex::new(Vec::new()),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&lease_mgr),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    );
+
+    let resp = exec.execute(make_env(
+        803,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    ));
+    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+    let ops = port.ops.lock().unwrap().clone();
+    assert_eq!(
+        ops,
+        vec!["apply".to_string(), "revert".to_string()],
+        "post-I/O check must immediately revert expired TempFanCurves lease without waiting for reconcile_expired_leases"
+    );
+}

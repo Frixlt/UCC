@@ -137,6 +137,7 @@ struct AdapterDiscoveryState {
     public_refs: usize,
     public_gen: u64,
     discovering: bool,
+    stopping: bool,
 }
 
 #[cfg(feature = "bluez")]
@@ -837,6 +838,7 @@ impl BluezCoolerClient {
             {
                 Ok(Ok(_)) => {
                     state.discovering = true;
+                    state.stopping = false;
                     in_flight_guard.remaining.clear();
                     if let Some(g) = guard.as_deref_mut() {
                         g.push_adapter(path.clone());
@@ -850,9 +852,9 @@ impl BluezCoolerClient {
                 }
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
                     in_flight_guard.remaining.clear();
-                    if state.active_refs > 1 {
-                        // Our own cancelled StartDiscovery (or in-flight StopDiscovery) still has
-                        // an active session in bluetoothd; adopt it and keep our ref.
+                    if state.active_refs > 1 && !state.stopping {
+                        // Our own cancelled StartDiscovery still has an active session in
+                        // bluetoothd; adopt it and keep our ref.
                         state.discovering = true;
                         if let Some(g) = guard.as_deref_mut() {
                             g.push_adapter(path.clone());
@@ -862,13 +864,19 @@ impl BluezCoolerClient {
                                 .remaining
                                 .push((path.clone(), Some(public_gen)));
                         }
+                        started.push(path.clone());
+                    } else if state.stopping {
+                        // An in-flight StopDiscovery is tearing down the session in bluetoothd;
+                        // do not adopt or mark discovering = true. Roll back our ref so the next
+                        // attempt invokes StartDiscovery once StopDiscovery finishes.
+                        state.active_refs = state.active_refs.saturating_sub(1);
                     } else {
                         // External discovery is already running; roll back active_refs to 0 and do
                         // not register on the guard so dropping the guard never stops external
                         // scanning.
                         state.active_refs = state.active_refs.saturating_sub(1);
+                        started.push(path.clone());
                     }
-                    started.push(path.clone());
                 }
                 Ok(Err(_)) => {
                     // Explicit adapter error: no discovery session was started.
@@ -881,8 +889,10 @@ impl BluezCoolerClient {
                     // adapter lock (keeping in_flight_guard armed if cancelled mid-StopDiscovery)
                     // before releasing ref.
                     if state.active_refs == 1 {
+                        state.stopping = true;
                         self.stop_discovery_on_adapters(std::slice::from_ref(path))
                             .await;
+                        state.stopping = false;
                     }
                     state.active_refs = state.active_refs.saturating_sub(1);
                     in_flight_guard.remaining.clear();
@@ -908,7 +918,9 @@ impl BluezCoolerClient {
         // and decrement active_refs after StopDiscovery completes so PendingStopGuard::drop can
         // finish cleanup.
         state.discovering = false;
+        state.stopping = true;
         self.stop_discovery_on_adapters(&[path.to_string()]).await;
+        state.stopping = false;
         state.active_refs = state.active_refs.saturating_sub(1);
     }
 
@@ -942,12 +954,14 @@ impl BluezCoolerClient {
         // stealing public_refs from a subsequent session.
         state.public_refs = state.public_refs.saturating_sub(1);
         state.discovering = false;
+        state.stopping = true;
         let mut stop_guard = PendingStopGuard {
             client: self.clone(),
             remaining: vec![(path.to_string(), None)],
             public_only: false,
         };
         self.stop_discovery_on_adapters(&[path.to_string()]).await;
+        state.stopping = false;
         state.active_refs = state.active_refs.saturating_sub(1);
         stop_guard.remaining.clear();
     }
@@ -1006,18 +1020,17 @@ impl BluezCoolerClient {
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
                 .collect()
         };
-        let mut remaining = Vec::new();
+        let mut pending_stops = PendingStopGuard {
+            client: self.clone(),
+            remaining: Vec::new(),
+            public_only: true,
+        };
         for (path, lock) in adapter_entries {
             let state = lock.lock().await;
             if state.public_refs > 0 {
-                remaining.push((path, Some(state.public_gen)));
+                pending_stops.remaining.push((path, Some(state.public_gen)));
             }
         }
-        let mut pending_stops = PendingStopGuard {
-            client: self.clone(),
-            remaining,
-            public_only: true,
-        };
         while let Some((path, expected_gen)) = pending_stops.remaining.last().cloned() {
             self.release_public_discovery_adapter(&path, expected_gen)
                 .await;
@@ -3175,5 +3188,139 @@ mod tests {
         assert_eq!(state.active_refs, 0);
         assert_eq!(state.public_refs, 0);
         assert!(!state.discovering);
+    }
+
+    #[cfg(feature = "bluez")]
+    #[tokio::test]
+    async fn w8_05_in_progress_during_stopping_does_not_adopt_session() {
+        struct InProgressAdapter;
+
+        #[zbus::interface(name = "org.bluez.Adapter1")]
+        impl InProgressAdapter {
+            async fn start_discovery(&self) -> zbus::fdo::Result<()> {
+                Err(zbus::fdo::Error::Failed(
+                    "org.bluez.Error.InProgress: stop in progress".to_string(),
+                ))
+            }
+            async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bus_name = "org.test.bluez.w8_05_in_progress_stopping";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let adapter_path = "/org/bluez/hci_w805";
+        server_conn
+            .object_server()
+            .at(adapter_path, InProgressAdapter)
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        {
+            let lock = client.adapter_lock(adapter_path);
+            let mut state = lock.lock().await;
+            state.active_refs = 1;
+            state.discovering = false;
+            state.stopping = true;
+        }
+
+        let started = client
+            .start_discovery_on_adapters_with_timeout(
+                &[adapter_path.to_string()],
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(
+            started.is_empty(),
+            "InProgress while stopping == true must not report adapter as started"
+        );
+        {
+            let lock = client.adapter_lock(adapter_path);
+            let state = lock.lock().await;
+            assert_eq!(state.active_refs, 1, "caller ref must be rolled back");
+            assert_eq!(state.public_refs, 0, "public_refs must not be incremented");
+            assert!(
+                !state.discovering,
+                "must not falsely adopt stopping session"
+            );
+            assert!(state.stopping);
+        }
+    }
+
+    #[cfg(feature = "bluez")]
+    #[tokio::test]
+    async fn w8_06_stop_discovery_cancel_during_lock_collection_releases_collected() {
+        struct SimpleAdapter {
+            stop_calls: Arc<AtomicU32>,
+        }
+
+        #[zbus::interface(name = "org.bluez.Adapter1")]
+        impl SimpleAdapter {
+            async fn start_discovery(&self) -> zbus::fdo::Result<()> {
+                Ok(())
+            }
+            async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let bus_name = "org.test.bluez.w8_06_stop_discovery_cancel";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let stop_calls_a = Arc::new(AtomicU32::new(0));
+        let stop_calls_b = Arc::new(AtomicU32::new(0));
+        let path_a = "/org/bluez/hci_w806_a";
+        let path_b = "/org/bluez/hci_w806_b";
+        server_conn
+            .object_server()
+            .at(
+                path_a,
+                SimpleAdapter {
+                    stop_calls: Arc::clone(&stop_calls_a),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                path_b,
+                SimpleAdapter {
+                    stop_calls: Arc::clone(&stop_calls_b),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        let mut bg_released = false;
+        for blocked_path in [path_b, path_a] {
+            for p in [path_a, path_b] {
+                let lock = client.adapter_lock(p);
+                let mut st = lock.lock().await;
+                st.active_refs = 1;
+                st.discovering = true;
+                st.stopping = false;
+                st.public_refs = 0;
+                let _ = st.acquire_public_ref();
+            }
+            let before = stop_calls_a.load(Ordering::SeqCst) + stop_calls_b.load(Ordering::SeqCst);
+            let lock_blocked = client.adapter_lock(blocked_path);
+            let guard = lock_blocked.lock().await;
+            let _ = tokio::time::timeout(Duration::from_millis(40), client.stop_discovery()).await;
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let after = stop_calls_a.load(Ordering::SeqCst) + stop_calls_b.load(Ordering::SeqCst);
+            if after > before {
+                bg_released = true;
+            }
+            client.stop_discovery().await;
+        }
+        assert!(
+            bg_released,
+            "PendingStopGuard must release already-collected adapter when stop_discovery() is cancelled mid-collection"
+        );
     }
 }

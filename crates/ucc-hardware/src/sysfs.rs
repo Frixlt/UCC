@@ -308,6 +308,16 @@ impl SysfsRoot {
                 return Err(SysfsError::UnsafePath(joined));
             }
         } else {
+            for anc in joined.ancestors() {
+                if anc == self.root_path {
+                    break;
+                }
+                if let Ok(meta) = fs::symlink_metadata(anc) {
+                    if meta.file_type().is_symlink() {
+                        return Err(SysfsError::UnsafePath(joined));
+                    }
+                }
+            }
             for anc in joined.ancestors().skip(1) {
                 if let Ok(canon_anc) = fs::canonicalize(anc) {
                     if !canon_anc.starts_with(&self.canonical_root) {

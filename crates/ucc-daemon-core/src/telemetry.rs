@@ -94,6 +94,9 @@ struct TelemetryBootClockState {
 
 impl TelemetryBootClockState {
     fn record_boot_timestamp(&mut self, boot_ts: BootTimestamp) {
+        if boot_ts.boot_id == [0u8; 16] {
+            return;
+        }
         self.last_boot_timestamp = Some(match self.last_boot_timestamp {
             Some(prev) if prev.boot_id == boot_ts.boot_id => {
                 BootTimestamp::new(boot_ts.boot_id, prev.boot_ns.max(boot_ts.boot_ns))

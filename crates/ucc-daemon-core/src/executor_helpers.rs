@@ -303,11 +303,18 @@ impl ActionExecutor {
         &self,
         degrade_on_error: bool,
     ) -> Result<(), ActionError> {
-        const MAX_PASSES: usize = 8;
         let _fan_io = self
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.reconcile_temp_fan_curves_io_locked(degrade_on_error)
+    }
+
+    pub(crate) fn reconcile_temp_fan_curves_io_locked(
+        &self,
+        degrade_on_error: bool,
+    ) -> Result<(), ActionError> {
+        const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
         let mut cur_now_boot = self.clock.boot_now();
         let mut applied_any = false;
@@ -408,6 +415,61 @@ impl ActionExecutor {
         }
         self.mark_reconcile_partial_degraded();
         Ok(())
+    }
+
+    pub(crate) fn post_io_reconcile_temp_fan_locked(&self, target_key: Option<(u64, u64)>) -> bool {
+        let post_eff = self.lease_manager.effective_lease_dual(
+            &LeaseResource::TempFanCurves,
+            self.clock.awake_now().as_nanos(),
+            self.clock.boot_now(),
+        );
+        if temp_fan_lease_key(post_eff.as_ref()) == target_key {
+            return false;
+        }
+        let err = self.reconcile_temp_fan_curves_io_locked(true).is_err();
+        if err {
+            self.mark_reconcile_partial_degraded();
+        }
+        err || self.state_store.load().transition_status == TransitionStatus::PartialDegraded
+    }
+
+    pub(crate) fn commit_lease_resource_outcome(
+        &self,
+        resource: LeaseResource,
+        data: serde_json::Value,
+        reconcile_degraded: bool,
+    ) -> ActionOutcome {
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            match resource {
+                LeaseResource::TempFanCurves => {
+                    st.desired.revisions.cooling_gen =
+                        st.desired.revisions.cooling_gen.saturating_add(1);
+                }
+                LeaseResource::PowerInhibit => {
+                    st.desired.revisions.power_devices_gen =
+                        st.desired.revisions.power_devices_gen.saturating_add(1);
+                }
+                LeaseResource::TempProfile | LeaseResource::Custom(_) => {}
+            }
+            let commit_ns = self.clock.awake_now().as_nanos();
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
+        });
+        if reconcile_degraded {
+            let post_snap = self.state_store.load();
+            return ActionOutcome::PartiallyApplied {
+                details: serde_json::json!({
+                    "generation": rev,
+                    "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
+                    "transition_status": post_snap.transition_status.as_str(),
+                    "data": data,
+                }),
+            };
+        }
+        ActionOutcome::Applied {
+            generation: rev,
+            data,
+        }
     }
 }
 

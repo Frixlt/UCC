@@ -138,6 +138,7 @@ impl ActionExecutor {
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
         });
+        let mut reconcile_failed = false;
         if committed_profile {
             self.publish_profile_applied(effective_id.clone(), rev);
         } else if profile_changed
@@ -145,6 +146,7 @@ impl ActionExecutor {
                 .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
                 .is_err()
         {
+            reconcile_failed = true;
             self.mark_reconcile_partial_degraded();
         }
         let post_snap = self.state_store.load();
@@ -164,11 +166,15 @@ impl ActionExecutor {
         } else {
             json!({ "lease_id": handle.lease_id })
         };
-        if profile_changed && post_snap.applied.mode_reapply_pending {
+        let partial_degraded = !committed_profile
+            && profile_changed
+            && (reconcile_failed
+                || post_snap.transition_status == TransitionStatus::PartialDegraded);
+        if profile_changed && (post_snap.applied.mode_reapply_pending || partial_degraded) {
             ActionOutcome::PartiallyApplied {
                 details: json!({
                     "generation": final_rev,
-                    "mode_reapply_pending": true,
+                    "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
                     "transition_status": post_snap.transition_status.as_str(),
                     "data": data,
                 }),
@@ -495,7 +501,8 @@ impl ActionExecutor {
             );
         }
 
-        // F-12 / W5-08: Connect TempFanCurves lease to hardware port only when effective lease changed.
+        // F-12 / W5-08 / W8-03: Connect TempFanCurves lease to hardware port only when effective lease changed.
+        let mut fan_reconcile_degraded = false;
         if is_temp_fan {
             if let Some(eff_fan) = effective.as_ref() {
                 let target_key = temp_fan_lease_key(Some(eff_fan));
@@ -525,32 +532,18 @@ impl ActionExecutor {
                         return ActionOutcome::Rejected(err);
                     }
                     self.set_applied_temp_fan_key(target_key);
+                    fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
                 }
             }
         }
 
         // F-12: Commit StateStore revision for ALL LeaseResource mutations (TempFanCurves,
         // PowerInhibit, Custom).
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            match resource {
-                LeaseResource::TempFanCurves => {
-                    st.desired.revisions.cooling_gen =
-                        st.desired.revisions.cooling_gen.saturating_add(1);
-                }
-                LeaseResource::PowerInhibit => {
-                    st.desired.revisions.power_devices_gen =
-                        st.desired.revisions.power_devices_gen.saturating_add(1);
-                }
-                LeaseResource::TempProfile | LeaseResource::Custom(_) => {}
-            }
-            let commit_ns = self.clock.awake_now().as_nanos();
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
-        });
-        ActionOutcome::Applied {
-            generation: rev,
-            data: json!({ "lease_id": handle.lease_id }),
-        }
+        self.commit_lease_resource_outcome(
+            resource,
+            json!({ "lease_id": handle.lease_id }),
+            fan_reconcile_degraded,
+        )
     }
 
     pub(super) fn dispatch_release_lease(
@@ -692,7 +685,8 @@ impl ActionExecutor {
             };
         }
 
-        // F-12 / W5-08: Reconcile TempFanCurves release against hardware port only when effective lease changed.
+        // F-12 / W5-08 / W8-03: Reconcile TempFanCurves release against hardware port only when effective lease changed.
+        let mut fan_reconcile_degraded = false;
         if resource == LeaseResource::TempFanCurves {
             let _late_fan_io = if _fan_io.is_none() {
                 Some(
@@ -745,29 +739,15 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(err);
                 }
                 self.set_applied_temp_fan_key(target_key);
+                fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
             }
         }
 
         // F-12: Commit StateStore revision for ALL released LeaseResource mutations.
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            match resource {
-                LeaseResource::TempFanCurves => {
-                    st.desired.revisions.cooling_gen =
-                        st.desired.revisions.cooling_gen.saturating_add(1);
-                }
-                LeaseResource::PowerInhibit => {
-                    st.desired.revisions.power_devices_gen =
-                        st.desired.revisions.power_devices_gen.saturating_add(1);
-                }
-                LeaseResource::TempProfile | LeaseResource::Custom(_) => {}
-            }
-            let commit_ns = self.clock.awake_now().as_nanos();
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
-        });
-        ActionOutcome::Applied {
-            generation: rev,
-            data: json!({ "released_lease_id": handle_id }),
-        }
+        self.commit_lease_resource_outcome(
+            resource,
+            json!({ "released_lease_id": handle_id }),
+            fan_reconcile_degraded,
+        )
     }
 }
