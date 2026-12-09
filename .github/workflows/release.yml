@@ -92,8 +92,6 @@ jobs:
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -605,7 +603,7 @@ jobs:
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
-          key: release-cmake-RelWithDebInfo
+          key: cmake-RelWithDebInfo
 
       - name: Build RelWithDebInfo ucc-gui, verify ldd & run full CTest
         env:
@@ -676,8 +674,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-rust-msrv-1.89.0
+          shared-key: rust-msrv-1.89.0
           save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
 
       - name: Check workspace targets (MSRV)
         run: cargo check --workspace --all-targets --locked
@@ -708,7 +709,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-win-msvc-native-v3
+          shared-key: win-msvc-native-v3
           save-if: "false"
           workspaces: |
             . -> target
