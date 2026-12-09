@@ -11,7 +11,7 @@ import unittest
 
 _ENV_CHECKER = os.environ.get('UCC_IMPORT_CHECK_BIN')
 CHECKER = Path(_ENV_CHECKER) if _ENV_CHECKER else None
-_IN_CI = bool(os.environ.get('CI'))
+_IN_CI = os.environ.get('CI', '').strip().lower() not in {'', '0', 'false', 'no'}
 
 
 @unittest.skipUnless(CHECKER is not None or _IN_CI, 'UCC_IMPORT_CHECK_BIN not configured')
@@ -70,7 +70,7 @@ class ImportCheckTest(unittest.TestCase):
                     settings['powerDevices']['devices'] = [{'path': '/etc/shadow'}]
                 res = self.check(settings)
                 self.assertEqual(res.returncode, 1, res.stderr)
-                self.assertTrue((res.stderr or res.stdout).strip(), 'expected diagnostic output on exit 1')
+                self.assertTrue(res.stderr.strip() or res.stdout.strip(), 'expected diagnostic output on exit 1')
 
 
 if __name__ == '__main__':

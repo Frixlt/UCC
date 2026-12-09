@@ -725,7 +725,7 @@ verify_pacman_db_contents() {
     exit 1
   fi
   for entry in "${desc_entries[@]}"; do
-    if [[ ! "$entry" =~ ^[^/*?\[]+/desc$ ]]; then
+    if [[ ! "$entry" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*/desc$ ]]; then
       echo "ERROR: unexpected desc entry path '${entry}' in ucc-rusted.db.tar.gz" >&2
       exit 1
     fi
@@ -762,14 +762,14 @@ verify_pacman_db_contents() {
     awk -v target="%${field}%" '
       /^%[A-Z0-9_]+%$/ {
         seen[$0]++
-        if (seen[$0] > 1) { exit 3 }
+        if (seen[$0] > 1) { err = 1; exit 3 }
         if ($0 == target) {
-          if (getline val <= 0) { exit 4 }
+          if (getline val <= 0 || val == "" || val ~ /^%[A-Z0-9_]+%$/) { err = 1; exit 4 }
           out = val
         }
       }
       END {
-        if (out != "") { print out }
+        if (!err && out != "") { print out }
       }
     ' <<<"$content"
   }
