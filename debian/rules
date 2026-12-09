@@ -55,6 +55,8 @@ endif
 
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/tmp
+	# Avoid Lintian extra-license-file; licensing is documented in debian/copyright.
+	rm -f debian/tmp/usr/share/doc/ucc/LICENSE debian/tmp/usr/share/doc/ucc/COPYING
 	"$(RUST_TARGET_DIR)/release/xtask" install-runtime debian/tmp/usr "$(RUST_TARGET_DIR)/release"
 	# Create configuration directory
 	mkdir -p debian/tmp/etc/ucc

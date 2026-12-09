@@ -68,14 +68,8 @@ if( UCC_WERROR )
   add_compile_options( -Werror )
 endif()
 
-string(TOUPPER "${CMAKE_BUILD_TYPE}" _ucc_build_type_upper)
-if(_ucc_build_type_upper STREQUAL "DEBUG")
-  add_compile_options(-O0 -g3)
-elseif(_ucc_build_type_upper STREQUAL "RELEASE")
-  add_compile_options(-O3)
-elseif(_ucc_build_type_upper STREQUAL "RELWITHDEBINFO")
-  add_compile_options(-O2 -g)
-endif()
+# Rely on CMake's standard CMAKE_CXX_FLAGS_<CONFIG> defaults so distribution
+# CXXFLAGS (makepkg.conf, RPM_OPT_FLAGS, DEB_BUILD_OPTIONS=noopt) take precedence.
 
 # Find dependencies
 find_package( Qt6 REQUIRED COMPONENTS
