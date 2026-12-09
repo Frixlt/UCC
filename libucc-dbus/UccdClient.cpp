@@ -33,6 +33,7 @@
 #include <QVariantMap>
 #include <QtGlobal>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 
@@ -56,9 +57,15 @@ static std::optional< bool > parseEnvBool( const QString &raw )
 
 ResolvedDbusTarget resolveDbusTarget()
 {
-  const QString customService = qEnvironmentVariable( "UCCD_DBUS_SERVICE" ).trimmed();
+  const char *rawService = std::getenv( "UCCD_DBUS_SERVICE" );
+  const char *rawSession = std::getenv( "UCCD_DBUS_SESSION" );
+  if ( ( !rawService || !*rawService ) && ( !rawSession || !*rawSession ) )
+    return ResolvedDbusTarget{ dbusService(), false };
+
+  const QString customService =
+    rawService ? QString::fromLocal8Bit( rawService ).trimmed() : QString();
   const std::optional< bool > sessionOverride =
-    parseEnvBool( qEnvironmentVariable( "UCCD_DBUS_SESSION" ) );
+    rawSession ? parseEnvBool( QString::fromLocal8Bit( rawSession ) ) : std::nullopt;
   const bool useSession = sessionOverride.value_or( !customService.isEmpty() );
   const QString serviceName = customService.isEmpty() ? dbusService() : customService;
   return ResolvedDbusTarget{ serviceName, useSession };

@@ -549,8 +549,8 @@ impl UccdFacade {
             .atomics
             .next_correlation_id
             .fetch_add(1, Ordering::Relaxed);
-        self.executor
-            .set_read_only_preview(ucc_config::is_read_only_preview());
+        let read_only_preview = ucc_config::is_read_only_preview();
+        self.executor.set_read_only_preview(read_only_preview);
         let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
             ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
@@ -570,7 +570,7 @@ impl UccdFacade {
                 )),
             });
         }
-        if ucc_config::is_read_only_preview() && !request.payload.is_read_only_preview_exempt() {
+        if read_only_preview && !request.payload.is_read_only_preview_exempt() {
             return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,

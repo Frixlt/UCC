@@ -1792,6 +1792,29 @@ private slots:
     emit m_client->connectionStatusChanged(true);
     QTRY_COMPARE_WITH_TIMEOUT(label->text(), QStringLiteral("Hardware Baseline (Unapplied)"), 3000);
   }
+
+  void testR10_1SetActiveCustomProfileUsesSetActiveProfile() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([{"id":"powersave","name":"Power Save"}])")});
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([{"id":"custom-gaming","name":"Custom Gaming"}])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"powersave","name":"Power Save"})")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    QSignalSpy refreshSpy(&pm, &ucc::ProfileManager::refreshCompleted);
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    pm.setActiveProfile(QStringLiteral("custom-gaming"));
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value(QStringLiteral("writes")).toArray().contains(QStringLiteral("SetActiveProfile")),
+        3000);
+    const QJsonArray writes = stats().value(QStringLiteral("writes")).toArray();
+    QVERIFY(writes.contains(QStringLiteral("SetActiveProfile")));
+    QVERIFY(!writes.contains(QStringLiteral("ApplyProfile")));
+  }
 };
 
 int main(int argc, char **argv) {

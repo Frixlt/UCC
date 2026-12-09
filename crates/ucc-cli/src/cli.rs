@@ -100,7 +100,7 @@ pub fn parse_valid_json(raw: &str) -> Result<String, String> {
             ucc_dbus::MAX_JSON_PAYLOAD_BYTES
         ));
     }
-    serde_json::from_str::<serde_json::Value>(raw)
+    serde_json::from_str::<serde::de::IgnoredAny>(raw)
         .map(|_| raw.to_string())
         .map_err(|e| format!("invalid JSON: {e}"))
 }

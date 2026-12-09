@@ -183,13 +183,41 @@ fn parse_boot_id_hex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+struct Fnv1a64Writer(u64);
+
+impl Fnv1a64Writer {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
     }
-    hash
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::io::Write for Fnv1a64Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hasher = Fnv1a64Writer::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
@@ -200,18 +228,16 @@ fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
         },
         None => None,
     };
-    let Ok(entry_json) = serde_json::to_vec(&rec.entry) else {
-        return false;
-    };
-    let boot_len = if boot_id_bytes.is_some() { 16 } else { 0 };
-    let mut payload = Vec::with_capacity(10 + boot_len + entry_json.len());
-    payload.extend_from_slice(&rec.schema_version.to_le_bytes());
-    payload.extend_from_slice(&rec.tx_id.to_le_bytes());
+    let mut hasher = Fnv1a64Writer::new();
+    hasher.update(&rec.schema_version.to_le_bytes());
+    hasher.update(&rec.tx_id.to_le_bytes());
     if let Some(ref bid) = boot_id_bytes {
-        payload.extend_from_slice(bid);
+        hasher.update(bid);
     }
-    payload.extend_from_slice(&entry_json);
-    journal_fnv1a_64(&payload) == rec.checksum_fnv64
+    if serde_json::to_writer(&mut hasher, &rec.entry).is_err() {
+        return false;
+    }
+    hasher.finish() == rec.checksum_fnv64
 }
 
 #[cfg(unix)]
@@ -424,20 +450,21 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
             u64,
             std::collections::BTreeSet<String>,
         > = std::collections::BTreeMap::new();
-        for (&tx_id, latest_ops) in &by_tx {
+        for (tx_id, latest_ops) in by_tx {
+            let mut has_uncompensated_superseded = false;
             let latest_entries: Vec<ucc_contracts::JournalEntry> = latest_ops
-                .values()
-                .map(|(e, mutated)| {
-                    let mut entry = e.clone();
-                    if entry.state == ucc_contracts::WriteState::Superseded && !*mutated {
-                        entry.state = ucc_contracts::WriteState::ConfirmedNotApplied;
+                .into_values()
+                .map(|(mut entry, mutated)| {
+                    if entry.state == ucc_contracts::WriteState::Superseded {
+                        if mutated {
+                            has_uncompensated_superseded = true;
+                        } else {
+                            entry.state = ucc_contracts::WriteState::ConfirmedNotApplied;
+                        }
                     }
                     entry
                 })
                 .collect();
-            let has_uncompensated_superseded = latest_ops
-                .values()
-                .any(|(e, m)| *m && e.state == ucc_contracts::WriteState::Superseded);
             let outcome = ucc_contracts::compute_tx_outcome(&latest_entries);
             if has_uncompensated_superseded
                 || matches!(

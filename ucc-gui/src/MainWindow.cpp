@@ -2790,7 +2790,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   const bool isActiveProfile = ( profileId == m_profileManager->activeProfileId() );
   const std::optional< bool > cachedAutoControlWC =
     ( m_initializing && isActiveProfile ) ? m_profileManager->activeAutoControlWC() : std::nullopt;
-  if ( isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
+  if ( m_waterCoolerSupported && isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
   {
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
@@ -2934,7 +2934,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       if ( m_dashboardTab )
         m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
     }
-    if ( m_UccdClient && m_UccdClient->isConnected() )
+    if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
     {
       const quint64 wcGen = ++m_wcEnableReadGen;
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},

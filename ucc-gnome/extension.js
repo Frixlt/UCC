@@ -158,7 +158,7 @@ class UccIndicator extends PanelMenu.Button {
             if (open && !this._destroyed && this.visible) {
                 if (this._state.connected) {
                     this._startTimers();
-                    if (!this._profilesLoaded || this._activeTab === 'profile') {
+                    if (this._activeTab === 'profile') {
                         this._loadProfiles();
                     }
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
@@ -190,7 +190,7 @@ class UccIndicator extends PanelMenu.Button {
                 this._loadCapabilities();
                 if (this.menu?.isOpen) {
                     this._startTimers();
-                    this._loadProfiles();
+                    if (this._activeTab === 'profile') this._loadProfiles();
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
                     this._pollSlowState();
                 }
@@ -200,7 +200,6 @@ class UccIndicator extends PanelMenu.Button {
             }
         });
 
-        this.connect('destroy', () => this._cleanup());
     }
 
     // Popup layout
@@ -447,6 +446,7 @@ class UccIndicator extends PanelMenu.Button {
         this._fnLockSwitch.connect('clicked', async () => {
             const val = this._fnLockSwitch.checked;
             const prev = this._state.fnLock;
+            this._fnLockSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._fnLockReqSeq = (this._fnLockReqSeq ?? 0) + 1);
             this._beginWrite('fnLock');
@@ -483,6 +483,7 @@ class UccIndicator extends PanelMenu.Button {
         this._webcamSwitch.connect('clicked', async () => {
             const val = this._webcamSwitch.checked;
             const prev = this._state.webcamEnabled;
+            this._webcamSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._webcamReqSeq = (this._webcamReqSeq ?? 0) + 1);
             this._beginWrite('webcam');
@@ -604,6 +605,7 @@ class UccIndicator extends PanelMenu.Button {
         this._wcEnableSwitch.connect('clicked', async () => {
             const val = this._wcEnableSwitch.checked;
             const prev = this._state.wcEnabled;
+            this._wcEnableSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._wcEnableReqSeq = (this._wcEnableReqSeq ?? 0) + 1);
             this._beginWrite('wcEnable');
@@ -692,6 +694,9 @@ class UccIndicator extends PanelMenu.Button {
             btn._voltageCode = code;
             btn.connect('clicked', async () => {
                 const prev = this._state.wcPumpVoltageCode;
+                for (const b of this._pumpVoltageButtons) {
+                    b.checked = (b._voltageCode === code);
+                }
                 const generation = this._connectionGeneration;
                 const seq = (this._wcPumpReqSeq = (this._wcPumpReqSeq ?? 0) + 1);
                 this._beginWrite('wcPump');
@@ -728,6 +733,7 @@ class UccIndicator extends PanelMenu.Button {
         this._wcLedSwitch.connect('clicked', async () => {
             const val = this._wcLedSwitch.checked;
             const prev = this._state.wcLedEnabled;
+            this._wcLedSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._wcLedReqSeq = (this._wcLedReqSeq ?? 0) + 1);
             const ok = val
@@ -1247,17 +1253,22 @@ class UccIndicator extends PanelMenu.Button {
 
     _pollMetrics() {
         const wcSupported = this._state.waterCoolerSupported !== false;
+        const hasCombinedFan = 'getFanMetrics' in this._client && typeof this._client.getFanMetrics === 'function';
         const hasCombinedGpu = 'getGpuMetrics' in this._client && typeof this._client.getGpuMetrics === 'function';
         return this._readState('metrics', () => Promise.all([
-            this._client.getCpuTemperature(),
             this._client.getCpuFrequency(),
             this._client.getCpuPower(),
-            this._client.getFanSpeedRPM(),
-            this._client.getGpuFanSpeedRPM(),
-            this._client.getFanSpeedPercent(),
-            this._client.getGpuFanSpeedPercent(),
             wcSupported ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(-1),
             wcSupported ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(-1),
+            ...(hasCombinedFan
+                ? [this._client.getFanMetrics()]
+                : [
+                    this._client.getCpuTemperature(),
+                    this._client.getFanSpeedRPM(),
+                    this._client.getGpuFanSpeedRPM(),
+                    this._client.getFanSpeedPercent(),
+                    this._client.getGpuFanSpeedPercent(),
+                ]),
             ...(hasCombinedGpu
                 ? [this._client.getGpuMetrics()]
                 : [
@@ -1265,10 +1276,20 @@ class UccIndicator extends PanelMenu.Button {
                     this._client.getGpuFrequency(),
                     this._client.getGpuPower(),
                 ]),
-        ]), ([cpuTemp, cpuFreq, cpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel, gpuOrTemp, gpuFreqVal, gpuPowerVal]) => {
+        ]), (results) => {
+            const [cpuFreq, cpuPower, wcFanSpeed, wcPumpLevel] = results;
+            let idx = 4;
+            let cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct;
+            if (hasCombinedFan) {
+                ({ cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct } =
+                    results[idx++] ?? { cpuTemp: -1, cpuFanRPM: -1, gpuFanRPM: -1, cpuFanPct: -1, gpuFanPct: -1 });
+            } else {
+                [cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct] = results.slice(idx, idx + 5);
+                idx += 5;
+            }
             const { gpuTemp, gpuFreq, gpuPower } = hasCombinedGpu
-                ? (gpuOrTemp ?? { gpuTemp: -1, gpuFreq: -1, gpuPower: -1 })
-                : { gpuTemp: gpuOrTemp, gpuFreq: gpuFreqVal, gpuPower: gpuPowerVal };
+                ? (results[idx] ?? { gpuTemp: -1, gpuFreq: -1, gpuPower: -1 })
+                : { gpuTemp: results[idx], gpuFreq: results[idx + 1], gpuPower: results[idx + 2] };
             Object.assign(this._state, {cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel});
             this._updateDashboard();
         });
@@ -1276,7 +1297,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _pollSlowState() {
         if (!this._capabilitiesLoaded) this._loadCapabilities();
-        if (!this._profilesLoaded) this._loadProfiles();
+        if (!this._profilesLoaded && this._activeTab === 'profile') this._loadProfiles();
         if (this._pendingReads.has('slow')) {
             if (!this._destroyed && this._client.connected) {
                 this._slowPollQueued = true;
@@ -1603,6 +1624,11 @@ class UccIndicator extends PanelMenu.Button {
             }
             this._tabs = {};
         }
+    }
+
+    _onDestroy() {
+        this._cleanup();
+        super._onDestroy?.();
     }
 
     destroy() {

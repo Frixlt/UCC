@@ -789,10 +789,14 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   }
 
   const bool needsFullRefresh = m_defaultProfilesData.isEmpty();
+  bool triggeredFullRefresh = false;
   if ( needsFullRefresh )
   {
     if ( m_inFlightFullRefreshes == 0 )
+    {
+      triggeredFullRefresh = true;
       refreshAsync( true );
+    }
   }
   else
     updateActiveProfileIndex();
@@ -832,7 +836,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   if ( fpChanged )
     emit activeFanProfileChanged( fpId );
 
-  if ( m_client && m_client->isConnected() )
+  if ( !triggeredFullRefresh && m_client && m_client->isConnected() )
   {
     QPointer< ProfileManager > self( this );
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
@@ -918,10 +922,7 @@ void ProfileManager::updateAllProfiles()
     const int newActiveIdx = !m_activeProfileId.isEmpty()
       ? static_cast< int >( m_allProfileIds.indexOf( m_activeProfileId ) )
       : -1;
-    if ( newActiveIdx >= 0 )
-      m_activeProfileIndex = newActiveIdx;
-    else if ( m_activeProfileIndex >= m_allProfileIds.size() )
-      m_activeProfileIndex = m_allProfileIds.isEmpty() ? -1 : 0;
+    m_activeProfileIndex = newActiveIdx;
     emit allProfilesChanged();
     if ( m_activeProfileIndex != prevActiveIdx )
       emit activeProfileIndexChanged();

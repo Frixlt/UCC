@@ -393,6 +393,32 @@ export class UccdClient {
             ?? -1;
     }
 
+    async getFanMetrics() {
+        const [cpu, gpu1, gpu2] = await Promise.all([
+            this._call('GetFanDataCPU'),
+            this._call('GetFanDataGPU1'),
+            this._call('GetFanDataGPU2'),
+        ]);
+        const cpuTemp = this._extractFanData(cpu, 'temp') ?? -1;
+        const cpuFanRPM = this._extractFanData(cpu, 'realRpm')
+            ?? this._extractFanData(cpu, 'rpm')
+            ?? -1;
+        const cpuFanPct = this._extractFanData(cpu, 'speed') ?? -1;
+        const g1Rpm = this._extractFanData(gpu1, 'realRpm')
+            ?? this._extractFanData(gpu1, 'rpm');
+        const g2Rpm = this._extractFanData(gpu2, 'realRpm')
+            ?? this._extractFanData(gpu2, 'rpm');
+        const gpuFanRPM = (g1Rpm !== null && g2Rpm !== null)
+            ? Math.round((g1Rpm + g2Rpm) / 2)
+            : (g1Rpm ?? g2Rpm ?? -1);
+        const g1Pct = this._extractFanData(gpu1, 'speed');
+        const g2Pct = this._extractFanData(gpu2, 'speed');
+        const gpuFanPct = (g1Pct !== null && g2Pct !== null)
+            ? Math.round((g1Pct + g2Pct) / 2)
+            : (g1Pct ?? g2Pct ?? -1);
+        return { cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct };
+    }
+
     async getFanSpeedRPM() {
         const outer = await this._call('GetFanDataCPU');
         return this._extractFanData(outer, 'realRpm')

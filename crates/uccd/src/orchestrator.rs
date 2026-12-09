@@ -345,6 +345,9 @@ async fn unregister_uccd_paths(connection: &zbus::Connection) {
 }
 
 async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignalEvent) {
+    if matches!(event, DbusSignalEvent::LockSessionsRequested) {
+        return;
+    }
     let server = connection.object_server();
     for path in [DBUS_PATH, DBUS_PATH_ALT] {
         if let Ok(iface) = server

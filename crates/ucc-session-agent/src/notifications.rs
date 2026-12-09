@@ -217,12 +217,15 @@ pub async fn notifications_inhibited(
 }
 
 fn compositor_cmd_timeout() -> std::time::Duration {
-    let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|ms| ms.max(50))
-        .unwrap_or(1500);
-    std::time::Duration::from_millis(ms)
+    static CACHED: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.max(50))
+            .unwrap_or(1500);
+        std::time::Duration::from_millis(ms)
+    })
 }
 
 async fn run_compositor_command(

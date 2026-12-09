@@ -1922,7 +1922,12 @@ mod win32 {
                         max: max_bytes,
                     });
                 }
-                let mut line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let mut line_bytes: Vec<u8> = if pos + 1 == pending.len() {
+                    std::mem::take(pending)
+                } else {
+                    let rest = pending.split_off(pos + 1);
+                    std::mem::replace(pending, rest)
+                };
                 if line_bytes.ends_with(b"\n") {
                     line_bytes.pop();
                 }
