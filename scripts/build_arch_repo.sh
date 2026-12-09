@@ -292,6 +292,7 @@ run_build_only() {
   fi
 
   WORK_DIR="$(mktemp -d /tmp/ucc-arch-build.XXXXXX)"
+  WORK_DIR="$(readlink -f "$WORK_DIR")"
   mkdir -p \
     "${WORK_DIR}/ucc-rusted" \
     "${WORK_DIR}/pkgs/ucc-rusted" \

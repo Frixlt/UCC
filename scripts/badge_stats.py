@@ -289,7 +289,7 @@ def parse_dbus_interface(text: str) -> DbusApiStats:
 
 
 GIT_SUBPROCESS_TIMEOUT_SECS = 30
-SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:\s*[A-Za-z0-9]")
+SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:[ \t]*(?:\([ \t]*)*[A-Za-z0-9]")
 
 
 def _clean_git_env() -> dict[str, str]:

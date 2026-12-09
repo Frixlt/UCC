@@ -172,7 +172,17 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
     return True
 
 
+def _find_git_safe_dir(repo_root: pathlib.Path) -> pathlib.Path:
+    resolved = repo_root.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return resolved
+
+
 def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
+    resolved_root = repo_root.resolve()
+    safe_dir = _find_git_safe_dir(resolved_root)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         {
@@ -183,7 +193,16 @@ def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
         }
     )
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=true", "-C", str(repo_root), *args],
+        [
+            "git",
+            "-c",
+            f"safe.directory={safe_dir}",
+            "-c",
+            "core.quotePath=true",
+            "-C",
+            str(resolved_root),
+            *args,
+        ],
         check=True,
         capture_output=True,
         stdin=subprocess.DEVNULL,

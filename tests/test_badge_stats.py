@@ -1914,7 +1914,15 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             badge_stats.SPDX_HEADER_RE.search("/* SPDX-License-Identifier: */")
         )
         self.assertIsNone(
+            badge_stats.SPDX_HEADER_RE.search("/* SPDX-License-Identifier: () */")
+        )
+        self.assertIsNone(
             badge_stats.SPDX_HEADER_RE.search("# SPDX-License-Identifier:   ")
+        )
+        self.assertIsNotNone(
+            badge_stats.SPDX_HEADER_RE.search(
+                "// SPDX-License-Identifier: (GPL-3.0-or-later OR MIT)"
+            )
         )
         self.assertIsNotNone(
             badge_stats.SPDX_HEADER_RE.search("// SPDX-License-Identifier: GPL-3.0-or-later")
