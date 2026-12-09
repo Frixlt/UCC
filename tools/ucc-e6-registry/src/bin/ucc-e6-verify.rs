@@ -893,7 +893,15 @@ mod tests {
             .status()
         {
             Ok(status) => status,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if std::env::var_os("CI").is_some()
+                    || std::env::var_os("UCC_REQUIRE_MKFIFO_TESTS").is_some()
+                {
+                    panic!("mkfifo binary is required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}");
+                }
+                eprintln!("skipping FIFO test: mkfifo not found in PATH ({e})");
+                return;
+            }
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         };
         assert!(

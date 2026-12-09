@@ -157,10 +157,7 @@ pub enum KeyStatus {
 
 /// Computes the canonical composite key fingerprint per RFC §2.2:
 /// `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`.
-pub fn compute_hybrid_key_fingerprint(
-    ed25519_pk: &[u8; ED25519_PUBLIC_KEY_LEN],
-    ml_dsa_87_pk: &[u8; ML_DSA_87_PUBLIC_KEY_LEN],
-) -> String {
+fn compute_hybrid_key_fingerprint_slices(ed25519_pk: &[u8], ml_dsa_87_pk: &[u8]) -> String {
     let mut buf = Vec::with_capacity(
         lp_len("ed25519".len()) + ed25519_pk.len() + lp_len("ml-dsa-87".len()) + ml_dsa_87_pk.len(),
     );
@@ -169,6 +166,13 @@ pub fn compute_hybrid_key_fingerprint(
     push_lp_str(&mut buf, "ml-dsa-87");
     buf.extend_from_slice(ml_dsa_87_pk);
     digest_to_hex(&sha256(&buf))
+}
+
+pub fn compute_hybrid_key_fingerprint(
+    ed25519_pk: &[u8; ED25519_PUBLIC_KEY_LEN],
+    ml_dsa_87_pk: &[u8; ML_DSA_87_PUBLIC_KEY_LEN],
+) -> String {
+    compute_hybrid_key_fingerprint_slices(ed25519_pk, ml_dsa_87_pk)
 }
 
 /// Public trust-anchor metadata for a registered v3 composite (`ML-DSA-87 + Ed25519`) signing key.
@@ -418,11 +422,7 @@ impl MaintainerSigner {
     pub fn key_fingerprint_sha256(&self) -> String {
         let ed_pk = self.ed25519_signing_key.verifying_key().to_bytes();
         let ml_pk = self.ml_dsa_87_signing_key.verifying_key().encode();
-        let ml_pk_arr: &[u8; ML_DSA_87_PUBLIC_KEY_LEN] = ml_pk
-            .as_slice()
-            .try_into()
-            .expect("ML-DSA-87 encoded verifying key length is ML_DSA_87_PUBLIC_KEY_LEN");
-        compute_hybrid_key_fingerprint(&ed_pk, ml_pk_arr)
+        compute_hybrid_key_fingerprint_slices(&ed_pk, ml_pk.as_slice())
     }
 
     /// Produces a deterministic hybrid (`Ed25519 + ML-DSA-87`, `ctx = b""`) signature over `payload`.
@@ -1428,7 +1428,13 @@ impl UpgradeBundleV2ToV3 {
                                     ),
                                 });
                             }
-                            KeyStatus::Active => unreachable!("Active v2 rejected above"),
+                            KeyStatus::Active => {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: "legacy v2 continuity anchor must not be Active"
+                                        .to_string(),
+                                });
+                            }
                         }
                         saw_v2_anchor = true;
                     }
@@ -1890,8 +1896,14 @@ impl TrustedE6Registry {
             allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.keys.insert(key_id.clone(), rec);
-        Ok(&self.keys[&key_id])
+        match self.keys.entry(key_id) {
+            std::collections::btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(rec)),
+            std::collections::btree_map::Entry::Occupied(occupied) => {
+                Err(RegistryError::DuplicateKeyId {
+                    key_id: occupied.key().clone(),
+                })
+            }
+        }
     }
 
     /// Atomically rotates an active key to `RotatedOut` and activates a replacement composite
@@ -1989,8 +2001,14 @@ impl TrustedE6Registry {
             allowed_capability_prefixes: new_allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.keys.insert(new_key_id.clone(), rec);
-        Ok(&self.keys[&new_key_id])
+        match self.keys.entry(new_key_id) {
+            std::collections::btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(rec)),
+            std::collections::btree_map::Entry::Occupied(occupied) => {
+                Err(RegistryError::DuplicateKeyId {
+                    key_id: occupied.key().clone(),
+                })
+            }
+        }
     }
 
     /// Permanently revokes a key and purges all records signed by it so subsequent revocation
@@ -6894,7 +6912,15 @@ mod tests {
             .status()
         {
             Ok(status) => status,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::env::var_os("CI").is_some()
+                    || std::env::var_os("UCC_REQUIRE_MKFIFO_TESTS").is_some()
+                {
+                    panic!("mkfifo binary is required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}");
+                }
+                eprintln!("skipping FIFO test: mkfifo not found in PATH ({e})");
+                return;
+            }
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         };
         assert!(
