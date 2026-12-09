@@ -1230,3 +1230,204 @@ fn w9_09_tx_journal_all_zero_boot_id_normalized_fail_closed() {
     assert_eq!(rep.unresolved_prior_boot_tx_ids, vec![7]);
     assert!(rep.unresolved_current_boot_tx_ids.is_empty());
 }
+
+#[test]
+fn w10_04_tx_commit_does_not_mark_converged_when_domain_poisoned_or_thermal_emergency() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_core::execution::TxOutcome;
+    use ucc_daemon_core::{
+        HardwareDomain, HardwareHealth, PersistOutcome, ProfileTxEngine, StepApplyOutcome,
+        StepError, ThermalSafetyState, TransitionStatus, TxJournal, TxRequest, TxStep,
+    };
+
+    struct OkStep(&'static str, HardwareDomain);
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey(self.0.into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            self.1
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::Bool(true),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w10_04.jsonl")));
+    let store = Arc::new(StateStore::default());
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    store.commit_transition(|st| {
+        st.observed
+            .set_domain_health_preserving_poison("ec", HardwareHealth::Poisoned);
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+
+    let rep = engine.execute(
+        TxRequest {
+            target_profile_id: "perf".to_string(),
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(OkStep("cpu.gov", HardwareDomain::SysfsCpu))],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert_eq!(rep.outcome, TxOutcome::Committed);
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "Poisoned domain must block TransitionStatus::Converged in commit_persist_state"
+    );
+
+    let store2 = Arc::new(StateStore::default());
+    let engine2 = ProfileTxEngine::new(Arc::clone(&store2), Arc::clone(&journal));
+    store2.commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Emergency;
+        *st.transition_status = TransitionStatus::InProgress;
+    });
+    let rep2 = engine2.execute(
+        TxRequest {
+            target_profile_id: "quiet".to_string(),
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(OkStep("cpu.gov", HardwareDomain::SysfsCpu))],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert_eq!(rep2.outcome, TxOutcome::Committed);
+    assert_eq!(
+        store2.load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "ThermalSafetyState::Emergency must block TransitionStatus::Converged"
+    );
+}
+
+#[test]
+fn w10_05_p0_ec_timeout_in_pending_poisons_shared_ec_acpi_domains() {
+    use std::sync::Barrier;
+    use ucc_daemon_core::{
+        ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
+        HardwareHealth,
+    };
+
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    struct ReleaseGuard(Option<Arc<Barrier>>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+
+    let s = Arc::clone(&started);
+    let r = Arc::clone(&release);
+    let arb = Arc::clone(&arbiter);
+    let t = std::thread::spawn(move || {
+        arb.execute_sync(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(5),
+            move |_| {
+                s.wait();
+                r.wait();
+            },
+        )
+    });
+    started.wait();
+    let _guard = ReleaseGuard(Some(Arc::clone(&release)));
+
+    let p0_res = arbiter.execute_sync(
+        HardwareDomain::Ec,
+        ArbiterPriority::P0Safety,
+        None,
+        Duration::from_millis(30),
+        |_| {},
+    );
+    assert!(matches!(p0_res, Err(ArbiterError::TimedOut { .. })));
+
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Poisoned
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::HidLighting),
+        HardwareHealth::Poisoned,
+        "P0Safety Ec timeout in TASK_PENDING must poison conflicting HidLighting on EcAcpi"
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsDevice),
+        HardwareHealth::Poisoned,
+        "P0Safety Ec timeout in TASK_PENDING must poison conflicting SysfsDevice on EcAcpi"
+    );
+    drop(_guard);
+    let _ = t.join();
+}
+
+#[test]
+fn w10_06_power_state_revocation_prevents_removed_snapshot_resurrection() {
+    use ucc_daemon_core::LeaseQuotas;
+
+    let lm = LeaseManager::new(LeaseQuotas::default());
+    let auth = user_auth(1000);
+    let boot = BootTimestamp::new([0xAA; 16], 1_000);
+
+    let (handle, _) = lm
+        .acquire_with_deadline(
+            LeaseRequest {
+                principal: auth.principal.clone(),
+                session: None,
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                is_active_console: true,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: true,
+                payload: json!({ "profile_id": "turbo" }),
+            },
+            1_000,
+            boot,
+            false,
+        )
+        .expect("acquire");
+
+    let snap = lm
+        .release_authorized_with_snapshot_dual(handle.lease_id, &auth, 2_000, boot)
+        .expect("release with snapshot");
+
+    let _ = lm.revoke_power_state_bound_dual(3_000, boot);
+
+    lm.restore_removed_snapshots_at_dual(vec![snap], Some(4_000), Some(boot));
+
+    assert!(
+        lm.effective_lease_dual(&LeaseResource::TempProfile, 4_000, boot)
+            .is_none(),
+        "lease with revoke_on_power_state_change must NOT be resurrected after power-state revocation"
+    );
+}

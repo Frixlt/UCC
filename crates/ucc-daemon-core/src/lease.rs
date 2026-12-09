@@ -262,6 +262,7 @@ impl LeaseManager {
                     replaced_by_seq: acquired_seq,
                 },
                 deadline: prev_deadline,
+                captured_power_epoch: st.power_state_revocation_epoch,
             });
         if is_core {
             st.core_lease_ids.insert(lease_id);
@@ -324,6 +325,7 @@ impl LeaseManager {
             handle: removed,
             is_core,
             deadline,
+            captured_power_epoch: st.power_state_revocation_epoch,
         })
     }
 

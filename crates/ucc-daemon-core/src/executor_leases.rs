@@ -633,7 +633,7 @@ impl ActionExecutor {
             let rec = if _profile_io.is_some() {
                 self.reconcile_temp_profile_io_locked(now_ns, now_boot, false)
             } else {
-                self.reconcile_temp_profile_io(now_ns, now_boot, false)
+                self.reconcile_temp_profile_io(false)
             };
             return match rec {
                 Ok(rec_out) => {

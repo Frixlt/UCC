@@ -17,7 +17,7 @@ use ucc_contracts::{
     GetDiagnosticsResponseDto, LeaseResource, OwnershipState, SessionIdentity, SystemEvent,
     TrustZone, CONTRACT_VERSION,
 };
-use ucc_core::clock::{BootTimestamp, DeterministicClock};
+use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
@@ -334,7 +334,7 @@ impl ActionExecutor {
     /// reconciles `TempProfile` and `TempFanCurves` hardware state (`F-05`, `F-11`, `R5-5`).
     pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
-        let (now_ns, now_boot, needs_temp, needs_fan) = {
+        let (needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -347,7 +347,7 @@ impl ActionExecutor {
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
             let needs_temp = self.needs_temp_profile_reconcile(temp_expired, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan_expired, now_ns, now_boot);
-            (now_ns, now_boot, needs_temp, needs_fan)
+            (needs_temp, needs_fan)
         };
         let fan_res = if needs_fan {
             self.reconcile_temp_fan_curves_io(true)
@@ -355,8 +355,7 @@ impl ActionExecutor {
             Ok(())
         };
         let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
-                .map(|r| r.applied)
+            self.reconcile_temp_profile_io(true).map(|r| r.applied)
         } else {
             Ok(None)
         };
@@ -371,7 +370,7 @@ impl ActionExecutor {
     /// `TempFanCurves` state (`F-11`, `R5-5`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
-        let (now_ns, now_boot, count, needs_temp, needs_fan) = {
+        let (count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -384,11 +383,10 @@ impl ActionExecutor {
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
             let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
-            (now_ns, now_boot, revoked.len(), needs_temp, needs_fan)
+            (revoked.len(), needs_temp, needs_fan)
         };
         let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
-                .map(|_| ())
+            self.reconcile_temp_profile_io(true).map(|_| ())
         } else {
             Ok(())
         };
@@ -409,7 +407,7 @@ impl ActionExecutor {
     /// `TempProfile` and `TempFanCurves` state (`F-05`, `F-11`, `R5-5`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
-        let (now_ns, now_boot, count, needs_temp, needs_fan) = {
+        let (count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -424,11 +422,10 @@ impl ActionExecutor {
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
             let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
-            (now_ns, now_boot, revoked.len(), needs_temp, needs_fan)
+            (revoked.len(), needs_temp, needs_fan)
         };
         let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
-                .map(|_| ())
+            self.reconcile_temp_profile_io(true).map(|_| ())
         } else {
             Ok(())
         };
@@ -467,14 +464,14 @@ impl ActionExecutor {
     /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn reconcile_temp_profile_io(
         &self,
-        now_ns: u64,
-        now_boot: BootTimestamp,
         degrade_on_error: bool,
     ) -> Result<ReconcileProfileOutcome, ActionError> {
         let _profile_io = self
             .profile_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         self.reconcile_temp_profile_io_locked(now_ns, now_boot, degrade_on_error)
     }
 

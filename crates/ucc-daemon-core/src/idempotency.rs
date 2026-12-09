@@ -217,13 +217,17 @@ impl IdempotencyCache {
         Ok(parsed.entries)
     }
 
-    /// Atomically persists all currently pinned unresolved entries to the configured sidecar
-    /// using `O_NOFOLLOW`, `create_new(true)`, `sync_all()`, atomic rename, and parent dir fsync.
-    pub(crate) fn persist_sidecar(&mut self) -> io::Result<()> {
-        self.persist_sidecar_excluding(None)
+    fn persist_sidecar_excluding(&mut self, exclude: Option<(&str, &str)>) -> io::Result<()> {
+        self.persist_sidecar_excluding_inner(exclude)
+            .map_err(|(err, _)| err)
     }
 
-    fn persist_sidecar_excluding(&mut self, exclude: Option<(&str, &str)>) -> io::Result<()> {
+    /// Returns `Err((err, true))` specifically when serialized payload exceeds `MAX_SIDECAR_BYTES`
+    /// (as opposed to real OS I/O errors such as `ENOSPC`, which return `Err((err, false))`) (`W10-01`).
+    fn persist_sidecar_excluding_inner(
+        &mut self,
+        exclude: Option<(&str, &str)>,
+    ) -> Result<(), (io::Error, bool)> {
         let Some(ref target) = self.sidecar_path else {
             return Ok(());
         };
@@ -258,18 +262,21 @@ impl IdempotencyCache {
             schema_version: SIDECAR_SCHEMA_VERSION,
             entries: records,
         })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .map_err(|e| (io::Error::new(io::ErrorKind::InvalidData, e), false))?;
         if (payload.len() as u64) > MAX_SIDECAR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                format!(
-                    "idempotency sidecar payload {} exceeds limit {MAX_SIDECAR_BYTES}",
-                    payload.len()
+            return Err((
+                io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    format!(
+                        "idempotency sidecar payload {} exceeds limit {MAX_SIDECAR_BYTES}",
+                        payload.len()
+                    ),
                 ),
+                true,
             ));
         }
 
-        ensure_parent_dir_durable(target)?;
+        ensure_parent_dir_durable(target).map_err(|e| (e, false))?;
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let file_name = target
             .file_name()
@@ -300,18 +307,21 @@ impl IdempotencyCache {
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     last_err = Some(err);
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err((err, false)),
             }
         }
         let (tmp_path, mut tmp_file) = match created {
             Some(pair) => pair,
             None => {
-                return Err(last_err.unwrap_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "exhausted temporary sidecar filename retries",
-                    )
-                }));
+                return Err((
+                    last_err.unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "exhausted temporary sidecar filename retries",
+                        )
+                    }),
+                    false,
+                ));
             }
         };
         let write_res = (|| -> io::Result<()> {
@@ -322,13 +332,13 @@ impl IdempotencyCache {
         drop(tmp_file);
         if let Err(err) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
+            return Err((err, false));
         }
         if let Err(err) = std::fs::rename(&tmp_path, target) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
+            return Err((err, false));
         }
-        ensure_parent_dir_durable(target)?;
+        ensure_parent_dir_durable(target).map_err(|e| (e, false))?;
         Ok(())
     }
 
@@ -603,24 +613,27 @@ impl IdempotencyCache {
                 .pinned_per_principal
                 .entry(Arc::clone(&principal))
                 .or_insert(0) += 1;
-            if let Err(err) = self.persist_sidecar() {
-                if err.kind() == io::ErrorKind::StorageFull {
-                    self.pinned_global = self.pinned_global.saturating_sub(1);
-                    if let Some(cnt) = self.pinned_per_principal.get_mut(principal.as_ref()) {
-                        *cnt = cnt.saturating_sub(1);
-                        if *cnt == 0 {
-                            self.pinned_per_principal.remove(principal.as_ref());
-                        }
-                    }
-                    let prune_principal =
-                        if let Some(map) = self.entries.get_mut(principal.as_ref()) {
-                            map.remove(key.as_ref());
-                            map.is_empty()
-                        } else {
-                            false
+            if let Err((err, payload_too_large)) = self.persist_sidecar_excluding_inner(None) {
+                // W10-01: NEVER delete an unresolved key from live memory on persist failure
+                // (including real OS ENOSPC / StorageFull), so live retries cannot replay
+                // ambiguous hardware mutations. Only when `MAX_SIDECAR_BYTES` was exceeded by an
+                // oversized `PartiallyApplied` payload do we compact its in-memory details to a
+                // bounded tombstone so subsequent sidecar persists/reconciles can succeed.
+                if payload_too_large {
+                    if let Some(IdempotencyEntry::Completed {
+                        outcome: out @ ActionOutcome::PartiallyApplied { .. },
+                        ..
+                    }) = self
+                        .entries
+                        .get_mut(principal.as_ref())
+                        .and_then(|map| map.get_mut(key.as_ref()))
+                    {
+                        *out = ActionOutcome::PartiallyApplied {
+                            details: serde_json::json!({
+                                "truncated": true,
+                                "reason": "sidecar_limit_exceeded",
+                            }),
                         };
-                    if prune_principal {
-                        self.entries.remove(principal.as_ref());
                     }
                 }
                 return Err(err);
@@ -1010,7 +1023,20 @@ mod tests {
         ));
         assert!(restarted.get("uid:1000", "k-oversized").is_none());
 
-        // W9-05: live cache must remain functional after StorageFull rollback.
+        // W10-01: live cache MUST retain a pinned compact tombstone for k-oversized so live
+        // retries cannot replay the ambiguous mutation, while remaining functional for subsequent
+        // pinned commits and reconciles.
+        assert!(
+            matches!(
+                cache.get("uid:1000", "k-oversized"),
+                Some(IdempotencyEntry::Completed {
+                    outcome: ActionOutcome::PartiallyApplied { details },
+                    ..
+                }) if details.get("truncated").and_then(|v| v.as_bool()) == Some(true)
+            ),
+            "oversized key must stay pinned as compact tombstone in live cache"
+        );
+
         let (p_next, k_next) = cache
             .reserve_in_flight("uid:1000", "k-valid-2".to_string(), [0x33; 32])
             .expect("reserve next");
@@ -1020,12 +1046,12 @@ mod tests {
                 k_next,
                 ActionOutcome::OutcomeUnknown { correlation_id: 8 },
             )
-            .expect("subsequent pinned commit must succeed after StorageFull rollback");
+            .expect("subsequent pinned commit must succeed after compacting oversized entry");
         assert!(
             cache
                 .reconcile_unresolved("uid:1000", "k-valid")
                 .expect("reconcile k-valid"),
-            "reconcile_unresolved must succeed on live cache after StorageFull rollback"
+            "reconcile_unresolved must succeed on live cache after compacting oversized entry"
         );
     }
 }

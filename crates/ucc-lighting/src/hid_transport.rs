@@ -1221,6 +1221,7 @@ impl UniwillHidTransport {
                                 .map(Self::scale_lightbar_7001_brightness)
                                 .unwrap_or(100);
                             if lb_level > 0 {
+                                self.ensure_lightbar_ec_power_on(state)?;
                                 self.ensure_7001_zone2_power_on(state, dev)?;
                                 for (idx, c) in z2_colors.iter().enumerate() {
                                     let slot = (idx + 1) as u8;

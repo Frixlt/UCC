@@ -493,20 +493,7 @@ impl ProfileTxEngine {
         match persist {
             PersistOutcome::Durable => {
                 if degraded {
-                    self.record_unresolved_resources(&entries);
-                    let has_recorded_resource = entries.iter().any(|e| {
-                        e.resource.0 != "__tx_persisted__"
-                            && !matches!(
-                                e.state,
-                                WriteState::ConfirmedNotApplied | WriteState::Compensated
-                            )
-                    });
-                    if has_hw_steps && !has_recorded_resource {
-                        self.unresolved_resources
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(format!("__tx_barrier_unclosed__:{tx_id}"));
-                    }
+                    self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, true);
                 } else if any_hw_applied {
                     self.clear_resolved_resources(&entries);
                 }
@@ -525,7 +512,7 @@ impl ProfileTxEngine {
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
                 // F-09 / C05: AppliedButDurabilityUnknown MUST return TxOutcome::Unknown and call
                 // st.mark_unknown_outcome().
-                self.record_unresolved_resources(&entries);
+                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
                 let (pending, _) = self.commit_persist_state(req, any_hw_applied, degraded, true);
                 TxExecutionReport {
                     tx_id,
@@ -538,7 +525,7 @@ impl ProfileTxEngine {
                 }
             }
             PersistOutcome::RecoveryRequired { reason } => {
-                self.record_unresolved_resources(&entries);
+                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
                 self.state_store.commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;
                     st.applied.durability_unknown = true;
@@ -742,8 +729,13 @@ impl ProfileTxEngine {
         };
         let mode_reapply_pending = any_compensation_failure
             || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);
-        if mode_reapply_pending {
-            self.record_unresolved_resources(&entries);
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !entries.is_empty(),
+                journal_write_degraded,
+            );
         }
 
         let mut effective_dur_unknown = journal_write_degraded;

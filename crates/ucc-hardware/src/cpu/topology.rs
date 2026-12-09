@@ -100,7 +100,7 @@ impl CpuTopology {
 
             let already_probed = self.cache.get(&id).is_some_and(|c| c.probed);
             let probed_type = if online && !already_probed {
-                Some(self.probe_core_type(id))
+                self.probe_core_type(id)
             } else {
                 None
             };
@@ -172,10 +172,11 @@ impl CpuTopology {
     /// Probe core type (P or E) for an online core using CPUID leaf 0x1A with an affinity guard.
     ///
     /// Never touches thread affinity or CPUID if running against a fake root path (fixtures).
-    fn probe_core_type(&self, id: u32) -> String {
+    /// Returns `None` on transient OS affinity errors so subsequent reads retry probing (`W10-09`).
+    fn probe_core_type(&self, id: u32) -> Option<String> {
         // Safe guard: only probe real sysfs
         if self.root_path != Path::new("/sys/devices/system/cpu") {
-            return "unknown".to_string();
+            return Some("unknown".to_string());
         }
 
         probe_core_type_cpuid(id)
@@ -205,25 +206,25 @@ fn parse_bool_str(content: &str) -> Option<bool> {
 
 /// Probes core type (P or E) using CPUID leaf 0x1A while preserving thread affinity.
 #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-fn probe_core_type_cpuid(id: u32) -> String {
+fn probe_core_type_cpuid(id: u32) -> Option<String> {
     if id >= libc::CPU_SETSIZE as u32 {
-        return "unknown".to_string();
+        return Some("unknown".to_string());
     }
 
     unsafe {
         let mut original: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut original) != 0 {
-            return "unknown".to_string();
+            return None;
         }
         if !libc::CPU_ISSET(id as usize, &original) {
-            return "unknown".to_string();
+            return None;
         }
 
         let mut selected: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut selected);
         libc::CPU_SET(id as usize, &mut selected);
         if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &selected) != 0 {
-            return "unknown".to_string();
+            return None;
         }
 
         // RAII affinity guard ensuring original mask is restored even on early exit
@@ -268,14 +269,14 @@ fn probe_core_type_cpuid(id: u32) -> String {
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut check) != 0
             || !libc::CPU_EQUAL(&check, &original)
         {
-            return "unknown".to_string();
+            return None;
         }
 
-        core_type.to_string()
+        Some(core_type.to_string())
     }
 }
 
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
-fn probe_core_type_cpuid(_id: u32) -> String {
-    "unknown".to_string()
+fn probe_core_type_cpuid(_id: u32) -> Option<String> {
+    Some("unknown".to_string())
 }

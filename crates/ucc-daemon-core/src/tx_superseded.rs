@@ -21,19 +21,38 @@ impl ProfileTxEngine {
     }
 
     pub(super) fn record_unresolved_resources(&self, entries: &[JournalEntry]) {
+        self.record_unresolved_resources_checked(0, entries, false, false);
+    }
+
+    /// Records unresolved resources with fail-closed barrier tracking when journal durability
+    /// degraded or a transaction with hardware steps failed without leaving a non-terminal entry
+    /// in memory (`W9-02`, `W10-03`).
+    pub(super) fn record_unresolved_resources_checked(
+        &self,
+        tx_id: u64,
+        entries: &[JournalEntry],
+        has_hw_steps: bool,
+        journal_write_degraded: bool,
+    ) {
         let mut guard = self
             .unresolved_resources
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut inserted_any = false;
         for e in entries {
             if e.resource.0 != "__tx_persisted__"
-                && !matches!(
-                    e.state,
-                    WriteState::ConfirmedNotApplied | WriteState::Compensated
-                )
+                && (journal_write_degraded
+                    || !matches!(
+                        e.state,
+                        WriteState::ConfirmedNotApplied | WriteState::Compensated
+                    ))
             {
                 guard.insert(e.resource.0.clone());
+                inserted_any = true;
             }
+        }
+        if has_hw_steps && !inserted_any {
+            guard.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
         }
     }
 
@@ -99,7 +118,17 @@ impl ProfileTxEngine {
             }
             pending = st.applied.mode_reapply_pending;
             dur_unknown = st.applied.durability_unknown;
-            if !force_durability_unknown && dur_unknown {
+            let thermal_unhealthy = matches!(
+                st.observed.thermal_safety,
+                crate::state::ThermalSafetyState::SensorInvalid
+                    | crate::state::ThermalSafetyState::Emergency
+            );
+            let domain_unhealthy = st
+                .observed
+                .domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded));
+            if !force_durability_unknown && (dur_unknown || thermal_unhealthy || domain_unhealthy) {
                 if matches!(
                     *st.transition_status,
                     TransitionStatus::Converged | TransitionStatus::InProgress

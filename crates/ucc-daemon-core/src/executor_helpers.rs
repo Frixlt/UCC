@@ -222,6 +222,35 @@ impl Drop for DispatchInFlightGuard<'_> {
 }
 
 impl ActionExecutor {
+    /// Re-verifies deadline, read-only preview, execution block, and (optionally)
+    /// `durability_unknown` after acquiring a per-domain I/O lock to prevent TOCTOU bypass (`W10-02`).
+    pub(crate) fn check_post_lock_gates(
+        &self,
+        deadline_awake_ns: Option<u64>,
+        check_durability_unknown: bool,
+    ) -> Option<ActionOutcome> {
+        if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
+            return Some(ActionOutcome::Rejected(err));
+        }
+        if self
+            .read_only_preview
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(ActionOutcome::Rejected(ActionError::non_retryable(
+                ActionErrorCode::ReadOnlyPreview,
+                "mutations are blocked in ReadOnlyPreview mode",
+            )));
+        }
+        let snap = self.state_store.load();
+        if self.is_exec_blocked(&snap) {
+            return Some(ActionOutcome::Rejected(hardware_unavailable_error()));
+        }
+        if check_durability_unknown && snap.applied.durability_unknown {
+            return Some(ActionOutcome::Rejected(journal_recovery_blocked_error()));
+        }
+        None
+    }
+
     /// Captures thread-local and cross-thread unknown-outcome epochs right before hardware I/O (`W3-01`).
     #[inline]
     pub(crate) fn snapshot_unknown_cursor(&self) -> (u64, u64) {

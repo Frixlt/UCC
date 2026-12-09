@@ -286,6 +286,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
                 let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
@@ -319,6 +322,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
                 let cmd = CoreCommand::SetModeButtonAction {
                     action: action.clone(),
                 };
@@ -358,6 +364,9 @@ impl ActionExecutor {
                     .display_io_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
                 let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_display_brightness(percent) {
                     if self.is_outcome_unknown(&err, prev_unknown) {
@@ -391,6 +400,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
                 let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_webcam(enabled) {
                     if self.is_outcome_unknown(&err, prev_unknown) {
@@ -424,6 +436,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
                 let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_fn_lock_status(enabled) {
                     if self.is_outcome_unknown(&err, prev_unknown) {
@@ -506,11 +521,14 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _profile_io = if matches!(cmd, CoreCommand::ApplyProfile { .. }) {
-                    Some(
-                        self.profile_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    )
+                    let guard = self
+                        .profile_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                        return rej;
+                    }
+                    Some(guard)
                 } else {
                     None
                 };

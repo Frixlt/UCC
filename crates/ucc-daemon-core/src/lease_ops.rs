@@ -248,6 +248,7 @@ impl LeaseManager {
             handle: removed,
             is_core,
             deadline,
+            captured_power_epoch: st.power_state_revocation_epoch,
         })
     }
 
@@ -331,6 +332,7 @@ impl LeaseManager {
                     handle,
                     is_core,
                     deadline,
+                    captured_power_epoch: st.power_state_revocation_epoch,
                 });
             }
         }
@@ -373,6 +375,7 @@ impl LeaseManager {
                     handle,
                     is_core,
                     deadline,
+                    captured_power_epoch: st.power_state_revocation_epoch,
                 });
             }
         }
@@ -399,6 +402,12 @@ impl LeaseManager {
                 continue;
             }
             if Self::is_snapshot_expired(&snap, now_awake_ns, now_boot) {
+                continue;
+            }
+            if snap.handle.revoke_on_power_state_change
+                && snap.handle.priority <= LeasePriority::HardwareKey
+                && snap.captured_power_epoch < st.power_state_revocation_epoch
+            {
                 continue;
             }
             let lease_id = snap.handle.lease_id;
@@ -500,7 +509,11 @@ impl LeaseManager {
         {
             return;
         }
-        if Self::is_snapshot_expired(&snapshot, now_awake_ns, now_boot) {
+        if Self::is_snapshot_expired(&snapshot, now_awake_ns, now_boot)
+            || (snapshot.handle.revoke_on_power_state_change
+                && snapshot.handle.priority <= LeasePriority::HardwareKey
+                && snapshot.captured_power_epoch < st.power_state_revocation_epoch)
+        {
             st.leases.remove(&lease_id);
             st.core_lease_ids.remove(&lease_id);
             st.lease_deadlines.remove(&lease_id);
@@ -596,6 +609,7 @@ impl LeaseManager {
 
     fn revoke_power_state_bound_impl(&self, now_awake_ns: Option<u64>) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.power_state_revocation_epoch = st.power_state_revocation_epoch.saturating_add(1);
         if let Some(now) = now_awake_ns {
             Self::prune_expired_locked(&mut st, now);
         }
@@ -613,6 +627,7 @@ impl LeaseManager {
         now_boot: BootTimestamp,
     ) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.power_state_revocation_epoch = st.power_state_revocation_epoch.saturating_add(1);
         Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
         let removed = Self::extract_matching(&mut st, |h| {
             h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey

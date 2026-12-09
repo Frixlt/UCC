@@ -205,10 +205,25 @@ pub trait WindowsD3ColdProbe: Send + Sync {
     fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError>;
 }
 
+/// Parses the PCI segment/domain number from a Windows `DEVPKEY_Device_LocationInfo` string
+/// (e.g. `"PCI segment 1 bus 2, device 3, function 4"` → `1`; single-segment `"PCI bus 1, ..."` → `0`)
+/// (`W10-10`).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_pci_segment_from_location_info(location_info: &str) -> u16 {
+    let lower = location_info.to_ascii_lowercase();
+    let Some(pos) = lower.find("segment") else {
+        return 0;
+    };
+    let rest = lower[pos + "segment".len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().unwrap_or(0)
+}
+
 #[cfg(windows)]
 mod windows_cfgmgr32 {
     use super::{
-        parse_cm_power_data, GpuRuntimeStatus, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
+        parse_cm_power_data, parse_pci_segment_from_location_info, GpuRuntimeStatus, NvmlError,
+        WindowsD3ColdProbe, WindowsGpuPowerEntry,
     };
     use crate::WinGuid;
     use std::ptr;
@@ -223,6 +238,7 @@ mod windows_cfgmgr32 {
     const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0000_0000;
     const DEVPROP_TYPE_UINT32: DevPropType = 0x0000_0007;
     const DEVPROP_TYPE_GUID: DevPropType = 0x0000_000D;
+    const DEVPROP_TYPE_STRING: DevPropType = 0x0000_0012;
     const DEVPROP_TYPE_BINARY: DevPropType = 0x0000_1003;
 
     /// Display adapter setup class GUID `{4D36E968-E325-11CE-BFC1-08002BE10318}`.
@@ -251,6 +267,11 @@ mod windows_cfgmgr32 {
     const DEVPKEY_DEVICE_CLASS_GUID: DevPropKey = DevPropKey {
         fmtid: DEVPKEY_BASE_GUID,
         pid: 10,
+    };
+    /// `DEVPKEY_Device_LocationInfo` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 15).
+    const DEVPKEY_DEVICE_LOCATION_INFO: DevPropKey = DevPropKey {
+        fmtid: DEVPKEY_BASE_GUID,
+        pid: 15,
     };
     /// `DEVPKEY_Device_BusNumber` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 23).
     const DEVPKEY_DEVICE_BUS_NUMBER: DevPropKey = DevPropKey {
@@ -333,6 +354,18 @@ mod windows_cfgmgr32 {
             return None;
         }
         Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+    }
+
+    fn read_string_prop(dev_inst: DevInst, key: &DevPropKey) -> Option<String> {
+        let buf = get_devnode_property(dev_inst, key, DEVPROP_TYPE_STRING)?;
+        let u16s: Vec<u16> = buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&w| w != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
     }
 
     fn is_display_adapter(dev_inst: DevInst) -> bool {
@@ -418,9 +451,18 @@ mod windows_cfgmgr32 {
                             read_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
                         ) {
                             (Some(bus), Some(addr)) => {
+                                let segment =
+                                    read_string_prop(dev_inst, &DEVPKEY_DEVICE_LOCATION_INFO)
+                                        .as_deref()
+                                        .map(parse_pci_segment_from_location_info)
+                                        .unwrap_or(0);
+                                let bus_byte = bus & 0xFF;
                                 let device = (addr >> 16) & 0x1F;
                                 let function = addr & 0x07;
-                                (format!("0000:{bus:02x}:{device:02x}.{function}"), status)
+                                (
+                                    format!("{segment:04x}:{bus_byte:02x}:{device:02x}.{function}"),
+                                    status,
+                                )
                             }
                             _ => (
                                 format!("win-unknown-bdf:{}", entries.len()),
@@ -3482,5 +3524,22 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             windows_nvapi_candidate_path(Some(r"D:\WinSys\")),
             r"D:\WinSys\System32\nvapi64.dll"
         );
+    }
+
+    #[test]
+    fn w10_10_parse_pci_segment_from_location_info() {
+        assert_eq!(
+            parse_pci_segment_from_location_info("PCI segment 1 bus 2, device 3, function 4"),
+            1
+        );
+        assert_eq!(
+            parse_pci_segment_from_location_info("PCI segment 16 bus 1, device 0, function 0"),
+            16
+        );
+        assert_eq!(
+            parse_pci_segment_from_location_info("PCI bus 1, device 2, function 3"),
+            0
+        );
+        assert_eq!(parse_pci_segment_from_location_info(""), 0);
     }
 }
