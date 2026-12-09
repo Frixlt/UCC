@@ -89,7 +89,7 @@ impl TxJournal {
     pub fn new_with_boot_id(path: impl Into<PathBuf>, boot_id: [u8; 16]) -> Self {
         Self {
             path: path.into(),
-            boot_id: Some(boot_id),
+            boot_id: (boot_id != [0u8; 16]).then_some(boot_id),
             inject_enospc: AtomicBool::new(false),
             lock: Mutex::new(AppendScratch::default()),
         }
@@ -98,7 +98,7 @@ impl TxJournal {
     /// Attaches a 16-byte `boot_id` to this `TxJournal` instance (`F-05`).
     #[must_use]
     pub fn with_boot_id(mut self, boot_id: [u8; 16]) -> Self {
-        self.boot_id = Some(boot_id);
+        self.boot_id = (boot_id != [0u8; 16]).then_some(boot_id);
         self
     }
 
@@ -384,7 +384,12 @@ impl TxJournal {
         let mut unresolved_current_boot_tx_ids = Vec::new();
         for &tx_id in &unresolved_tx_ids {
             let rec_boot = tx_boot_ids.get(&tx_id).copied();
-            if rec_boot == self.boot_id {
+            let is_current_boot = match (rec_boot, self.boot_id) {
+                (Some(r), Some(s)) => r != [0u8; 16] && s != [0u8; 16] && r == s,
+                (None, None) => true,
+                _ => false,
+            };
+            if is_current_boot {
                 unresolved_current_boot_tx_ids.push(tx_id);
             } else {
                 unresolved_prior_boot_tx_ids.push(tx_id);

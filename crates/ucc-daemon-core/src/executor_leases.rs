@@ -22,8 +22,8 @@ use ucc_contracts::{
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, fan_profiles_json_from_lease, hardware_unavailable_error,
-    journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, temp_fan_lease_key,
-    unbound_hw_error,
+    journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, maybe_mark_converged,
+    temp_fan_lease_key, unbound_hw_error,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
@@ -129,9 +129,7 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
-                    if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                        *st.transition_status = TransitionStatus::Converged;
-                    }
+                    maybe_mark_converged(st);
                     committed_profile = true;
                 }
             }
@@ -141,13 +139,15 @@ impl ActionExecutor {
         let mut reconcile_failed = false;
         if committed_profile {
             self.publish_profile_applied(effective_id.clone(), rev);
-        } else if profile_changed
-            && self
-                .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
-                .is_err()
-        {
-            reconcile_failed = true;
-            self.mark_reconcile_partial_degraded();
+        } else if profile_changed {
+            match self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true) {
+                Err(_) => {
+                    reconcile_failed = true;
+                    self.mark_reconcile_partial_degraded();
+                }
+                Ok(rec_out) if rec_out.degraded => reconcile_failed = true,
+                Ok(_) => {}
+            }
         }
         let post_snap = self.state_store.load();
         let (final_rev, final_effective_id) = if !committed_profile && profile_changed {
@@ -307,8 +307,8 @@ impl ActionExecutor {
         };
         let prev_unknown = self.snapshot_unknown_cursor();
         match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
-            Ok(changed) => {
-                let rev = if changed.is_some() {
+            Ok(rec_out) => {
+                let rev = if rec_out.applied.is_some() {
                     self.state_store.load().published_revision
                 } else {
                     let (r, _) = self.state_store.commit_transition(|st| {
@@ -323,11 +323,13 @@ impl ActionExecutor {
                     "revoked_count": revoked.len(),
                     "effective_profile_id": effective_id,
                 });
-                if changed.is_some() && post_snap.applied.mode_reapply_pending {
+                if rec_out.applied.is_some()
+                    && (rec_out.degraded || post_snap.applied.mode_reapply_pending)
+                {
                     ActionOutcome::PartiallyApplied {
                         details: json!({
                             "generation": rev,
-                            "mode_reapply_pending": true,
+                            "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
                             "transition_status": post_snap.transition_status.as_str(),
                             "data": data,
                         }),
@@ -634,8 +636,8 @@ impl ActionExecutor {
                 self.reconcile_temp_profile_io(now_ns, now_boot, false)
             };
             return match rec {
-                Ok(changed) => {
-                    let rev = if changed.is_some() {
+                Ok(rec_out) => {
+                    let rev = if rec_out.applied.is_some() {
                         self.state_store.load().published_revision
                     } else {
                         let (r, _) = self.state_store.commit_transition(|st| {
@@ -650,11 +652,13 @@ impl ActionExecutor {
                         "released_lease_id": handle_id,
                         "effective_profile_id": snap.desired.active_profile_id,
                     });
-                    if changed.is_some() && snap.applied.mode_reapply_pending {
+                    if rec_out.applied.is_some()
+                        && (rec_out.degraded || snap.applied.mode_reapply_pending)
+                    {
                         ActionOutcome::PartiallyApplied {
                             details: json!({
                                 "generation": rev,
-                                "mode_reapply_pending": true,
+                                "mode_reapply_pending": snap.applied.mode_reapply_pending,
                                 "transition_status": snap.transition_status.as_str(),
                                 "data": data,
                             }),

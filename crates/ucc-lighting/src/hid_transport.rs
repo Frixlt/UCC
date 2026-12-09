@@ -1593,13 +1593,25 @@ impl LightingTransport for UniwillHidTransport {
 
     fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_identity = state
+            .cached_dev
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .map(|d| (d.path.clone(), d.product_id));
         state.invalidate();
         let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?.map(Arc::new);
         state.set_cached_dev(dev.clone(), self);
         let Some(dev) = dev else {
+            state.cached_brightness = None;
             state.lid_logo_active = false;
             return Ok(None);
         };
+        if prev_identity
+            .as_ref()
+            .is_none_or(|(p, pid)| p != &dev.path || *pid != dev.product_id)
+        {
+            state.cached_brightness = None;
+        }
         let zones = if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
             self.ite7000_zones_for(&mut state, &dev, true).1.len()
         } else {

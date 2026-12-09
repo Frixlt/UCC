@@ -31,6 +31,30 @@ pub(crate) fn effective_temp_or_base<'a>(
     lease_temp_profile_id(lease).unwrap_or(base_profile_id)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReconcileProfileOutcome {
+    pub(crate) applied: Option<String>,
+    pub(crate) degraded: bool,
+}
+
+pub(crate) fn maybe_mark_converged(st: &mut crate::state::StateTransition<'_>) {
+    if !st.applied.mode_reapply_pending
+        && !st.applied.durability_unknown
+        && !st.has_latched_unknown()
+        && !st
+            .observed
+            .domain_health
+            .values()
+            .any(|h| matches!(h, HardwareHealth::Degraded | HardwareHealth::Poisoned))
+        && !matches!(
+            st.observed.thermal_safety,
+            crate::ThermalSafetyState::Emergency | crate::ThermalSafetyState::SensorInvalid
+        )
+    {
+        *st.transition_status = TransitionStatus::Converged;
+    }
+}
+
 pub(crate) fn temp_fan_lease_key(lease: Option<&LeaseHandle>) -> Option<(u64, u64)> {
     lease.map(|h| (h.lease_id, h.acquired_seq))
 }
@@ -406,9 +430,7 @@ impl ActionExecutor {
                     st.desired.revisions.cooling_gen.saturating_add(1);
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-                if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                    *st.transition_status = TransitionStatus::Converged;
-                }
+                maybe_mark_converged(st);
             });
             self.event_bus.notify_stream(rev);
             return Ok(());

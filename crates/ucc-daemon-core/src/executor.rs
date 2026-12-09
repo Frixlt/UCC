@@ -25,6 +25,7 @@ pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
     effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
     is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
+    ReconcileProfileOutcome,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
@@ -355,6 +356,7 @@ impl ActionExecutor {
         };
         let temp_res = if needs_temp {
             self.reconcile_temp_profile_io(now_ns, now_boot, true)
+                .map(|r| r.applied)
         } else {
             Ok(None)
         };
@@ -468,7 +470,7 @@ impl ActionExecutor {
         now_ns: u64,
         now_boot: BootTimestamp,
         degrade_on_error: bool,
-    ) -> Result<Option<String>, ActionError> {
+    ) -> Result<ReconcileProfileOutcome, ActionError> {
         let _profile_io = self
             .profile_io_lock
             .lock()

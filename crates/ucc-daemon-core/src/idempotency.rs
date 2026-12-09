@@ -599,8 +599,32 @@ impl IdempotencyCache {
 
         if pinned {
             self.pinned_global += 1;
-            *self.pinned_per_principal.entry(principal).or_insert(0) += 1;
-            self.persist_sidecar()?;
+            *self
+                .pinned_per_principal
+                .entry(Arc::clone(&principal))
+                .or_insert(0) += 1;
+            if let Err(err) = self.persist_sidecar() {
+                if err.kind() == io::ErrorKind::StorageFull {
+                    self.pinned_global = self.pinned_global.saturating_sub(1);
+                    if let Some(cnt) = self.pinned_per_principal.get_mut(principal.as_ref()) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            self.pinned_per_principal.remove(principal.as_ref());
+                        }
+                    }
+                    let prune_principal =
+                        if let Some(map) = self.entries.get_mut(principal.as_ref()) {
+                            map.remove(key.as_ref());
+                            map.is_empty()
+                        } else {
+                            false
+                        };
+                    if prune_principal {
+                        self.entries.remove(principal.as_ref());
+                    }
+                }
+                return Err(err);
+            }
         } else {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
@@ -985,5 +1009,23 @@ mod tests {
             })
         ));
         assert!(restarted.get("uid:1000", "k-oversized").is_none());
+
+        // W9-05: live cache must remain functional after StorageFull rollback.
+        let (p_next, k_next) = cache
+            .reserve_in_flight("uid:1000", "k-valid-2".to_string(), [0x33; 32])
+            .expect("reserve next");
+        cache
+            .commit_completed(
+                p_next,
+                k_next,
+                ActionOutcome::OutcomeUnknown { correlation_id: 8 },
+            )
+            .expect("subsequent pinned commit must succeed after StorageFull rollback");
+        assert!(
+            cache
+                .reconcile_unresolved("uid:1000", "k-valid")
+                .expect("reconcile k-valid"),
+            "reconcile_unresolved must succeed on live cache after StorageFull rollback"
+        );
     }
 }

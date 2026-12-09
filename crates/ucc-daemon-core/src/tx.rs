@@ -492,7 +492,22 @@ impl ProfileTxEngine {
 
         match persist {
             PersistOutcome::Durable => {
-                if !degraded && any_hw_applied {
+                if degraded {
+                    self.record_unresolved_resources(&entries);
+                    let has_recorded_resource = entries.iter().any(|e| {
+                        e.resource.0 != "__tx_persisted__"
+                            && !matches!(
+                                e.state,
+                                WriteState::ConfirmedNotApplied | WriteState::Compensated
+                            )
+                    });
+                    if has_hw_steps && !has_recorded_resource {
+                        self.unresolved_resources
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(format!("__tx_barrier_unclosed__:{tx_id}"));
+                    }
+                } else if any_hw_applied {
                     self.clear_resolved_resources(&entries);
                 }
                 let (pending, dur_unknown) =

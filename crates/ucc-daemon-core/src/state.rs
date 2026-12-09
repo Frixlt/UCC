@@ -528,6 +528,7 @@ pub struct StateTransition<'a> {
     pub applied: LazyArcMut<AppliedState>,
     pub observed: LazyArcMut<ObservedState>,
     pub transition_status: &'a mut TransitionStatus,
+    unknown_outcome_epoch: u64,
     unknown_outcome_marked: bool,
 }
 
@@ -538,6 +539,14 @@ impl StateTransition<'_> {
     pub fn mark_unknown_outcome(&mut self) {
         *self.transition_status = TransitionStatus::Unknown;
         self.unknown_outcome_marked = true;
+    }
+
+    /// Returns `true` when `transition_status` is `Unknown` due to an explicit
+    /// `mark_unknown_outcome()` fault (rather than initial uninitialized startup).
+    #[must_use]
+    pub fn has_latched_unknown(&self) -> bool {
+        *self.transition_status == TransitionStatus::Unknown
+            && (self.unknown_outcome_epoch > 0 || self.unknown_outcome_marked)
     }
 }
 
@@ -642,6 +651,7 @@ impl StateStore {
             applied: LazyArcMut::new(Arc::clone(&prev_applied)),
             observed: LazyArcMut::new(Arc::clone(&prev_observed)),
             transition_status: &mut transition_status,
+            unknown_outcome_epoch: prev_unknown_epoch,
             unknown_outcome_marked: false,
         };
         let res = mutate(&mut tx);

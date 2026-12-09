@@ -980,3 +980,253 @@ fn w8_03_temp_fan_curves_post_io_expiry_reconciles_immediately() {
         "post-I/O check must immediately revert expired TempFanCurves lease without waiting for reconcile_expired_leases"
     );
 }
+
+#[test]
+fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership() {
+    use std::sync::Barrier;
+    use ucc_contracts::OwnershipState;
+    use ucc_daemon_core::{
+        ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
+        HardwareHealth,
+    };
+
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    struct ReleaseGuard(Option<Arc<Barrier>>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+
+    let s = Arc::clone(&started);
+    let r = Arc::clone(&release);
+    let arb = Arc::clone(&arbiter);
+    let t = std::thread::spawn(move || {
+        arb.execute_sync(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_millis(40),
+            move |_| {
+                s.wait();
+                r.wait();
+            },
+        )
+    });
+    started.wait();
+    let _guard = ReleaseGuard(Some(Arc::clone(&release)));
+    assert!(matches!(
+        t.join().unwrap(),
+        Err(ArbiterError::TimedOut { .. })
+    ));
+
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::HidLighting),
+        HardwareHealth::Poisoned
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Poisoned
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsDevice),
+        HardwareHealth::Poisoned
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsCpu),
+        HardwareHealth::Healthy
+    );
+    assert!(matches!(arbiter.ownership(), OwnershipState::Fenced(_)));
+    assert!(arbiter.p0_latch_active());
+}
+
+#[test]
+fn w9_02_tx_durable_with_barrier_enospc_preserves_durability_unknown_across_unrelated_tx() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StateStore, StepApplyOutcome, StepError,
+        TxJournal, TxRequest, TxStep,
+    };
+
+    struct OkStep(&'static str);
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey(self.0.into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::Bool(true),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx_w9_02.jsonl")));
+    let store = Arc::new(StateStore::default());
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    let req1 = TxRequest {
+        target_profile_id: "p1".into(),
+        generation: 1,
+        expected_resource_rev: 0,
+        now_awake_ns: 1_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(OkStep("res_a"))],
+    };
+    let j_for_persist = Arc::clone(&journal);
+    let r1 = engine.execute(req1, move || {
+        j_for_persist.set_inject_enospc(true);
+        PersistOutcome::Durable
+    });
+    assert!(r1.durability_unknown);
+    assert!(store.load().applied.durability_unknown);
+
+    journal.set_inject_enospc(false);
+    let req2 = TxRequest {
+        target_profile_id: "p2".into(),
+        generation: 2,
+        expected_resource_rev: 0,
+        now_awake_ns: 2_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(OkStep("res_b"))],
+    };
+    let r2 = engine.execute(req2, || PersistOutcome::Durable);
+    assert!(
+        r2.durability_unknown && store.load().applied.durability_unknown,
+        "unrelated tx must NOT clear durability_unknown while res_a Phase 4 barrier is unclosed"
+    );
+}
+
+#[test]
+fn w9_04_temp_profile_commit_preserves_latched_unknown() {
+    use ucc_contracts::OwnershipState;
+    use ucc_daemon_core::TransitionStatus;
+
+    struct NoopPort;
+    impl ActionHardwarePort for NoopPort {
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            Ok(json!({}))
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+        st.observed.ownership = OwnershipState::Claimed(1);
+        st.desired.base_profile_id = "base".into();
+        st.desired.active_profile_id = "base".into();
+        st.mark_unknown_outcome();
+    });
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new([0x44; 16], 1_000, 1_000, 1_000));
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::default()),
+        clock,
+        false,
+        Arc::new(NoopPort),
+    );
+
+    let res = exec.execute(make_env(
+        904,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "temp-a".into(),
+        }),
+        None,
+    ));
+    assert!(matches!(res.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::Unknown,
+        "SetTempProfile must NOT overwrite latched TransitionStatus::Unknown to Converged"
+    );
+}
+
+#[test]
+fn w9_06_journal_transaction_guard_finish_rejects_compensation_pending() {
+    use ucc_contracts::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
+    use ucc_daemon_core::{JournalTransactionGuard, TxJournal};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = TxJournal::new(tmp.path().join("guard_w9_06.jsonl"));
+    let intent = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey("r1".into()),
+        expected_resource_rev: 0,
+        baseline_value: ResourceValue::Bool(false),
+        target_value: ResourceValue::Bool(true),
+        state: WriteState::NotStarted,
+    };
+    let guard = JournalTransactionGuard::begin(&journal, 1, vec![intent]).expect("begin");
+    let err = guard
+        .finish_all_with_state(WriteState::CompensationPending)
+        .expect_err("CompensationPending is non-terminal and must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn w9_09_tx_journal_all_zero_boot_id_normalized_fail_closed() {
+    use ucc_contracts::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
+    use ucc_daemon_core::TxJournal;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("boot_zero_w9_09.jsonl");
+    let j = TxJournal::new_with_boot_id(&path, [0u8; 16]);
+    assert_eq!(j.boot_id(), None, "all-zero boot_id must normalize to None");
+
+    let raw = TxJournal::new(&path);
+    raw.append_durable(
+        7,
+        &JournalEntry {
+            op_id: OpId(1),
+            resource: ResourceKey("r".into()),
+            expected_resource_rev: 0,
+            baseline_value: ResourceValue::Bool(false),
+            target_value: ResourceValue::Bool(true),
+            state: WriteState::Dispatched,
+        },
+    )
+    .expect("append");
+    let j_valid = TxJournal::new_with_boot_id(&path, [0x99; 16]);
+    let rep = j_valid.replay_and_recover().expect("replay");
+    assert_eq!(rep.unresolved_prior_boot_tx_ids, vec![7]);
+    assert!(rep.unresolved_current_boot_tx_ids.is_empty());
+}

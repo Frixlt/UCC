@@ -343,21 +343,40 @@ impl BluezCoolerClient {
     }
 
     fn adapter_lock(&self, path: &str) -> Arc<tokio::sync::Mutex<AdapterDiscoveryState>> {
+        const MAX_ADAPTER_LOCKS: usize = 16;
         let mut locks = self.adapter_locks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks.entry(path.to_string()).or_insert_with(|| {
-                Arc::new(tokio::sync::Mutex::new(AdapterDiscoveryState::default()))
-            }),
-        )
+        if let Some(existing) = locks.get(path) {
+            return Arc::clone(existing);
+        }
+        if locks.len() >= MAX_ADAPTER_LOCKS {
+            locks.retain(|_, v| {
+                Arc::strong_count(v) > 1
+                    || v.try_lock().map_or(true, |s| {
+                        s.active_refs > 0 || s.public_refs > 0 || s.discovering || s.stopping
+                    })
+            });
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(AdapterDiscoveryState::default()));
+        if locks.len() < MAX_ADAPTER_LOCKS {
+            locks.insert(path.to_string(), Arc::clone(&lock));
+        }
+        lock
     }
 
     fn device_lock(&self, path: &str) -> Arc<tokio::sync::Mutex<()>> {
+        const MAX_DEVICE_LOCKS: usize = 64;
         let mut locks = self.device_locks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(path.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        if let Some(existing) = locks.get(path) {
+            return Arc::clone(existing);
+        }
+        if locks.len() >= MAX_DEVICE_LOCKS {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        if locks.len() < MAX_DEVICE_LOCKS {
+            locks.insert(path.to_string(), Arc::clone(&lock));
+        }
+        lock
     }
 
     async fn build_uncached_proxy(
@@ -585,6 +604,9 @@ impl BluezCoolerClient {
             return Err(CoolerError::NotConnected);
         }
 
+        if zbus::zvariant::ObjectPath::try_from(cooler.device_path.as_str()).is_err() {
+            return Err(CoolerError::NotConnected);
+        }
         let device_lock = self.device_lock(&cooler.device_path);
         let dev_guard = Arc::clone(&device_lock).lock_owned().await;
 
@@ -3321,6 +3343,53 @@ mod tests {
         assert!(
             bg_released,
             "PendingStopGuard must release already-collected adapter when stop_discovery() is cancelled mid-collection"
+        );
+    }
+
+    #[cfg(feature = "bluez")]
+    #[tokio::test]
+    async fn w9_08_device_lock_rejects_invalid_path_and_bounds_idle_entries() {
+        let bus_name = "org.test.bluez.w9_08_bounds";
+        let (_daemon, _server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+
+        // Invalid D-Bus path must fail before inserting into device_locks.
+        let invalid = DiscoveredCooler {
+            device_path: "not a valid dbus path".to_string(),
+            name: "LCT21001".to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            tx_char_path: None,
+            rx_char_path: None,
+            connected: false,
+            model: LctDeviceModel::Lct21001,
+        };
+        assert!(matches!(
+            client
+                .connect_cooler_with_timeout(&invalid, Duration::from_millis(50))
+                .await,
+            Err(CoolerError::NotConnected)
+        ));
+        assert!(
+            client
+                .device_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "invalid device_path must not insert an entry into device_locks"
+        );
+
+        // Creating 100 transient idle device_locks must stay bounded (<= 64).
+        for i in 0..100 {
+            let _lock = client.device_lock(&format!("/org/bluez/hci0/dev_00_00_00_00_00_{i:02X}"));
+        }
+        assert!(
+            client
+                .device_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= 64,
+            "device_locks map must prune idle entries and stay bounded"
         );
     }
 }

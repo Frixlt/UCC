@@ -102,7 +102,7 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
         opts.mode(0o600)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
-    loop {
+    for _ in 0..64 {
         let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
@@ -116,6 +116,10 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
             Err(e) => return Err(e),
         }
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique journal compaction temp file",
+    ))
 }
 
 /// Syncs `path`'s parent directory on Unix, propagating `open` / `fstat` / `sync_all` errors (`F-36`).

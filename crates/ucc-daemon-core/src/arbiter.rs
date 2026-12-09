@@ -732,9 +732,13 @@ impl HardwareArbiter {
                 };
                 drop_tasks_safely(aborted_to_drop);
             }
-            if prev == TASK_STARTED
-                || (domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety)
-            {
+            if prev == TASK_STARTED {
+                for d in HardwareDomain::ALL {
+                    if PhysicalConflictSet::conflicts_with(domain, d) {
+                        self.mark_domain_poisoned(d);
+                    }
+                }
+            } else if domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety {
                 self.mark_domain_poisoned(domain);
             }
             return Err(ArbiterError::TimedOut {

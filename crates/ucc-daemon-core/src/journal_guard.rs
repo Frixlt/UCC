@@ -194,7 +194,10 @@ impl<'a> JournalTransactionGuard<'a> {
                     "terminal journal entry mutated immutable intent identity",
                 ));
             }
-            if matches!(term.state, WriteState::NotStarted | WriteState::Dispatched) {
+            if matches!(
+                term.state,
+                WriteState::NotStarted | WriteState::Dispatched | WriteState::CompensationPending
+            ) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(

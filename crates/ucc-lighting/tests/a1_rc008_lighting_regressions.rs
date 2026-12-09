@@ -523,3 +523,133 @@ fn r10_1_ite7001_hid_failure_after_zone2_power_on_rolls_back_ec_power_rail() {
         t.write_lightbar_color(RgbColor::new(10, 200, 30))
     });
 }
+
+#[test]
+fn w9_07_and_w9_11_sparse_to_compact_partial_preserves_resume_and_clamps_rgb() {
+    use std::sync::{Arc, Mutex};
+    use ucc_core::KeyboardBacklightState;
+    use ucc_lighting::{
+        KeyboardBacklightController, KeyboardCapabilities, LightbarCapabilities, LightingError,
+        LightingTransport, RgbColor,
+    };
+
+    #[derive(Default)]
+    struct MockKbdTransport {
+        written_zones: Mutex<Vec<Vec<RgbColor>>>,
+    }
+    impl LightingTransport for MockKbdTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(Some(KeyboardCapabilities {
+                zones: 3,
+                max_brightness: 50,
+                max_red: 100,
+                max_green: 120,
+                max_blue: 140,
+                led_ids: vec![0, 5, 10],
+            }))
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, colors: &[RgbColor]) -> Result<(), LightingError> {
+            self.written_zones.lock().unwrap().push(colors.to_vec());
+            Ok(())
+        }
+        fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+            Ok(Some(25))
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(vec![])
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_lightbar_color(&self, _color: RgbColor) -> Result<(), LightingError> {
+            Ok(())
+        }
+    }
+
+    let transport = Arc::new(MockKbdTransport::default());
+    let mut ctrl = KeyboardBacklightController::new(transport.clone());
+    ctrl.init().expect("init");
+
+    // 1. Apply 12-element sparse profile (led_ids = [0, 5, 10]) with out-of-range RGB.
+    let mut sparse = vec![
+        KeyboardBacklightState {
+            brightness: 40,
+            red: 0,
+            green: 0,
+            blue: 0,
+        };
+        12
+    ];
+    sparse[0] = KeyboardBacklightState {
+        brightness: 40,
+        red: 255,
+        green: 10,
+        blue: 20,
+    };
+    sparse[5] = KeyboardBacklightState {
+        brightness: 40,
+        red: 30,
+        green: 255,
+        blue: 40,
+    };
+    sparse[10] = KeyboardBacklightState {
+        brightness: 40,
+        red: 50,
+        green: 60,
+        blue: 255,
+    };
+    ctrl.apply_states(&sparse).expect("apply sparse");
+
+    // W9-11: RGB channels must be clamped to max_red=100, max_green=120, max_blue=140.
+    let w1 = transport
+        .written_zones
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        w1,
+        vec![
+            RgbColor::new(100, 10, 20),
+            RgbColor::new(30, 120, 40),
+            RgbColor::new(50, 60, 140),
+        ]
+    );
+
+    // 2. Apply partial update (1 zone) over sparse profile -> must collapse sparse to compact 3
+    //    and update zone 0 without losing zones 1..2 on resume.
+    ctrl.apply_states(&[KeyboardBacklightState {
+        brightness: 30,
+        red: 77,
+        green: 88,
+        blue: 99,
+    }])
+    .expect("apply partial");
+    assert_eq!(ctrl.current_states().len(), 3);
+    ctrl.on_resume().expect("on_resume");
+    let w_resume = transport
+        .written_zones
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        w_resume,
+        vec![
+            RgbColor::new(77, 88, 99),
+            RgbColor::new(30, 120, 40),
+            RgbColor::new(50, 60, 140),
+        ]
+    );
+}
