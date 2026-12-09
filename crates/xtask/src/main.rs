@@ -1215,36 +1215,150 @@ fn is_cmake_find_package_stop_keyword(tok: &str) -> bool {
     )
 }
 
-fn find_package_open_paren(line: &str) -> Option<&str> {
-    let mut search = line;
-    while let Some(idx) = search.find("find_package") {
-        let after_kw = &search[idx + "find_package".len()..];
-        let trimmed = after_kw.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('(') {
-            return Some(rest);
+fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
+    // Assumes `bytes[start] == b'#'`. Supports `#[[...]]` / `#[=[...]=]` bracket comments
+    // and `#...\n` line comments.
+    let len = bytes.len();
+    let mut i = start + 1;
+    if i < len && bytes[i] == b'[' {
+        let mut eq_count = 0usize;
+        let mut j = i + 1;
+        while j < len && bytes[j] == b'=' {
+            eq_count += 1;
+            j += 1;
         }
-        search = after_kw;
+        if j < len && bytes[j] == b'[' {
+            let mut k = j + 1;
+            while k < len {
+                if bytes[k] == b']' {
+                    let mut m = k + 1;
+                    let mut matched_eq = 0usize;
+                    while m < len && matched_eq < eq_count && bytes[m] == b'=' {
+                        matched_eq += 1;
+                        m += 1;
+                    }
+                    if matched_eq == eq_count && m < len && bytes[m] == b']' {
+                        return m + 1;
+                    }
+                }
+                k += 1;
+            }
+            return len;
+        }
     }
-    None
+    while i < len && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            i = skip_cmake_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
 }
 
 fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
+    let bytes = cmake_raw.as_bytes();
+    let len = bytes.len();
     let mut comps = Vec::new();
-    let mut in_find_qt6 = false;
-    let mut saw_components_kw = false;
-    for raw_line in cmake_raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    let mut i = 0usize;
+
+    while i < len {
+        i = skip_cmake_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        // Skip quoted strings outside command names.
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
-        if !in_find_qt6 {
-            if let Some(after) = find_package_open_paren(line) {
-                let ends = after.contains(')');
-                let slice = after.split(')').next().unwrap_or("");
-                if slice.split_whitespace().next() == Some("Qt6") {
-                    in_find_qt6 = true;
-                    saw_components_kw = false;
-                    for tok in slice.split_whitespace().skip(1) {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &cmake_raw[start..i];
+            let after_ws = skip_cmake_ws_and_comments(bytes, i);
+            if after_ws < len && bytes[after_ws] == b'(' {
+                let mut pos = after_ws + 1;
+                let mut depth = 1usize;
+                let mut tokens: Vec<String> = Vec::new();
+                while pos < len && depth > 0 {
+                    pos = skip_cmake_ws_and_comments(bytes, pos);
+                    if pos >= len {
+                        break;
+                    }
+                    match bytes[pos] {
+                        b'(' => {
+                            depth += 1;
+                            pos += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            pos += 1;
+                        }
+                        b'"' => {
+                            pos += 1;
+                            let mut val = String::new();
+                            while pos < len {
+                                if bytes[pos] == b'\\' && pos + 1 < len {
+                                    val.push(bytes[pos + 1] as char);
+                                    pos += 2;
+                                    continue;
+                                }
+                                if bytes[pos] == b'"' {
+                                    pos += 1;
+                                    break;
+                                }
+                                let ch = cmake_raw[pos..].chars().next().unwrap_or('\0');
+                                val.push(ch);
+                                pos += ch.len_utf8();
+                            }
+                            if depth == 1 && !val.is_empty() {
+                                tokens.push(val);
+                            }
+                        }
+                        _ => {
+                            let tok_start = pos;
+                            while pos < len
+                                && !bytes[pos].is_ascii_whitespace()
+                                && !matches!(bytes[pos], b'(' | b')' | b'#' | b'"')
+                            {
+                                pos += 1;
+                            }
+                            if depth == 1 && pos > tok_start {
+                                tokens.push(cmake_raw[tok_start..pos].to_string());
+                            }
+                        }
+                    }
+                }
+                i = pos;
+                if ident.eq_ignore_ascii_case("find_package")
+                    && tokens.first().map(String::as_str) == Some("Qt6")
+                {
+                    let mut saw_components_kw = false;
+                    for tok in tokens.iter().skip(1) {
                         if tok == "COMPONENTS" || tok == "OPTIONAL_COMPONENTS" {
                             saw_components_kw = true;
                             continue;
@@ -1254,37 +1368,18 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                             continue;
                         }
                         if saw_components_kw && !tok.is_empty() && !comps.iter().any(|c| c == tok) {
-                            comps.push(tok.to_string());
+                            comps.push(tok.clone());
                         }
                     }
-                    if ends {
-                        in_find_qt6 = false;
-                        saw_components_kw = false;
-                    }
                 }
+            } else {
+                i = after_ws;
             }
-        } else {
-            let ends = line.contains(')');
-            let slice = line.split(')').next().unwrap_or("");
-            for tok in slice.split_whitespace() {
-                if tok == "COMPONENTS" || tok == "OPTIONAL_COMPONENTS" {
-                    saw_components_kw = true;
-                    continue;
-                }
-                if is_cmake_find_package_stop_keyword(tok) {
-                    saw_components_kw = false;
-                    continue;
-                }
-                if saw_components_kw && !tok.is_empty() && !comps.iter().any(|c| c == tok) {
-                    comps.push(tok.to_string());
-                }
-            }
-            if ends {
-                in_find_qt6 = false;
-                saw_components_kw = false;
-            }
+            continue;
         }
+        i += 1;
     }
+
     comps
 }
 
@@ -4086,5 +4181,26 @@ mod tests {
             parse_wiring_check_args(&["--enforce".to_string(), "--enforce".to_string()]).is_err()
         );
         assert!(parse_wiring_check_args(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn round7_parse_cmake_qt6_components_handles_multiline_case_comments_and_boundaries() {
+        let cmake = r#"
+            #[[
+            find_package(Qt6 COMPONENTS FakeBracketComment)
+            ]]
+            #[=[
+            find_package(Qt6 COMPONENTS FakeNestedBracket)
+            ]=]
+            my_find_package(Qt6 COMPONENTS FakePrefix)
+            find_package(Threads REQUIRED) FIND_PACKAGE(
+                Qt6
+                COMPONENTS Core Widgets
+                OPTIONAL_COMPONENTS Charts
+                REQUIRED
+            )
+        "#;
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
     }
 }

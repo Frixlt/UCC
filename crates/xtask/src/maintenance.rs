@@ -2550,7 +2550,13 @@ impl<'a> DesktopTransition<'a> {
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
         let desktop_override =
             self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
+        for relative in DESKTOP_FILES {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
         let mut state = self.load()?;
+        for relative in state.files.keys() {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
         if state.phase != "quiesced" {
             return Err(format!(
                 "Cannot activate desktop transition from phase '{}' (expected 'quiesced')",
@@ -2630,12 +2636,15 @@ impl<'a> DesktopTransition<'a> {
         };
 
         let pref_str = preferences.display().to_string();
-        run_checked(
+        if let Err(err) = run_checked(
             self.runner,
             "/usr/bin/ucc-gui",
             &["--import-preferences", &pref_str, "--preferences-only"],
             &[],
-        )?;
+        ) {
+            rollback_desktop_files(&state);
+            return Err(err);
+        }
         if let Err(err) = run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[]) {
             rollback_desktop_files(&state);
             return Err(err);
