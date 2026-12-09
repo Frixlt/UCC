@@ -234,9 +234,10 @@ fn extract_use_tree_aliases(tree: &str, aliases: &mut BTreeMap<String, Vec<Strin
 /// from a generic parameter list header `<...>` (ignoring lifetimes and `const` parameters).
 fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
     let trimmed = header.trim();
-    let Some(open) = trimmed.find('<') else {
+    if !trimmed.starts_with('<') {
         return Vec::new();
-    };
+    }
+    let open = 0usize;
     let bytes = trimmed.as_bytes();
     let mut i = open + 1;
     let mut angle = 1usize;
@@ -246,11 +247,6 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
     let mut close = None;
     while i < bytes.len() {
         if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'<' && i + 1 < bytes.len() && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<')
-        {
             i += 2;
             continue;
         }
@@ -291,13 +287,6 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
             j += 2;
             continue;
         }
-        if ibytes[j] == b'<'
-            && j + 1 < ibytes.len()
-            && (ibytes[j + 1] == b'=' || ibytes[j + 1] == b'<')
-        {
-            j += 2;
-            continue;
-        }
         match ibytes[j] {
             b'<' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => p_angle += 1,
             b'>' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
@@ -327,7 +316,7 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
 
     let mut out = Vec::new();
     for raw_param in raw_params {
-        let p = raw_param.trim();
+        let p = strip_leading_attributes(raw_param);
         if p.starts_with('\'') {
             continue;
         }
@@ -345,13 +334,6 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
         let mut d_brace = 0usize;
         while k < pbytes.len() {
             if pbytes[k] == b'-' && k + 1 < pbytes.len() && pbytes[k + 1] == b'>' {
-                k += 2;
-                continue;
-            }
-            if pbytes[k] == b'<'
-                && k + 1 < pbytes.len()
-                && (pbytes[k + 1] == b'=' || pbytes[k + 1] == b'<')
-            {
                 k += 2;
                 continue;
             }
@@ -418,10 +400,6 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         j += 2;
                         continue;
                     }
-                    if b == b'<' && j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
-                        j += 2;
-                        continue;
-                    }
                     match b {
                         b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
                         b'>' if paren == 0 && bracket == 0 && brace == 0 => {
@@ -457,10 +435,6 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                 while k < len {
                     let b = bytes[k];
                     if b == b'-' && k + 1 < len && bytes[k + 1] == b'>' {
-                        k += 2;
-                        continue;
-                    }
-                    if b == b'<' && k + 1 < len && (bytes[k + 1] == b'=' || bytes[k + 1] == b'<') {
                         k += 2;
                         continue;
                     }
@@ -791,10 +765,6 @@ fn check_uccd_facade_struct_with_aliases(
             while j < len {
                 let b = bytes[j];
                 if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
-                    j += 2;
-                    continue;
-                }
-                if b == b'<' && j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
                     j += 2;
                     continue;
                 }
@@ -3254,6 +3224,14 @@ fn resolve_workspace_member_dirs(
             continue;
         }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if (rel_member.contains('*') || rel_member.contains('?'))
+            && pattern_matches_crate_under_target(tools_dir, &segments, false, 0)
+        {
+            violations.push(format!(
+                "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
+            ));
+            continue;
+        }
         let mut matched = Vec::new();
         if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
             violations.push(format!("tools/Cargo.toml: {err}"));
@@ -3276,6 +3254,112 @@ fn resolve_workspace_member_dirs(
     crate_dirs.sort();
     crate_dirs.dedup();
     crate_dirs
+}
+
+fn glob_seg_matches_simple(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn pattern_matches_crate_under_target(
+    dir: &Path,
+    segments: &[&str],
+    passed_target: bool,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some((&seg, rest)) = segments.split_first() else {
+        return passed_target && dir.join("Cargo.toml").is_file();
+    };
+    if seg == "." {
+        return pattern_matches_crate_under_target(dir, rest, passed_target, depth);
+    }
+    if seg == "**" {
+        if pattern_matches_crate_under_target(dir, rest, passed_target, depth) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == ".git" {
+                continue;
+            }
+            if pattern_matches_crate_under_target(
+                &path,
+                segments,
+                passed_target || name_str == "target",
+                depth + 1,
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == ".git" || !glob_seg_matches_simple(seg, name_str) {
+            continue;
+        }
+        if pattern_matches_crate_under_target(
+            &path,
+            rest,
+            passed_target || name_str == "target",
+            depth + 1,
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn check_tools_rs_file(
@@ -6512,7 +6596,7 @@ pub struct UccdFacade<T = [std::sync::RwLock<u8>; 1 << 1]> {
         assert!(
             rep.violations
                 .iter()
-                .any(|v| v.contains("HiddenLock") || v.contains("Mutex")),
+                .any(|v| v.contains("HiddenLock") || v.contains("forbidden business lock")),
             "expected Mutex alias violation: {:?}",
             rep.violations
         );
@@ -6577,6 +6661,87 @@ workspace = true
         assert!(
             err.contains("tools/.clippy.toml"),
             "expected tools/.clippy.toml rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn round7_nested_ufcs_and_attributed_generic_defaults_do_not_bypass_facade_check() {
+        let src_ufcs_default = r#"
+            pub struct UccdFacade<
+                A = <<Foo as Tr1>::Assoc as Tr2>::Item,
+                B = std::sync::Mutex<u8>,
+            > {
+                a: A,
+                b: B,
+            }
+        "#;
+        let violations =
+            check_uccd_facade_struct("facade.rs", src_ufcs_default).unwrap_or_default();
+        assert!(
+            violations.iter().any(|v| v.contains("forbidden business lock")),
+            "expected Mutex default after nested UFCS to be detected, got: {violations:?}"
+        );
+
+        let src_ufcs_const = r#"
+            pub struct UccdFacade<
+                A = <<Foo as Tr1>::Assoc as Tr2>::Item,
+                const N: usize = { 1 },
+            > {
+                lock: std::sync::Mutex<u8>,
+            }
+        "#;
+        let violations2 = check_uccd_facade_struct("facade.rs", src_ufcs_const).unwrap_or_default();
+        assert!(
+            violations2.iter().any(|v| v.contains("forbidden business lock")),
+            "expected Mutex body after nested UFCS + const block to be detected, got: {violations2:?}"
+        );
+
+        let src_attr_generic = r#"
+            pub struct UccdFacade<#[allow(unused)] T = std::sync::Mutex<u8>> {
+                lock: T,
+            }
+        "#;
+        let violations3 =
+            check_uccd_facade_struct("facade.rs", src_attr_generic).unwrap_or_default();
+        assert!(
+            violations3.iter().any(|v| v.contains("forbidden business lock")),
+            "expected attributed default generic Mutex to be detected, got: {violations3:?}"
+        );
+
+        // `where` clause without struct generics must not be parsed as default type params.
+        assert!(
+            extract_default_type_params("where Foo: Iterator<Item = std::sync::Mutex<u8>>")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn round7_glob_member_matching_target_crate_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(tools_dir.join("real-crate/src")).unwrap();
+        fs::write(
+            tools_dir.join("real-crate/Cargo.toml"),
+            "[package]\nname = \"real-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tools_dir.join("target/sneaky/src")).unwrap();
+        fs::write(
+            tools_dir.join("target/sneaky/Cargo.toml"),
+            "[package]\nname = \"sneaky\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        let _dirs = resolve_workspace_member_dirs(
+            &tools_dir,
+            &["real-crate".to_string(), "t*/*".to_string()],
+            &mut violations,
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("must not reference `target/`")),
+            "expected glob matching tools/target/sneaky to be rejected, got: {violations:?}"
         );
     }
 }
