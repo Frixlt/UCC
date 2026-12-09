@@ -1431,3 +1431,288 @@ fn w10_06_power_state_revocation_prevents_removed_snapshot_resurrection() {
         "lease with revoke_on_power_state_change must NOT be resurrected after power-state revocation"
     );
 }
+
+#[test]
+fn w11_01_post_lock_gates_block_read_only_preview_on_sibling_handlers() {
+    use std::sync::Barrier;
+
+    struct BlockingProfilePort {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        set_active_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl ActionHardwarePort for BlockingProfilePort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.entered.wait();
+            self.release.wait();
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            command: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_ns: u64,
+        ) -> Result<Value, ActionError> {
+            if matches!(command, CoreCommand::SetActiveProfile { .. }) {
+                self.set_active_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(json!({}))
+        }
+    }
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let set_active_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = Arc::new(BlockingProfilePort {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        set_active_calls: Arc::clone(&set_active_calls),
+    });
+
+    let store = running_store();
+    let lease_mgr = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new([0x11; 16], 10_000, 10_000, 0));
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&lease_mgr),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        clock as Arc<dyn DeterministicClock>,
+        false,
+        port as Arc<dyn ActionHardwarePort>,
+    ));
+
+    // Thread 1 holds profile_io_lock inside apply_temp_profile.
+    let e1 = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || {
+        e1.execute(make_env(
+            1101,
+            admin_auth(),
+            ActionPayload::Core(CoreCommand::SetTempProfile {
+                profile_id: "temp-hold".into(),
+            }),
+            None,
+        ))
+    });
+    entered.wait();
+
+    // Thread 2 passes dispatch_lock admission and blocks on profile_io_lock.
+    let e2 = Arc::clone(&exec);
+    let t2 = std::thread::spawn(move || {
+        e2.execute(make_env(
+            1102,
+            admin_auth(),
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "new-active".into(),
+            }),
+            None,
+        ))
+    });
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Flip ReadOnlyPreview while Thread 2 is queued on profile_io_lock.
+    exec.set_read_only_preview(true);
+    release.wait();
+
+    let _ = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert!(
+        matches!(
+            r2.outcome,
+            ActionOutcome::Rejected(ref err) if err.code == ActionErrorCode::ReadOnlyPreview
+        ),
+        "queued SetActiveProfile must be rejected with ReadOnlyPreview after acquiring profile_io_lock, got {:?}",
+        r2.outcome
+    );
+    assert_eq!(
+        set_active_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "ReadOnlyPreview must prevent any hardware write"
+    );
+}
+
+#[test]
+fn w11_02_tx_superseded_degraded_journal_preserves_durability_unknown() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StateStore, StepApplyOutcome, StepError,
+        TxJournal, TxRequest, TxStep,
+    };
+
+    struct SkippedDegradedStep {
+        journal: Arc<TxJournal>,
+        engine: Arc<ProfileTxEngine>,
+    }
+    impl TxStep for SkippedDegradedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_superseded_degraded".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            // Fail the ConfirmedNotApplied journal append AND supersede the transaction.
+            self.journal.set_inject_enospc(true);
+            self.engine.advance_profile_gen(99);
+            Ok(StepApplyOutcome::SkippedUnsupported)
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    struct OkOtherStep;
+    impl TxStep for OkOtherStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_other".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::Bool(true),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx_w11_02.jsonl")));
+    let store = Arc::new(StateStore::default());
+    let engine = Arc::new(ProfileTxEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&journal),
+    ));
+
+    let req1 = TxRequest {
+        target_profile_id: "p1".into(),
+        generation: 1,
+        expected_resource_rev: 0,
+        now_awake_ns: 1_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(SkippedDegradedStep {
+            journal: Arc::clone(&journal),
+            engine: Arc::clone(&engine),
+        })],
+    };
+    let r1 = engine.execute(req1, || PersistOutcome::Durable);
+    assert!(r1.durability_unknown);
+    assert!(store.load().applied.durability_unknown);
+
+    // An unrelated durable transaction on a different resource must NOT clear durability_unknown.
+    journal.set_inject_enospc(false);
+    let req2 = TxRequest {
+        target_profile_id: "p2".into(),
+        generation: 100,
+        expected_resource_rev: 0,
+        now_awake_ns: 2_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(OkOtherStep)],
+    };
+    let r2 = engine.execute(req2, || PersistOutcome::Durable);
+    assert!(
+        r2.durability_unknown && store.load().applied.durability_unknown,
+        "unrelated tx must NOT clear durability_unknown after superseded tx with degraded journal"
+    );
+}
+
+#[test]
+fn w11_03_lighting_arbiter_timeout_syncs_ec_conflict_poison_and_fence_to_state_store() {
+    use std::sync::Barrier;
+    use ucc_contracts::OwnershipState;
+    use ucc_daemon_core::{HardwareDomain, HardwareHealth, LightingController};
+
+    struct ReleaseGuard(Option<Arc<Barrier>>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let ctrl = Arc::new(LightingController::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&store),
+    ));
+
+    let c = Arc::clone(&ctrl);
+    let s = Arc::clone(&started);
+    let r = Arc::clone(&release);
+    let t = std::thread::spawn(move || {
+        c.apply_lightbar(
+            1_000,
+            || Ok(()),
+            move || {
+                s.wait();
+                r.wait();
+                Ok(())
+            },
+        )
+    });
+    started.wait();
+    let _guard = ReleaseGuard(Some(Arc::clone(&release)));
+    assert!(t.join().unwrap().is_err());
+
+    let snap = store.load();
+    assert_eq!(
+        snap.observed
+            .domain_health
+            .get(HardwareDomain::HidLighting.as_str()),
+        Some(&HardwareHealth::Poisoned)
+    );
+    assert_eq!(
+        snap.observed.domain_health.get(HardwareDomain::Ec.as_str()),
+        Some(&HardwareHealth::Poisoned),
+        "StateStore must mirror PhysicalConflictSet EC poisoning from HidLighting timeout"
+    );
+    assert_eq!(
+        snap.observed
+            .domain_health
+            .get(HardwareDomain::SysfsDevice.as_str()),
+        Some(&HardwareHealth::Poisoned),
+        "StateStore must mirror PhysicalConflictSet SysfsDevice poisoning from HidLighting timeout"
+    );
+    assert!(
+        matches!(snap.observed.ownership, OwnershipState::Fenced(_)),
+        "StateStore observed.ownership must reflect Fenced EC ownership, got {:?}",
+        snap.observed.ownership
+    );
+}

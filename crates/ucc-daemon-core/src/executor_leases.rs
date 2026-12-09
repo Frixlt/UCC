@@ -21,9 +21,9 @@ use ucc_contracts::{
 
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    effective_temp_or_base, fan_profiles_json_from_lease, hardware_unavailable_error,
-    journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, maybe_mark_converged,
-    temp_fan_lease_key, unbound_hw_error,
+    effective_temp_or_base, fan_profiles_json_from_lease, journal_recovery_blocked_error,
+    lease_temp_profile_id, map_lease_error, maybe_mark_converged, temp_fan_lease_key,
+    unbound_hw_error,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
@@ -191,6 +191,7 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         profile_id: String,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         let _profile_io = self
             .profile_io_lock
@@ -198,13 +199,10 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (handle, prev_snapshot, base_to_preserve, effective, effective_id, profile_changed) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                return rej;
+            }
             let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if snap.applied.durability_unknown {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
             let cur_active_profile = snap.desired.active_profile_id.clone();
             let cur_base_profile = snap.desired.base_profile_id.clone();
             drop(snap);
@@ -277,21 +275,20 @@ impl ActionExecutor {
         )
     }
 
-    pub(super) fn dispatch_clear_temp_profile(&self, ctx: DispatchContext) -> ActionOutcome {
+    pub(super) fn dispatch_clear_temp_profile(
+        &self,
+        ctx: DispatchContext,
+        deadline_awake_ns: Option<u64>,
+    ) -> ActionOutcome {
         let _profile_io = self
             .profile_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, now_boot, revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                return rej;
             }
-            if snap.applied.durability_unknown {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
-            drop(snap);
 
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -367,6 +364,7 @@ impl ActionExecutor {
         scope: LeaseScope,
         ttl_ms: Option<u64>,
         payload: Value,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         let is_temp_profile = resource == LeaseResource::TempProfile;
         let is_temp_fan = resource == LeaseResource::TempFanCurves;
@@ -411,13 +409,10 @@ impl ActionExecutor {
             cur_base_profile,
         ) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_temp_profile) {
+                return rej;
+            }
             let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if is_temp_profile && snap.applied.durability_unknown {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
             let (cur_active_profile, cur_base_profile) = if is_temp_profile {
                 (
                     snap.desired.active_profile_id.clone(),
@@ -552,6 +547,7 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         lease_id: u64,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         // Peek target resource under dispatch_lock so we can acquire the matching per-domain
         // I/O lock BEFORE re-entering dispatch_lock (strict lock order: domain_io -> dispatch).
@@ -586,12 +582,10 @@ impl ActionExecutor {
 
         let (now_ns, now_boot, lease_snap) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                return rej;
             }
-            let durability_unknown = snap.applied.durability_unknown;
-            drop(snap);
+            let durability_unknown = self.state_store.load().applied.durability_unknown;
 
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -693,11 +687,21 @@ impl ActionExecutor {
         let mut fan_reconcile_degraded = false;
         if resource == LeaseResource::TempFanCurves {
             let _late_fan_io = if _fan_io.is_none() {
-                Some(
-                    self.fan_curves_io_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                )
+                let guard = self
+                    .fan_curves_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    let post_io_now_ns = self.clock.awake_now().as_nanos();
+                    let post_io_now_boot = self.clock.boot_now();
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        vec![lease_snap],
+                        Some(post_io_now_ns),
+                        Some(post_io_now_boot),
+                    );
+                    return rej;
+                }
+                Some(guard)
             } else {
                 None
             };

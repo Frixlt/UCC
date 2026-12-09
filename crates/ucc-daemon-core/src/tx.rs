@@ -364,7 +364,12 @@ impl ProfileTxEngine {
 
         // If a step timed out (`OutcomeUnknown`), do NOT auto-compensate before retire (`C04`).
         if has_unknown_outcome {
-            self.record_unresolved_resources(&entries);
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !req.steps.is_empty(),
+                journal_write_degraded,
+            );
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
             let mut effective_dur_unknown = journal_write_degraded;
             self.state_store.commit_transition(|st| {

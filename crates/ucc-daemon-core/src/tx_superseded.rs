@@ -20,13 +20,9 @@ impl ProfileTxEngine {
         }
     }
 
-    pub(super) fn record_unresolved_resources(&self, entries: &[JournalEntry]) {
-        self.record_unresolved_resources_checked(0, entries, false, false);
-    }
-
     /// Records unresolved resources with fail-closed barrier tracking when journal durability
     /// degraded or a transaction with hardware steps failed without leaving a non-terminal entry
-    /// in memory (`W9-02`, `W10-03`).
+    /// in memory (`W9-02`, `W10-03`, `W11-02`).
     pub(super) fn record_unresolved_resources_checked(
         &self,
         tx_id: u64,
@@ -227,8 +223,13 @@ impl ProfileTxEngine {
             outcome
         };
         let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
-        if mode_reapply_pending {
-            self.record_unresolved_resources(&entries);
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !entries.is_empty(),
+                journal_write_degraded,
+            );
         }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
@@ -389,8 +390,13 @@ impl ProfileTxEngine {
             || has_reconcile_work
             || prior_uncompensated_superseded
             || outcome == TxOutcome::Unknown;
-        if mode_reapply_pending {
-            self.record_unresolved_resources(&entries);
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !steps.is_empty(),
+                journal_write_degraded,
+            );
         }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;

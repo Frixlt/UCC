@@ -468,22 +468,29 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
-                self.dispatch_set_temp_profile(ctx, profile_id)
+                self.dispatch_set_temp_profile(ctx, profile_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                self.dispatch_clear_temp_profile(ctx)
+                self.dispatch_clear_temp_profile(ctx, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::AcquireLease {
                 resource,
                 scope,
                 ttl_ms,
                 payload,
-            }) => self.dispatch_acquire_lease(ctx, resource, scope, ttl_ms, payload),
+            }) => self.dispatch_acquire_lease(
+                ctx,
+                resource,
+                scope,
+                ttl_ms,
+                payload,
+                deadline_awake_ns,
+            ),
             ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
-                self.dispatch_release_lease(ctx, lease_id)
+                self.dispatch_release_lease(ctx, lease_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::SetActiveProfile { profile_id }) => {
-                self.dispatch_set_active_profile(ctx, profile_id)
+                self.dispatch_set_active_profile(ctx, profile_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::ManagePluginReserved { .. }) => {
                 ActionOutcome::Rejected(ActionError::non_retryable(
@@ -493,7 +500,7 @@ impl ActionExecutor {
             }
             ActionPayload::Core(
                 cmd @ (CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles),
-            ) => self.dispatch_fan_profiles_command(ctx, cmd),
+            ) => self.dispatch_fan_profiles_command(ctx, cmd, deadline_awake_ns),
             ActionPayload::Core(
                 cmd @ (CoreCommand::ApplyProfile { .. }
                 | CoreCommand::AddCustomProfile { .. }
@@ -582,6 +589,7 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         profile_id: String,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         let Some(port) = self.hardware_port.as_ref() else {
             return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
@@ -593,13 +601,10 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, cur_active, revoked_profile_bound, overriding_temp_id) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                return rej;
+            }
             let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if snap.applied.durability_unknown {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
             let cur_active = snap.desired.active_profile_id.clone();
             drop(snap);
 
@@ -773,6 +778,7 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         cmd: CoreCommand,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         let Some(port) = self.hardware_port.as_ref() else {
             return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
@@ -781,11 +787,9 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let snap = self.state_store.load();
-        if self.is_exec_blocked(&snap) {
-            return ActionOutcome::Rejected(hardware_unavailable_error());
+        if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+            return rej;
         }
-        drop(snap);
 
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();

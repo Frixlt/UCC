@@ -39,7 +39,7 @@ pub struct CpuTopology {
 #[derive(Debug, Clone, Default)]
 struct CachedCoreInfo {
     core_type: String,
-    physical_core: u32,
+    physical_core: Option<u32>,
     siblings: String,
     probed: bool,
 }
@@ -123,7 +123,7 @@ impl CpuTopology {
             let cached = self.cache.entry(id).or_default();
 
             if online {
-                cached.physical_core = core_id_val.unwrap_or(id);
+                cached.physical_core = Some(core_id_val.unwrap_or(id));
                 cached.siblings = siblings_val.unwrap_or_else(|| id.to_string());
                 if let Some(t) = probed_type {
                     cached.core_type = t;
@@ -137,12 +137,7 @@ impl CpuTopology {
                 cached.core_type.clone()
             };
 
-            let physical_core =
-                if cached.physical_core != 0 || cached.probed || !cached.core_type.is_empty() {
-                    cached.physical_core
-                } else {
-                    id
-                };
+            let physical_core = cached.physical_core.unwrap_or(id);
 
             let siblings = if cached.siblings.is_empty() {
                 id.to_string()
@@ -279,4 +274,36 @@ fn probe_core_type_cpuid(id: u32) -> Option<String> {
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
 fn probe_core_type_cpuid(_id: u32) -> Option<String> {
     Some("unknown".to_string())
+}
+
+#[cfg(test)]
+mod w11_04_tests {
+    use super::*;
+
+    #[test]
+    fn w11_04_smt_sibling_of_physical_core_zero_preserves_core_id_when_unprobed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("present"), "0-1\n").unwrap();
+        std::fs::create_dir_all(root.join("cpu0/topology")).unwrap();
+        std::fs::write(root.join("cpu0/topology/core_id"), "0\n").unwrap();
+        std::fs::write(root.join("cpu0/topology/thread_siblings_list"), "0-1\n").unwrap();
+
+        std::fs::create_dir_all(root.join("cpu1/topology")).unwrap();
+        std::fs::write(root.join("cpu1/online"), "1\n").unwrap();
+        std::fs::write(root.join("cpu1/topology/core_id"), "0\n").unwrap();
+        std::fs::write(root.join("cpu1/topology/thread_siblings_list"), "0-1\n").unwrap();
+
+        let mut topo = CpuTopology::new(root);
+        // Simulate probe_core_type returning None (unprobed, empty core_type) while online.
+        let infos = topo.read();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].id, 0);
+        assert_eq!(infos[0].physical_core, 0);
+        assert_eq!(infos[1].id, 1);
+        assert_eq!(
+            infos[1].physical_core, 0,
+            "SMT sibling cpu1 of physical core 0 must report physical_core == 0 even when unprobed"
+        );
+    }
 }
