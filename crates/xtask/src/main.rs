@@ -605,8 +605,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| root.join("tools/target"));
-                xtask::phase3_check::run_tools_semantic_clippy_check(
+                xtask::phase3_check::run_tools_semantic_clippy_check_with_inventory(
                     &root,
+                    &tools_inventory,
                     &[
                         "--profile",
                         "sim-mode-a",
@@ -679,7 +680,7 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let man8_dir = dest.join("share/man/man8");
     fs::create_dir_all(&man8_dir)?;
-    let _ = copy_and_hash_file(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
+    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
 
     for (shell, rel) in [
         (Shell::Bash, "share/bash-completion/completions/ucc-cli"),
@@ -723,7 +724,7 @@ fn stage_dist_assets(
         ),
     ] {
         let dst = dest.join(dst_rel);
-        let _ = copy_and_hash_file(&root.join(src_rel), &dst)?;
+        copy_file_atomic(&root.join(src_rel), &dst)?;
     }
     let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
     #[cfg(unix)]
@@ -732,7 +733,7 @@ fn stage_dist_assets(
     }
     #[cfg(not(unix))]
     {
-        let _ = copy_and_hash_file(
+        copy_file_atomic(
             &dest.join("lib/systemd/system/uccd-sleep.service"),
             &sleep_alias,
         )?;
@@ -1673,6 +1674,22 @@ fn check_runtime_binaries_present(bins: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    let (mut src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
+    #[cfg(unix)]
+    let mode = Some(src_meta.permissions().mode() & 0o777);
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = &src_meta;
+        None
+    };
+    xtask::atomic_write_with(dst, mode, |dst_file| {
+        let mut dst_writer = io::BufWriter::with_capacity(64 * 1024, dst_file);
+        io::copy(&mut src_file, &mut dst_writer)?;
+        dst_writer.flush()
+    })
+}
+
 fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
     let (src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
     #[cfg(unix)]
@@ -1695,13 +1712,30 @@ fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
 
 fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
     check_runtime_binaries_present(bins)?;
-    for (name, subdir) in RUNTIME_BINARIES {
-        let filename = bin_filename(name);
-        let out = dest.join(subdir);
-        fs::create_dir_all(&out)?;
-        let _ = copy_and_hash_file(&bins.join(&filename), &out.join(&filename))?;
+    for (_, subdir) in RUNTIME_BINARIES {
+        fs::create_dir_all(dest.join(subdir))?;
     }
-    Ok(())
+    let results: Vec<io::Result<()>> = std::thread::scope(|s| {
+        let handles: Vec<_> = RUNTIME_BINARIES
+            .iter()
+            .map(|&(name, subdir)| {
+                s.spawn(move || -> io::Result<()> {
+                    let filename = bin_filename(name);
+                    let src = bins.join(&filename);
+                    let dst = dest.join(subdir).join(&filename);
+                    copy_file_atomic(&src, &dst)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("copy worker panicked")))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
 }
 
 fn install_runtime_and_hash(dest: &Path, bins: &Path) -> io::Result<Vec<BinaryDigest>> {
@@ -1766,7 +1800,7 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     println!("Generated man page: {}", path.display());
 
     let daemon_man = out_dir.join("uccd.8");
-    let _ = copy_and_hash_file(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
+    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
     println!("Staged man page: {}", daemon_man.display());
 
     Ok(())

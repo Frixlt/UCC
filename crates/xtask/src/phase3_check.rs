@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::arch_check::{
-    self, check_dir_not_symlink, check_path_no_symlinks, collect_all_rs_files,
-    decode_toml_statements, expand_workspace_member_pattern, load_workspace_inventory,
-    parse_toml_string_field, preprocess_rust_source, run_semantic_clippy_check,
+    self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
+    collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
+    load_workspace_inventory, parse_toml_string_field, preprocess_rust_source,
+    run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
     split_once_outside_quotes, split_toml_key_segments, WorkspaceInventory,
 };
 
@@ -1398,18 +1399,24 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
     tokens
 }
 
+#[cfg(test)]
 fn count_pattern_occurrences(haystack: &str, patterns: &[&str]) -> usize {
     let hay_tokens = tokenize_rust_wiring(haystack);
+    let tokenized: Vec<Vec<&str>> = patterns.iter().map(|p| tokenize_rust_wiring(p)).collect();
+    let slices: Vec<&[&str]> = tokenized.iter().map(Vec::as_slice).collect();
+    count_tokenized_patterns(&hay_tokens, &slices)
+}
+
+fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize {
     let mut total = 0usize;
-    for pat in patterns {
-        let pat_tokens = tokenize_rust_wiring(pat);
+    for pat_tokens in patterns {
         let pat_len = pat_tokens.len();
         if pat_len == 0 || pat_len > hay_tokens.len() {
             continue;
         }
         let mut i = 0usize;
         while i + pat_len <= hay_tokens.len() {
-            if hay_tokens[i..i + pat_len] == pat_tokens[..] {
+            if &hay_tokens[i..i + pat_len] == *pat_tokens {
                 total += 1;
                 i += pat_len;
             } else {
@@ -1988,49 +1995,43 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
         cleaned_files.push((rel.clone(), cleaned));
     }
 
-    // 1. ProfileTxEngine::execute in crates/uccd/src/
+    const TX_PATTERNS: &[&[&str]] = &[
+        &["ProfileTxEngine", "::", "execute"],
+        &["tx_engine", ".", "execute"],
+        &["tx_engine", "(", ")", ".", "execute"],
+    ];
+    const CTRL_PATTERNS: &[&[&str]] = &[&["controllers", "::"]];
+    const ARB_PATTERNS: &[&[&str]] = &[
+        &["HardwareArbiter", "::", "execute_sync"],
+        &["arbiter", ".", "execute_sync"],
+        &["arbiter", "(", ")", ".", "execute_sync"],
+    ];
+
+    // 1-3. Single-pass tokenized wiring scan across crates/uccd/src/
     let mut tx_callers = 0usize;
     let mut tx_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(
-            cleaned,
-            &[
-                "ProfileTxEngine::execute",
-                "tx_engine.execute",
-                "tx_engine().execute",
-            ],
-        );
-        if c > 0 {
-            tx_callers += c;
-            tx_files.push(rel.clone());
-        }
-    }
-
-    // 2. controllers::* in crates/uccd/src/
     let mut ctrl_callers = 0usize;
     let mut ctrl_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(cleaned, &["controllers::"]);
-        if c > 0 {
-            ctrl_callers += c;
-            ctrl_files.push(rel.clone());
-        }
-    }
-
-    // 3. HardwareArbiter::execute_sync in crates/uccd/src/
     let mut arb_callers = 0usize;
     let mut arb_files = Vec::new();
     for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(
-            cleaned,
-            &[
-                "HardwareArbiter::execute_sync",
-                "arbiter.execute_sync",
-                "arbiter().execute_sync",
-            ],
-        );
-        if c > 0 {
-            arb_callers += c;
+        if !cleaned.contains("execute") && !cleaned.contains("controllers") {
+            continue;
+        }
+        let hay_tokens = tokenize_rust_wiring(cleaned);
+        let c_tx = count_tokenized_patterns(&hay_tokens, TX_PATTERNS);
+        if c_tx > 0 {
+            tx_callers += c_tx;
+            tx_files.push(rel.clone());
+        }
+        let c_ctrl = count_tokenized_patterns(&hay_tokens, CTRL_PATTERNS);
+        if c_ctrl > 0 {
+            ctrl_callers += c_ctrl;
+            ctrl_files.push(rel.clone());
+        }
+        let c_arb = count_tokenized_patterns(&hay_tokens, ARB_PATTERNS);
+        if c_arb > 0 {
+            arb_callers += c_arb;
             arb_files.push(rel.clone());
         }
     }
@@ -2978,17 +2979,6 @@ fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
     false
 }
 
-fn check_file_not_symlink(p: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => {
-            Err(format!("symlink is forbidden: {}", p.display()))
-        }
-        Ok(m) => Ok(m.is_file()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
-    }
-}
-
 fn extract_inline_table_string_field(inline_table: &str, key: &str) -> Option<String> {
     let body = inline_table.trim().strip_prefix('{')?.strip_suffix('}')?;
     for entry in split_toml_top_level_commas(body) {
@@ -3774,6 +3764,36 @@ pub fn run_tools_semantic_clippy_check(
         ));
     }
     run_semantic_clippy_check(
+        &repo_root.join("tools/Cargo.toml"),
+        &repo_root.join("tools"),
+        extra_args,
+        target_dir,
+    )
+}
+
+/// Variant of [`run_tools_semantic_clippy_check`] that reuses an already-validated
+/// `tools/Cargo.toml` workspace inventory to avoid invoking `cargo metadata` twice.
+pub fn run_tools_semantic_clippy_check_with_inventory(
+    repo_root: &Path,
+    _tools_inventory: &WorkspaceInventory,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
+    if !manifest_meta.is_some_and(|m| m.is_file()) {
+        return Err(format!(
+            "tools/Cargo.toml does not exist or is not a file under {}",
+            repo_root.display()
+        ));
+    }
+    let clippy_meta = check_path_no_symlinks(repo_root, "tools/clippy.toml")?;
+    if !clippy_meta.is_some_and(|m| m.is_file()) {
+        return Err(format!(
+            "tools/clippy.toml does not exist or is not a file under {}",
+            repo_root.display()
+        ));
+    }
+    run_semantic_clippy_check_with_preloaded_inventory(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),
         extra_args,

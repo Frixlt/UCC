@@ -207,9 +207,8 @@ pub fn open_regular_file_nonblock(path: &Path) -> io::Result<(fs::File, fs::Meta
 }
 
 /// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
-/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()`, and reads it
-/// into a UTF-8 `String`.
-pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+/// FIFOs cannot cause TOCTOU races or hangs, and verifies `metadata().is_file()`.
+pub fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     #[cfg(not(unix))]
     {
         let lmeta = fs::symlink_metadata(path)?;
@@ -227,7 +226,7 @@ pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
-    let mut file = opts.open(path)?;
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -235,6 +234,14 @@ pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
             format!("not a regular file: {}", path.display()),
         ));
     }
+    Ok((file, meta))
+}
+
+/// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
+/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()`, and reads it
+/// into a UTF-8 `String`.
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let (mut file, _meta) = open_regular_file_nofollow(path)?;
     let mut content = String::new();
     io::Read::read_to_string(&mut file, &mut content)?;
     Ok(content)
