@@ -280,35 +280,13 @@ pub async fn run_profile(
         }
         ProfileAction::Set { id, duration } => {
             if let Some(dur) = duration {
-                let prev_val = match client.try_get_active_profile_json().await {
-                    Ok(Some(val)) => val,
-                    Ok(None) => {
-                        return Err(err_json(
-                            "Cannot determine current active profile to restore after temporary duration expires",
-                            json_mode,
-                            1,
-                        ));
-                    }
-                    Err(err) => {
-                        let (code, msg) = crate::client::classify_rpc_error(
-                            &err,
-                            "Failed to read current active profile before activating temporary profile",
-                        );
-                        return Err(err_json(&msg, json_mode, code));
-                    }
-                };
-                let Some(prev_id) = prev_val
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                else {
+                if id.trim().is_empty() {
                     return Err(err_json(
-                        "Current active profile response is missing a non-empty 'id'; refusing to activate temporary profile without a restore target",
+                        "Profile ID cannot be empty for temporary profile activation",
                         json_mode,
                         1,
                     ));
-                };
+                }
 
                 #[cfg(unix)]
                 let mut sigint =
@@ -321,7 +299,7 @@ pub async fn run_profile(
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
                 client
-                    .run_write_rpc_quiet(client.proxy().set_active_profile(id), json_mode)
+                    .run_write_rpc_quiet(client.proxy().set_temp_profile(id), json_mode)
                     .await?;
 
                 #[cfg(unix)]
@@ -357,32 +335,29 @@ pub async fn run_profile(
                     _ = tokio::signal::ctrl_c() => Some(130),
                 };
 
-                {
-                    let prev = prev_id.as_str();
-                    match crate::client::with_write_rpc_timeout(
-                        client.proxy().set_active_profile(prev),
-                    )
+                // Clear ephemeral temp profile (`SetTempProfile("")`) so the daemon reconciles
+                // back to the power-state profile without mutating persistent `stateMap`.
+                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
                     .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Err(err_json(
-                                &format!("Daemon rejected restoring previous profile '{prev}'"),
-                                json_mode,
-                                interrupted_code.unwrap_or(1),
-                            ));
-                        }
-                        Err(err) => {
-                            let (rpc_code, msg) = crate::client::classify_rpc_error(
-                                &err,
-                                &format!("Failed to restore previous profile '{prev}'"),
-                            );
-                            return Err(err_json(
-                                &msg,
-                                json_mode,
-                                interrupted_code.unwrap_or(rpc_code),
-                            ));
-                        }
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(err_json(
+                            &format!("Daemon rejected reverting temporary profile '{id}'"),
+                            json_mode,
+                            interrupted_code.unwrap_or(1),
+                        ));
+                    }
+                    Err(err) => {
+                        let (rpc_code, msg) = crate::client::classify_rpc_error(
+                            &err,
+                            &format!("Failed to revert temporary profile '{id}'"),
+                        );
+                        return Err(err_json(
+                            &msg,
+                            json_mode,
+                            interrupted_code.unwrap_or(rpc_code),
+                        ));
                     }
                 }
                 if let Some(sig_code) = interrupted_code {
@@ -393,10 +368,17 @@ pub async fn run_profile(
                     ));
                 }
                 if json_mode {
+                    let restored_id = client.get_active_profile_json().await.and_then(|val| {
+                        val.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
                     print_json(&serde_json::json!({
                         "ok": true,
                         "profileId": id,
-                        "restoredProfileId": prev_id,
+                        "temporary": true,
+                        "restoredProfileId": restored_id,
                     }))
                 } else {
                     outln!("OK")

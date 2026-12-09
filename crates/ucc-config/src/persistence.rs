@@ -1826,6 +1826,20 @@ mod tests {
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
 
         if is_root_euid() {
+            let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
+                matches!(
+                    std::env::var(k).ok().as_deref().map(str::trim),
+                    Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+                )
+            });
+            if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
+                panic!(
+                    "test_write_atomic_restore_rejects_readonly_target_for_non_root cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
+                );
+            }
+            eprintln!(
+                "SKIPPED (running as root): test_write_atomic_restore_rejects_readonly_target_for_non_root requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
+            );
             return;
         }
 

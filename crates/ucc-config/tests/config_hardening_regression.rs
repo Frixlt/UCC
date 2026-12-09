@@ -393,18 +393,12 @@ fn merge_tcc_rejects_non_finite_or_out_of_range_refresh_rate() {
 #[test]
 fn legacy_settings_parser_uses_checked_i32_conversion() {
     let mgr = SettingsManager::new("/nonexistent/settings");
-    let parsed = mgr
-        .parse_settings_json(
-            r#"{"chargeStartThreshold": 9999999999999, "chargeEndThreshold": -9999999999999}"#,
-        )
-        .expect("parse legacy json");
-    assert_eq!(
-        parsed.charge_start_threshold, None,
-        "overflowing i64 chargeStartThreshold must not silently truncate via `as i32`"
+    let parsed = mgr.parse_settings_json(
+        r#"{"chargeStartThreshold": 9999999999999, "chargeEndThreshold": -9999999999999}"#,
     );
-    assert_eq!(
-        parsed.charge_end_threshold, None,
-        "overflowing i64 chargeEndThreshold must not silently truncate via `as i32`"
+    assert!(
+        parsed.is_none(),
+        "overflowing i64 charge thresholds must reject legacy JSON instead of silently truncating or dropping to None"
     );
 }
 

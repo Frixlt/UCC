@@ -216,72 +216,7 @@ fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
 
 #[cfg(unix)]
 const fn unix_read_nofollow_flags() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    const O_NOFOLLOW: i32 = 0x0001_0000;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    const O_NOFOLLOW: i32 = 0x0002_0000;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    const O_NOFOLLOW: i32 = 0x0000_0100;
-
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    const O_NONBLOCK: i32 = 0x0000_0080;
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    const O_NONBLOCK: i32 = 0x0000_4000;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    const O_NONBLOCK: i32 = 0x0000_0800;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    const O_NONBLOCK: i32 = 0x0000_0004;
-
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    const O_NOCTTY: i32 = 0x0000_0800;
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    const O_NOCTTY: i32 = 0x0000_8000;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    const O_NOCTTY: i32 = 0x0000_0100;
-    #[cfg(all(unix, target_os = "macos"))]
-    const O_NOCTTY: i32 = 0x0002_0000;
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-    const O_NOCTTY: i32 = 0x0000_8000;
-
-    O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
 }
 
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
@@ -873,44 +808,21 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
     let mut active_client: Option<CliClient> = None;
-    let mut previous_profile_id: Option<String> = None;
 
     if let Some(target_profile) = args.profile.as_deref() {
+        if target_profile.trim().is_empty() {
+            return err_json(
+                "Profile ID cannot be empty for temporary profile activation",
+                json_mode,
+                1,
+            );
+        }
         let client = match CliClient::connect_with_json(json_mode).await {
             Ok(c) => c,
             Err(code) => return code,
         };
-        let prev_val = match client.try_get_active_profile_json().await {
-            Ok(Some(val)) => val,
-            Ok(None) => {
-                return err_json(
-                    "Cannot determine current active profile to restore after wrapped command exits",
-                    json_mode,
-                    1,
-                );
-            }
-            Err(err) => {
-                let (code, msg) = crate::client::classify_rpc_error(
-                    &err,
-                    "Failed to read current active profile before activating temporary profile",
-                );
-                return err_json(&msg, json_mode, code);
-            }
-        };
-        let Some(prev_id) = prev_val
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            return err_json(
-                "Current active profile response is missing a non-empty 'id'; refusing to activate temporary profile without a restore target",
-                json_mode,
-                1,
-            );
-        };
-        previous_profile_id = Some(prev_id.to_string());
         if let Err(code) = client
-            .run_write_rpc_quiet(client.proxy().set_active_profile(target_profile), json_mode)
+            .run_write_rpc_quiet(client.proxy().set_temp_profile(target_profile), json_mode)
             .await
         {
             return code;
@@ -946,24 +858,20 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             _ = std::future::ready(()) => None,
         };
         if let Some(sig_code) = pending_sig_code {
-            if let (Some(client), Some(prev_id)) =
-                (active_client.as_ref(), previous_profile_id.as_deref())
-            {
-                match crate::client::with_write_rpc_timeout(
-                    client.proxy().set_active_profile(prev_id),
-                )
-                .await
+            if let Some(client) = active_client.as_ref() {
+                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
+                    .await
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        crate::format::write_stderr_line(&format!(
-                            "Warning: daemon rejected restoring previous profile '{prev_id}'"
-                        ));
+                        crate::format::write_stderr_line(
+                            "Warning: daemon rejected reverting temporary profile",
+                        );
                     }
                     Err(restore_err) => {
                         let (_, msg) = crate::client::classify_rpc_error(
                             &restore_err,
-                            &format!("Failed to restore previous profile '{prev_id}'"),
+                            "Failed to revert temporary profile",
                         );
                         crate::format::write_stderr_line(&format!("Warning: {msg}"));
                     }
@@ -979,23 +887,19 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     {
         Ok(c) => c,
         Err(err) => {
-            if let (Some(client), Some(prev_id)) =
-                (active_client.as_ref(), previous_profile_id.as_deref())
-            {
-                match crate::client::with_write_rpc_timeout(
-                    client.proxy().set_active_profile(prev_id),
-                )
-                .await
+            if let Some(client) = active_client.as_ref() {
+                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
+                    .await
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        crate::format::write_stderr_line(&format!(
-                            "Warning: daemon rejected restoring previous profile '{prev_id}'"
-                        ));
+                        crate::format::write_stderr_line(
+                            "Warning: daemon rejected reverting temporary profile",
+                        );
                     }
                     Err(restore_err) => {
                         crate::format::write_stderr_line(&format!(
-                            "Warning: failed to restore previous profile '{prev_id}': {restore_err}"
+                            "Warning: failed to revert temporary profile: {restore_err}"
                         ));
                     }
                 }
@@ -1090,22 +994,17 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     };
 
     let mut restore_failure: Option<(i32, String)> = None;
-    if let (Some(client), Some(prev_id)) = (active_client.as_ref(), previous_profile_id.as_deref())
-    {
-        match crate::client::with_write_rpc_timeout(client.proxy().set_active_profile(prev_id))
-            .await
-        {
+    if let Some(client) = active_client.as_ref() {
+        match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile("")).await {
             Ok(true) => {}
             Ok(false) => {
-                restore_failure = Some((
-                    1,
-                    format!("Daemon rejected restoring previous profile '{prev_id}'"),
-                ));
+                restore_failure =
+                    Some((1, "Daemon rejected reverting temporary profile".to_string()));
             }
             Err(err) => {
                 restore_failure = Some(crate::client::classify_rpc_error(
                     &err,
-                    &format!("Failed to restore previous profile '{prev_id}'"),
+                    "Failed to revert temporary profile",
                 ));
             }
         }

@@ -2875,18 +2875,18 @@ impl UccdBackend for LiveUccdBackend {
             || remaining_budget.is_some()
             || request_json.contains("deadline_ms");
         let now_mono = needs_deadline_clock.then(|| self.clock.now());
-        let effective_remaining = match (deadline, remaining_budget) {
-            (Some(dl), Some(rem)) => {
-                let now = now_mono.unwrap();
-                Some(dl.saturating_duration_since(now).min(rem))
-            }
-            (Some(dl), None) => Some(dl.saturating_duration_since(now_mono.unwrap())),
-            (None, Some(rem)) => Some(rem),
-            (None, None) => None,
+        let effective_remaining = match (deadline, now_mono, remaining_budget) {
+            (Some(dl), Some(now), Some(rem)) => Some(dl.saturating_duration_since(now).min(rem)),
+            (Some(dl), Some(now), None) => Some(dl.saturating_duration_since(now)),
+            (_, _, Some(rem)) => Some(rem),
+            (_, _, None) => None,
         };
-        if deadline.is_some_and(|dl| now_mono.unwrap() >= dl)
-            || effective_remaining.is_some_and(|rem| rem.is_zero())
-        {
+        let deadline_expired = if let (Some(dl), Some(now)) = (deadline, now_mono) {
+            now >= dl
+        } else {
+            false
+        };
+        if deadline_expired || effective_remaining.is_some_and(|rem| rem.is_zero()) {
             let dto = ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id: 0,

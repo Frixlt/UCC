@@ -203,6 +203,109 @@ impl ServiceStatusReporter for MockServiceStatusReporter {
     }
 }
 
+enum PowerEventTask {
+    Suspend { epoch: u64 },
+    Resume { epoch: u64 },
+    PowerStatusChange,
+}
+
+struct PowerEventDispatcher {
+    backend: Arc<LiveUccdBackend>,
+    tx: Option<std::sync::mpsc::SyncSender<PowerEventTask>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PowerEventDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerEventDispatcher")
+            .field("worker_active", &self.worker.is_some())
+            .finish()
+    }
+}
+
+impl PowerEventDispatcher {
+    fn new(backend: Arc<LiveUccdBackend>) -> Self {
+        const POWER_EVENT_QUEUE_CAPACITY: usize = 32;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PowerEventTask>(POWER_EVENT_QUEUE_CAPACITY);
+        let worker_backend = Arc::clone(&backend);
+        let worker = std::thread::Builder::new()
+            .name("uccd-win-power".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let res =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
+                            PowerEventTask::Suspend { epoch } => {
+                                if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                    worker_backend.on_system_suspend_epoch(epoch);
+                                }
+                            }
+                            PowerEventTask::Resume { epoch } => {
+                                if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                    worker_backend.on_system_resume_epoch(epoch);
+                                }
+                            }
+                            PowerEventTask::PowerStatusChange => {
+                                worker_backend.notify_power_event();
+                            }
+                        }));
+                    if res.is_err() {
+                        tracing::error!("Windows SCM power event worker caught panic");
+                    }
+                }
+            })
+            .ok();
+        let tx = if worker.is_some() { Some(tx) } else { None };
+        Self {
+            backend,
+            tx,
+            worker,
+        }
+    }
+
+    fn dispatch(&self, kind: PowerEventKind) {
+        match kind {
+            PowerEventKind::Suspend => {
+                let epoch = self.backend.begin_sleep_epoch();
+                self.backend.mark_suspending_immediate();
+                self.enqueue(PowerEventTask::Suspend { epoch });
+            }
+            PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
+                let epoch = self.backend.begin_sleep_epoch();
+                self.enqueue(PowerEventTask::Resume { epoch });
+            }
+            PowerEventKind::PowerStatusChange => {
+                self.enqueue(PowerEventTask::PowerStatusChange);
+            }
+            PowerEventKind::Other(_) => {}
+        }
+    }
+
+    fn enqueue(&self, task: PowerEventTask) {
+        let Some(ref tx) = self.tx else {
+            tracing::warn!("Windows SCM power event worker unavailable; dropping event");
+            return;
+        };
+        match tx.try_send(task) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                tracing::warn!("Windows SCM power event queue full; dropping event");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                tracing::warn!("Windows SCM power event worker disconnected; dropping event");
+            }
+        }
+    }
+}
+
+impl Drop for PowerEventDispatcher {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Deterministic Windows Service Control Manager lifecycle state machine.
 ///
 /// Enforces valid SCM transitions:
@@ -217,6 +320,7 @@ pub struct ServiceLifecycle<R: ServiceStatusReporter> {
     last_win32_exit_code: u32,
     stop_requested: Arc<AtomicBool>,
     power_events: Vec<PowerEventKind>,
+    power_dispatcher: Option<PowerEventDispatcher>,
     reporter: R,
 }
 
@@ -230,8 +334,24 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             last_win32_exit_code: 0,
             stop_requested: Arc::new(AtomicBool::new(false)),
             power_events: Vec::new(),
+            power_dispatcher: None,
             reporter,
         }
+    }
+
+    /// Attaches a [`LiveUccdBackend`] so `SERVICE_CONTROL_POWEREVENT` controls are
+    /// synchronously fenced on suspend and forwarded to a bounded worker thread (`R3-2`).
+    pub fn attach_backend(&mut self, backend: Arc<LiveUccdBackend>) {
+        self.power_dispatcher = Some(PowerEventDispatcher::new(backend));
+    }
+
+    fn take_power_dispatcher(&mut self) -> Option<PowerEventDispatcher> {
+        self.power_dispatcher.take()
+    }
+
+    /// Detaches any bound [`LiveUccdBackend`] and joins the bounded power-event worker.
+    pub fn detach_backend(&mut self) {
+        drop(self.take_power_dispatcher());
     }
 
     /// Returns the current [`ServiceState`].
@@ -455,6 +575,9 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                         self.power_events.remove(0);
                     }
                     self.power_events.push(kind);
+                    if let Some(ref dispatcher) = self.power_dispatcher {
+                        dispatcher.dispatch(kind);
+                    }
                 }
                 Ok(self.state)
             }
@@ -483,7 +606,12 @@ struct BackendShutdownGuard<'a> {
 
 impl Drop for BackendShutdownGuard<'_> {
     fn drop(&mut self) {
-        self.backend.shutdown();
+        if let Err(err) = self.backend.shutdown_checked() {
+            tracing::error!(
+                error = %err,
+                "Windows service backend shutdown reported P0 hardware handoff failure"
+            );
+        }
     }
 }
 
@@ -553,6 +681,7 @@ where
         return Ok(Ok(ServerStats::default()));
     }
 
+    lifecycle.attach_backend(Arc::clone(&backend));
     let server = NamedPipeServer::with_shutdown_flag(
         transport,
         Arc::clone(&backend) as Arc<dyn UccdBackend>,
@@ -566,6 +695,7 @@ where
                 ready_err = Some(err);
             }
         });
+    lifecycle.detach_backend();
     if let Some(err) = ready_err {
         let _ = lifecycle.mark_stopped(1);
         return Err(err);
@@ -823,6 +953,12 @@ mod win32_scm {
                 None => 0,
             };
 
+            let remaining_dispatcher = {
+                let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take_power_dispatcher()
+            };
+            drop(remaining_dispatcher);
+
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             let stop_failed = (guard.state() == ServiceState::Running
                 && guard.begin_stop().is_err())
@@ -831,6 +967,39 @@ mod win32_scm {
                 let _ = guard.force_mark_stopped(exit_code);
             }
         }));
+    }
+
+    /// RAII guard that binds a [`LiveUccdBackend`] to the active Windows SCM lifecycle
+    /// for `SERVICE_CONTROL_POWEREVENT` dispatch and detaches it cleanly on drop (`R3-2`).
+    pub struct ActiveServiceBackendGuard {
+        lifecycle: Option<Arc<Mutex<ServiceLifecycle<Win32ServiceStatusReporter>>>>,
+    }
+
+    impl Drop for ActiveServiceBackendGuard {
+        fn drop(&mut self) {
+            if let Some(lifecycle) = self.lifecycle.take() {
+                let dispatcher = {
+                    let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.take_power_dispatcher()
+                };
+                drop(dispatcher);
+            }
+        }
+    }
+
+    /// Binds `backend` to the active Windows SCM [`ServiceLifecycle`] if running under SCM.
+    pub fn bind_active_service_backend(backend: Arc<LiveUccdBackend>) -> ActiveServiceBackendGuard {
+        let lifecycle = {
+            let guard = active_service_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|s| s.lifecycle.clone())
+        };
+        if let Some(ref lc) = lifecycle {
+            let mut guard = lc.lock().unwrap_or_else(|e| e.into_inner());
+            guard.attach_backend(backend);
+        }
+        ActiveServiceBackendGuard { lifecycle }
     }
 
     struct ActiveServiceSlotGuard;
@@ -931,5 +1100,6 @@ mod win32_scm {
 
 #[cfg(windows)]
 pub use win32_scm::{
-    run_windows_service, run_windows_service_with_readiness, Win32ServiceStatusReporter,
+    bind_active_service_backend, run_windows_service, run_windows_service_with_readiness,
+    ActiveServiceBackendGuard, Win32ServiceStatusReporter,
 };

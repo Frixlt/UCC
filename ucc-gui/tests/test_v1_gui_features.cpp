@@ -404,13 +404,18 @@ private slots:
     QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-b" ) );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
 
-    // Switching profiles via power state mapping must also reset activeAutoControlWC.
+    // Power state change must not overwrite activeProfileId from stateMap (daemon
+    // may be on an unapplied or temporary profile); active profile updates come from
+    // daemon profileChanged / GetActiveProfileJSON and reset activeAutoControlWC.
     profileManager.m_stateMap.insert( QStringLiteral( "power_bat" ), QStringLiteral( "profile-bat" ) );
     profileManager.m_activeAutoControlWC = false;
     QVERIFY( profileManager.activeAutoControlWC().has_value() );
     QCOMPARE( *profileManager.activeAutoControlWC(), false );
 
     emit client.powerStateChanged( QStringLiteral( "power_bat" ) );
+    QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-b" ) );
+
+    emit client.profileChanged( QStringLiteral( "profile-bat" ), QString(), QString() );
     QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-bat" ) );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
 

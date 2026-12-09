@@ -286,6 +286,36 @@ where
         }
     }
 
+    match &command {
+        Commands::Profile {
+            action: Some(cli::ProfileAction::Apply { json } | cli::ProfileAction::Save { json }),
+        } => {
+            let val = match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                }
+            };
+            if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
+                return format::err_json(&err.message, cli.json, 1);
+            }
+        }
+        Commands::Fan {
+            action: Some(cli::FanAction::Apply { json }),
+        } => {
+            let val = match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                }
+            };
+            if let Err(err) = ucc_contracts::validate_fan_profile_pump_safety(&val, 0) {
+                return format::err_json(&err.message, cli.json, 1);
+            }
+        }
+        _ => {}
+    }
+
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.
     if is_write_command(&command) {
         if let Err(code) = client::ensure_writable(cli.json) {

@@ -276,7 +276,8 @@ void DashboardTab::setupUI()
   };
   auto *profile=FluentTheme::createCard();auto *profileLayout=new QHBoxLayout(profile);profileLayout->setContentsMargins(24,18,24,18);
   auto *profileText=new QVBoxLayout;profileText->setSpacing(6);profileText->addWidget(muted("Active profile"));
-  m_activeProfileLabel=new QLabel(m_profileManager ? m_profileManager->activeProfileName() : QStringLiteral("—"));m_activeProfileLabel->setObjectName("sectionTitle");
+  m_activeProfileLabel=new QLabel(QStringLiteral("—"));m_activeProfileLabel->setObjectName("sectionTitle");
+  updateActiveProfileLabel();
   profileText->addWidget(m_activeProfileLabel);profileText->addWidget(muted("Power, cooling and lighting"));profileLayout->addLayout(profileText,1);
   auto *manage=new QPushButton("Manage profiles");profileLayout->addWidget(manage);
   connect(manage,&QPushButton::clicked,this,[this]{if(auto *pages=window()->findChild<QTabWidget*>("pages")) pages->setCurrentIndex(1);});
@@ -493,14 +494,12 @@ void DashboardTab::connectSignals()
   // Connect to profile manager for active profile changes and renames
   if ( m_profileManager )
   {
-    auto updateActiveProfileLabel = [this]() {
-      if ( m_activeProfileLabel && m_profileManager )
-        m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
-    };
+    connect( m_profileManager, &ProfileManager::activeProfileChanged,
+             this, &DashboardTab::updateActiveProfileLabel );
     connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
-             this, updateActiveProfileLabel );
+             this, &DashboardTab::updateActiveProfileLabel );
     connect( m_profileManager, &ProfileManager::allProfilesChanged,
-             this, updateActiveProfileLabel );
+             this, &DashboardTab::updateActiveProfileLabel );
   }
 
 
@@ -1061,6 +1060,16 @@ void DashboardTab::setWaterCoolerEnableBusy( bool busy )
       !readOnlyPreview && ( !m_uccdClient || m_uccdClient->isConnected() ) && !m_wcEnableBusy );
 }
 
+void DashboardTab::updateActiveProfileLabel()
+{
+  if ( !m_activeProfileLabel )
+    return;
+  QString name;
+  if ( m_profileManager && ( !m_uccdClient || m_uccdClient->isConnected() ) )
+    name = m_profileManager->activeProfileName();
+  m_activeProfileLabel->setText( name.isEmpty() ? QStringLiteral( "—" ) : name );
+}
+
 void DashboardTab::onConnectionStatusChanged( bool connected )
 {
   m_wcFanWriteOp.reset();
@@ -1072,6 +1081,8 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
 
   if ( !connected )
   {
+    if ( m_activeProfileLabel )
+      m_activeProfileLabel->setText( QStringLiteral( "—" ) );
     updateWaterCoolerPolling();
     if ( m_driverHealthTimer )
       m_driverHealthTimer->stop();
@@ -1101,6 +1112,8 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
     }
     return;
   }
+
+  updateActiveProfileLabel();
 
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview && !m_wcEnableBusy );

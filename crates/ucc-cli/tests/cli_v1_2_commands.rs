@@ -6,10 +6,15 @@
 //! - `ucc-cli export` / `ucc-cli import` (Linux & Windows 11 portable round-trip)
 //! - `ucc-cli reset --safe`
 
+mod common;
+
 use clap::Parser;
+use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucc_cli::cli::{parse_duration_arg, Cli, Commands, ProfileAction};
 use ucc_cli::run_cli;
+use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
 #[test]
 fn duration_parser_supports_human_units_and_rejects_zero_or_invalid() {
@@ -522,4 +527,155 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+struct TempProfileMockBackend {
+    active_profile_id: Mutex<String>,
+    active_profile_calls: Mutex<Vec<String>>,
+    temp_profile_calls: Mutex<Vec<String>>,
+}
+
+impl TempProfileMockBackend {
+    fn new(initial_active_id: &str) -> Self {
+        Self {
+            active_profile_id: Mutex::new(initial_active_id.to_string()),
+            active_profile_calls: Mutex::new(Vec::new()),
+            temp_profile_calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl UccdBackend for TempProfileMockBackend {
+    fn get_active_profile_json(&self) -> String {
+        let id = self.active_profile_id.lock().unwrap().clone();
+        serde_json::json!({ "id": id, "name": "Active" }).to_string()
+    }
+
+    fn set_active_profile(&self, id: &str) -> bool {
+        self.active_profile_calls
+            .lock()
+            .unwrap()
+            .push(id.to_string());
+        id != "unapplied"
+    }
+
+    fn set_temp_profile(&self, profile_name: &str) -> bool {
+        self.temp_profile_calls
+            .lock()
+            .unwrap()
+            .push(profile_name.to_string());
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_map() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(TempProfileMockBackend::new("office"));
+    let bus_name = unique_service_name("r10_1_temp_profile");
+    let _conn = connect_on_bus(&daemon.address, &bus_name).await;
+    register_uccd_service(&_conn, Arc::clone(&backend), Arc::new(AllowAllAuthorizer))
+        .await
+        .expect("register mock uccd service");
+
+    // 1. `profile set --for` activates and reverts via SetTempProfile (never SetActiveProfile).
+    let out = run_cli_on_bus_timeout(
+        &daemon.address,
+        &bus_name,
+        "10s",
+        &["--json", "profile", "set", "performance", "--for", "100ms"],
+    );
+    assert!(
+        out.status.success(),
+        "profile set --for must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(val["ok"].as_bool(), Some(true));
+    assert_eq!(val["profileId"].as_str(), Some("performance"));
+    assert_eq!(val["temporary"].as_bool(), Some(true));
+    assert_eq!(val["restoredProfileId"].as_str(), Some("office"));
+    assert!(
+        backend.active_profile_calls.lock().unwrap().is_empty(),
+        "SetActiveProfile must not be called by profile set --for"
+    );
+    assert_eq!(
+        backend.temp_profile_calls.lock().unwrap().as_slice(),
+        ["performance", ""]
+    );
+
+    // 2. Starting from active profile "unapplied" must still succeed and revert via SetTempProfile("").
+    *backend.active_profile_id.lock().unwrap() = "unapplied".to_string();
+    backend.temp_profile_calls.lock().unwrap().clear();
+    let out_unapplied = run_cli_on_bus_timeout(
+        &daemon.address,
+        &bus_name,
+        "10s",
+        &["--json", "profile", "set", "performance", "--for", "100ms"],
+    );
+    assert!(
+        out_unapplied.status.success(),
+        "profile set --for must succeed when initial profile is 'unapplied': stderr={}",
+        String::from_utf8_lossy(&out_unapplied.stderr)
+    );
+    assert!(
+        backend.active_profile_calls.lock().unwrap().is_empty(),
+        "SetActiveProfile must not be called when initial profile is 'unapplied'"
+    );
+    assert_eq!(
+        backend.temp_profile_calls.lock().unwrap().as_slice(),
+        ["performance", ""]
+    );
+
+    // 3. `run --profile` also uses SetTempProfile + SetTempProfile("") even from "unapplied".
+    #[cfg(unix)]
+    {
+        backend.temp_profile_calls.lock().unwrap().clear();
+        let run_ok = run_cli_on_bus_timeout(
+            &daemon.address,
+            &bus_name,
+            "10s",
+            &[
+                "run",
+                "--profile",
+                "performance",
+                "--",
+                "sh",
+                "-c",
+                "exit 0",
+            ],
+        );
+        assert_eq!(run_ok.status.code(), Some(0));
+        assert!(
+            backend.active_profile_calls.lock().unwrap().is_empty(),
+            "SetActiveProfile must not be called by ucc-cli run --profile"
+        );
+        assert_eq!(
+            backend.temp_profile_calls.lock().unwrap().as_slice(),
+            ["performance", ""]
+        );
+
+        backend.temp_profile_calls.lock().unwrap().clear();
+        let run_42 = run_cli_on_bus_timeout(
+            &daemon.address,
+            &bus_name,
+            "10s",
+            &[
+                "run",
+                "--profile",
+                "performance",
+                "--",
+                "sh",
+                "-c",
+                "exit 42",
+            ],
+        );
+        assert_eq!(run_42.status.code(), Some(42));
+        assert!(backend.active_profile_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            backend.temp_profile_calls.lock().unwrap().as_slice(),
+            ["performance", ""]
+        );
+    }
 }

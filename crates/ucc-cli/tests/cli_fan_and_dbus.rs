@@ -487,3 +487,55 @@ async fn fan_metrics_single_gpu_fan_vs_dual_gpu_fans() {
     assert_eq!(dual_gpu["gpu"]["fanPercent"].as_i64(), Some(60));
     assert_eq!(dual_gpu["gpu"]["fanRPM"].as_i64(), Some(3000));
 }
+
+#[derive(Default)]
+struct EmptyFanCurveMockBackend {
+    applied: Mutex<Vec<String>>,
+}
+
+impl UccdBackend for EmptyFanCurveMockBackend {
+    fn get_fan_profile(&self, _name: &str) -> String {
+        r#"{"tableCPU": []}"#.to_string()
+    }
+
+    fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
+        self.applied
+            .lock()
+            .unwrap()
+            .push(fan_profiles_json.to_string());
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_4_fan_set_rejects_empty_curve_array() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(EmptyFanCurveMockBackend::default());
+    let svc = unique_service_name("r5_4_empty_curve");
+    let _conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name(svc.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(&_conn, Arc::clone(&backend), Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "empty-curve"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "fan set must reject empty tableCPU array with exit code 1: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no fan curve tables"),
+        "expected 'no fan curve tables' on stderr, got: {stderr}"
+    );
+    assert!(
+        backend.applied.lock().unwrap().is_empty(),
+        "ApplyFanProfiles must not be called when curve arrays are empty"
+    );
+}

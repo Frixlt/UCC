@@ -688,7 +688,10 @@ fn run_windows_entrypoint(console_mode: bool) -> Result<(), Box<dyn std::error::
         service_config,
         |stop_flag, mark_ready| {
             let ready_error = std::sync::Mutex::new(None);
-            let result = run_windows_named_pipe_server_with_readiness(stop_flag, || {
+            let backend = Arc::new(LiveUccdBackend::new_production());
+            let _power_binding =
+                uccd::windows_service::bind_active_service_backend(Arc::clone(&backend));
+            let result = run_windows_named_pipe_server_with_readiness(stop_flag, backend, || {
                 if let Err(err) = mark_ready() {
                     *ready_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                 }
@@ -767,12 +770,14 @@ fn run_windows_console() -> Result<(), Box<dyn std::error::Error>> {
 fn run_windows_named_pipe_server(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError> {
-    run_windows_named_pipe_server_with_readiness(stop_flag, || {})
+    let backend = Arc::new(LiveUccdBackend::new_production());
+    run_windows_named_pipe_server_with_readiness(stop_flag, backend, || {})
 }
 
 #[cfg(windows)]
 fn run_windows_named_pipe_server_with_readiness<F>(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    backend: Arc<LiveUccdBackend>,
     on_ready: F,
 ) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError>
 where
@@ -787,7 +792,6 @@ where
         pipe = ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
         "Serving Windows Named Pipe IPC with hardened SDDL"
     );
-    let backend = Arc::new(LiveUccdBackend::new_production());
     let server = ucc_dbus::NamedPipeServer::with_shutdown_flag(
         transport,
         Arc::clone(&backend) as Arc<dyn ucc_dbus::UccdBackend>,

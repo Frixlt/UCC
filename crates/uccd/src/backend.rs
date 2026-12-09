@@ -3400,6 +3400,12 @@ impl LiveUccdBackend {
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
     pub fn shutdown(&self) {
+        let _ = self.shutdown_checked();
+    }
+
+    /// Bounded hardware cleanup on shutdown returning `Err` if the P0 hardware
+    /// handoff callback panicked instead of panicking directly (`R3-1`).
+    pub fn shutdown_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.platform.reset_deadman_lease();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
@@ -3415,13 +3421,12 @@ impl LiveUccdBackend {
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
-        if !skip_hw && port_panicked {
-            panic!("P0 shutdown hardware handoff callback panicked");
-        }
+        let p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             if ran_fans_auto {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
-            } else if !report.ec_poisoned
+            } else if !p0_panicked
+                && !report.ec_poisoned
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
@@ -3443,6 +3448,11 @@ impl LiveUccdBackend {
                 self.clock.now() + std::time::Duration::from_millis(500),
                 self.clock.as_ref(),
             );
+        }
+        if p0_panicked {
+            Err("P0 shutdown hardware handoff callback panicked".to_string())
+        } else {
+            Ok(())
         }
     }
 }

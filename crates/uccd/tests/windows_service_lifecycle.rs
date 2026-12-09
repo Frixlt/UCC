@@ -329,3 +329,286 @@ fn win32_run_windows_service_returns_scm_error_outside_scm() {
         "expected ServiceError::ScmError with non-zero Win32 error code, got: {err:?}"
     );
 }
+#[test]
+fn r3_1_windows_service_teardown_with_panicking_pwup_does_not_abort() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+    use ucc_config::ConfigManager;
+    use ucc_dbus::{
+        MockNamedPipeTransport, NamedPipeServer, UccdBackend, WINDOWS_NAMED_PIPE_PATH,
+        WINDOWS_PIPE_SDDL,
+    };
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError,
+        PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    struct PanickingPwupPlatform {
+        inner: MockPlatformBackend,
+        panic_on_pwup: AtomicBool,
+        reset_deadman_calls: AtomicUsize,
+    }
+
+    impl PlatformBackend for PanickingPwupPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            if self.panic_on_pwup.load(Ordering::SeqCst) {
+                panic!("injected P0 set_pwup panic during Drop");
+            }
+            self.inner.set_pwup(enable, level)
+        }
+        fn reset_deadman_lease(&self) {
+            self.reset_deadman_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.reset_deadman_lease();
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(
+        tmp.path()
+            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+        "3200000",
+    );
+    sysfs.set_file(tmp.path().join("sys/devices/system/cpu/present"), "0-1");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+
+    let caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Mock,
+        device: DeviceCapabilities {
+            vendor: DeviceVendor::Uniwill,
+            number_of_fans: 2,
+            ..Default::default()
+        },
+        tdp_channels: 3,
+        perf_profiles_available: 3,
+    };
+    let platform = Arc::new(PanickingPwupPlatform {
+        inner: MockPlatformBackend::new(caps),
+        panic_on_pwup: AtomicBool::new(false),
+        reset_deadman_calls: AtomicUsize::new(0),
+    });
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "Test WinSvc R3-1".into(),
+        platform: platform.clone(),
+        sysfs,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+
+    let transport = MockNamedPipeTransport::new(WINDOWS_NAMED_PIPE_PATH, WINDOWS_PIPE_SDDL)
+        .expect("hardened SDDL transport must validate");
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let server = NamedPipeServer::with_shutdown_flag(
+        transport,
+        Arc::clone(&backend) as Arc<dyn UccdBackend>,
+        stop_flag,
+    );
+
+    // Unwinding through `BackendShutdownGuard::drop` while `set_pwup` panics MUST NOT
+    // trigger a double-panic abort.
+    let platform_for_ready = Arc::clone(&platform);
+    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run_named_pipe_server_lifecycle_with_readiness(&server, backend.as_ref(), || {
+            platform_for_ready
+                .reset_deadman_calls
+                .store(0, Ordering::SeqCst);
+            platform_for_ready
+                .panic_on_pwup
+                .store(true, Ordering::SeqCst);
+            panic!("simulated on_ready panic to exercise Drop during unwind");
+        });
+    }));
+    assert!(
+        unwind_res.is_err(),
+        "outer on_ready panic must unwind cleanly without double-panic abort"
+    );
+    assert!(
+        platform.reset_deadman_calls.load(Ordering::SeqCst) >= 2,
+        "BackendShutdownGuard::drop must still complete reset_deadman_lease cleanup"
+    );
+}
+
+#[test]
+fn r3_2_windows_service_power_events_dispatch_to_live_backend() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ucc_config::ConfigManager;
+    use ucc_contracts::LifecycleState;
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(
+        tmp.path()
+            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+        "3200000",
+    );
+    sysfs.set_file(tmp.path().join("sys/devices/system/cpu/present"), "0-1");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+
+    let caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Mock,
+        device: DeviceCapabilities {
+            vendor: DeviceVendor::Uniwill,
+            number_of_fans: 2,
+            ..Default::default()
+        },
+        tdp_channels: 3,
+        perf_profiles_available: 3,
+    };
+    let platform = Arc::new(MockPlatformBackend::new(caps));
+    platform.set_fan_temp(0, 55);
+    platform.set_fan_temp(1, 50);
+    platform.set_fan_speed(0, 40);
+    platform.set_fan_speed(1, 35);
+
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "Test WinSvc R3-2".into(),
+        platform,
+        sysfs,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+    assert_eq!(
+        backend.facade().state_store().snapshot().observed.lifecycle,
+        LifecycleState::Running
+    );
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lifecycle.begin_start().unwrap();
+    lifecycle.mark_running().unwrap();
+    lifecycle.attach_backend(Arc::clone(&backend));
+
+    // Suspend must immediately fence and asynchronously transition LiveUccdBackend to Suspended.
+    assert_eq!(
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(PowerEventKind::Suspend))
+            .unwrap(),
+        ServiceState::Running
+    );
+    let wait_until = |expected: LifecycleState| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if backend.facade().state_store().snapshot().observed.lifecycle == expected {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    assert!(
+        wait_until(LifecycleState::Suspended),
+        "PowerEventKind::Suspend must transition bound LiveUccdBackend to Suspended"
+    );
+
+    // ResumeAutomatic must transition LiveUccdBackend back to Running.
+    assert_eq!(
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(PowerEventKind::ResumeAutomatic))
+            .unwrap(),
+        ServiceState::Running
+    );
+    assert!(
+        wait_until(LifecycleState::Running),
+        "PowerEventKind::ResumeAutomatic must transition bound LiveUccdBackend back to Running"
+    );
+
+    // PowerStatusChange is recorded and dispatched cleanly without mutating SCM state.
+    assert_eq!(
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(
+                PowerEventKind::PowerStatusChange
+            ))
+            .unwrap(),
+        ServiceState::Running
+    );
+    assert_eq!(
+        lifecycle.power_events(),
+        &[
+            PowerEventKind::Suspend,
+            PowerEventKind::ResumeAutomatic,
+            PowerEventKind::PowerStatusChange,
+        ]
+    );
+
+    lifecycle.detach_backend();
+    backend.shutdown();
+}

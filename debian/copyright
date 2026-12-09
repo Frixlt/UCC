@@ -11,6 +11,13 @@ Copyright: 2024 Erhan Bilgili <erhan.bilgili@gmail.com>
  2026 Frixit
 License: GPL-3.0-or-later
 
+Files: kernel/uwcc-rs/*
+Copyright: 2026 Frixit
+ 2026 ucc-rusted contributors
+License: GPL-2.0-only
+Comment: Rust-for-Linux kernel module (Linux kernel interface requires GPL-2.0-only;
+ UAPI header kernel/uwcc-rs/include/uapi/uwcc.h carries GPL-2.0-only WITH Linux-syscall-note).
+
 Files: uccd/3rdparty/tuxedo_io_lib/*
 Copyright: 2019-2022 TUXEDO Computers GmbH <tux@tuxedocomputers.com>
 License: GPL-3.0-or-later
@@ -21,6 +28,23 @@ Copyright: 2024 Erhan Bilgili <erhan.bilgili@gmail.com>
  2026 noteMASTER11
  2026 Frixit
 License: GPL-3.0-or-later
+
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2 only.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License
+ along with this program; if not, write to the Free Software
+ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ .
+ On Debian systems, the complete text of the GNU General
+ Public License version 2 can be found in "/usr/share/common-licenses/GPL-2".
 
 License: GPL-3.0-or-later
  This program is free software: you can redistribute it and/or modify

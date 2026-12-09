@@ -1634,6 +1634,35 @@ impl LiveUccdBackend {
         !self.facade.is_profile_journal_blocked()
     }
 
+    /// Resolves base temporary fan curves under `hw_reconcile_lock` + `temporary_fan_curves`:
+    /// uses `resolved_named` when a named fan profile is requested, otherwise preserves existing
+    /// `temporary_fan_curves` if present, falling back to `active_profile` (`R10-3`).
+    fn resolve_base_temporary_fan_curves_locked(
+        &self,
+        existing: Option<TemporaryFanCurves>,
+        resolved_named: Option<&FanProfile>,
+    ) -> TemporaryFanCurves {
+        if let Some(fp) = resolved_named {
+            return TemporaryFanCurves {
+                cpu: fp.table_cpu.clone(),
+                gpu: fp.table_gpu.clone(),
+                water_cooler_fan: fp.table_water_cooler_fan.clone(),
+                pump: fp.table_pump.clone(),
+            };
+        }
+        if let Some(curves) = existing {
+            return curves;
+        }
+        let active = self.read_rw(&self.active_profile).clone();
+        let fallback = self.fan_profile_from_ucc_profile(&active);
+        TemporaryFanCurves {
+            cpu: fallback.table_cpu,
+            gpu: fallback.table_gpu,
+            water_cooler_fan: fallback.table_water_cooler_fan,
+            pump: fallback.table_pump,
+        }
+    }
+
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
         if self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
@@ -1661,21 +1690,9 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let existing = temp_curves.take().unwrap_or(TemporaryFanCurves {
-            cpu: fallback.table_cpu,
-            gpu: fallback.table_gpu,
-            water_cooler_fan: fallback.table_water_cooler_fan,
-            pump: fallback.table_pump,
-        });
-        let curves = TemporaryFanCurves {
-            cpu: points,
-            gpu: existing.gpu,
-            water_cooler_fan: existing.water_cooler_fan,
-            pump: existing.pump,
-        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        curves.cpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
@@ -1709,21 +1726,9 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let existing = temp_curves.take().unwrap_or(TemporaryFanCurves {
-            cpu: fallback.table_cpu,
-            gpu: fallback.table_gpu,
-            water_cooler_fan: fallback.table_water_cooler_fan,
-            pump: fallback.table_pump,
-        });
-        let curves = TemporaryFanCurves {
-            cpu: existing.cpu,
-            gpu: points,
-            water_cooler_fan: existing.water_cooler_fan,
-            pump: existing.pump,
-        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        curves.gpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
@@ -1809,42 +1814,6 @@ impl LiveUccdBackend {
             None => None,
         };
 
-        let curves = if any_curve {
-            let fallback = if let Some(ref fp) = resolved_named {
-                fp.clone()
-            } else {
-                let active = self.read_rw(&self.active_profile).clone();
-                self.fan_profile_from_ucc_profile(&active)
-            };
-            TemporaryFanCurves {
-                cpu: dto
-                    .cpu
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_cpu),
-                gpu: dto
-                    .gpu
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_gpu),
-                water_cooler_fan: dto
-                    .water_cooler_fan
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_water_cooler_fan),
-                pump: dto
-                    .pump
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_pump),
-            }
-        } else if let Some(ref fp) = resolved_named {
-            TemporaryFanCurves {
-                cpu: fp.table_cpu.clone(),
-                gpu: fp.table_gpu.clone(),
-                water_cooler_fan: fp.table_water_cooler_fan.clone(),
-                pump: fp.table_pump.clone(),
-            }
-        } else {
-            return false;
-        };
-
         {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
@@ -1856,6 +1825,24 @@ impl LiveUccdBackend {
                 return false;
             }
             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+            let mut curves = self.resolve_base_temporary_fan_curves_locked(
+                temp_guard.take(),
+                resolved_named.as_ref(),
+            );
+            if any_curve {
+                if let Some(cpu) = dto.cpu.filter(|v| !v.is_empty()) {
+                    curves.cpu = cpu;
+                }
+                if let Some(gpu) = dto.gpu.filter(|v| !v.is_empty()) {
+                    curves.gpu = gpu;
+                }
+                if let Some(wc_fan) = dto.water_cooler_fan.filter(|v| !v.is_empty()) {
+                    curves.water_cooler_fan = wc_fan;
+                }
+                if let Some(pump) = dto.pump.filter(|v| !v.is_empty()) {
+                    curves.pump = pump;
+                }
+            }
             *temp_guard = Some(curves.clone());
             self.lock_mutex(&self.fan_controller)
                 .apply_temporary_curves(curves);

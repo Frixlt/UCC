@@ -1783,3 +1783,186 @@ fn r2_w6_1_mark_reconciled_and_pending_degraded_starts_preserve_epoch_gate() {
         "newer degraded Running epoch must block convergence again until explicitly reconciled"
     );
 }
+#[test]
+fn r3_1_p0_pwup_panic_returns_err_runs_cleanup_and_fails_handoff_guard() {
+    use std::sync::atomic::AtomicUsize;
+    use ucc_hardware::PlatformError;
+
+    struct PanickingPwupPlatform {
+        inner: MockPlatformBackend,
+        panic_on_pwup: AtomicBool,
+        reset_deadman_calls: AtomicUsize,
+    }
+
+    impl PanickingPwupPlatform {
+        fn new(caps: PlatformCapabilities) -> Self {
+            Self {
+                inner: MockPlatformBackend::new(caps),
+                panic_on_pwup: AtomicBool::new(false),
+                reset_deadman_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformBackend for PanickingPwupPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            if self.panic_on_pwup.load(Ordering::SeqCst) {
+                panic!("injected P0 set_pwup panic");
+            }
+            self.inner.set_pwup(enable, level)
+        }
+        fn reset_deadman_lease(&self) {
+            self.reset_deadman_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.reset_deadman_lease();
+        }
+    }
+
+    let build_panicking_backend = |tmp: &Path| {
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+            "3200000",
+        );
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+            "powersave",
+        );
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"),
+            "performance powersave",
+        );
+        sysfs.set_file(tmp.join("sys/devices/system/cpu/present"), "0-1");
+        sysfs.set_file(tmp.join("sys/class/hwmon/hwmon0/name"), "coretemp");
+        sysfs.set_file(tmp.join("sys/class/hwmon/hwmon0/temp1_input"), "55000");
+        sysfs.set_file(tmp.join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs.set_file(tmp.join("sys/class/power_supply/AC/online"), "1");
+
+        let platform = Arc::new(PanickingPwupPlatform::new(default_uniwill_caps()));
+        platform.inner.set_fan_temp(0, 55);
+        platform.inner.set_fan_temp(1, 50);
+        platform.inner.set_fan_speed(0, 40);
+        platform.inner.set_fan_speed(1, 35);
+        platform.inner.set_tdp_limits(0, (15, 90));
+        platform.inner.set_tdp_limits(1, (20, 120));
+        platform.inner.set_tdp_limits(2, (25, 140));
+
+        let lighting = Arc::new(MockLightingTransport::new());
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Uniwill R3-1".into(),
+            platform: platform.clone(),
+            sysfs: sysfs.clone(),
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.join("settings.json")),
+            sys_root: tmp.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.join("sys"),
+                tmp.join("proc"),
+                default_process_runner(),
+                tmp.join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        }));
+        (backend, platform, sysfs)
+    };
+
+    // 1. Direct `shutdown_checked()` returns `Err` without panicking, and still runs
+    //    `reset_deadman_lease()` and `restore_cpu_defaults()`.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let (backend1, platform1, sysfs1) = build_panicking_backend(tmp1.path());
+    backend1.activate_hardware();
+    let gov_path = tmp1
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    sysfs1.set_file(&gov_path, "performance");
+
+    platform1.reset_deadman_calls.store(0, Ordering::SeqCst);
+    platform1.panic_on_pwup.store(true, Ordering::SeqCst);
+    let err = backend1
+        .shutdown_checked()
+        .expect_err("P0 set_pwup panic must surface as Err from shutdown_checked()");
+    assert!(
+        err.contains("P0 shutdown hardware handoff callback panicked"),
+        "unexpected shutdown_checked error: {err}"
+    );
+    assert!(
+        platform1.reset_deadman_calls.load(Ordering::SeqCst) >= 2,
+        "shutdown_checked must still call reset_deadman_lease() before and after P0 handoff"
+    );
+    assert_eq!(
+        sysfs1.read(&gov_path).unwrap().trim(),
+        "powersave",
+        "shutdown_checked must still execute restore_cpu_defaults() after P0 panic"
+    );
+
+    // 2. Orchestrator shutdown worker joins os_workers and transitions handoff_guard to Failed.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (backend2, platform2, _sysfs2) = build_panicking_backend(tmp2.path());
+    backend2.activate_hardware();
+    platform2.panic_on_pwup.store(true, Ordering::SeqCst);
+
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&worker_finished);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        worker_flag.store(true, Ordering::SeqCst);
+    });
+
+    let handoff_res = uccd::orchestrator::run_shutdown_handoff_for_test(
+        "com.uniwill.uccd.test.r3_1_pwup_panic",
+        backend2,
+        vec![("test-os-worker", worker)],
+    );
+    assert!(
+        worker_finished.load(Ordering::SeqCst),
+        "orchestrator shutdown must join os_workers before failing handoff_guard"
+    );
+    let handoff_err =
+        handoff_res.expect_err("handoff_guard must transition to Failed on shutdown_checked Err");
+    assert!(
+        handoff_err.contains("P0 shutdown hardware handoff callback panicked"),
+        "unexpected handoff_guard failure reason: {handoff_err}"
+    );
+}

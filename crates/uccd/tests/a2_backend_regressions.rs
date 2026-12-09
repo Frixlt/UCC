@@ -2727,3 +2727,41 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
 
     backend.shutdown();
 }
+#[test]
+fn r10_3_partial_apply_fan_profiles_preserves_existing_temporary_cpu_curve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
+    backend.activate_hardware();
+
+    // Set a distinct temporary CPU fan curve (flat 88% across all temperatures).
+    let cpu_pts = r#"[{"temp":20,"speed":88},{"temp":100,"speed":88}]"#;
+    assert!(backend.set_fan_profile_cpu(cpu_pts));
+    for _ in 0..10 {
+        let _ = backend.tick_fans_once();
+    }
+    assert_eq!(
+        platform.read_fan_speed_percent(0).unwrap(),
+        88,
+        "set_fan_profile_cpu must drive CPU fan speed to 88%"
+    );
+
+    // Apply a partial temporary fan profile touching only the pump channel;
+    // the previously set temporary CPU curve must NOT be clobbered by active_profile.
+    let pump_only = r#"{"pump":[{"temp":30,"speed":1},{"temp":70,"speed":3}]}"#;
+    assert!(backend.apply_fan_profiles(pump_only));
+    for _ in 0..5 {
+        let _ = backend.tick_fans_once();
+    }
+    assert!(
+        backend.has_temporary_fan_curves(),
+        "temporary fan curves must remain active after partial apply_fan_profiles"
+    );
+    assert_eq!(
+        platform.read_fan_speed_percent(0).unwrap(),
+        88,
+        "partial apply_fan_profiles({{\"pump\": ...}}) must preserve existing temporary CPU curve"
+    );
+
+    assert!(backend.revert_fan_profiles());
+    backend.shutdown();
+}
