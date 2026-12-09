@@ -144,7 +144,7 @@ mod linux_ioctl {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
     const DRM_IOCTL_MODE_GETRESOURCES: u64 =
         nix::request_code_readwrite!(b'd', 0xA0, std::mem::size_of::<DrmModeCardRes>()) as u64;
@@ -289,12 +289,16 @@ mod linux_ioctl {
         })
     }
 
-    fn open_drm_card_readonly(path: &Path) -> Option<File> {
-        OpenOptions::new()
+    pub(super) fn open_drm_card_readonly(path: &Path) -> Option<File> {
+        let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
-            .ok()
+            .ok()?;
+        if !file.metadata().ok()?.file_type().is_char_device() {
+            return None;
+        }
+        Some(file)
     }
 
     fn query_active_crtc_mode(file: &File, encoder_id: u32) -> Option<DrmKmsMode> {
@@ -546,6 +550,36 @@ mod tests {
         ));
         assert!(
             query_drm_kms_connector_modes(tmp.path(), sysfs.as_ref(), "card1", "eDP-1").is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_drm_card_readonly_rejects_non_char_and_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = dir.path().join("regular_file");
+        std::fs::write(&reg, b"not a drm device").expect("write regular file");
+        assert!(
+            linux_ioctl::open_drm_card_readonly(&reg).is_none(),
+            "regular file must be rejected by open_drm_card_readonly"
+        );
+
+        let fifo = dir.path().join("test_fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("CString fifo path");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in a temporary directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+        assert!(
+            linux_ioctl::open_drm_card_readonly(&fifo).is_none(),
+            "FIFO must return None without blocking (O_NONBLOCK + S_IFCHR)"
+        );
+
+        assert!(
+            linux_ioctl::open_drm_card_readonly(Path::new("/dev/null")).is_some(),
+            "character device (/dev/null) must be accepted by open_drm_card_readonly"
         );
     }
 }

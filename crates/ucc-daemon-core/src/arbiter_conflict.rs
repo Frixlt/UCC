@@ -53,6 +53,13 @@ pub const fn pack_ownership_epoch(ownership: OwnershipState, p0_latch: bool, epo
     (tag << OWNERSHIP_TAG_SHIFT) | latch_bit | (epoch & EPOCH_MASK)
 }
 
+/// Checked increment for the 61-bit fencing epoch (`W4-13`).
+/// Returns `None` at `EPOCH_MASK` so callers fail closed instead of wrapping to `0`.
+#[inline]
+pub(crate) fn checked_next_epoch(cur: u64) -> Option<u64> {
+    (cur < EPOCH_MASK).then(|| cur + 1)
+}
+
 #[inline]
 pub const fn unpack_ownership_epoch(packed: u64) -> (OwnershipState, bool, u64) {
     let epoch = packed & EPOCH_MASK;

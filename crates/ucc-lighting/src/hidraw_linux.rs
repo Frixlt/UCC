@@ -27,7 +27,7 @@ pub const DEFAULT_DEV_ROOT: &str = "/dev";
 /// Maximum HID feature report payload length representable by Linux 14-bit `_IOC_SIZEBITS`.
 pub const HIDRAW_MAX_FEATURE_REPORT_LEN: usize = 0x3FFF;
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_IOCTL_EINTR_RETRIES: usize = 8;
 
 const IOC_WRITE: u32 = 1;
@@ -82,6 +82,47 @@ fn validate_hidiocsfeature_result(ret: i32, payload_len: usize) -> Result<(), Li
         )));
     }
     Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn write_hidraw_output_report<W: std::io::Write>(
+    writer: &mut W,
+    slice: &[u8],
+    payload_len: usize,
+) -> Result<(), LightingError> {
+    let mut attempt = 0usize;
+    loop {
+        match writer.write(slice) {
+            Ok(written) => {
+                if written < payload_len {
+                    return Err(LightingError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!(
+                            "hidraw output report short write: wrote {written} of {payload_len} payload bytes"
+                        ),
+                    )));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                let is_eintr = err.kind() == std::io::ErrorKind::Interrupted || {
+                    #[cfg(unix)]
+                    {
+                        err.raw_os_error() == Some(libc::EINTR)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                };
+                if is_eintr && attempt < MAX_IOCTL_EINTR_RETRIES {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            }
+        }
+    }
 }
 
 /// Parses `(vendor_id, product_id)` from a Linux HID sysfs `device/uevent` file.
@@ -623,8 +664,6 @@ impl HidDeviceTransport for HidrawDeviceTransport {
 
     #[cfg(target_os = "linux")]
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
-        use std::io::Write;
-
         if report.is_empty() || report.len() > 64 {
             return Err(LightingError::InvalidConfig(format!(
                 "Invalid HID output report length: {}",
@@ -638,7 +677,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         buf[1..=report.len()].copy_from_slice(report);
         let slice = &buf[..=report.len()];
         self.with_hidraw_file(path, |file| {
-            file.write_all(slice).map_err(LightingError::Io)
+            write_hidraw_output_report(file, slice, report.len())
         })
     }
 
@@ -771,5 +810,87 @@ mod tests {
             read_sysfs_attr_string_bounded(&target, base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
             Some("0001")
         );
+    }
+
+    #[test]
+    fn write_hidraw_output_report_retries_eintr_and_rejects_short_writes() {
+        use std::io::Write;
+
+        struct ScriptedWriter {
+            outcomes: std::collections::VecDeque<std::io::Result<usize>>,
+            calls: usize,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.outcomes
+                    .pop_front()
+                    .expect("unexpected extra write() call")
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload_len = 64usize;
+        let slice = [0u8; 65];
+
+        // 1. Retries EINTR up to MAX_IOCTL_EINTR_RETRIES times, then succeeds on written == payload_len.
+        let mut outcomes = std::collections::VecDeque::new();
+        for _ in 0..MAX_IOCTL_EINTR_RETRIES {
+            outcomes.push_back(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "EINTR",
+            )));
+        }
+        outcomes.push_back(Ok(payload_len));
+        let mut writer = ScriptedWriter { outcomes, calls: 0 };
+        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
+
+        // 2. Exceeding MAX_IOCTL_EINTR_RETRIES fails with Interrupted.
+        let mut outcomes = std::collections::VecDeque::new();
+        for _ in 0..=MAX_IOCTL_EINTR_RETRIES {
+            outcomes.push_back(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "EINTR",
+            )));
+        }
+        let mut writer = ScriptedWriter { outcomes, calls: 0 };
+        match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+            Err(LightingError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            }
+            other => panic!("expected Interrupted error, got {other:?}"),
+        }
+        assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
+
+        // 3. Short write fails immediately with WriteZero in a single write() call (never splits report).
+        for short_len in [0usize, 32, payload_len - 1] {
+            let mut writer = ScriptedWriter {
+                outcomes: std::collections::VecDeque::from([Ok(short_len)]),
+                calls: 0,
+            };
+            match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+                }
+                other => panic!("expected WriteZero for short_len={short_len}, got {other:?}"),
+            }
+            assert_eq!(
+                writer.calls, 1,
+                "short write must fail immediately without issuing a second fragmented write()"
+            );
+        }
+
+        // 4. Full slice write (payload_len + 1) also succeeds in a single call.
+        let mut writer = ScriptedWriter {
+            outcomes: std::collections::VecDeque::from([Ok(payload_len + 1)]),
+            calls: 0,
+        };
+        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        assert_eq!(writer.calls, 1);
     }
 }

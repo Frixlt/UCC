@@ -166,3 +166,54 @@ fn exists_rejects_symlinks_and_accepts_regular_files_and_dirs() {
         "exists must return false for a dangling symlink pointing outside root"
     );
 }
+
+#[test]
+fn production_exists_allows_kernel_sysfs_symlinks_and_rejects_escapes() {
+    let sysfs = SysfsRoot::production();
+
+    // Find a real kernel symlink inside /sys (e.g. /sys/class/net/lo or any /sys/class/*/*).
+    let mut candidate_symlink = None;
+    if fs::symlink_metadata("/sys/class/net/lo")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        candidate_symlink = Some(std::path::PathBuf::from("/sys/class/net/lo"));
+    } else if let Ok(classes) = fs::read_dir("/sys/class") {
+        'outer: for class_entry in classes.flatten() {
+            if let Ok(entries) = fs::read_dir(class_entry.path()) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if fs::symlink_metadata(&p)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        candidate_symlink = Some(p);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(link) = candidate_symlink {
+        assert!(
+            sysfs.exists(&link),
+            "production SysfsRoot::exists must return true for kernel sysfs symlink {}",
+            link.display()
+        );
+    }
+
+    assert!(
+        !sysfs.exists("/etc/passwd"),
+        "production SysfsRoot::exists must reject paths outside /sys and /proc"
+    );
+    if fs::read_link("/proc/self/cwd")
+        .map(|t| !t.starts_with("/sys") && !t.starts_with("/proc"))
+        .unwrap_or(false)
+    {
+        assert!(
+            !sysfs.exists("/proc/self/cwd"),
+            "production SysfsRoot::exists must reject /proc symlinks resolving outside /sys and /proc"
+        );
+    }
+}

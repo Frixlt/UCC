@@ -22,8 +22,8 @@ use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
-    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
-    ActionDispatchScope, DispatchInFlightGuard,
+    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, temp_fan_lease_key,
+    unbound_hw_error, ActionDispatchScope, DispatchInFlightGuard,
 };
 use crate::state::{Observation, TransitionStatus};
 
@@ -193,18 +193,11 @@ impl ActionExecutor {
         };
         if let Err(err) = port.execute_domain_command(&cmd, &internal_auth, None, None, now_ns) {
             if degrade_on_error {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    if matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    ) {
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    }
-                });
-                self.event_bus.notify_stream(rev);
+                self.mark_reconcile_partial_degraded();
             }
             return Err(err);
         }
+        self.set_applied_temp_fan_key(temp_fan_lease_key(next_fan.as_ref()));
 
         let post_io_now_ns = self.clock.awake_now().as_nanos();
         let (rev, _) = self.state_store.commit_transition(|st| {

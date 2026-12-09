@@ -430,7 +430,14 @@ impl SysfsRoot {
         }
     }
 
-    /// Checks if a sysfs node exists without following terminal symlinks and verifies containment.
+    /// Checks if a sysfs node exists and verifies containment within the root.
+    ///
+    /// On Linux in production mode (`SysfsRoot::production()`), opens with `O_PATH` (allowing
+    /// kernel `/sys` class and bus symlinks such as `/sys/class/drm/card0`,
+    /// `/sys/class/hwmon/hwmon*`, and `/sys/bus/pci/devices/*`) and verifies the resolved target
+    /// stays within `/sys` or `/proc` via `verify_fd_within_root`. In sandbox/custom and
+    /// non-Linux modes, refuses terminal symlinks (`O_PATH | O_NOFOLLOW` + `S_IFLNK` check on
+    /// Linux).
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
         let Ok(p) = self.resolve_cow(path.as_ref()) else {
             return false;
@@ -440,17 +447,24 @@ impl SysfsRoot {
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = OpenOptions::new();
             opts.read(true);
-            opts.custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+            let flags = if self.is_production {
+                libc::O_PATH
+            } else {
+                libc::O_PATH | libc::O_NOFOLLOW
+            };
+            opts.custom_flags(flags);
             let Ok(file) = opts.open(p.as_ref()) else {
                 return false;
             };
-            // On Linux, `O_PATH | O_NOFOLLOW` opens the symlink inode itself rather than failing
-            // with `ELOOP`, so verify via `fstat` that the descriptor is not a symlink.
-            // SAFETY: `libc::stat` is a plain C POD struct and `file.as_raw_fd()` is a valid open fd.
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
-            if rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-                return false;
+            if !self.is_production {
+                // On Linux, `O_PATH | O_NOFOLLOW` opens the symlink inode itself rather than failing
+                // with `ELOOP`, so verify via `fstat` that the descriptor is not a symlink.
+                // SAFETY: `libc::stat` is a plain C POD struct and `file.as_raw_fd()` is a valid open fd.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
+                if rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return false;
+                }
             }
             self.verify_fd_within_root(file.as_raw_fd()).is_ok()
         }

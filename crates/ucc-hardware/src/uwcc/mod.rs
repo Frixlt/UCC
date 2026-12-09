@@ -662,7 +662,25 @@ impl UwccBackend {
             err,
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
             | PlatformError::Io { source, .. }
-                if source.kind() == std::io::ErrorKind::PermissionDenied
+                if source.raw_os_error().is_none()
+                    && source.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
+    /// Returns `true` when `claim_fan_owner(0)` returned `-EBUSY`, confirming that a dead-man
+    /// lease is still active in the kernel.
+    fn is_deadman_claim_busy(err: &PlatformError) -> bool {
+        #[cfg(unix)]
+        {
+            if matches!(Self::raw_os_error(err), Some(libc::EBUSY)) {
+                return true;
+            }
+        }
+        matches!(
+            err,
+            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+            | PlatformError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::ResourceBusy
         )
     }
 
@@ -1225,12 +1243,15 @@ impl UwccBackend {
                 if Self::is_deadman_lease_rejected(&err)
                     && (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
             {
+                let initial_lease_lost = Self::is_deadman_lease_lost(&err);
                 let issued_gen = {
                     let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cleared_prev = false;
                     if let Some(expected_gen) = prev_gen {
                         if lease.claimed && lease.owner_generation == expected_gen {
                             lease.claimed = false;
                             self.deadman_claimed.store(false, Ordering::Release);
+                            cleared_prev = true;
                         }
                     }
                     if lease.claimed {
@@ -1239,18 +1260,31 @@ impl UwccBackend {
                         // claim_fan_owner(0) that the kernel would reject with -EBUSY.
                         lease.owner_generation
                     } else {
-                        let issued_gen = self.transport.claim_fan_owner(0)?;
-                        lease.claimed = true;
-                        lease.owner_generation = issued_gen;
-                        lease.next_seq = 1;
-                        lease.last_proof_cycle_seq = 0;
-                        self.deadman_claimed.store(true, Ordering::Release);
-                        issued_gen
+                        match self.transport.claim_fan_owner(0) {
+                            Ok(issued_gen) => {
+                                lease.claimed = true;
+                                lease.owner_generation = issued_gen;
+                                lease.next_seq = 1;
+                                lease.last_proof_cycle_seq = 0;
+                                self.deadman_claimed.store(true, Ordering::Release);
+                                issued_gen
+                            }
+                            Err(claim_err) => {
+                                if cleared_prev
+                                    && !initial_lease_lost
+                                    && Self::is_deadman_claim_busy(&claim_err)
+                                {
+                                    lease.claimed = true;
+                                    self.deadman_claimed.store(true, Ordering::Release);
+                                }
+                                return Err(claim_err);
+                            }
+                        }
                     }
                 };
                 let retry_res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
                 if let Err(ref retry_err) = retry_res {
-                    if Self::is_deadman_lease_rejected(retry_err) {
+                    if Self::is_deadman_lease_lost(retry_err) {
                         self.invalidate_deadman_lease_if_gen(issued_gen);
                     }
                 }
@@ -1523,8 +1557,6 @@ impl PlatformBackend for UwccBackend {
             }
         };
 
-        let deadman_gen = self.ensure_deadman_claimed()?;
-
         // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
         // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
         // a 100% CPU fan target.
@@ -1532,6 +1564,7 @@ impl PlatformBackend for UwccBackend {
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let deadman_gen = self.ensure_deadman_claimed()?;
         let mut next_targets = *targets_guard;
         next_targets[fan_idx] = Some(percent);
         // Default any unset peer fan to fail-safe 100% instead of mirroring `percent`,
@@ -2868,9 +2901,7 @@ impl PlatformBackend for UwccBackend {
                     prev & !uwcc_ec_reg::FAN_MODE_BOOST_BIT
                 };
                 if next != prev {
-                    let deadman_gen = if enabled
-                        || (self.capabilities.device.fan_control && (next & 0xF0) != 0)
-                    {
+                    let deadman_gen = if enabled || (next & uwcc_ec_reg::FAN_MODE_BOOST_BIT) != 0 {
                         Some(self.ensure_deadman_claimed()?)
                     } else {
                         self.current_deadman_gen()
@@ -2905,11 +2936,11 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         curve.validate()?;
-        let deadman_gen = self.ensure_deadman_claimed()?;
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let deadman_gen = self.ensure_deadman_claimed()?;
         let had_manual_targets = targets_guard.iter().any(Option::is_some);
         let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
         self.ramfan

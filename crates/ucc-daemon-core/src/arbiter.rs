@@ -25,9 +25,9 @@ use crate::state::HardwareHealth;
 #[path = "arbiter_conflict.rs"]
 mod arbiter_conflict;
 use arbiter_conflict::{
-    check_admission, enqueue_into_queue, u8_to_health, ConflictLocks, EnqueueOutcome,
-    InFlightGuard, TaskSlot, HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED, TASK_ABORTED,
-    TASK_PENDING, TASK_STARTED,
+    check_admission, checked_next_epoch, enqueue_into_queue, u8_to_health, ConflictLocks,
+    EnqueueOutcome, InFlightGuard, TaskSlot, HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED,
+    TASK_ABORTED, TASK_PENDING, TASK_STARTED,
 };
 #[cfg(kani)]
 pub(crate) use arbiter_conflict::{
@@ -72,7 +72,7 @@ impl FenceState {
             )),
             shutting_down: AtomicBool::new(true),
             p0_pending: std::array::from_fn(|_| AtomicUsize::new(0)),
-            health: std::array::from_fn(|_| AtomicU8::new(HEALTH_HEALTHY)),
+            health: std::array::from_fn(|_| AtomicU8::new(HEALTH_DEGRADED)),
         }
     }
 }
@@ -407,12 +407,26 @@ impl HardwareArbiter {
                 } else {
                     let (_, _, cur_epoch) =
                         unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
-                    let next = cur_epoch + 1;
-                    self.fence.ownership_epoch.store(
-                        pack_ownership_epoch(OwnershipState::Claimed(next), false, next),
-                        Ordering::SeqCst,
-                    );
-                    Ok(next)
+                    if let Some(next) = checked_next_epoch(cur_epoch) {
+                        self.fence.ownership_epoch.store(
+                            pack_ownership_epoch(OwnershipState::Claimed(next), false, next),
+                            Ordering::SeqCst,
+                        );
+                        Ok(next)
+                    } else {
+                        self.fence.ownership_epoch.store(
+                            pack_ownership_epoch(
+                                OwnershipState::Fenced(EPOCH_MASK),
+                                true,
+                                EPOCH_MASK,
+                            ),
+                            Ordering::SeqCst,
+                        );
+                        Err(ArbiterError::Fenced {
+                            domain: "ec",
+                            ownership: OwnershipState::Fenced(EPOCH_MASK),
+                        })
+                    }
                 }
             }
         };
@@ -449,7 +463,13 @@ impl HardwareArbiter {
         let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
         let (_, _, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
-        let next = cur_epoch + 1;
+        let Some(next) = checked_next_epoch(cur_epoch) else {
+            self.fence.ownership_epoch.store(
+                pack_ownership_epoch(OwnershipState::Fenced(EPOCH_MASK), true, EPOCH_MASK),
+                Ordering::SeqCst,
+            );
+            return EPOCH_MASK;
+        };
         let next_own = if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
             OwnershipState::Fenced(next)
         } else {
@@ -472,7 +492,7 @@ impl HardwareArbiter {
             let tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
             let (_, _, cur_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
-            let next = cur_epoch + 1;
+            let next = checked_next_epoch(cur_epoch).unwrap_or(EPOCH_MASK);
             self.fence.ownership_epoch.store(
                 pack_ownership_epoch(OwnershipState::Fenced(next), true, next),
                 Ordering::SeqCst,
@@ -721,7 +741,12 @@ use arbiter_shutdown::drop_tasks_safely;
 
 #[cfg(test)]
 mod tests {
-    use super::{ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain};
+    use super::{
+        checked_next_epoch, pack_ownership_epoch, ArbiterError, ArbiterLimits, ArbiterPriority,
+        HardwareArbiter, HardwareDomain, EPOCH_MASK,
+    };
+    use crate::state::HardwareHealth;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use ucc_contracts::OwnershipState;
 
@@ -733,6 +758,14 @@ mod tests {
             (OwnershipState::Fenced(0), 0)
         );
         assert!(arbiter.p0_latch_active());
+        for domain in HardwareDomain::ALL {
+            assert_eq!(
+                arbiter.domain_health(domain),
+                HardwareHealth::Degraded,
+                "W4-14: fallback domain {:?} with no worker thread must be Degraded",
+                domain
+            );
+        }
         assert_eq!(
             arbiter.claim_ownership(),
             Err(ArbiterError::WorkerStopped { domain: "ec" })
@@ -763,5 +796,66 @@ mod tests {
         arbiter.shutdown_workers();
         arbiter.shutdown_workers();
         drop(arbiter);
+    }
+
+    #[test]
+    fn w4_13_checked_next_epoch_stops_at_epoch_mask() {
+        assert_eq!(checked_next_epoch(0), Some(1));
+        assert_eq!(checked_next_epoch(EPOCH_MASK - 1), Some(EPOCH_MASK));
+        assert_eq!(checked_next_epoch(EPOCH_MASK), None);
+        assert_eq!(checked_next_epoch(u64::MAX), None);
+    }
+
+    #[test]
+    fn w4_13_epoch_mask_saturation_fails_closed_across_transitions() {
+        let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+        arbiter.fence.ownership_epoch.store(
+            pack_ownership_epoch(OwnershipState::Free, false, EPOCH_MASK),
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            arbiter.claim_ownership(),
+            Err(ArbiterError::Fenced {
+                domain: "ec",
+                ownership: OwnershipState::Fenced(EPOCH_MASK),
+            })
+        );
+        assert_eq!(
+            arbiter.ownership_and_epoch(),
+            (OwnershipState::Fenced(EPOCH_MASK), EPOCH_MASK)
+        );
+        assert!(arbiter.p0_latch_active());
+
+        // engage_p0_fence with Revoking target must still fail closed to Fenced(EPOCH_MASK).
+        arbiter.fence.ownership_epoch.store(
+            pack_ownership_epoch(OwnershipState::Claimed(EPOCH_MASK), false, EPOCH_MASK),
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            arbiter.engage_p0_fence(OwnershipState::Revoking(0)),
+            EPOCH_MASK
+        );
+        assert_eq!(
+            arbiter.ownership_and_epoch(),
+            (OwnershipState::Fenced(EPOCH_MASK), EPOCH_MASK)
+        );
+        assert!(arbiter.p0_latch_active());
+
+        // mark_domain_poisoned(Ec) at EPOCH_MASK must latch Fenced(EPOCH_MASK) and poison Ec.
+        arbiter.fence.ownership_epoch.store(
+            pack_ownership_epoch(OwnershipState::Claimed(EPOCH_MASK), false, EPOCH_MASK),
+            Ordering::SeqCst,
+        );
+        arbiter.mark_domain_poisoned(HardwareDomain::Ec);
+        assert_eq!(
+            arbiter.ownership_and_epoch(),
+            (OwnershipState::Fenced(EPOCH_MASK), EPOCH_MASK)
+        );
+        assert!(arbiter.p0_latch_active());
+        assert_eq!(
+            arbiter.domain_health(HardwareDomain::Ec),
+            HardwareHealth::Poisoned
+        );
+        arbiter.shutdown_workers();
     }
 }

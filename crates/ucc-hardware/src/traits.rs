@@ -937,13 +937,23 @@ fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<u8>, cap: usize) {
+fn drain_nonblocking_pipe<R: std::io::Read>(
+    pipe: &mut Option<R>,
+    out: &mut Vec<u8>,
+    cap: usize,
+    deadline: Instant,
+) {
+    const MAX_CHUNKS_PER_DRAIN: usize = 64;
     let Some(reader) = pipe.as_mut() else {
         return;
     };
     let mut buf = [0u8; 4096];
     let mut eintr_retries = 0usize;
+    let mut chunks = 0usize;
     loop {
+        if chunks >= MAX_CHUNKS_PER_DRAIN || RealClock::monotonic_now() >= deadline {
+            break;
+        }
         match reader.read(&mut buf) {
             Ok(0) => {
                 *pipe = None;
@@ -951,6 +961,7 @@ fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<
             }
             Ok(n) => {
                 eintr_retries = 0;
+                chunks += 1;
                 if out.len() < cap {
                     let take = n.min(cap - out.len());
                     out.extend_from_slice(&buf[..take]);
@@ -1017,11 +1028,13 @@ impl ProcessRunner for RealProcessRunner {
                 &mut stdout_pipe,
                 &mut stdout_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
+                deadline,
             );
             drain_nonblocking_pipe(
                 &mut stderr_pipe,
                 &mut stderr_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
+                deadline,
             );
 
             let mut wait_interrupted = false;
@@ -1883,6 +1896,48 @@ mod tests {
         assert!(
             terminated,
             "cleanup_child_tree_for_status must kill process group even when leader was already reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_nonblocking_pipe_respects_chunk_limit_and_deadline() {
+        struct InfiniteReader {
+            reads: usize,
+        }
+        impl std::io::Read for InfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+
+        let mut pipe = Some(InfiniteReader { reads: 0 });
+        let mut out = Vec::new();
+        let future_deadline = RealClock::monotonic_now() + Duration::from_secs(30);
+        drain_nonblocking_pipe(&mut pipe, &mut out, 8192, future_deadline);
+        assert!(
+            pipe.is_some(),
+            "pipe must remain open when chunk cap is hit"
+        );
+        assert_eq!(out.len(), 8192, "output must stay capped at cap");
+        assert_eq!(
+            pipe.as_ref().unwrap().reads,
+            64,
+            "drain_nonblocking_pipe must stop after MAX_CHUNKS_PER_DRAIN reads"
+        );
+
+        let mut expired_pipe = Some(InfiniteReader { reads: 0 });
+        let mut expired_out = Vec::new();
+        let expired_deadline = RealClock::monotonic_now();
+        drain_nonblocking_pipe(&mut expired_pipe, &mut expired_out, 8192, expired_deadline);
+        assert!(expired_pipe.is_some());
+        assert!(expired_out.is_empty());
+        assert_eq!(
+            expired_pipe.as_ref().unwrap().reads,
+            0,
+            "drain_nonblocking_pipe must stop immediately when deadline is reached"
         );
     }
 }

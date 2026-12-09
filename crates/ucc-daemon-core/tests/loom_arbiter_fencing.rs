@@ -1,54 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Loom concurrency model (and standard-atomic regression smoke) for `HardwareArbiter`
-//! single-`AtomicU64` `(OwnershipState, p0_latch, epoch)` fencing (`A1-RC-001`, `F-02`).
+//! Loom concurrency model (and `std::thread` offline stress model) for `HardwareArbiter`
+//! single-`AtomicU64` `(OwnershipState, p0_latch, epoch)` fencing (`A1-RC-001`, `F-02`, `W4-05`).
 //!
-//! Imports the real production `pack_ownership_epoch` / `unpack_ownership_epoch` bit-packing
-//! helpers from `ucc_daemon_core::arbiter` so the concurrency model can never drift from
-//! production fencing semantics.
+//! Imports the real production `pack_ownership_epoch`, `unpack_ownership_epoch`, and `EPOCH_MASK`
+//! helpers from `ucc_daemon_core::arbiter` and mirrors the real `HardwareArbiter` lock/atomic
+//! protocol (`ownership_tx: Mutex<()>` + `load(SeqCst)`/`store(SeqCst)`, cross-thread
+//! `p0_pending`, and the `F-02` `in_flight` quiescence boundary).
 //!
-//! Under Loom (in an isolated verification environment with `loom` enabled):
+//! Note on `loom` dependency (`W4-05`):
+//! `loom` is an optional external dependency intended for online / CI verification runs with
+//! `--cfg loom` (it is intentionally omitted from the offline workspace `Cargo.toml`/`Cargo.lock`
+//! so `--locked --offline` builds stay hermetic). In an online/CI environment with `loom`
+//! enabled:
 //! ```bash
 //! RUSTFLAGS="--cfg loom" cargo test -p ucc-daemon-core --test loom_arbiter_fencing
 //! ```
-//! Under standard `cargo test`, the exact same concurrent interleaving assertions run
-//! against `std::sync::atomic::AtomicU64` + `std::thread::spawn` with zero `loom`
-//! dependency in the production `Cargo.lock`.
+//! In offline workspace mode (`#[cfg(not(loom))]`), the exact same concurrent interleaving
+//! assertions run as a repeated `std::thread` stress model against `std::sync` primitives.
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(loom)]
-use loom::sync::Arc;
+use loom::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::thread;
 
 #[cfg(not(loom))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(loom))]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(not(loom))]
 use std::thread;
 
 use ucc_contracts::OwnershipState;
-use ucc_daemon_core::arbiter::{pack_ownership_epoch, unpack_ownership_epoch};
+use ucc_daemon_core::arbiter::{pack_ownership_epoch, unpack_ownership_epoch, EPOCH_MASK};
 
-/// Atomically engages P0 fencing (`p0_latch = true`, `target_ownership` in `Revoking | Fenced`,
-/// `epoch += 1`), matching `HardwareArbiter::engage_p0_fence` bit-packing semantics.
-fn engage_p0_fence(word: &AtomicU64, target_revoking: bool) -> u64 {
-    let mut cur = word.load(Ordering::Acquire);
-    loop {
-        let (_ownership, _latch, epoch) = unpack_ownership_epoch(cur);
-        let next_epoch = epoch + 1;
-        let next_own = if target_revoking {
-            OwnershipState::Revoking(next_epoch)
-        } else {
-            OwnershipState::Fenced(next_epoch)
-        };
-        let next = pack_ownership_epoch(next_own, true, next_epoch);
-        match word.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire) {
-            Ok(_) => return next_epoch,
-            Err(actual) => cur = actual,
-        }
+/// Mirrors `HardwareArbiter::engage_p0_fence`: serializes transitions under `ownership_tx`,
+/// loads and stores `ownership_epoch` with `Ordering::SeqCst`, and fails closed at `EPOCH_MASK`.
+fn engage_p0_fence(ownership_tx: &Mutex<()>, word: &AtomicU64, target_revoking: bool) -> u64 {
+    let _tx = ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
+    let (_ownership, _latch, epoch) = unpack_ownership_epoch(word.load(Ordering::SeqCst));
+    if epoch >= EPOCH_MASK {
+        word.store(
+            pack_ownership_epoch(OwnershipState::Fenced(EPOCH_MASK), true, EPOCH_MASK),
+            Ordering::SeqCst,
+        );
+        return EPOCH_MASK;
     }
+    let next_epoch = epoch + 1;
+    let next_own = if target_revoking {
+        OwnershipState::Revoking(next_epoch)
+    } else {
+        OwnershipState::Fenced(next_epoch)
+    };
+    word.store(
+        pack_ownership_epoch(next_own, true, next_epoch),
+        Ordering::SeqCst,
+    );
+    next_epoch
 }
 
 /// Checks whether a normal P1..P4 task carrying `expected_epoch` may execute under the
@@ -63,17 +72,19 @@ fn non_p0_admitted(word: &AtomicU64, p0_pending: &AtomicUsize, expected_epoch: u
 }
 
 fn run_p0_vs_p2_fencing_scenario(target_revoking: bool) {
+    let ownership_tx = Arc::new(Mutex::new(()));
     let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
         OwnershipState::Claimed(1),
         false,
         1,
     )));
     let p0_pending = Arc::new(AtomicUsize::new(0));
+    let tx1 = Arc::clone(&ownership_tx);
     let w1 = Arc::clone(&word);
     let w2 = Arc::clone(&word);
     let p2_pending = Arc::clone(&p0_pending);
 
-    let p0 = thread::spawn(move || engage_p0_fence(&w1, target_revoking));
+    let p0 = thread::spawn(move || engage_p0_fence(&tx1, &w1, target_revoking));
     let p2 = thread::spawn(move || {
         let admitted_before = non_p0_admitted(&w2, &p2_pending, 1);
         let (own_after, latch_after, epoch_after) =
@@ -98,8 +109,6 @@ fn run_p0_vs_p2_fencing_scenario(target_revoking: bool) {
     assert_eq!(final_epoch, 2);
 
     // Causal monotonicity + no split-brain between P2's initial admission check and follow-up load:
-    // 1. If the initial check rejected P2, P0 fence was already visible, so the follow-up load
-    //    must also observe the fenced epoch=2 state and never regress to epoch 1.
     if !admitted_before {
         assert_eq!(
             epoch_after, 2,
@@ -108,8 +117,6 @@ fn run_p0_vs_p2_fencing_scenario(target_revoking: bool) {
         assert_eq!(own_after, expected_own);
         assert!(latch_after);
     }
-    // 2. Conversely, if the follow-up load still saw epoch 1, the earlier admission check must
-    //    have admitted P2 under Claimed(1) with p0_latch=false.
     if epoch_after == 1 {
         assert!(
             admitted_before,
@@ -123,21 +130,23 @@ fn run_p0_vs_p2_fencing_scenario(target_revoking: bool) {
         assert!(latch_after);
     }
 
-    // After P0 completes, stale epoch=1 is unconditionally rejected.
     assert!(!non_p0_admitted(&word, &p0_pending, 1));
 }
 
 fn run_concurrent_p0_fences_monotonic_epoch_scenario() {
+    let ownership_tx = Arc::new(Mutex::new(()));
     let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
         OwnershipState::Free,
         false,
         1,
     )));
+    let tx1 = Arc::clone(&ownership_tx);
+    let tx2 = Arc::clone(&ownership_tx);
     let w1 = Arc::clone(&word);
     let w2 = Arc::clone(&word);
 
-    let t1 = thread::spawn(move || engage_p0_fence(&w1, false));
-    let t2 = thread::spawn(move || engage_p0_fence(&w2, false));
+    let t1 = thread::spawn(move || engage_p0_fence(&tx1, &w1, false));
+    let t2 = thread::spawn(move || engage_p0_fence(&tx2, &w2, false));
 
     let e1 = t1.join().expect("t1");
     let e2 = t2.join().expect("t2");
@@ -151,31 +160,71 @@ fn run_concurrent_p0_fences_monotonic_epoch_scenario() {
     assert_eq!(epoch, 3);
 }
 
-fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
+/// Models cross-thread `p0_pending` (`enqueue` thread increments under `ownership_tx` + `queue`,
+/// `worker` thread pops, sets `in_flight = true`, executes, and decrements `p0_pending`) racing
+/// against a concurrent P2 admission check (`W4-05`).
+fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
+    let ownership_tx = Arc::new(Mutex::new(()));
+    let queue_len = Arc::new(Mutex::new(0usize));
     let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
         OwnershipState::Claimed(1),
         false,
         1,
     )));
     let p0_pending = Arc::new(AtomicUsize::new(0));
-    let w1 = Arc::clone(&word);
-    let w2 = Arc::clone(&word);
-    let p0_pend = Arc::clone(&p0_pending);
-    let p2_pend = Arc::clone(&p0_pending);
+    let in_flight = Arc::new(AtomicBool::new(false));
 
-    let p0 = thread::spawn(move || {
-        p0_pend.fetch_add(1, Ordering::AcqRel);
-        let fenced_epoch = engage_p0_fence(&w1, target_revoking);
-        p0_pend.fetch_sub(1, Ordering::AcqRel);
-        fenced_epoch
+    let tx_enq = Arc::clone(&ownership_tx);
+    let q_enq = Arc::clone(&queue_len);
+    let w_enq = Arc::clone(&word);
+    let pend_enq = Arc::clone(&p0_pending);
+
+    let q_wrk = Arc::clone(&queue_len);
+    let pend_wrk = Arc::clone(&p0_pending);
+    let if_wrk = Arc::clone(&in_flight);
+
+    let w_p2 = Arc::clone(&word);
+    let pend_p2 = Arc::clone(&p0_pending);
+
+    // Enqueue thread: mirrors P0 enqueue (ownership_tx -> queue -> p0_pending.fetch_add) + fence.
+    let enqueue_thread = thread::spawn(move || {
+        {
+            let _tx = tx_enq.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = q_enq.lock().unwrap_or_else(|e| e.into_inner());
+            *q += 1;
+            pend_enq.fetch_add(1, Ordering::AcqRel);
+        }
+        engage_p0_fence(&tx_enq, &w_enq, target_revoking)
     });
-    let p2 = thread::spawn(move || {
+
+    // Worker thread: mirrors worker_loop pop -> in_flight=true -> run -> in_flight=false -> p0_pending.fetch_sub.
+    let worker_thread = thread::spawn(move || loop {
+        let popped = {
+            let mut q = q_wrk.lock().unwrap_or_else(|e| e.into_inner());
+            if *q > 0 {
+                *q -= 1;
+                if_wrk.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if popped {
+            if_wrk.store(false, Ordering::SeqCst);
+            pend_wrk.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        thread::yield_now();
+    });
+
+    // Concurrent P2 admission observer.
+    let p2_thread = thread::spawn(move || {
         let (_own_before, _latch_before, epoch_before) =
-            unpack_ownership_epoch(w2.load(Ordering::Acquire));
-        let pending_before = p2_pend.load(Ordering::Acquire);
-        let admitted = non_p0_admitted(&w2, &p2_pend, 1);
+            unpack_ownership_epoch(w_p2.load(Ordering::Acquire));
+        let pending_before = pend_p2.load(Ordering::Acquire);
+        let admitted = non_p0_admitted(&w_p2, &pend_p2, 1);
         let (own_after, latch_after, epoch_after) =
-            unpack_ownership_epoch(w2.load(Ordering::Acquire));
+            unpack_ownership_epoch(w_p2.load(Ordering::Acquire));
         (
             epoch_before,
             pending_before,
@@ -186,9 +235,10 @@ fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         )
     });
 
-    let fenced_epoch = p0.join().expect("p0 thread");
+    let fenced_epoch = enqueue_thread.join().expect("enqueue thread");
+    worker_thread.join().expect("worker thread");
     let (epoch_before, pending_before, admitted, own_after, latch_after, epoch_after) =
-        p2.join().expect("p2 thread");
+        p2_thread.join().expect("p2 thread");
 
     let expected_own = if target_revoking {
         OwnershipState::Revoking(2)
@@ -198,13 +248,13 @@ fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
 
     assert_eq!(fenced_epoch, 2);
     assert_eq!(p0_pending.load(Ordering::Acquire), 0);
+    assert!(!in_flight.load(Ordering::SeqCst));
     let (final_own, final_latch, final_epoch) =
         unpack_ownership_epoch(word.load(Ordering::Acquire));
     assert_eq!(final_own, expected_own);
     assert!(final_latch);
     assert_eq!(final_epoch, 2);
 
-    // 1. Once P2 observes the fenced epoch=2 state, `non_p0_admitted` must reject and never regress.
     if epoch_before != 1 {
         assert!(
             !admitted,
@@ -214,19 +264,6 @@ fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         assert_eq!(own_after, expected_own);
         assert!(latch_after);
     }
-    // 2. If P2 observed `p0_pending > 0` before checking admission and still got admitted, its
-    //    `p0_pending.load(Acquire)` must have synchronized with `fetch_sub(1, AcqRel)` after
-    //    `engage_p0_fence`, so the follow-up `word.load(Acquire)` MUST observe fenced epoch=2.
-    if pending_before > 0 && admitted {
-        assert_eq!(
-            epoch_after, 2,
-            "admitting after seeing p0_pending > 0 requires synchronizing with post-fence fetch_sub"
-        );
-        assert_eq!(own_after, expected_own);
-        assert!(latch_after);
-    }
-    // 3. Conversely, if the follow-up load still saw epoch=1, no false admission occurred while
-    //    `p0_pending > 0` was visible.
     if epoch_after == 1 {
         assert_eq!(epoch_before, 1);
         assert_eq!(own_after, OwnershipState::Claimed(1));
@@ -234,7 +271,7 @@ fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         if pending_before > 0 {
             assert!(
                 !admitted,
-                "P2 must not be admitted while p0_pending > 0 and fence is not yet visible"
+                "P2 must not be admitted while cross-thread p0_pending > 0 and fence is not yet visible"
             );
         }
     } else {
@@ -243,9 +280,95 @@ fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         assert!(latch_after);
     }
 
-    // After P0 completes (`p0_pending == 0`), both stale epoch=1 and fenced epoch=2 are rejected.
     assert!(!non_p0_admitted(&word, &p0_pending, 1));
     assert!(!non_p0_admitted(&word, &p0_pending, 2));
+}
+
+/// Models the `F-02` quiescence boundary between `worker_loop` and `claim_ownership`:
+/// the worker publishes `in_flight.store(true, Ordering::SeqCst)` BEFORE releasing the queue
+/// lock, while `claim_ownership` scans `q_len > 0 || in_flight.load(Ordering::SeqCst)` under
+/// `ownership_tx` + `queue` lock before advancing `ownership_epoch` to `Claimed(epoch + 1)`.
+///
+/// Invariant: there is ZERO quiescent gap between pop and `in_flight = false`, so the worker
+/// can NEVER observe `Claimed(2)` during its in-flight execution window.
+fn run_f02_in_flight_quiescence_vs_claim_ownership_scenario() {
+    let ownership_tx = Arc::new(Mutex::new(()));
+    // One pending task from epoch 1 is queued while ownership is Fenced(1).
+    let queue_len = Arc::new(Mutex::new(1usize));
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
+        OwnershipState::Fenced(1),
+        true,
+        1,
+    )));
+
+    let q_wrk = Arc::clone(&queue_len);
+    let if_wrk = Arc::clone(&in_flight);
+    let w_wrk = Arc::clone(&word);
+
+    let tx_claim = Arc::clone(&ownership_tx);
+    let q_claim = Arc::clone(&queue_len);
+    let if_claim = Arc::clone(&in_flight);
+    let w_claim = Arc::clone(&word);
+
+    let worker = thread::spawn(move || {
+        {
+            let mut q = q_wrk.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(*q, 1);
+            *q -= 1;
+            // F-02 critical publication BEFORE releasing queue lock.
+            if_wrk.store(true, Ordering::SeqCst);
+        }
+        // Execution window while `in_flight == true`: claim_ownership must not advance epoch.
+        let (own_during_exec, _, epoch_during_exec) =
+            unpack_ownership_epoch(w_wrk.load(Ordering::SeqCst));
+        if_wrk.store(false, Ordering::SeqCst);
+        (own_during_exec, epoch_during_exec)
+    });
+
+    let claimer = thread::spawn(move || {
+        let _tx = tx_claim.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = {
+            let q = q_claim.lock().unwrap_or_else(|e| e.into_inner());
+            *q > 0 || if_claim.load(Ordering::SeqCst)
+        };
+        if busy {
+            None
+        } else {
+            let (_, _, cur_epoch) = unpack_ownership_epoch(w_claim.load(Ordering::SeqCst));
+            let next = cur_epoch + 1;
+            w_claim.store(
+                pack_ownership_epoch(OwnershipState::Claimed(next), false, next),
+                Ordering::SeqCst,
+            );
+            Some(next)
+        }
+    });
+
+    let (own_during_exec, epoch_during_exec) = worker.join().expect("worker");
+    let claimed = claimer.join().expect("claimer");
+
+    assert_eq!(
+        own_during_exec,
+        OwnershipState::Fenced(1),
+        "F-02 violation: claim_ownership overlapped with in-flight worker execution"
+    );
+    assert_eq!(epoch_during_exec, 1);
+
+    let (final_own, final_latch, final_epoch) = unpack_ownership_epoch(word.load(Ordering::SeqCst));
+    match claimed {
+        Some(2) => {
+            assert_eq!(final_own, OwnershipState::Claimed(2));
+            assert!(!final_latch);
+            assert_eq!(final_epoch, 2);
+        }
+        None => {
+            assert_eq!(final_own, OwnershipState::Fenced(1));
+            assert!(final_latch);
+            assert_eq!(final_epoch, 1);
+        }
+        other => panic!("unexpected claim_ownership outcome: {other:?}"),
+    }
 }
 
 #[test]
@@ -285,13 +408,24 @@ fn loom_concurrent_p0_fences_strictly_monotonic_epochs() {
 fn loom_p0_pending_and_fence_vs_p2_no_false_admission() {
     #[cfg(loom)]
     {
-        loom::model(|| run_p0_pending_and_fence_vs_p2_scenario(false));
-        loom::model(|| run_p0_pending_and_fence_vs_p2_scenario(true));
+        loom::model(|| run_cross_thread_p0_pending_and_fence_vs_p2_scenario(false));
+        loom::model(|| run_cross_thread_p0_pending_and_fence_vs_p2_scenario(true));
     }
 
     #[cfg(not(loom))]
     for _ in 0..64 {
-        run_p0_pending_and_fence_vs_p2_scenario(false);
-        run_p0_pending_and_fence_vs_p2_scenario(true);
+        run_cross_thread_p0_pending_and_fence_vs_p2_scenario(false);
+        run_cross_thread_p0_pending_and_fence_vs_p2_scenario(true);
+    }
+}
+
+#[test]
+fn loom_f02_in_flight_quiescence_vs_claim_ownership() {
+    #[cfg(loom)]
+    loom::model(run_f02_in_flight_quiescence_vs_claim_ownership_scenario);
+
+    #[cfg(not(loom))]
+    for _ in 0..128 {
+        run_f02_in_flight_quiescence_vs_claim_ownership_scenario();
     }
 }

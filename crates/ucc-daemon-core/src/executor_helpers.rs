@@ -2,9 +2,10 @@
 //! Pure helper predicates and error mappers for [`crate::ActionExecutor`].
 
 use ucc_contracts::{
-    ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand, LeaseResource,
-    LifecycleState, OwnershipState,
+    ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand, LeaseHandle,
+    LeaseResource, LifecycleState, OwnershipState,
 };
+use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
 use crate::lease::LeaseError;
@@ -20,10 +21,14 @@ pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) 
 }
 
 pub(crate) fn effective_temp_or_base<'a>(
-    lease: Option<&'a ucc_contracts::LeaseHandle>,
+    lease: Option<&'a LeaseHandle>,
     base_profile_id: &'a str,
 ) -> &'a str {
     lease_temp_profile_id(lease).unwrap_or(base_profile_id)
+}
+
+pub(crate) fn temp_fan_lease_key(lease: Option<&LeaseHandle>) -> Option<(u64, u64)> {
+    lease.map(|h| (h.lease_id, h.acquired_seq))
 }
 
 pub(crate) fn effective_domain_health(
@@ -214,6 +219,45 @@ impl ActionExecutor {
             exec: self,
             reserved_cas: None,
         }
+    }
+
+    /// Returns the `(lease_id, acquired_seq)` of the `TempFanCurves` lease last applied to
+    /// hardware, or `None` when hardware is reverted/unmodified (`W4-03`).
+    #[inline]
+    pub(crate) fn applied_temp_fan_key(&self) -> Option<(u64, u64)> {
+        *self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records the `(lease_id, acquired_seq)` of the `TempFanCurves` lease actually applied to
+    /// hardware after successful `ApplyFanProfiles` (`Some`) or `RevertFanProfiles` (`None`) (`W4-03`).
+    #[inline]
+    pub(crate) fn set_applied_temp_fan_key(&self, key: Option<(u64, u64)>) {
+        *self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    /// Determines whether `TempFanCurves` hardware state must be reconciled, catching both
+    /// explicit expiry/revocation and silent pruning or prior transient I/O errors (`W4-03`).
+    pub(crate) fn needs_temp_fan_reconcile(
+        &self,
+        fan_changed: bool,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> bool {
+        if fan_changed {
+            return true;
+        }
+        let current_eff = self.lease_manager.effective_lease_dual(
+            &LeaseResource::TempFanCurves,
+            now_ns,
+            now_boot,
+        );
+        self.applied_temp_fan_key() != temp_fan_lease_key(current_eff.as_ref())
     }
 }
 

@@ -22,7 +22,7 @@ use ucc_contracts::{
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
-    lease_temp_profile_id, map_lease_error, unbound_hw_error,
+    lease_temp_profile_id, map_lease_error, temp_fan_lease_key, unbound_hw_error,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
@@ -524,6 +524,7 @@ impl ActionExecutor {
                     self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
                     return ActionOutcome::Rejected(err);
                 }
+                self.set_applied_temp_fan_key(Some((eff_fan.lease_id, eff_fan.acquired_seq)));
             }
         }
 
@@ -740,6 +741,7 @@ impl ActionExecutor {
                 );
                 return ActionOutcome::Rejected(err);
             }
+            self.set_applied_temp_fan_key(temp_fan_lease_key(next_fan.as_ref()));
         }
 
         // F-12: Commit StateStore revision for ALL released LeaseResource mutations.

@@ -31,6 +31,13 @@ pub const WMI_METHOD_ID_EC_RW: u32 = 0x04;
 /// Bit 24 in the 64-bit `GetSetULong` argument selects an EC read (`1`) vs. EC write (`0`).
 pub const WMI_EC_READ_FLAG: u64 = 1u64 << 24;
 
+/// Per-call timeout for `IEnumWbemClassObject::Next` (strictly less than `WMI_WORKER_RECV_TIMEOUT_MS`
+/// so a slow WMI enumeration timeout does not detach a healthy worker thread).
+pub const WBEM_NEXT_TIMEOUT_MS: i32 = 2_000;
+
+/// Timeout for waiting on a reply from the persistent Windows WMI worker thread.
+pub const WMI_WORKER_RECV_TIMEOUT_MS: u64 = 5_000;
+
 /// Minimum allowed battery charge threshold percentage (`20..=100`).
 pub const MIN_CHARGE_THRESHOLD_PERCENT: u8 = 20;
 
@@ -1113,13 +1120,16 @@ impl PlatformBackend for WindowsWmiEcBackend {
         let guard = self.lock_ec();
         let is_0x1a = self.is_chassis_0x1a_locked(&guard)?;
         if is_0x1a {
-            self.rmw_ec_bits_locked(
+            let mut first_err: Option<PlatformError> = None;
+            if let Err(err) = self.rmw_ec_bits_locked(
                 &guard,
                 uwcc_ec_reg::AP_OEM_6,
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-            )?;
-            self.rmw_ec_bits_locked(
+            ) {
+                first_err = Some(err);
+            }
+            match self.rmw_ec_bits_locked(
                 &guard,
                 ec_reg::FAN_MANUAL_MODE,
                 0,
@@ -1127,9 +1137,24 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     | ec_reg::FAN_BOOST_BIT
                     | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                     | uwcc_ec_reg::FAN_MODE_TURBO_BIT,
-            )?;
-            self.explicit_fan_boost.store(false, Ordering::Release);
-            self.disable_custom_mode_0x1a_locked(&guard)?;
+            ) {
+                Ok(_) => {
+                    self.explicit_fan_boost.store(false, Ordering::Release);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Err(err) = self.disable_custom_mode_0x1a_locked(&guard) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         } else {
             self.rmw_ec_bits_locked(
                 &guard,
@@ -1137,8 +1162,8 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 0,
                 ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
             )?;
+            self.explicit_fan_boost.store(false, Ordering::Release);
         }
-        self.explicit_fan_boost.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1461,8 +1486,8 @@ impl PlatformBackend for WindowsWmiEcBackend {
 mod win32_wmi {
     use super::{
         decode_ec_read_byte, encode_ec_read_arg, encode_ec_write_arg, PlatformError,
-        WmiEcTransport, WMI_CLASS_ACPI_TEST, WMI_METHOD_GET_SET_ULONG, WMI_METHOD_ID_EC_RW,
-        WMI_NAMESPACE,
+        WmiEcTransport, WBEM_NEXT_TIMEOUT_MS, WMI_CLASS_ACPI_TEST, WMI_METHOD_GET_SET_ULONG,
+        WMI_METHOD_ID_EC_RW, WMI_NAMESPACE, WMI_WORKER_RECV_TIMEOUT_MS,
     };
     use std::ffi::c_void;
     use std::ptr::{self, NonNull};
@@ -1485,7 +1510,6 @@ mod win32_wmi {
     const EOAC_NONE: u32 = 0;
     const WBEM_FLAG_FORWARD_ONLY: i32 = 0x20;
     const WBEM_FLAG_RETURN_IMMEDIATELY: i32 = 0x10;
-    const WBEM_NEXT_TIMEOUT_MS: i32 = 5_000;
 
     const VT_I4: u16 = 3;
     const VT_BSTR: u16 = 8;
@@ -2390,7 +2414,7 @@ mod win32_wmi {
                 .as_ref()
                 .ok_or(PlatformError::Unavailable)?
                 .reply_rx
-                .recv_timeout(std::time::Duration::from_secs(5));
+                .recv_timeout(std::time::Duration::from_millis(WMI_WORKER_RECV_TIMEOUT_MS));
             match recv_res {
                 Ok(val) => Ok(val),
                 Err(mpsc::RecvTimeoutError::Timeout) => {

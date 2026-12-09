@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::whitelist::{is_valid_path, validate_settings_json};
+use super::whitelist::{is_valid_path, normalize_device_path, validate_settings_json};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -393,14 +393,15 @@ impl PowerDeviceController {
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
-            let mut nvidia_gpus: HashMap<&str, Option<bool>> = HashMap::new();
+            let mut nvidia_gpus: HashMap<String, Option<bool>> = HashMap::new();
             let mut nvidia_pm_targets: Vec<(String, bool, bool)> = Vec::new();
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
                     if dev.get("type").and_then(|t| t.as_str()) == Some("pci") {
-                        if let Some(path) = dev.get("path").and_then(|p| p.as_str()) {
-                            let p = Path::new(path);
+                        if let Some(raw_path) = dev.get("path").and_then(|p| p.as_str()) {
+                            let path = normalize_device_path("pci", raw_path);
+                            let p = Path::new(path.as_ref());
                             if let Some(parent) = p.parent().and_then(|p| p.parent()) {
                                 let vendor =
                                     self.read_file(&parent.join("vendor").to_string_lossy());
@@ -417,7 +418,7 @@ impl PowerDeviceController {
                                         dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
                                     let should_wake = keep_awake || mode_val == "on";
                                     let wake_res = if should_wake {
-                                        let ok = self.write_file(path, "on");
+                                        let ok = self.write_file(path.as_ref(), "on");
                                         Some(ok)
                                     } else {
                                         None
@@ -430,7 +431,7 @@ impl PowerDeviceController {
                                             is_awake,
                                         ));
                                     }
-                                    nvidia_gpus.insert(path, wake_res);
+                                    nvidia_gpus.insert(path.into_owned(), wake_res);
                                 }
                             }
                         }
@@ -465,18 +466,21 @@ impl PowerDeviceController {
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-                    let path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+                    let raw_path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+                    let path = normalize_device_path(dev_type, raw_path);
+                    let path_str = path.as_ref();
                     let mut value = dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
 
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        self.run_command("iw", &["dev", path, "set", "power_save", value])
+                        self.run_command("iw", &["dev", path_str, "set", "power_save", value])
                     } else if dev_type == "service" {
                         let action = if value == "active" { "start" } else { "stop" };
                         self.run_command("systemctl", &[action, "nvidia-powerd.service"])
-                    } else if let Some(&wake_res) =
-                        (dev_type == "pci").then(|| nvidia_gpus.get(path)).flatten()
+                    } else if let Some(&wake_res) = (dev_type == "pci")
+                        .then(|| nvidia_gpus.get(path_str))
+                        .flatten()
                     {
                         if keep_awake {
                             value = "on";
@@ -485,14 +489,14 @@ impl PowerDeviceController {
                         if let Some(ok) = wake_res {
                             ok
                         } else {
-                            self.write_file(path, value)
+                            self.write_file(path_str, value)
                         }
                     } else {
-                        self.write_file(path, value)
+                        self.write_file(path_str, value)
                     };
 
                     device_results.push(json!({
-                        "path": path,
+                        "path": path_str,
                         "value": value,
                         "ok": ok,
                         "guarded": guarded
@@ -530,7 +534,8 @@ impl PowerDeviceController {
         let mut existing = HashSet::new();
         for dev in &devices {
             if let Some(p) = dev.get("path").and_then(|p| p.as_str()) {
-                existing.insert(p.to_string());
+                let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+                existing.insert(normalize_device_path(dev_type, p).into_owned());
             }
         }
 
@@ -543,7 +548,8 @@ impl PowerDeviceController {
             ac: &str,
             bat: &str,
         ) {
-            if existing.insert(path.to_string()) {
+            let normalized = normalize_device_path(dev_type, path);
+            if existing.insert(normalized.clone().into_owned()) {
                 let mut end = name.len().min(512);
                 while !name.is_char_boundary(end) {
                     end -= 1;
@@ -551,7 +557,7 @@ impl PowerDeviceController {
                 let truncated_name = &name[..end];
                 devices.push(json!({
                     "type": dev_type,
-                    "path": path,
+                    "path": normalized.as_ref(),
                     "name": truncated_name,
                     "ac_val": ac,
                     "type_c_val": bat,
@@ -574,8 +580,11 @@ impl PowerDeviceController {
                     let id = file_name.to_string_lossy().to_string();
                     let dev_prefix = format!("/sys/bus/{}/devices/{}", bus, id);
                     let sysfs_path = format!("{}/power/control", dev_prefix);
+                    let normalized_path = normalize_device_path(bus, &sysfs_path);
 
-                    if existing.contains(&sysfs_path) || !is_valid_path(bus, &sysfs_path) {
+                    if existing.contains(normalized_path.as_ref())
+                        || !is_valid_path(bus, &sysfs_path)
+                    {
                         continue;
                     }
 
@@ -879,6 +888,125 @@ mod tests {
             max_in_flight.load(Ordering::SeqCst),
             1,
             "PowerDeviceController::apply must serialize concurrent calls"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_and_scan_normalize_uppercase_pci_bdf() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys = tmp.path().join("sys");
+        let proc = tmp.path().join("proc");
+        let bins = tmp.path().join("bin");
+
+        let gpu_dir = sys.join("bus/pci/devices/0000:0a:00.0");
+        fs::create_dir_all(gpu_dir.join("power")).unwrap();
+        fs::write(
+            gpu_dir.join("vendor"),
+            "0x10de
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("device"),
+            "0x28e0
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("class"),
+            "0x030000
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("power/runtime_status"),
+            "active
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("power/control"),
+            "auto
+",
+        )
+        .unwrap();
+
+        fs::create_dir_all(proc.join("driver/nvidia")).unwrap();
+        fs::write(
+            proc.join("driver/nvidia/version"),
+            "550.54.14
+",
+        )
+        .unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        type CmdLog = Vec<(String, Vec<String>)>;
+        let calls: Arc<Mutex<CmdLog>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_clone = Arc::clone(&calls);
+        let runner: ProcessRunner = Arc::new(move |prog: &str, args: &[&str]| {
+            calls_clone.lock().unwrap().push((
+                prog.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            true
+        });
+
+        let controller = PowerDeviceController::new(&sys, &proc, runner, &bins);
+        controller
+            .set_settings(json!({
+                "enabled": true,
+                "keepNvidiaAwake": false,
+                "cpu": {},
+                "devices": [{
+                    "type": "pci",
+                    "path": "/sys/bus/pci/devices/0000:0A:00.0/power/control",
+                    "name": "NVIDIA dGPU",
+                    "ac_val": "on",
+                    "type_c_val": "auto",
+                    "bat_val": "auto"
+                }]
+            }))
+            .expect("uppercase PCI BDF must be accepted");
+
+        controller.apply("ac");
+
+        assert_eq!(
+            fs::read_to_string(gpu_dir.join("power/control"))
+                .unwrap()
+                .trim(),
+            "on",
+            "apply must normalize uppercase PCI BDF to lowercase sysfs path"
+        );
+        assert_eq!(
+            controller.status()["devices"][0]["path"],
+            json!("/sys/bus/pci/devices/0000:0a:00.0/power/control")
+        );
+        assert_eq!(controller.status()["devices"][0]["ok"], json!(true));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                "nvidia-smi".to_string(),
+                vec![
+                    "-i".to_string(),
+                    "0000:0a:00.0".to_string(),
+                    "-pm".to_string(),
+                    "1".to_string()
+                ]
+            )]
+        );
+
+        let scanned = controller.scan();
+        let pci_devices: Vec<&Value> = scanned["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d.get("type").and_then(|t| t.as_str()) == Some("pci"))
+            .collect();
+        assert_eq!(
+            pci_devices.len(),
+            1,
+            "scan must not duplicate a PCI device already saved with uppercase BDF"
         );
     }
 }

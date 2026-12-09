@@ -928,3 +928,97 @@ fn windows_wmi_non_0x1a_read_perf_profile_rejects_out_of_range_codes() {
         assert_eq!(backend.read_perf_profile().unwrap(), i32::from(valid));
     }
 }
+
+#[test]
+fn windows_wmi_wbem_next_timeout_is_strictly_less_than_worker_recv_timeout() {
+    use ucc_hardware::windows_wmi::{WBEM_NEXT_TIMEOUT_MS, WMI_WORKER_RECV_TIMEOUT_MS};
+
+    assert_eq!(WBEM_NEXT_TIMEOUT_MS, 2_000);
+    assert!(
+        WBEM_NEXT_TIMEOUT_MS > 0 && (WBEM_NEXT_TIMEOUT_MS as u64) < WMI_WORKER_RECV_TIMEOUT_MS,
+        "WBEM_NEXT_TIMEOUT_MS ({WBEM_NEXT_TIMEOUT_MS}) must be strictly less than worker recv_timeout ({WMI_WORKER_RECV_TIMEOUT_MS})"
+    );
+}
+
+#[test]
+fn windows_wmi_0x1a_set_fans_auto_is_best_effort_and_returns_first_error() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    let seed_0x1a_manual_state = |t: &MockWmiEcTransport| {
+        t.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        t.set_reg(
+            uwcc_ec_reg::AP_OEM_6,
+            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+        );
+        t.set_reg(
+            ec_reg::FAN_MANUAL_MODE,
+            ec_reg::FAN_MANUAL_MODE_BIT
+                | ec_reg::FAN_BOOST_BIT
+                | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                | uwcc_ec_reg::FAN_MODE_TURBO_BIT,
+        );
+        t.set_reg(
+            ec_reg::CUSTOM_MODE_ENABLE,
+            ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT,
+        );
+        t.set_reg(
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+        );
+        t.set_reg(
+            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+        );
+    };
+
+    // Failure on step 1 (AP_OEM_6) must still run step 2 (FAN_MANUAL_MODE) and step 3 (custom mode off).
+    seed_0x1a_manual_state(&transport);
+    transport.set_fail_write_reg(Some(uwcc_ec_reg::AP_OEM_6));
+    assert!(matches!(
+        backend.set_fans_auto(),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(ec_reg::FAN_MANUAL_MODE),
+        Some(0x00),
+        "step 2 (FAN_MANUAL_MODE) must still execute when step 1 fails"
+    );
+    assert_eq!(
+        transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+        Some(ec_reg::CUSTOM_MODE_PL4D_BIT),
+        "step 3 (CUME clear) must still execute while preserving PL4D"
+    );
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+        Some(0x00),
+        "step 3 (CUSTOM_MODE_CTRL clear) must still execute when step 1 fails"
+    );
+
+    // Failure on step 2 (FAN_MANUAL_MODE) must still run step 3 (custom mode off) and return step 2's error.
+    seed_0x1a_manual_state(&transport);
+    transport.set_fail_write_reg(Some(ec_reg::FAN_MANUAL_MODE));
+    assert!(matches!(
+        backend.set_fans_auto(),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+        Some(0x00),
+        "step 1 (AP_OEM_6) must have succeeded"
+    );
+    assert_eq!(
+        transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+        Some(ec_reg::CUSTOM_MODE_PL4D_BIT),
+        "step 3 (CUME clear) must still execute when step 2 fails"
+    );
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+        Some(0x00),
+        "step 3 (CUSTOM_MODE_CTRL clear) must still execute when step 2 fails"
+    );
+    transport.set_fail_write_reg(None);
+}
