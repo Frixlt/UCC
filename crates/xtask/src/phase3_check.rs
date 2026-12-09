@@ -6678,7 +6678,9 @@ workspace = true
         let violations =
             check_uccd_facade_struct("facade.rs", src_ufcs_default).unwrap_or_default();
         assert!(
-            violations.iter().any(|v| v.contains("forbidden business lock")),
+            violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
             "expected Mutex default after nested UFCS to be detected, got: {violations:?}"
         );
 
@@ -6704,7 +6706,9 @@ workspace = true
         let violations3 =
             check_uccd_facade_struct("facade.rs", src_attr_generic).unwrap_or_default();
         assert!(
-            violations3.iter().any(|v| v.contains("forbidden business lock")),
+            violations3
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
             "expected attributed default generic Mutex to be detected, got: {violations3:?}"
         );
 
