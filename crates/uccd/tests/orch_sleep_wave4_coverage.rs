@@ -121,7 +121,7 @@ impl PlatformBackend for Wave4Platform {
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         if let Some(notify) = self.on_set_fans_auto_notify.lock().unwrap().clone() {
-            notify.notify_waiters();
+            notify.notify_one();
         }
         let delay = self.delay_set_fans_auto_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -205,7 +205,7 @@ impl PlatformBackend for Wave4Platform {
             let target = self.wmi_notify_at.load(Ordering::SeqCst);
             if target > 0 && count == target {
                 if let Some(n) = self.wmi_notify.lock().unwrap().clone() {
-                    n.notify_waiters();
+                    n.notify_one();
                 }
             }
             return Ok(Some(ev));
@@ -252,7 +252,7 @@ impl Sysfs for Wave4Sysfs {
         if path.to_string_lossy().contains("power_supply") {
             self.power_read_count.fetch_add(1, Ordering::SeqCst);
             if let Some(n) = self.on_power_read_notify.lock().unwrap().clone() {
-                n.notify_waiters();
+                n.notify_one();
             }
             let delay = self.power_read_delay_ms.load(Ordering::SeqCst);
             if delay > 0 {
@@ -352,7 +352,7 @@ impl Wave4Lighting {
     fn maybe_hook_lid_seed(&self) {
         if std::thread::current().name() == Some("uccd-lid-seed") {
             if let Some(n) = self.on_lid_seed_notify.lock().unwrap().clone() {
-                n.notify_waiters();
+                n.notify_one();
             }
             let delay = self.lid_seed_delay_ms.load(Ordering::SeqCst);
             if delay > 0 {
@@ -404,6 +404,20 @@ impl LightingTransport for Wave4Lighting {
     fn write_lightbar_zones(&self, zones: &[RgbColor]) -> Result<(), LightingError> {
         self.maybe_hook_lid_seed();
         self.inner.write_lightbar_zones(zones)
+    }
+
+    fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        Ok(true)
+    }
+
+    fn write_lid_logo(
+        &self,
+        _enabled: bool,
+        _rgb: RgbColor,
+        _brightness: u8,
+    ) -> Result<(), LightingError> {
+        self.maybe_hook_lid_seed();
+        Ok(())
     }
 }
 
@@ -801,7 +815,9 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
     *h.sysfs.on_power_read_notify.lock().unwrap() = Some(pow_read_notify.clone());
     h.sysfs.power_read_delay_ms.store(120, Ordering::SeqCst);
     h.backend.notify_power_event();
-    let _ = tokio::time::timeout(Duration::from_secs(2), pow_read_notify.notified()).await;
+    tokio::time::timeout(Duration::from_secs(2), pow_read_notify.notified())
+        .await
+        .expect("timed out waiting for power read notification");
     // Queue another power event while the worker is still inside the 120ms read.
     h.backend.notify_power_event();
     h.backend.notify_power_event();
@@ -930,7 +946,9 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
             .await
             .expect("emit PrepareForSleep(true)");
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), fans_auto_started.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), fans_auto_started.notified())
+            .await
+            .expect("timed out waiting for fans_auto_started notification");
         // Wait past the 4s PrepareForSleep teardown timeout.
         tokio::time::sleep(Duration::from_millis(4350)).await;
         h.platform.delay_set_fans_auto_ms.store(0, Ordering::SeqCst);
@@ -961,7 +979,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         fs::create_dir_all(&dir_b).unwrap();
         fs::write(
             dir_b.join("settings.json"),
-            r#"{"lightbar":{"enabled":true,"brightness":128,"mode":"static","color":{"r":255,"g":255,"b":255},"turnOffOnLidClose":true}}"#,
+            r#"{"lightbar":{"managed":true,"lid_logo":{"enabled":true,"brightness":128,"color":[255,255,255]}}}"#,
         )
         .unwrap();
         let h = build_harness(&dir_b, None, LidPolicyConfig::default());
@@ -980,7 +998,9 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         .await
         .expect("start daemon");
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), lid_seed_started.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), lid_seed_started.notified())
+            .await
+            .expect("timed out waiting for lid_seed_started notification");
         rt.shutdown(Duration::from_secs(2)).await;
         let _ = login_conn.release_name("org.freedesktop.login1").await;
     }
@@ -1007,7 +1027,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         fs::create_dir_all(&dir_c).unwrap();
         fs::write(
             dir_c.join("settings.json"),
-            r#"{"lightbar":{"enabled":true,"brightness":128,"mode":"static","color":{"r":255,"g":255,"b":255},"turnOffOnLidClose":true}}"#,
+            r#"{"lightbar":{"managed":true,"lid_logo":{"enabled":true,"brightness":128,"color":[255,255,255]}}}"#,
         )
         .unwrap();
         let h = build_harness(&dir_c, None, LidPolicyConfig::default());
@@ -1049,7 +1069,9 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
             .await
             .expect("acquire mock login1 #2");
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), lid_seed_started.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), lid_seed_started.notified())
+            .await
+            .expect("timed out waiting for lid_seed_started notification");
         rt.shutdown(Duration::from_secs(2)).await;
         let _ = login_conn2.release_name("org.freedesktop.login1").await;
     }
@@ -1084,6 +1106,9 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
                     && !trimmed.eq_ignore_ascii_case("false")
             })
         };
+        // Stock Ubuntu 24.04 CI runners restrict unprivileged userns via
+        // `kernel.apparmor_restrict_unprivileged_userns=1`, so strict failure is gated on
+        // explicit `UCC_REQUIRE_USERNS_TESTS=1` rather than generic `CI=1`.
         assert!(
             !env_truthy("UCC_REQUIRE_USERNS_TESTS"),
             "unprivileged user/mount namespace probe failed under UCC_REQUIRE_USERNS_TESTS=1"
@@ -1285,6 +1310,9 @@ if [ -e /bin/systemctl ] && [ ! -L /bin/systemctl ]; then
     mount --bind "$FAKE_SYSTEMCTL" /bin/systemctl
 fi
 mount --bind "$FAKE_RUN_DIR" /run
+if [ -d /sys/devices ]; then
+    mount -t tmpfs tmpfs /sys/devices
+fi
 if [ -d /etc/ucc ]; then
     mount --bind "$FAKE_ETC_UCC" /etc/ucc
 fi
@@ -1329,22 +1357,42 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let tmp1 = tempfile::tempdir().unwrap();
     let tmp2 = tempfile::tempdir().unwrap();
 
-    let mut child1 = Command::new(bin)
-        .arg("--start")
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .env("UCC_ALLOW_SESSION_BUS", "1")
-        .env("UCC_PLATFORM_BACKEND", "unsupported")
-        .env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            "unix:path=/nonexistent/uccd_wave4_contention.sock",
-        )
-        .env("XDG_RUNTIME_DIR", tmp1.path())
-        .env("XDG_CONFIG_HOME", tmp1.path())
-        .env("HOME", tmp1.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn first uccd instance");
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+        fn as_mut(&mut self) -> &mut std::process::Child {
+            self.0.as_mut().expect("child already taken")
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let mut child1 = ChildGuard::new(
+        Command::new(bin)
+            .arg("--start")
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .env("UCC_ALLOW_SESSION_BUS", "1")
+            .env("UCC_PLATFORM_BACKEND", "unsupported")
+            .env(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                "unix:path=/nonexistent/uccd_wave4_contention.sock",
+            )
+            .env("XDG_RUNTIME_DIR", tmp1.path())
+            .env("XDG_CONFIG_HOME", tmp1.path())
+            .env("HOME", tmp1.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first uccd instance"),
+    );
 
     let conn = zbus::Connection::session().await.expect("session bus");
     assert!(
@@ -1374,9 +1422,9 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
 
     // Cleanly stop first instance via SIGTERM.
     let _ = Command::new("kill")
-        .args(["-TERM", &child1.id().to_string()])
+        .args(["-TERM", &child1.as_mut().id().to_string()])
         .status();
-    let code = wait_child_with_timeout(&mut child1, Duration::from_secs(5));
+    let code = wait_child_with_timeout(child1.as_mut(), Duration::from_secs(5));
     assert_eq!(
         code,
         Some(0),
