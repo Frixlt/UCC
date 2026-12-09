@@ -206,5 +206,91 @@ class CausalVmRestoreTests(unittest.TestCase):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
 
+    def test_accepts_live_qemu_6_pair_shape_without_causal_windows(self) -> None:
+        # Live QEMU shape includes idempotent close(fd1) release-restore after Phase 1 tok2
+        # and idempotent close(fd) release-restore after Phase 3 tok5, without causal_windows.
+        events = _baseline_events()
+        # Insert idempotent release-restore pair after Phase 1 (index 12)
+        events.insert(12, _ev("W", "07C6", "0000"))
+        events.insert(13, _ev("W", "0751", "0000"))
+        # Insert idempotent release-restore pair after Phase 3 (immediately before F-14 tail)
+        f14_idx = len(events) - 4
+        events.insert(f14_idx, _ev("W", "07C6", "0000"))
+        events.insert(f14_idx + 1, _ev("W", "0751", "0000"))
+        report = copy.deepcopy(_baseline_guest_report())
+        del report["causal_windows"]
+        res = RUNNER.verify_causal_vm_restore(events, guest_report=report)
+        self.assertEqual(res["auto_fan_restore_pairs"], 6)
+        self.assertEqual(res["physical_progress_episodes"], 3)
+
+    def test_rejects_stale_manual_entered_idx_after_non_adjacent_exit(self) -> None:
+        events = _baseline_events()
+        # Corrupt Phase 1 restore by inserting unrelated write between 07C6=0000 and 0751=0000,
+        # then appending a no-op pair over already-auto state.
+        p1_c6 = events.index(_ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 1, _ev("W", "1804", "0096"))
+        events.insert(p1_c6 + 3, _ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 4, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "physical progress|lacked physical"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_rejects_failed_phase_zero_token_and_bool_causal_windows(self) -> None:
+        report_fail = copy.deepcopy(_baseline_guest_report())
+        report_fail["tests"][3]["passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "failed in guest_report"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_fail)
+
+        report_all_false = copy.deepcopy(_baseline_guest_report())
+        report_all_false["all_passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "all_passed must be True"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_all_false)
+
+        report_zero_tok = copy.deepcopy(_baseline_guest_report())
+        report_zero_tok["tests"][3]["detail"] = "tok1=0 tok2=2 timeout_auto_restored=1"
+        with self.assertRaisesRegex(RuntimeError, "non-monotonic C03 token"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_zero_tok)
+
+        report_bool_win = copy.deepcopy(_baseline_guest_report())
+        report_bool_win["causal_windows"]["deadman_c03_timeout"] = {
+            "start_event_idx": False,
+            "end_event_idx": 15,
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_bool_win)
+
+    def test_rejects_extra_manual_progress_episode(self) -> None:
+        events = _baseline_events()
+        # Append an unexpected 4th manual->auto episode before rmmod
+        events.insert(-2, _ev("W", "07C6", "0004"))
+        events.insert(-2, _ev("W", "0751", "0040"))
+        events.insert(-2, _ev("W", "07C6", "0000"))
+        events.insert(-2, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected manual->auto physical progress episode count"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_parse_observer_log_extract_between_and_atomic_symlink_rejection(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            obs_path = pathlib.Path(td) / "obs.log"
+            obs_lines = [f"UWCC_OBS:{e['tag']} {e['addr']} {e['val']}" for e in _baseline_events()]
+            obs_path.write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+            parsed = RUNNER.parse_and_verify_observer_log(obs_path, guest_report=_baseline_guest_report())
+            self.assertEqual(parsed["physical_progress_episodes"], 3)
+            obs_path.write_text("CORRUPT_LINE\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                RUNNER.parse_and_verify_observer_log(obs_path)
+
+            self.assertEqual(RUNNER.extract_between("A\nBEGIN\nhello\nEND\nB", "BEGIN", "END"), "hello")
+            with self.assertRaises(RuntimeError):
+                RUNNER.extract_between("no markers here", "BEGIN", "END")
+
+            real_out = pathlib.Path(td) / "real.json"
+            real_out.write_text("{}", encoding="utf-8")
+            link_out = pathlib.Path(td) / "link.json"
+            link_out.symlink_to(real_out)
+            with self.assertRaises(RuntimeError):
+                RUNNER._write_report_atomic(link_out, {"ok": True})
+
+
 if __name__ == "__main__":
     unittest.main()

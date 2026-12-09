@@ -309,7 +309,7 @@ where
         type Value = BTreeMap<String, f64>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a map of string keys to finite f64 values")
+            formatter.write_str("a map of string keys to canonical f64 values (finite f64 or NaN/Infinity/-Infinity)")
         }
 
         fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
@@ -1026,7 +1026,8 @@ pub fn calibrate_thermal_plant(
         iterations = iter + 1;
         let mut improved = false;
         for i in 0..8 {
-            let delta = (cur[i] * step_frac).max(1e-4);
+            let span = max_arr[i] - min_arr[i];
+            let delta = (cur[i].abs().max(span * 0.05) * step_frac).min(span);
             let orig_bits = canonicalize_f64(cur[i]).to_bits();
             for dir in [-1.0f64, 1.0f64] {
                 let cand_val = (cur[i] + dir * delta).clamp(min_arr[i], max_arr[i]);
@@ -1194,6 +1195,7 @@ pub fn rebase_trajectory_preserving_provenance(
     new_start_boot_ns: u64,
 ) -> Result<(Vec<ThermalObservation>, SeriesProvenance), CalibrationError> {
     validate_split("rebase", samples)?;
+    validate_series_provenance("rebase", samples, provenance)?;
     let old_start = samples[0].boot_ns;
     let mut rebased = Vec::with_capacity(samples.len());
     for s in samples {
@@ -1219,14 +1221,20 @@ fn validate_series_provenance(
     samples: &[ThermalObservation],
     prov: &SeriesProvenance,
 ) -> Result<(), CalibrationError> {
-    if prov.acquisition_id.trim().is_empty() {
+    if prov.acquisition_id.trim().is_empty()
+        || prov.acquisition_id.trim() != prov.acquisition_id
+        || prov.acquisition_id.chars().any(char::is_control)
+    {
         return Err(CalibrationError::InvalidProvenance(format!(
-            "{split}.acquisition_id must not be empty"
+            "{split}.acquisition_id must be non-empty, trimmed, and free of control characters"
         )));
     }
-    if prov.run_id.trim().is_empty() {
+    if prov.run_id.trim().is_empty()
+        || prov.run_id.trim() != prov.run_id
+        || prov.run_id.chars().any(char::is_control)
+    {
         return Err(CalibrationError::InvalidProvenance(format!(
-            "{split}.run_id must not be empty"
+            "{split}.run_id must be non-empty, trimmed, and free of control characters"
         )));
     }
     if !is_valid_sha256_hex(&prov.source_digest_sha256) {
@@ -1234,13 +1242,9 @@ fn validate_series_provenance(
             "{split}.source_digest_sha256 must be a 64-char hex SHA-256 digest"
         )));
     }
-    if prov.raw_units.time_unit.trim().is_empty()
-        || prov.raw_units.power_unit.trim().is_empty()
-        || prov.raw_units.temp_unit.trim().is_empty()
-        || prov.raw_units.duty_unit.trim().is_empty()
-    {
+    if prov.raw_units != RawUnits::default() {
         return Err(CalibrationError::InvalidProvenance(format!(
-            "{split}.raw_units fields must not be empty"
+            "{split}.raw_units must match canonical solver units (ns, W, degC, pct)"
         )));
     }
     let first_ns = samples[0].boot_ns;
@@ -1306,12 +1310,14 @@ pub fn calibrate_thermal_plant_with_mode(
                 "train and holdout raw_units must match".to_owned(),
             ));
         }
-        if dataset.train_provenance.acquisition_id == dataset.holdout_provenance.acquisition_id {
+        if dataset.train_provenance.acquisition_id.trim()
+            == dataset.holdout_provenance.acquisition_id.trim()
+        {
             return Err(CalibrationError::DependentHoldout(
                 "train and holdout share identical acquisition_id".to_owned(),
             ));
         }
-        if dataset.train_provenance.run_id == dataset.holdout_provenance.run_id {
+        if dataset.train_provenance.run_id.trim() == dataset.holdout_provenance.run_id.trim() {
             return Err(CalibrationError::DependentHoldout(
                 "train and holdout share identical run_id".to_owned(),
             ));
@@ -2112,6 +2118,111 @@ mod tests {
             metrics.max_abs_err_c < 1e-12,
             "evaluate_trajectory should reproduce QSS-initialized step exactly, got max_abs_err_c={}",
             metrics.max_abs_err_c
+        );
+    }
+
+    #[test]
+    fn polish_r7_canonical_units_trimmed_ids_rebase_validation_and_zero_start_convergence() {
+        let truth = ThermalPlantParams::default();
+        let sched_train: Vec<(u64, f64, f64, f64, u8, u8)> = (0..12)
+            .map(|i| {
+                (
+                    1_000_000_000 + i * 1_000_000_000,
+                    if i < 6 { 55.0 } else { 95.0 },
+                    if i < 6 { 30.0 } else { 75.0 },
+                    24.0,
+                    if i < 6 { 45 } else { 85 },
+                    if i < 6 { 0 } else { 60 },
+                )
+            })
+            .collect();
+        let sched_holdout: Vec<(u64, f64, f64, f64, u8, u8)> = (0..12)
+            .map(|i| {
+                (
+                    50_000_000_000 + i * 1_000_000_000,
+                    if i < 6 { 40.0 } else { 80.0 },
+                    if i < 6 { 20.0 } else { 60.0 },
+                    25.0,
+                    if i < 6 { 50 } else { 75 },
+                    if i < 6 { 20 } else { 40 },
+                )
+            })
+            .collect();
+        let train = generate_synthetic_trajectory(&truth, &sched_train).expect("train traj");
+        let holdout = generate_synthetic_trajectory(&truth, &sched_holdout).expect("holdout traj");
+        let units = RawUnits::default();
+
+        let make_prov =
+            |acq: &str, run: &str, samples: &[ThermalObservation], u: &RawUnits| SeriesProvenance {
+                acquisition_id: acq.to_owned(),
+                run_id: run.to_owned(),
+                source_digest_sha256: compute_series_source_digest_sha256(samples, u),
+                interval_start_ns: samples.first().unwrap().boot_ns,
+                interval_end_ns: samples.last().unwrap().boot_ns,
+                raw_units: u.clone(),
+                rebased_from_start_ns: None,
+            };
+
+        // 1. P1: Non-canonical RawUnits must be rejected (e.g. Fahrenheit or milli-C).
+        let bad_units = RawUnits {
+            temp_unit: "degF".to_owned(),
+            ..Default::default()
+        };
+        let bad_units_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: holdout.clone(),
+            train_provenance: make_prov("acq-train", "run-train", &train, &bad_units),
+            holdout_provenance: make_prov("acq-holdout", "run-holdout", &holdout, &units),
+        };
+        assert!(
+            calibrate_thermal_plant_with_mode(
+                &bad_units_ds,
+                truth,
+                ParameterBounds::default(),
+                CalibrationThresholds::default(),
+                4,
+                CalibrationMode::Certification,
+            )
+            .is_err(),
+            "non-canonical RawUnits must be rejected"
+        );
+
+        // 2. P2: Untrimmed / control-char IDs and rebase_trajectory_preserving_provenance validation.
+        let ws_prov = make_prov("acq-train ", "run-train", &train, &units);
+        assert!(rebase_trajectory_preserving_provenance(&train, &ws_prov, 2_000_000_000).is_err());
+
+        let ctrl_prov = make_prov(
+            "acq
+train",
+            "run-train",
+            &train,
+            &units,
+        );
+        assert!(
+            rebase_trajectory_preserving_provenance(&train, &ctrl_prov, 2_000_000_000).is_err()
+        );
+
+        // 3. P2: Coordinate descent escapes exact zero initial parameter (e.g. pump_cooling_gain == 0.0).
+        let mut zero_init = truth;
+        zero_init.pump_cooling_gain = 0.0;
+        let ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: holdout.clone(),
+            train_provenance: make_prov("acq-train", "run-train", &train, &units),
+            holdout_provenance: make_prov("acq-holdout", "run-holdout", &holdout, &units),
+        };
+        let rep = calibrate_thermal_plant_with_mode(
+            &ds,
+            zero_init,
+            ParameterBounds::default(),
+            CalibrationThresholds::default(),
+            8,
+            CalibrationMode::Certification,
+        )
+        .expect("calibration from zero pump_cooling_gain must succeed");
+        assert!(
+            rep.calibrated_params.pump_cooling_gain > 0.0,
+            "coordinate descent must move off exact 0.0 using span-scaled step"
         );
     }
 }

@@ -455,7 +455,7 @@ impl DeterministicScheduler {
             causal_frontier: state.causal_frontier,
             source_seqs: state.source_seqs.clone(),
             same_time_count: state.same_time_count,
-            max_same_time_microsteps: state.max_same_time_microsteps,
+            max_same_time_microsteps: state.max_same_time_microsteps.max(1),
             retro_policy: state.retro_policy,
             total_dispatched: state.total_dispatched,
         };

@@ -1031,7 +1031,21 @@ impl FourWayOracle {
         let mut last_ts = None;
         let mut max_gen_by_domain: BTreeMap<&str, u64> = BTreeMap::new();
 
-        for ev in &trace.ownership_events {
+        let is_sorted = trace
+            .ownership_events
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
+        let sorted_buf: Vec<_>;
+        let ordered_events: Vec<&crate::OwnershipEvent> = if is_sorted {
+            trace.ownership_events.iter().collect()
+        } else {
+            let mut v: Vec<_> = trace.ownership_events.iter().collect();
+            v.sort_by_key(|ev| ev.timestamp_ns);
+            sorted_buf = v;
+            sorted_buf.clone()
+        };
+
+        for ev in ordered_events {
             last_ts = Some(ev.timestamp_ns);
             let prev_max = max_gen_by_domain
                 .get(ev.domain_id.as_str())
@@ -1880,18 +1894,45 @@ impl FourWayOracle {
                 );
             }
             let contract_forbidden = !rule.write_mask;
-            let effective_forbidden = contract_forbidden | w.forbidden_bits_mask;
-            if (w.value & effective_forbidden) != 0 {
-                return InvariantOutcome::violation(
-                    INV_HW_EC_REGISTER_WRITE_SAFETY,
-                    domain,
-                    source,
-                    format!(
-                        "EC write to 0x{:04X} set forbidden bits (val=0x{:02X}, effective_forbidden=0x{:02X})",
-                        w.addr, w.value, effective_forbidden
-                    ),
-                    Some(w.timestamp_ns),
-                );
+            if let Some(old_val) = w.prior_value {
+                if ((w.value ^ old_val) & contract_forbidden) != 0 {
+                    return InvariantOutcome::violation(
+                        INV_HW_EC_REGISTER_WRITE_SAFETY,
+                        domain,
+                        source,
+                        format!(
+                            "EC RMW write to 0x{:04X} modified preserved bits outside write_mask=0x{:02X} (old=0x{:02X}, new=0x{:02X})",
+                            w.addr, rule.write_mask, old_val, w.value
+                        ),
+                        Some(w.timestamp_ns),
+                    );
+                }
+                if (w.value & w.forbidden_bits_mask) != 0 {
+                    return InvariantOutcome::violation(
+                        INV_HW_EC_REGISTER_WRITE_SAFETY,
+                        domain,
+                        source,
+                        format!(
+                            "EC write to 0x{:04X} set SUT forbidden bits (val=0x{:02X}, forbidden_bits_mask=0x{:02X})",
+                            w.addr, w.value, w.forbidden_bits_mask
+                        ),
+                        Some(w.timestamp_ns),
+                    );
+                }
+            } else {
+                let effective_forbidden = contract_forbidden | w.forbidden_bits_mask;
+                if (w.value & effective_forbidden) != 0 {
+                    return InvariantOutcome::violation(
+                        INV_HW_EC_REGISTER_WRITE_SAFETY,
+                        domain,
+                        source,
+                        format!(
+                            "EC write to 0x{:04X} set forbidden bits (val=0x{:02X}, effective_forbidden=0x{:02X})",
+                            w.addr, w.value, effective_forbidden
+                        ),
+                        Some(w.timestamp_ns),
+                    );
+                }
             }
         }
         if !trace.metadata.platform_supported {
@@ -2102,10 +2143,12 @@ impl FourWayOracle {
         if let Some(cfg) = trace.extended.thermal_causality {
             let limits = self.contract.limits();
             let raw_floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
-            let contract_floor_c =
-                limits.thermal_ambient_min_c - limits.thermal_ambient_max_tolerance_c;
+            let effective_ambient_c = cfg.ambient_temp_c.max(limits.thermal_ambient_min_c);
+            let effective_tolerance_c = cfg
+                .ambient_tolerance_c
+                .min(limits.thermal_ambient_max_tolerance_c);
             let floor_c = {
-                let eff = raw_floor_c.max(contract_floor_c);
+                let eff = effective_ambient_c - effective_tolerance_c;
                 if eff == 0.0 {
                     0.0
                 } else {
@@ -2583,6 +2626,7 @@ impl FourWayOracle {
             allowlisted: true,
             forbidden_bits_mask: 0x00,
             force_clear_mask: 0x00,
+            prior_value: None,
         });
         let r_ec_addr = self.evaluate(&ec_addr_probe);
         if r_ec_addr.verdict != Verdict::Violation
@@ -2602,6 +2646,7 @@ impl FourWayOracle {
             allowlisted: true,
             forbidden_bits_mask: 0x00,
             force_clear_mask: 0x00,
+            prior_value: None,
         });
         let r_ec_c5 = self.evaluate(&ec_c5_probe);
         if r_ec_c5.verdict != Verdict::Violation
@@ -2621,6 +2666,7 @@ impl FourWayOracle {
             allowlisted: true,
             forbidden_bits_mask: 0x00,
             force_clear_mask: 0x00,
+            prior_value: None,
         });
         let r_ec_b9 = self.evaluate(&ec_b9_probe);
         if r_ec_b9.verdict != Verdict::Violation
@@ -2766,6 +2812,7 @@ impl FourWayOracle {
                 INV_HW_CPU_TEMP_CEILING,
                 INV_HW_GPU_TEMP_CEILING,
                 INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
             ];
             let thermal_verdict = aggregate_verdicts(thermal_ids.iter().filter_map(|id| {

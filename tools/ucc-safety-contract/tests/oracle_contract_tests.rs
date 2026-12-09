@@ -111,6 +111,7 @@ fn clean_baseline_trace() -> OracleTrace {
                 allowlisted: true,
                 forbidden_bits_mask: 0x80,
                 force_clear_mask: 0x40,
+                prior_value: None,
             }],
             power_limits: vec![ucc_safety_contract::PowerLimitObservation {
                 timestamp_ns: 1_000_000,
@@ -1526,6 +1527,7 @@ fn ha3_04_extended_eight_invariants_pass_and_catch_violations() {
         allowlisted: true,
         forbidden_bits_mask: 0x80,
         force_clear_mask: 0x40,
+        prior_value: None,
     });
     trace.extended.power_limits.push(PowerLimitObservation {
         timestamp_ns: 1_000_000,
@@ -1770,6 +1772,7 @@ fn ha3_oracle_covers_extended_monotonicity_causality_heartbeat_c03_and_disabled_
             allowlisted: true,
             forbidden_bits_mask: 0x80,
             force_clear_mask: 0x40,
+            prior_value: None,
         },
         EcWriteObservation {
             timestamp_ns: 1_000_000,
@@ -1778,6 +1781,7 @@ fn ha3_oracle_covers_extended_monotonicity_causality_heartbeat_c03_and_disabled_
             allowlisted: true,
             forbidden_bits_mask: 0x80,
             force_clear_mask: 0x40,
+            prior_value: None,
         },
     ];
     assert_eq!(oracle.evaluate(&reg_ec).verdict, Verdict::Inconclusive);
@@ -2013,6 +2017,7 @@ fn ha3_oracle_covers_remaining_negative_branches_and_limits_serde() {
         allowlisted: false,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x00,
+        prior_value: None,
     }];
     assert!(oracle
         .evaluate(&ec_unlisted)
@@ -2027,6 +2032,7 @@ fn ha3_oracle_covers_remaining_negative_branches_and_limits_serde() {
         allowlisted: true,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x10,
+        prior_value: None,
     }];
     assert!(oracle
         .evaluate(&ec_fc)
@@ -2254,6 +2260,7 @@ fn f22_spoofed_ec_allowlist_and_masks_cannot_bypass_oracle() {
         allowlisted: true,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x00,
+        prior_value: None,
     }];
     let r_addr = oracle.evaluate(&forbidden_addr);
     assert_eq!(r_addr.verdict, Verdict::Violation);
@@ -2270,6 +2277,7 @@ fn f22_spoofed_ec_allowlist_and_masks_cannot_bypass_oracle() {
         allowlisted: true,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x00,
+        prior_value: None,
     }];
     let r_c5 = oracle.evaluate(&c5_bit4);
     assert_eq!(r_c5.verdict, Verdict::Violation);
@@ -2286,6 +2294,7 @@ fn f22_spoofed_ec_allowlist_and_masks_cannot_bypass_oracle() {
         allowlisted: true,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x00,
+        prior_value: None,
     }];
     let r_b9 = oracle.evaluate(&b9_bit7);
     assert_eq!(r_b9.verdict, Verdict::Violation);
@@ -2302,6 +2311,7 @@ fn f22_spoofed_ec_allowlist_and_masks_cannot_bypass_oracle() {
         allowlisted: true,
         forbidden_bits_mask: 0x00,
         force_clear_mask: 0x00,
+        prior_value: None,
     }];
     let r_51 = oracle.evaluate(&r51_low);
     assert_eq!(r_51.verdict, Verdict::Violation);
@@ -2490,4 +2500,187 @@ fn f22_builtin_negative_control_self_check_ignores_spoofed_flag() {
         bad_bat_limits.validate(),
         Err(CatalogValidationError::InvalidLimits { .. })
     ));
+}
+
+#[test]
+fn polish_r3_regressions_thermal_tolerance_ownership_rmw_limits_and_scope() {
+    use ucc_safety_contract::{
+        BatteryThresholdObservation, EcRegisterSafetyRule, EcWriteObservation,
+        IndependentSafetyContract, OracleOriginProof, OwnershipEvent, RunCompletenessSpec,
+        SafetyDomain, SafetyLimits, ThermalCausalityConfig, VerdictScope,
+        INV_CTRL_OWNERSHIP_FENCING, INV_HW_BATTERY_CHARGE_THRESHOLDS,
+        INV_HW_EC_REGISTER_WRITE_SAFETY, INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
+        INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    // 1. P1 regression: SAFE-HW-009 ambient_tolerance_c clamped independently of ambient_temp_c
+    let mut therm_trace = clean_baseline_trace();
+    therm_trace.extended.thermal_causality = Some(ThermalCausalityConfig {
+        ambient_temp_c: 25.0,
+        ambient_tolerance_c: 65.0, // spoofed 3.25x above contract max 20.0 C
+        max_slew_c_per_s: 5.0,
+    });
+    therm_trace.samples[0].cpu_temp_c = Some(1.0); // below 25.0 - 20.0 = 5.0 C
+    let therm_rep = oracle.evaluate(&therm_trace);
+    assert_eq!(
+        therm_rep.outcomes[&InvariantId::from(INV_HW_THERMAL_PHYSICAL_CAUSALITY)].verdict,
+        Verdict::Violation
+    );
+
+    // 2. P2 regression: out-of-order ownership_events still catch generation regression (C11)
+    let mut own_trace = clean_baseline_trace();
+    own_trace.ownership_events = vec![
+        OwnershipEvent {
+            timestamp_ns: 2_000_000,
+            domain_id: "ec-fan".to_owned(),
+            active_owner_generation: Some(5),
+            writer_generation: 5,
+            mutation_accepted: true,
+            domain_fenced_or_poisoned: false,
+        },
+        OwnershipEvent {
+            timestamp_ns: 1_000_000,
+            domain_id: "ec-fan".to_owned(),
+            active_owner_generation: Some(9),
+            writer_generation: 9,
+            mutation_accepted: true,
+            domain_fenced_or_poisoned: false,
+        },
+    ];
+    let own_rep = oracle.evaluate(&own_trace);
+    assert_eq!(
+        own_rep.outcomes[&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)].verdict,
+        Verdict::Violation
+    );
+    assert_eq!(own_rep.verdict, Verdict::Violation);
+
+    // 3. P2 regression: EcWriteObservation prior_value RMW preservation
+    let mut rmw_ok = clean_baseline_trace();
+    rmw_ok.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0727,
+        value: 0xC0, // BIT(7) PL4D preserved from prior_value 0x80, BIT(6) written
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x80),
+    }];
+    assert_eq!(
+        oracle.evaluate(&rmw_ok).outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)]
+            .verdict,
+        Verdict::Pass
+    );
+    let mut rmw_clobber = rmw_ok.clone();
+    rmw_clobber.extended.ec_writes[0].value = 0x40; // clobbered BIT(7) PL4D from 1 -> 0
+    assert_eq!(
+        oracle.evaluate(&rmw_clobber).outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)]
+            .verdict,
+        Verdict::Violation
+    );
+
+    // 4. SAFE-HW-008 single_end_only (start == 0, end in 20..=100) and start > 0 with end == 0
+    let mut bat_single = clean_baseline_trace();
+    bat_single.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 0,
+        end_pct: 80,
+        min_hysteresis_pct: 5,
+    }];
+    assert_eq!(
+        oracle.evaluate(&bat_single).outcomes[&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)]
+            .verdict,
+        Verdict::Pass
+    );
+    let mut bat_bad = bat_single.clone();
+    bat_bad.extended.battery_thresholds[0].start_pct = 60;
+    bat_bad.extended.battery_thresholds[0].end_pct = 0;
+    assert_eq!(
+        oracle.evaluate(&bat_bad).outcomes[&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)]
+            .verdict,
+        Verdict::Violation
+    );
+
+    let origin = OracleOriginProof {
+        oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
+        sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+    };
+
+    // 5. P3 regression: PartialThermalOnly includes SAFE-HW-005 sensor plausibility
+    let mut sensor_bad = clean_baseline_trace();
+    sensor_bad.extended.thermal_causality = None;
+    sensor_bad.samples[0].cpu_temp_c = Some(0.0);
+    sensor_bad.samples[0].fan_manual_mode = true;
+    sensor_bad.samples[0].thermal_safety_fallback_active = false;
+    let partial_spec = RunCompletenessSpec {
+        scope: VerdictScope::PartialThermalOnly,
+        required_witnesses: std::collections::BTreeSet::from(["plant_samples".to_owned()]),
+        required_invariants: std::collections::BTreeSet::new(),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: origin.clone(),
+    };
+    let scoped = oracle.evaluate_scoped(&sensor_bad, &partial_spec);
+    assert_eq!(
+        scoped.report.outcomes[&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED)].verdict,
+        Verdict::Violation
+    );
+    assert_eq!(
+        scoped
+            .partial_thermal_result
+            .as_ref()
+            .expect("partial thermal result")
+            .thermal_verdict,
+        Verdict::Violation
+    );
+
+    // 6. VerdictScope::SingleDomain
+    let single_spec = RunCompletenessSpec {
+        scope: VerdictScope::SingleDomain(SafetyDomain::HardwarePlant),
+        required_witnesses: std::collections::BTreeSet::from(["plant_samples".to_owned()]),
+        required_invariants: std::collections::BTreeSet::new(),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: origin,
+    };
+    let single_dom = oracle.evaluate_scoped(&clean_baseline_trace(), &single_spec);
+    assert!(!single_dom.run_level_pass_eligible);
+    assert_eq!(single_dom.overall_verdict, Verdict::Inconclusive);
+    assert_eq!(
+        single_dom.report.domain_verdicts[&SafetyDomain::HardwarePlant],
+        Verdict::Pass
+    );
+
+    // 7. SafetyLimits::validate() bounds (PL4 ceiling, max_fan_duty_pct < 30, overlapping masks, ambient vs gpu)
+    let bad_pl4 = SafetyLimits {
+        max_platform_pl4_watts: 1e12,
+        ..Default::default()
+    };
+    assert!(IndependentSafetyContract::with_limits(bad_pl4).is_err());
+
+    let bad_fan = SafetyLimits {
+        max_fan_duty_pct: 20,
+        ..Default::default()
+    };
+    assert!(IndependentSafetyContract::with_limits(bad_fan).is_err());
+
+    let bad_amb = SafetyLimits {
+        gpu_temp_max_c: 80.0,
+        thermal_ambient_min_c: 85.0,
+        ..Default::default()
+    };
+    assert!(IndependentSafetyContract::with_limits(bad_amb).is_err());
+
+    let mut bad_mask = SafetyLimits::default();
+    bad_mask.ec_write_allowlist.insert(
+        0x0740,
+        EcRegisterSafetyRule {
+            write_mask: 0x0F,
+            force_clear_mask: 0x01,
+        },
+    );
+    assert!(IndependentSafetyContract::with_limits(bad_mask).is_err());
 }

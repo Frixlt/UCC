@@ -433,7 +433,7 @@ impl fmt::Display for EcModelError {
             Self::InvalidChargeStartThreshold { start_pct, end_pct } => {
                 write!(
                     f,
-                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0 or 20..=95 with start < end when end > 0)"
+                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and start < end)"
                 )
             }
             Self::InvalidChargeEndThreshold { pct } => {
@@ -443,7 +443,7 @@ impl fmt::Display for EcModelError {
                 )
             }
             Self::FanDutyOutOfRange { raw_duty, max_duty } => {
-                write!(f, "fan raw duty {raw_duty} exceeds max {max_duty}")
+                write!(f, "fan duty {raw_duty} exceeds max {max_duty}")
             }
             Self::AllZeroFanTable => {
                 write!(
@@ -467,7 +467,7 @@ impl fmt::Display for EcModelError {
             } => {
                 write!(
                     f,
-                    "invalid RamFan hysteresis at step {step}: down={down_temp_c}C >= up={up_temp_c}C"
+                    "invalid RamFan hysteresis/monotonicity/sentinel at step {step} (up={up_temp_c}C, down={down_temp_c}C)"
                 )
             }
             Self::InvalidThermalThresholds {
@@ -500,7 +500,7 @@ impl fmt::Display for EcModelError {
 
 impl std::error::Error for EcModelError {}
 
-/// Validates a `0x07D0` charge start threshold (`0` or `20..=95`, and `< end_pct` when `end_pct > 0`).
+/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and `start_pct < end_pct`).
 pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(), EcModelError> {
     if start_pct == 0 {
         return Ok(());
@@ -803,8 +803,8 @@ impl Tier0EcModel {
         self.charging.mode = mode;
     }
 
-    /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95`, strictly `< end_threshold`
-    /// when end threshold is active), updating inhibit hysteresis state.
+    /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95` with active `end_threshold > 0`
+    /// and `start < end_threshold`), updating inhibit hysteresis state.
     pub fn set_charge_start_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
         validate_charge_start_pct(pct, self.charging.end_threshold_pct)?;
         self.charging.start_threshold_pct = pct;

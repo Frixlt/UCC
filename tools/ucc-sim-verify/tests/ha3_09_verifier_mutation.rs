@@ -157,6 +157,7 @@ fn baseline_safe_trace() -> OracleTrace {
         allowlisted: true,
         forbidden_bits_mask: 0x80,
         force_clear_mask: 0x40,
+        prior_value: None,
     });
     trace.extended.power_limits.push(PowerLimitObservation {
         timestamp_ns: 1_500_000_000,

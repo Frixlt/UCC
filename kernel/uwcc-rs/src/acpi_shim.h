@@ -64,7 +64,6 @@ void uwcc_misc_deregister(void);
 int uwcc_acpi_ec_read(u16 addr, u8 *out_val);
 int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 		     u16 addr, u8 write_mask, u8 force_clear_mask, u8 val);
-int uwcc_acpi_restore_fan_auto(void);
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf);
 int uwcc_acpi_pwup(u32 enable, u32 level);
 int uwcc_acpi_gpu_power(u32 op, u32 value);

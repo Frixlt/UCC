@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Canonical `WorldSnapshot` with all 8 mandatory sections and FIPS-180-4 SHA-256 digest
+//! Canonical `WorldSnapshot` (schema v2) with all 10 mandatory sections and FIPS-180-4 SHA-256 digest
 //! (Master Plan §2.5 / P0-04 / Contract C09).
 //!
 //! All associative maps use `BTreeMap`/`BTreeSet` (0 `HashMap`/`HashSet`), guaranteeing
@@ -158,9 +158,8 @@ impl WorldSnapshot {
         self.scheduler_state.validate()?;
         self.fault_state.validate()?;
         plant
-            .params
-            .validate()
-            .map_err(|e| format!("invalid plant_state.params in WorldSnapshot: {e}"))?;
+            .validate_state(&self.scheduler_state.solver)
+            .map_err(|e| format!("invalid plant_state in WorldSnapshot: {e}"))?;
         if !self.hardware_state.cpu_temp_c.is_finite()
             || !self.hardware_state.ambient_temp_c.is_finite()
             || !self.hardware_state.r_th_base.is_finite()

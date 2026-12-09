@@ -60,10 +60,10 @@ pub struct FiredFault {
     pub kind: FaultKind,
 }
 
-/// Serializable state of `FaultEngine` stored in `WorldSnapshot::fault_state`.
 /// Hard cap on retained `fired_log` entries.
 pub const MAX_FIRED_FAULT_LOG: usize = 16_384;
 
+/// Serializable state of `FaultEngine` stored in `WorldSnapshot::fault_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaultState {

@@ -291,6 +291,20 @@ fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
                 "production 0x0743 write 0x{reg_val:02X} diverged from expected 0x{rmw_val:02X}"
             ));
         }
+        // Also verify cTGP-only preserves active Dynamic Boost (0x03 -> 0x07)
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, 0x03);
+        backend
+            .set_ctgp_offset_watts(15)
+            .map_err(|e| format!("production set_ctgp_offset_watts (DB active) failed: {e}"))?;
+        let active_val = transport.get_reg(ec_reg::CTGP_DB_CTRL).unwrap_or(0);
+        let expected_active = rmw_ctgp_only_0743(0x03, true);
+        validate_ctgp_only_0743(0x03, active_val)
+            .map_err(|e| format!("BUG-03 active-DB check failed: {e:?}"))?;
+        if active_val != expected_active {
+            return Err(format!(
+                "production 0x0743 active-DB write 0x{active_val:02X} != expected 0x{expected_active:02X}"
+            ));
+        }
         reg_val
     };
     validate_ctgp_only_0743(initial, written)
@@ -585,9 +599,9 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::{validate_uwcc_open_flags, O_CLOEXEC_FLAG};
 
     const O_RDWR: u32 = 0x0002;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let prod_flags = ucc_hardware::UWCC_DEVICE_OPEN_FLAGS as u32;
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let prod_flags = O_RDWR | O_CLOEXEC_FLAG;
 
     let open_flags = if inject_bug {
@@ -818,7 +832,7 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
 /// BUG-14: Infinite retry loop in `Reconciler` on `CompensationConflict` (backed by `fsm_model::next_transitions` + `MAX_RECONCILE_ATTEMPTS`).
 fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<(), String> {
     use crate::fsm_model::{
-        next_transitions, FsmAction, FsmMutant, FsmState, TxPhase, MAX_RECONCILE_ATTEMPTS,
+        next_transitions, FsmAction, FsmMutant, FsmState, SafetyInvariant, TxPhase,
     };
 
     if !ucc_core::execution::WriteState::CompensationConflict.is_terminal() {
@@ -835,7 +849,6 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         FsmMutant::None
     };
 
-    let max_retries = usize::from(MAX_RECONCILE_ATTEMPTS);
     let mut retries = 0usize;
     let mut escalated_to_safe_auto = false;
 
@@ -848,6 +861,11 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         {
             retries += 1;
             state = *next;
+            if !SafetyInvariant::Inv6BoundedReconcileOnConflict.holds(&state) {
+                return Err(format!(
+                    "BUG-14 caught: Inv6 violated after {retries} retry(ies) on CompensationConflict"
+                ));
+            }
         } else if let Some((_, next)) = transitions
             .iter()
             .find(|(a, _)| *a == FsmAction::ReconcileEscalateSafeAuto)
@@ -862,9 +880,9 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         }
     }
 
-    if !escalated_to_safe_auto || retries > max_retries {
+    if !escalated_to_safe_auto || retries > 0 {
         return Err(format!(
-            "BUG-14 caught: Reconciler looped {retries} times (limit {max_retries}) on CompensationConflict without SafeAuto escalation"
+            "BUG-14 caught: Reconciler retried {retries} time(s) on CompensationConflict (must escalate immediately to SafeAuto)"
         ));
     }
     Ok(())

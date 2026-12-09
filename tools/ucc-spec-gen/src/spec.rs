@@ -12,11 +12,6 @@ use std::path::Path;
 /// Hard upper bound on `HardwareSpec` TOML input size (1 MiB) to prevent OOM.
 const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 
-/// Returns architecture-correct Linux UAPI `O_NOFOLLOW | O_NONBLOCK` open(2) flags.
-///
-/// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
-/// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
-/// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
 /// Returns OS/architecture-correct `O_NOFOLLOW | O_NONBLOCK` open(2) flags on Unix.
 #[cfg(unix)]
 pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
@@ -48,6 +43,11 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
     }
 }
 
+/// Returns architecture-correct Linux UAPI `O_NOFOLLOW | O_NONBLOCK` open(2) flags.
+///
+/// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
+/// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
+/// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
 #[cfg(target_os = "linux")]
 pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
     #[cfg(any(
@@ -750,7 +750,7 @@ impl HardwareSpec {
         }
 
         // Validate writable ranges: non-overlapping, within read bounds, >= evidence_floor, disjoint from forbidden.
-        let mut writable_intervals: Vec<(u16, u16, bool)> =
+        let mut writable_intervals: Vec<(u16, u16)> =
             Vec::with_capacity(self.ec_write_ranges.len());
         for r in &self.ec_write_ranges {
             if r.start > r.end {
@@ -778,9 +778,9 @@ impl HardwareSpec {
                 ),
                 &r.description,
             )?;
-            writable_intervals.push((r.start, r.end, r.manual_fan));
+            writable_intervals.push((r.start, r.end));
         }
-        writable_intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        writable_intervals.sort_unstable();
         for pair in writable_intervals.windows(2) {
             if pair[1].0 <= pair[0].1 {
                 let overlap = pair[1].0;
@@ -795,7 +795,7 @@ impl HardwareSpec {
             let mut wi = 0usize;
             while fi < forbidden_intervals.len() && wi < writable_intervals.len() {
                 let (fs, fe) = forbidden_intervals[fi];
-                let (ws, we, _) = writable_intervals[wi];
+                let (ws, we) = writable_intervals[wi];
                 if we < fs {
                     wi += 1;
                 } else if fe < ws {
@@ -809,13 +809,9 @@ impl HardwareSpec {
             }
         }
 
-        let lookup_writable = |addr: u16| -> Option<bool> {
-            let idx = writable_intervals.partition_point(|&(start, _, _)| start <= addr);
-            if idx == 0 {
-                return None;
-            }
-            let (_, end, manual_fan) = writable_intervals[idx - 1];
-            (addr <= end).then_some(manual_fan)
+        let is_writable = |addr: u16| -> bool {
+            let idx = writable_intervals.partition_point(|&(start, _)| start <= addr);
+            idx > 0 && addr <= writable_intervals[idx - 1].1
         };
 
         // Validate RMW rules: unique addr, addr in writable allowlist, masks disjoint from force_clear & forbidden_bits.
@@ -827,7 +823,7 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
-            if lookup_writable(rule.addr).is_none() {
+            if !is_writable(rule.addr) {
                 return Err(SpecError::Validation(format!(
                     "ec_rmw_rule for 0x{:04X} is not in any ec_write_range",
                     rule.addr
@@ -872,7 +868,7 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
-            if lookup_writable(rule.addr).is_none() {
+            if !is_writable(rule.addr) {
                 return Err(SpecError::Validation(format!(
                     "safe_fan_auto_rule for 0x{:04X} must target a writable register",
                     rule.addr

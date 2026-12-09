@@ -4,8 +4,8 @@
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
 pub(crate) use super::validation_gen::{
-    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
-    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
+    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS,
+    UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
     UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
     UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL, UWCC_SMRW_MAX_LEN,
     UWCC_SMRW_TABLE_LIMIT,
@@ -363,7 +363,6 @@ impl DeadmanState {
         timeout_ms: u32,
         now_ns: u64,
     ) -> Result<(u64, u32), DeadmanError> {
-        let _ = UWCC_DEADMAN_MAX_GEN_JUMP;
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
         if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);

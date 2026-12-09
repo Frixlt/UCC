@@ -167,9 +167,9 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
                     "cTGP BIT(2) mismatch for enable={enable}: 0x{ctgp_next:02X}"
                 ));
             }
-            if (ctgp_next & mask::DB_APPLY_BIT0) != 0 {
+            if ((ctgp_next ^ raw_reg) & (mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1)) != 0 {
                 return Err(format!(
-                    "cTGP-only must not set BIT(0) DB trigger: 0x{ctgp_next:02X}"
+                    "cTGP-only must preserve BIT(0)/BIT(1): old=0x{raw_reg:02X} new=0x{ctgp_next:02X}"
                 ));
             }
             validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
@@ -515,9 +515,9 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
                 ..UccSettings::default()
             };
             let settings_ok = ConfigManager::validate_settings(&settings).is_ok();
-            if settings_ok && !expected_policy_ok {
+            if settings_ok != expected_policy_ok {
                 return Err(format!(
-                    "ucc_config::validate_settings accepted invalid thresholds ({start}, {end})"
+                    "ucc_config::validate_settings mismatch for ({start}, {end}): got {settings_ok}, expected {expected_policy_ok}"
                 ));
             }
 

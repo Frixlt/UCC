@@ -728,7 +728,7 @@ pub fn full_domain_differential_scenarios() -> Vec<DiffScenarioSpec> {
         },
         DiffScenarioSpec {
             scenario_id: "m16-pump-v11-valid".to_owned(),
-            action: DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code: 2 },
+            action: DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code: 0 },
             idempotency_key: None,
         },
         DiffScenarioSpec {
@@ -1558,7 +1558,7 @@ mod tests {
         assert_eq!(last.applied_fan_profile_count, 1);
         assert_eq!(last.applied_tdp_limits_w, Some((45, 80, 120)));
         assert_eq!(last.applied_ctgp_offset_w, Some(15));
-        assert_eq!(last.applied_pump_voltage_code, Some(2));
+        assert_eq!(last.applied_pump_voltage_code, Some(0));
         assert!(!last.forbidden_v12_latched);
         assert_eq!(last.active_temp_profile, None);
     }

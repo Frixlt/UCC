@@ -423,6 +423,20 @@ impl BoundedInputPipeline {
     /// Enqueues an input frame, tracking monotonic sequence gaps and prioritizing
     /// `synthesized_release` recovery frames under queue saturation in `O(1)`.
     pub fn ingest(&mut self, frame: InputEventFrame) -> Result<(), InputPipelineError> {
+        let mut evicted_normal = false;
+        if self.len() >= self.config.capacity {
+            if frame.synthesized_release && !self.normal_queue.is_empty() {
+                evicted_normal = true;
+            } else {
+                self.total_produced = self.total_produced.saturating_add(1);
+                self.total_dropped = self.total_dropped.saturating_add(1);
+                return Err(InputPipelineError::QueueOverflow {
+                    capacity: self.config.capacity,
+                    seq: frame.seq,
+                });
+            }
+        }
+
         let tag = match self.last_device {
             Some((dev_id, prev_seq)) if dev_id == frame.device_id => {
                 let tag = self.total_produced;
@@ -475,24 +489,9 @@ impl BoundedInputPipeline {
             }
         };
 
-        if self.len() >= self.config.capacity {
-            if frame.synthesized_release {
-                if self.normal_queue.pop_front().is_some() {
-                    self.total_dropped = self.total_dropped.saturating_add(1);
-                } else {
-                    self.total_dropped = self.total_dropped.saturating_add(1);
-                    return Err(InputPipelineError::QueueOverflow {
-                        capacity: self.config.capacity,
-                        seq: frame.seq,
-                    });
-                }
-            } else {
-                self.total_dropped = self.total_dropped.saturating_add(1);
-                return Err(InputPipelineError::QueueOverflow {
-                    capacity: self.config.capacity,
-                    seq: frame.seq,
-                });
-            }
+        if evicted_normal {
+            let _ = self.normal_queue.pop_front();
+            self.total_dropped = self.total_dropped.saturating_add(1);
         }
         if frame.synthesized_release {
             self.release_recoveries = self.release_recoveries.saturating_add(1);
@@ -1131,5 +1130,44 @@ mod tests {
         assert_eq!(processed, 3);
         assert_eq!(mix_pipe.report().total_processed, 3);
         assert_eq!(mix_pipe.report().max_ns, 400);
+    }
+
+    #[test]
+    fn polish_r7_queue_overflow_does_not_leak_device_tracking_or_cause_false_ooo() {
+        let mut pipe = BoundedInputPipeline::new(InputPipelineConfig {
+            capacity: 1,
+            p99_budget_ns: 1_000_000,
+            p999_budget_ns: 2_000_000,
+        })
+        .expect("valid pipeline config");
+        pipe.ingest(InputEventFrame {
+            device_id: 1,
+            seq: 1,
+            produced_ns: 1_000,
+            code: 30,
+            value: 1,
+            synthesized_release: false,
+        })
+        .expect("first frame fits");
+
+        let retry_frame = InputEventFrame {
+            device_id: 2,
+            seq: 1,
+            produced_ns: 2_000,
+            code: 31,
+            value: 1,
+            synthesized_release: false,
+        };
+        assert!(matches!(
+            pipe.ingest(retry_frame),
+            Err(InputPipelineError::QueueOverflow { .. })
+        ));
+        let _ = pipe.process_batch(3_000, 4);
+        pipe.ingest(retry_frame)
+            .expect("retry after drain must succeed");
+        let _ = pipe.process_batch(4_000, 4);
+        let report = pipe.report();
+        assert_eq!(report.out_of_order_frames, 0);
+        assert_eq!(report.total_dropped, 1);
     }
 }
