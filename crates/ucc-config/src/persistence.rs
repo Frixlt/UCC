@@ -1684,11 +1684,11 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    pub(crate) static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     struct EnvVarGuard {
         key: &'static str,

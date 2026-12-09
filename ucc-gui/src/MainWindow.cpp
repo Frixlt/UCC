@@ -1725,8 +1725,12 @@ void MainWindow::connectSignals()
   connect( m_UccdClient.get(), &UccdClient::connectionStatusChanged,
            this, &MainWindow::onUccdConnectionChanged );
 
-  // Update connection status label when active profile changes
+  // Update connection status label when active profile changes (including unapplied/renamed profiles)
   connect( m_profileManager.get(), &ProfileManager::activeProfileIndexChanged,
+           this, &MainWindow::updateConnectionStatusLabel );
+  connect( m_profileManager.get(), &ProfileManager::activeProfileChanged,
+           this, &MainWindow::updateConnectionStatusLabel );
+  connect( m_profileManager.get(), &ProfileManager::allProfilesChanged,
            this, &MainWindow::updateConnectionStatusLabel );
 
   connectKeyboardBacklightPageWidgets();

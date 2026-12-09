@@ -612,3 +612,100 @@ fn r3_2_windows_service_power_events_dispatch_to_live_backend() {
     lifecycle.detach_backend();
     backend.shutdown();
 }
+
+#[test]
+fn r3_3_power_status_burst_cannot_evict_resume_from_p0_fence() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ucc_config::ConfigManager;
+    use ucc_contracts::LifecycleState;
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+    let caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Mock,
+        device: DeviceCapabilities {
+            vendor: DeviceVendor::Uniwill,
+            number_of_fans: 2,
+            ..Default::default()
+        },
+        tdp_channels: 3,
+        perf_profiles_available: 3,
+    };
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "Test WinSvc R3-3".into(),
+        platform: Arc::new(MockPlatformBackend::new(caps)),
+        sysfs,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lifecycle.begin_start().unwrap();
+    lifecycle.mark_running().unwrap();
+    lifecycle.attach_backend(Arc::clone(&backend));
+
+    let wait_until = |expected: LifecycleState| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if backend.facade().state_store().snapshot().observed.lifecycle == expected {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    lifecycle
+        .handle_control(ServiceControl::PowerEvent(PowerEventKind::Suspend))
+        .unwrap();
+    assert!(
+        wait_until(LifecycleState::Suspended),
+        "Suspend must transition backend to Suspended"
+    );
+
+    // Flood with PowerStatusChange events far exceeding the old 32-slot channel,
+    // then deliver ResumeAutomatic. Coalescing must never drop the Resume transition.
+    for _ in 0..128 {
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(
+                PowerEventKind::PowerStatusChange,
+            ))
+            .unwrap();
+    }
+    lifecycle
+        .handle_control(ServiceControl::PowerEvent(PowerEventKind::ResumeAutomatic))
+        .unwrap();
+
+    assert!(
+        wait_until(LifecycleState::Running),
+        "ResumeAutomatic must not be evicted by PowerStatusChange burst"
+    );
+
+    lifecycle.detach_backend();
+    backend.shutdown();
+}

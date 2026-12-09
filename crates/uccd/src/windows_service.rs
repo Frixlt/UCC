@@ -203,15 +203,21 @@ impl ServiceStatusReporter for MockServiceStatusReporter {
     }
 }
 
-enum PowerEventTask {
+enum PendingSleepTask {
     Suspend { epoch: u64 },
     Resume { epoch: u64 },
-    PowerStatusChange,
+}
+
+#[derive(Default)]
+struct PendingPowerState {
+    sleep: Option<PendingSleepTask>,
+    power_status_changed: bool,
+    closed: bool,
 }
 
 struct PowerEventDispatcher {
     backend: Arc<LiveUccdBackend>,
-    tx: Option<std::sync::mpsc::SyncSender<PowerEventTask>>,
+    queue: Arc<(std::sync::Mutex<PendingPowerState>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -225,83 +231,115 @@ impl std::fmt::Debug for PowerEventDispatcher {
 
 impl PowerEventDispatcher {
     fn new(backend: Arc<LiveUccdBackend>) -> Self {
-        const POWER_EVENT_QUEUE_CAPACITY: usize = 32;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PowerEventTask>(POWER_EVENT_QUEUE_CAPACITY);
+        let queue = Arc::new((
+            std::sync::Mutex::new(PendingPowerState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker_queue = Arc::clone(&queue);
         let worker_backend = Arc::clone(&backend);
         let worker = std::thread::Builder::new()
             .name("uccd-win-power".to_string())
             .spawn(move || {
-                while let Ok(task) = rx.recv() {
-                    let res =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
-                            PowerEventTask::Suspend { epoch } => {
-                                if let Some(_g) = worker_backend.enter_worker_hw_op() {
-                                    worker_backend.on_system_suspend_epoch(epoch);
+                let (lock, cvar) = &*worker_queue;
+                loop {
+                    let (sleep_task, power_changed) = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !state.closed && state.sleep.is_none() && !state.power_status_changed
+                        {
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if state.closed {
+                            break;
+                        }
+                        (
+                            state.sleep.take(),
+                            std::mem::take(&mut state.power_status_changed),
+                        )
+                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(task) = sleep_task {
+                            match task {
+                                PendingSleepTask::Suspend { epoch } => {
+                                    if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                        worker_backend.on_system_suspend_epoch(epoch);
+                                    }
+                                }
+                                PendingSleepTask::Resume { epoch } => {
+                                    if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                        worker_backend.on_system_resume_epoch(epoch);
+                                    }
                                 }
                             }
-                            PowerEventTask::Resume { epoch } => {
-                                if let Some(_g) = worker_backend.enter_worker_hw_op() {
-                                    worker_backend.on_system_resume_epoch(epoch);
-                                }
-                            }
-                            PowerEventTask::PowerStatusChange => {
-                                worker_backend.notify_power_event();
-                            }
-                        }));
+                        }
+                        if power_changed {
+                            worker_backend.notify_power_event();
+                        }
+                    }));
                     if res.is_err() {
                         tracing::error!("Windows SCM power event worker caught panic");
                     }
                 }
             })
             .ok();
-        let tx = if worker.is_some() { Some(tx) } else { None };
         Self {
             backend,
-            tx,
+            queue,
             worker,
         }
     }
 
     fn dispatch(&self, kind: PowerEventKind) {
+        if self.worker.is_none() {
+            tracing::warn!("Windows SCM power event worker unavailable; dropping event");
+            return;
+        }
+        let (lock, cvar) = &*self.queue;
         match kind {
             PowerEventKind::Suspend => {
                 let epoch = self.backend.begin_sleep_epoch();
                 self.backend.mark_suspending_immediate();
-                self.enqueue(PowerEventTask::Suspend { epoch });
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.sleep = Some(PendingSleepTask::Suspend { epoch });
+                    cvar.notify_one();
+                }
             }
             PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
                 let epoch = self.backend.begin_sleep_epoch();
-                self.enqueue(PowerEventTask::Resume { epoch });
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.sleep = Some(PendingSleepTask::Resume { epoch });
+                    cvar.notify_one();
+                }
             }
             PowerEventKind::PowerStatusChange => {
-                self.enqueue(PowerEventTask::PowerStatusChange);
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.power_status_changed = true;
+                    cvar.notify_one();
+                }
             }
             PowerEventKind::Other(_) => {}
-        }
-    }
-
-    fn enqueue(&self, task: PowerEventTask) {
-        let Some(ref tx) = self.tx else {
-            tracing::warn!("Windows SCM power event worker unavailable; dropping event");
-            return;
-        };
-        match tx.try_send(task) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                tracing::warn!("Windows SCM power event queue full; dropping event");
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                tracing::warn!("Windows SCM power event worker disconnected; dropping event");
-            }
         }
     }
 }
 
 impl Drop for PowerEventDispatcher {
     fn drop(&mut self) {
-        self.tx.take();
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+            crate::backend::join_thread_with_deadline(
+                "uccd-win-power",
+                handle,
+                deadline,
+                self.backend.clock.as_ref(),
+            );
         }
     }
 }
@@ -606,6 +644,14 @@ struct BackendShutdownGuard<'a> {
 
 impl Drop for BackendShutdownGuard<'_> {
     fn drop(&mut self) {
+        self.backend.begin_shutdown();
+        let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+        if !self.backend.wait_in_flight_hw_ops_until(deadline) {
+            tracing::warn!(
+                "Windows service backend shutdown timed out waiting for in-flight hardware ops; running emergency EC handoff"
+            );
+            self.backend.emergency_ec_handoff();
+        }
         if let Err(err) = self.backend.shutdown_checked() {
             tracing::error!(
                 error = %err,
@@ -630,7 +676,7 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
 /// Activates hardware on `backend`, invokes `on_ready` once initialization has completed,
 /// serves `server` until its shutdown flag is set or its transport drains, and guarantees
 /// `backend.shutdown()` on exit (normal, error, or panic) (`R4-1`).
-pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+fn run_named_pipe_server_body_with_readiness<T, F>(
     server: &NamedPipeServer<T>,
     backend: &LiveUccdBackend,
     on_ready: F,
@@ -639,11 +685,6 @@ where
     T: NamedPipeTransport,
     F: FnOnce(),
 {
-    if server.is_shutdown() {
-        backend.shutdown();
-        return Ok(ServerStats::default());
-    }
-    let _shutdown_guard = BackendShutdownGuard { backend };
     server.prepare_listener()?;
     if server.is_shutdown() {
         return Ok(ServerStats::default());
@@ -657,6 +698,46 @@ where
         return Ok(ServerStats::default());
     }
     server.run_until_shutdown()
+}
+
+pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard { backend };
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(server, backend, on_ready)
+}
+
+/// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active
+/// Windows SCM power-event dispatcher *inside* the [`BackendShutdownGuard`] scope so
+/// `uccd-win-power` is always detached and joined before `begin_shutdown()` /
+/// `shutdown_checked()` executes (`R3-1`).
+#[cfg(windows)]
+pub fn run_named_pipe_server_lifecycle_with_power_binding<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: Arc<LiveUccdBackend>,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard {
+        backend: backend.as_ref(),
+    };
+    let _power_binding = bind_active_service_backend(Arc::clone(&backend));
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), on_ready)
 }
 
 /// Drives a [`ServiceLifecycle`] through `Stopped -> StartPending -> Running -> StopPending -> Stopped`
@@ -681,21 +762,36 @@ where
         return Ok(Ok(ServerStats::default()));
     }
 
-    lifecycle.attach_backend(Arc::clone(&backend));
-    let server = NamedPipeServer::with_shutdown_flag(
-        transport,
-        Arc::clone(&backend) as Arc<dyn UccdBackend>,
-        Arc::clone(&stop_flag),
-    );
     let mut ready_err: Option<ServiceError> = None;
-    let serve_res =
-        run_named_pipe_server_lifecycle_with_readiness(&server, backend.as_ref(), || {
-            if let Err(err) = lifecycle.mark_running() {
+    let serve_res = {
+        // Drop order: `_detach_guard` (stops and joins `uccd-win-power`) runs BEFORE
+        // `_shutdown_guard` (`begin_shutdown` -> `wait_in_flight_hw_ops_until` -> `shutdown_checked`).
+        struct LifecycleDetachGuard<'a, R: ServiceStatusReporter> {
+            lifecycle: &'a mut ServiceLifecycle<R>,
+        }
+        impl<R: ServiceStatusReporter> Drop for LifecycleDetachGuard<'_, R> {
+            fn drop(&mut self) {
+                self.lifecycle.detach_backend();
+            }
+        }
+
+        let _shutdown_guard = BackendShutdownGuard {
+            backend: backend.as_ref(),
+        };
+        lifecycle.attach_backend(Arc::clone(&backend));
+        let detach_guard = LifecycleDetachGuard { lifecycle };
+        let server = NamedPipeServer::with_shutdown_flag(
+            transport,
+            Arc::clone(&backend) as Arc<dyn UccdBackend>,
+            Arc::clone(&stop_flag),
+        );
+        run_named_pipe_server_body_with_readiness(&server, backend.as_ref(), || {
+            if let Err(err) = detach_guard.lifecycle.mark_running() {
                 stop_flag.store(true, Ordering::SeqCst);
                 ready_err = Some(err);
             }
-        });
-    lifecycle.detach_backend();
+        })
+    };
     if let Some(err) = ready_err {
         let _ = lifecycle.mark_stopped(1);
         return Err(err);

@@ -1059,6 +1059,10 @@ mod tests {
     fn save_and_load_symmetrically_reject_in_dir_symlink() {
         use std::os::unix::fs::symlink;
 
+        let _env_guard = crate::persistence::tests::TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         let dir = tempfile::tempdir().expect("tempdir");
         let real_file = dir.path().join("real-settings.json");
         let link_file = dir.path().join("settings.json");

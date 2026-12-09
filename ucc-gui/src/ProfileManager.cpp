@@ -548,20 +548,6 @@ QString ProfileManager::profileNameById( const QString &profileId ) const
 
 void ProfileManager::setActiveProfile( const QString &profileId )
 {
-  // Check if this is a custom profile
-  bool isCustom = false;
-  QString profileData;
-  for ( const auto &profile : m_customProfilesData )
-  {
-    QJsonObject obj = profile.toObject();
-    if ( obj.value( "id" ).toString() == profileId )
-    {
-      isCustom = true;
-      profileData = QJsonDocument( obj ).toJson( QJsonDocument::Compact );
-      break;
-    }
-  }
-
   const quint64 seq = ++m_activeProfileRequestSeq;
   auto finish = [this, profileId, seq]( bool success, const QString &errMsg ) {
     if ( seq != m_activeProfileRequestSeq )
@@ -594,14 +580,7 @@ void ProfileManager::setActiveProfile( const QString &profileId )
     }
   };
 
-  if ( isCustom && !profileData.isEmpty() )
-  {
-    m_client->applyProfileAsync( profileData.toStdString(), this, std::move( finish ) );
-  }
-  else
-  {
-    m_client->setActiveProfileAsync( profileId.toStdString(), this, std::move( finish ) );
-  }
+  m_client->setActiveProfileAsync( profileId.toStdString(), this, std::move( finish ) );
 }
 
 // Save / delete / create profiles
@@ -898,7 +877,7 @@ void ProfileManager::onPowerStateChanged( const QString &state )
   // Query the daemon's live active profile asynchronously instead of overwriting
   // m_activeProfileId from stateMap (the daemon may be running an unapplied,
   // temporary/leased, or manually selected profile).
-  const quint64 seq = m_activeProfileRequestSeq;
+  const quint64 seq = ++m_activeProfileRequestSeq;
   QPointer< ProfileManager > self( this );
   readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
     [this, self, seq]( std::optional< QVariant > val ) {

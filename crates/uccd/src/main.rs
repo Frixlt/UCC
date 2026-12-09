@@ -689,13 +689,12 @@ fn run_windows_entrypoint(console_mode: bool) -> Result<(), Box<dyn std::error::
         |stop_flag, mark_ready| {
             let ready_error = std::sync::Mutex::new(None);
             let backend = Arc::new(LiveUccdBackend::new_production());
-            let _power_binding =
-                uccd::windows_service::bind_active_service_backend(Arc::clone(&backend));
-            let result = run_windows_named_pipe_server_with_readiness(stop_flag, backend, || {
-                if let Err(err) = mark_ready() {
-                    *ready_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                }
-            });
+            let result =
+                run_windows_named_pipe_server_with_readiness(stop_flag, backend, true, || {
+                    if let Err(err) = mark_ready() {
+                        *ready_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                });
             if let Some(err) = ready_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 error!("uccd Windows service failed reporting SERVICE_RUNNING: {err}");
                 return 1;
@@ -771,13 +770,14 @@ fn run_windows_named_pipe_server(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError> {
     let backend = Arc::new(LiveUccdBackend::new_production());
-    run_windows_named_pipe_server_with_readiness(stop_flag, backend, || {})
+    run_windows_named_pipe_server_with_readiness(stop_flag, backend, false, || {})
 }
 
 #[cfg(windows)]
 fn run_windows_named_pipe_server_with_readiness<F>(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     backend: Arc<LiveUccdBackend>,
+    bind_scm_power_events: bool,
     on_ready: F,
 ) -> Result<ucc_dbus::ServerStats, ucc_dbus::NamedPipeError>
 where
@@ -797,10 +797,16 @@ where
         Arc::clone(&backend) as Arc<dyn ucc_dbus::UccdBackend>,
         stop_flag,
     );
-    let stats = uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness(
-        &server,
-        backend.as_ref(),
-        on_ready,
-    )?;
+    let stats = if bind_scm_power_events {
+        uccd::windows_service::run_named_pipe_server_lifecycle_with_power_binding(
+            &server, backend, on_ready,
+        )?
+    } else {
+        uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness(
+            &server,
+            backend.as_ref(),
+            on_ready,
+        )?
+    };
     Ok(stats)
 }

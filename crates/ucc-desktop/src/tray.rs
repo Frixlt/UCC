@@ -38,7 +38,7 @@ fn normalize_label(label: Option<String>) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     OpenGui(Option<String>),
-    SelectProfile(usize),
+    SelectProfile(String),
     ToggleFanAuto,
     ToggleWaterCooler,
     Quit,
@@ -74,6 +74,7 @@ impl ActionSender {
 #[derive(Clone)]
 pub struct UccTray {
     profiles: Vec<String>,
+    profile_ids: Vec<String>,
     active_profile: Arc<AtomicUsize>,
     active_profile_label: Option<String>,
     fan_auto: Arc<AtomicBool>,
@@ -147,8 +148,10 @@ impl UccTray {
         quit_tx: Option<watch::Sender<bool>>,
     ) -> Self {
         let valid_idx = normalize_active_idx(profiles.len(), active_profile_idx);
+        let profile_ids = profiles.clone();
         Self {
             profiles,
+            profile_ids,
             active_profile: Arc::new(AtomicUsize::new(valid_idx)),
             active_profile_label: normalize_label(active_profile_label),
             fan_auto: Arc::new(AtomicBool::new(true)),
@@ -160,6 +163,11 @@ impl UccTray {
             action_tx,
             quit_tx,
         }
+    }
+
+    pub fn with_profile_ids(mut self, profile_ids: Vec<String>) -> Self {
+        self.profile_ids = profile_ids;
+        self
     }
 
     pub fn with_active_profile_label(mut self, label: Option<String>) -> Self {
@@ -207,6 +215,18 @@ impl UccTray {
         active_idx: Option<usize>,
         active_label: Option<String>,
     ) {
+        let profile_ids = profiles.clone();
+        self.set_profiles_with_ids(profile_ids, profiles, active_idx, active_label);
+    }
+
+    pub fn set_profiles_with_ids(
+        &mut self,
+        profile_ids: Vec<String>,
+        profiles: Vec<String>,
+        active_idx: Option<usize>,
+        active_label: Option<String>,
+    ) {
+        self.profile_ids = profile_ids;
         self.profiles = profiles;
         let valid_idx = normalize_active_idx(self.profiles.len(), active_idx);
         self.active_profile.store(valid_idx, Ordering::SeqCst);
@@ -359,11 +379,10 @@ impl Tray for UccTray {
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
                 select: Box::new(|this: &mut Self, idx: usize| {
-                    if !this.preview
-                        && this.daemon_connected.load(Ordering::SeqCst)
-                        && idx < this.profiles.len()
-                    {
-                        this.action_tx.send_action(TrayAction::SelectProfile(idx));
+                    if !this.preview && this.daemon_connected.load(Ordering::SeqCst) {
+                        if let Some(id) = this.profile_ids.get(idx).cloned() {
+                            this.action_tx.send_action(TrayAction::SelectProfile(id));
+                        }
                     }
                 }),
                 options: profile_options,
@@ -427,6 +446,7 @@ pub async fn spawn_tray_bounded(
 /// backpressure-immune quit channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_tray_bounded_with_quit(
+    profile_ids: Vec<String>,
     profiles: Vec<String>,
     active_profile_idx: Option<usize>,
     active_profile_label: Option<String>,
@@ -445,6 +465,7 @@ pub async fn spawn_tray_bounded_with_quit(
         action_tx,
         quit_tx,
     )
+    .with_profile_ids(profile_ids)
     .with_active_profile_label(active_profile_label)
     .with_preview(preview)
     .with_water_cooler_supported(wc_supported)

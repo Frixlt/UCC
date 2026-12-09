@@ -267,3 +267,33 @@ fn r6_1_unapplied_or_none_active_profile_leaves_radio_unselected_and_displays_la
         .description
         .contains("Profile: Hardware Baseline (Unapplied)"));
 }
+
+#[test]
+fn r6_1_select_profile_emits_profile_id_not_positional_index() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (quit_tx, _quit_rx) = tokio::sync::watch::channel(false);
+    let mut tray = UccTray::new_bounded_with_quit(
+        vec!["Quiet".into(), "Performance".into()],
+        Some(0),
+        true,
+        tx,
+        quit_tx,
+    )
+    .with_profile_ids(vec!["id-quiet".into(), "id-perf".into()]);
+
+    let menu = ksni::Tray::menu(&tray);
+    let radio = menu
+        .into_iter()
+        .find_map(|item| match item {
+            ksni::MenuItem::RadioGroup(rg) => Some(rg),
+            _ => None,
+        })
+        .expect("RadioGroup must exist");
+
+    (radio.select)(&mut tray, 1);
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(TrayAction::SelectProfile("id-perf".to_string())),
+        "SelectProfile must carry the concrete profile_id captured at click time"
+    );
+}

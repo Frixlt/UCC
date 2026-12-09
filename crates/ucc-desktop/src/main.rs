@@ -1567,6 +1567,7 @@ async fn main() {
         res = tokio::time::timeout(
             startup_timeout,
             spawn_tray_bounded_with_quit(
+                state.profile_ids.clone(),
                 state.profile_names.clone(),
                 state.active_idx,
                 state.active_name.clone(),
@@ -1688,8 +1689,8 @@ async fn main() {
                             || wc_changed
                             || fan_auto_changed
                         {
-                            let next_profiles =
-                                profiles_changed.then(|| next.profile_names.clone());
+                            let next_profiles = profiles_changed
+                                .then(|| (next.profile_ids.clone(), next.profile_names.clone()));
                             let next_active_idx = next.active_idx;
                             let next_active_name = next.active_name.clone();
                             let next_wc_supported = next.wc_supported.unwrap_or(false);
@@ -1700,8 +1701,9 @@ async fn main() {
                                     if reconnected {
                                         tray.set_daemon_connected(true);
                                     }
-                                    if let Some(profiles) = next_profiles {
-                                        tray.set_profiles(
+                                    if let Some((profile_ids, profiles)) = next_profiles {
+                                        tray.set_profiles_with_ids(
+                                            profile_ids,
                                             profiles,
                                             next_active_idx,
                                             next_active_name,
@@ -1998,7 +2000,7 @@ async fn main() {
                             }
                         }));
                     }
-                    TrayAction::SelectProfile(idx) => {
+                    TrayAction::SelectProfile(id) => {
                         if preview {
                             warn!("Ignoring SelectProfile in preview mode");
                             continue;
@@ -2007,7 +2009,7 @@ async fn main() {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
-                        if let Some(id) = state.profile_ids.get(idx).cloned() {
+                        if state.profile_ids.iter().any(|known| known == &id) {
                             let task_proxy = proxy.clone();
                             let task_shutdown = shutdown_rx.clone();
                             write_tasks.spawn_category(WriteCategory::Profile, async move {

@@ -208,9 +208,15 @@ impl SettingsManager {
             settings.charge_type = Some(s.to_string());
         }
         settings.charge_start_threshold =
-            parse_optional_i32_field(&parsed, "chargeStartThreshold").ok()?;
+            match parse_optional_i32_field(&parsed, "chargeStartThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
         settings.charge_end_threshold =
-            parse_optional_i32_field(&parsed, "chargeEndThreshold").ok()?;
+            match parse_optional_i32_field(&parsed, "chargeEndThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
         if validate_legacy_charging_thresholds(
             settings.charge_start_threshold,
             settings.charge_end_threshold,
