@@ -28,13 +28,13 @@ use crate::executor_helpers::{
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
 
-pub(super) struct DispatchContext {
-    pub(super) correlation_id: u64,
-    pub(super) action_id: String,
+pub(crate) struct DispatchContext {
+    pub(crate) correlation_id: u64,
+    pub(crate) action_id: String,
     pub(super) origin: ActionOrigin,
-    pub(super) auth: AuthContext,
-    pub(super) session: Option<SessionIdentity>,
-    pub(super) lease: Option<LeaseSpec>,
+    pub(crate) auth: AuthContext,
+    pub(crate) session: Option<SessionIdentity>,
+    pub(crate) lease: Option<LeaseSpec>,
 }
 
 impl ActionExecutor {
@@ -623,12 +623,32 @@ impl ActionExecutor {
         let resource = lease_snap.handle().resource.clone();
 
         if resource == LeaseResource::TempProfile {
-            let prev_unknown = self.snapshot_unknown_cursor();
-            let rec = if _profile_io.is_some() {
-                self.reconcile_temp_profile_io_locked(now_ns, now_boot, false)
+            let _late_profile_io = if _profile_io.is_none() {
+                let guard = self
+                    .profile_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    let post_io_now_ns = self.clock.awake_now().as_nanos();
+                    let post_io_now_boot = self.clock.boot_now();
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        vec![lease_snap],
+                        Some(post_io_now_ns),
+                        Some(post_io_now_boot),
+                    );
+                    return rej;
+                }
+                Some(guard)
             } else {
-                self.reconcile_temp_profile_io(false)
+                None
             };
+            let (rec_now_ns, rec_now_boot) = if _late_profile_io.is_some() {
+                (self.clock.awake_now().as_nanos(), self.clock.boot_now())
+            } else {
+                (now_ns, now_boot)
+            };
+            let prev_unknown = self.snapshot_unknown_cursor();
+            let rec = self.reconcile_temp_profile_io_locked(rec_now_ns, rec_now_boot, false);
             return match rec {
                 Ok(rec_out) => {
                     let rev = if rec_out.applied.is_some() {

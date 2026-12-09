@@ -57,14 +57,20 @@ pub(crate) fn commit_arbiter_error<F>(
         mark_failed(st);
         if health == HardwareHealth::Poisoned {
             for peer in HardwareDomain::ALL {
-                if PhysicalConflictSet::conflicts_with(domain, peer) {
+                if peer == domain
+                    || (PhysicalConflictSet::conflicts_with(domain, peer)
+                        && arbiter.domain_health(peer) == HardwareHealth::Poisoned)
+                {
                     st.observed.set_domain_health_preserving_poison(
                         peer.as_str(),
                         HardwareHealth::Poisoned,
                     );
                 }
             }
-            if PhysicalConflictSet::conflicts_with(domain, HardwareDomain::Ec) {
+            if domain == HardwareDomain::Ec
+                || (PhysicalConflictSet::conflicts_with(domain, HardwareDomain::Ec)
+                    && arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned)
+            {
                 let (own, epoch) = arbiter.ownership_and_epoch();
                 st.observed.ownership = own;
                 st.observed.arbiter_epoch = st.observed.arbiter_epoch.max(epoch);

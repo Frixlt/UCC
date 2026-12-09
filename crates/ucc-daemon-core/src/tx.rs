@@ -767,7 +767,23 @@ impl ProfileTxEngine {
                     }
                 }
                 TxOutcome::RolledBack | TxOutcome::Committed => {
-                    if !st.applied.mode_reapply_pending
+                    let thermal_unhealthy = matches!(
+                        st.observed.thermal_safety,
+                        crate::state::ThermalSafetyState::SensorInvalid
+                            | crate::state::ThermalSafetyState::Emergency
+                    );
+                    let domain_unhealthy =
+                        st.observed.domain_health.values().any(|&h| {
+                            matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded)
+                        });
+                    if st.applied.durability_unknown || thermal_unhealthy || domain_unhealthy {
+                        if matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        ) {
+                            *st.transition_status = TransitionStatus::PartialDegraded;
+                        }
+                    } else if !st.applied.mode_reapply_pending
                         && matches!(
                             *st.transition_status,
                             TransitionStatus::Converged | TransitionStatus::InProgress

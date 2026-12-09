@@ -34,6 +34,8 @@ pub struct CpuTopology {
     sysfs: SysfsRoot,
     is_production: bool,
     cache: HashMap<u32, CachedCoreInfo>,
+    #[cfg(test)]
+    force_unprobed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +67,8 @@ impl CpuTopology {
             sysfs,
             is_production,
             cache: HashMap::new(),
+            #[cfg(test)]
+            force_unprobed: false,
         }
     }
 
@@ -169,6 +173,10 @@ impl CpuTopology {
     /// Never touches thread affinity or CPUID if running against a fake root path (fixtures).
     /// Returns `None` on transient OS affinity errors so subsequent reads retry probing (`W10-09`).
     fn probe_core_type(&self, id: u32) -> Option<String> {
+        #[cfg(test)]
+        if self.force_unprobed {
+            return None;
+        }
         // Safe guard: only probe real sysfs
         if self.root_path != Path::new("/sys/devices/system/cpu") {
             return Some("unknown".to_string());
@@ -295,9 +303,17 @@ mod w11_04_tests {
         std::fs::write(root.join("cpu1/topology/thread_siblings_list"), "0-1\n").unwrap();
 
         let mut topo = CpuTopology::new(root);
-        // Simulate probe_core_type returning None (unprobed, empty core_type) while online.
+        topo.force_unprobed = true;
         let infos = topo.read();
         assert_eq!(infos.len(), 2);
+        assert!(
+            !topo.cache[&1].probed,
+            "cpu1 must remain unprobed when probe_core_type returns None"
+        );
+        assert!(
+            topo.cache[&1].core_type.is_empty(),
+            "cpu1 cached core_type must remain empty"
+        );
         assert_eq!(infos[0].id, 0);
         assert_eq!(infos[0].physical_core, 0);
         assert_eq!(infos[1].id, 1);

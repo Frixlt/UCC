@@ -785,6 +785,22 @@ impl LifecycleCoordinator {
             st.observed.arbiter_epoch = arbiter_epoch;
             if let Some(h) = ec_health {
                 st.observed.set_domain_health_preserving_poison("ec", h);
+                if h == HardwareHealth::Poisoned {
+                    for peer in HardwareDomain::ALL {
+                        if peer != HardwareDomain::Ec
+                            && crate::arbiter::PhysicalConflictSet::conflicts_with(
+                                HardwareDomain::Ec,
+                                peer,
+                            )
+                            && self.arbiter.domain_health(peer) == HardwareHealth::Poisoned
+                        {
+                            st.observed.set_domain_health_preserving_poison(
+                                peer.as_str(),
+                                HardwareHealth::Poisoned,
+                            );
+                        }
+                    }
+                }
             }
             if let Some(ts) = transition_status {
                 if ts == TransitionStatus::Unknown {

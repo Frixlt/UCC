@@ -209,7 +209,14 @@ impl TxJournal {
     ) -> io::Result<(JournalReplayReport, BTreeSet<String>)> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let (report, unresolved_map, _) = self.replay_and_recover_with_unresolved_locked()?;
-        let resources: BTreeSet<String> = unresolved_map.into_values().flatten().collect();
+        let mut resources: BTreeSet<String> = BTreeSet::new();
+        for (tx_id, res_set) in unresolved_map {
+            if res_set.is_empty() {
+                resources.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
+            } else {
+                resources.extend(res_set);
+            }
+        }
         Ok((report, resources))
     }
 

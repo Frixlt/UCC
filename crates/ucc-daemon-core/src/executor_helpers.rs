@@ -12,6 +12,7 @@ use ucc_contracts::{
 use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
+use crate::executor_dispatch::DispatchContext;
 use crate::lease::LeaseError;
 use crate::state::{HardwareHealth, TransitionStatus};
 
@@ -520,6 +521,69 @@ impl ActionExecutor {
         ActionOutcome::Applied {
             generation: rev,
             data,
+        }
+    }
+
+    /// W6-09: Serializes direct `ApplyFanProfiles` / `RevertFanProfiles` under
+    /// `fan_curves_io_lock`, rejects mutations while any `TempFanCurves` lease is active, and
+    /// clears `applied_temp_fan_lease` on success so reconciliation cannot drift.
+    pub(super) fn dispatch_fan_profiles_command(
+        &self,
+        ctx: DispatchContext,
+        cmd: CoreCommand,
+        deadline_awake_ns: Option<u64>,
+    ) -> ActionOutcome {
+        let Some(port) = self.hardware_port.as_ref() else {
+            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+        };
+        let _fan_io = self
+            .fan_curves_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+            return rej;
+        }
+
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        if let Some(active) =
+            self.lease_manager
+                .effective_lease_dual(&LeaseResource::TempFanCurves, now_ns, now_boot)
+        {
+            return ActionOutcome::Rejected(ActionError::retryable(
+                ActionErrorCode::SafetyRejected,
+                format!(
+                    "direct '{}' rejected while TempFanCurves lease {} is active; release or wait for lease expiry",
+                    ctx.action_id, active.lease_id
+                ),
+            ));
+        }
+
+        let prev_unknown = self.snapshot_unknown_cursor();
+        match port.execute_domain_command(
+            &cmd,
+            &ctx.auth,
+            ctx.session.as_ref(),
+            ctx.lease.as_ref(),
+            now_ns,
+        ) {
+            Ok(data) => {
+                self.set_applied_temp_fan_key(None);
+                let post_snap = self.state_store.load();
+                ActionOutcome::Applied {
+                    generation: post_snap.published_revision,
+                    data,
+                }
+            }
+            Err(err) => {
+                if self.is_outcome_unknown(&err, prev_unknown) {
+                    ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    }
+                } else {
+                    ActionOutcome::Rejected(err)
+                }
+            }
         }
     }
 }

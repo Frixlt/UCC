@@ -1716,3 +1716,205 @@ fn w11_03_lighting_arbiter_timeout_syncs_ec_conflict_poison_and_fence_to_state_s
         snap.observed.ownership
     );
 }
+
+#[test]
+fn w12_01_unclosed_barrier_survives_restart_and_blocks_converged() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StateStore, StepApplyOutcome, StepError,
+        TransitionStatus, TxJournal, TxRequest, TxStep,
+    };
+
+    struct SkippedStep;
+    impl TxStep for SkippedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_skipped".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::SkippedUnsupported)
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    struct AppliedStep;
+    impl TxStep for AppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_after_restart".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::Bool(true),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal_path = tmp.path().join("tx_w12_01.jsonl");
+    {
+        let journal = Arc::new(TxJournal::new(journal_path.clone()));
+        let store = Arc::new(StateStore::default());
+        let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+        let req1 = TxRequest {
+            target_profile_id: "p1".into(),
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            steps: vec![Box::new(SkippedStep)],
+        };
+        let r1 = engine.execute(req1, || PersistOutcome::AppliedButDurabilityUnknown {
+            reason: "fsync failed".into(),
+        });
+        assert!(r1.durability_unknown);
+    }
+
+    // Restart: new StateStore + new ProfileTxEngine replaying the journal.
+    let journal2 = Arc::new(TxJournal::new(journal_path));
+    let store2 = Arc::new(StateStore::default());
+    let engine2 = ProfileTxEngine::new(Arc::clone(&store2), Arc::clone(&journal2));
+    assert!(store2.load().applied.durability_unknown);
+
+    let req2 = TxRequest {
+        target_profile_id: "p2".into(),
+        generation: 2,
+        expected_resource_rev: 0,
+        now_awake_ns: 2_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(AppliedStep)],
+    };
+    let r2 = engine2.execute(req2, || PersistOutcome::Durable);
+    assert!(
+        r2.durability_unknown && store2.load().applied.durability_unknown,
+        "post-restart durable tx must NOT clear durability_unknown while unclosed barrier tx_1 remains unresolved"
+    );
+    assert_ne!(store2.load().transition_status, TransitionStatus::Converged);
+}
+
+#[test]
+fn w12_03_single_domain_poison_does_not_over_poison_healthy_ec_in_state_store() {
+    use ucc_contracts::OwnershipState;
+    use ucc_daemon_core::{HardwareDomain, HardwareHealth, LightingController};
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let epoch = arbiter.claim_ownership().expect("claim");
+    store.commit_transition(|st| {
+        st.observed.ownership = OwnershipState::Claimed(epoch);
+    });
+    // Poison ONLY HidLighting directly (Ec remains Healthy and Claimed).
+    arbiter.mark_domain_poisoned(HardwareDomain::HidLighting);
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Healthy
+    );
+
+    let ctrl = LightingController::new(Arc::clone(&arbiter), Arc::clone(&store));
+    assert!(ctrl.apply_lightbar(1_000, || Ok(()), || Ok(())).is_err());
+
+    let snap = store.load();
+    assert_eq!(
+        snap.observed
+            .domain_health
+            .get(HardwareDomain::HidLighting.as_str()),
+        Some(&HardwareHealth::Poisoned)
+    );
+    assert_ne!(
+        snap.observed.domain_health.get(HardwareDomain::Ec.as_str()),
+        Some(&HardwareHealth::Poisoned),
+        "commit_arbiter_error must NOT over-poison healthy Ec in StateStore"
+    );
+    assert!(matches!(
+        snap.observed.ownership,
+        OwnershipState::Claimed(_)
+    ));
+}
+
+#[test]
+fn w12_05_run_compensation_clean_rollback_does_not_promote_converged_when_thermal_emergency() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StateStore, StepApplyOutcome, StepError,
+        ThermalSafetyState, TransitionStatus, TxJournal, TxRequest, TxStep,
+    };
+
+    struct FailStep;
+    impl TxStep for FailStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_fail".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Err(StepError::ApplyError("boom".into()))
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx_w12_05.jsonl")));
+    let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Emergency;
+        *st.transition_status = TransitionStatus::InProgress;
+    });
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+    let req = TxRequest {
+        target_profile_id: "p1".into(),
+        generation: 1,
+        expected_resource_rev: 0,
+        now_awake_ns: 1_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(FailStep)],
+    };
+    let rep = engine.execute(req, || PersistOutcome::Durable);
+    assert_eq!(rep.outcome, TxOutcome::RolledBack);
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "clean rollback must NOT promote InProgress to Converged while thermal_safety is Emergency"
+    );
+}
