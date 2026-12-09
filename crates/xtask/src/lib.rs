@@ -237,14 +237,41 @@ pub fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Meta
     Ok((file, meta))
 }
 
+/// Maximum regular text file size (32 MiB) accepted by [`read_regular_to_string_nofollow`].
+pub const MAX_REGULAR_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
-/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()`, and reads it
-/// into a UTF-8 `String`.
+/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()` and a
+/// `MAX_REGULAR_TEXT_BYTES` upper bound, and reads it into a UTF-8 `String`.
 pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
-    let (mut file, _meta) = open_regular_file_nofollow(path)?;
-    let mut content = String::new();
-    io::Read::read_to_string(&mut file, &mut content)?;
-    Ok(content)
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    if meta.len() > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file exceeds {} byte limit ({} bytes): {}",
+                MAX_REGULAR_TEXT_BYTES,
+                meta.len(),
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    io::Read::read_to_end(
+        &mut io::Read::take(file, MAX_REGULAR_TEXT_BYTES + 1),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file grew past {} byte limit during read: {}",
+                MAX_REGULAR_TEXT_BYTES,
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// Creates a unique sibling temporary file via `create_new(true)` (+ `O_NOFOLLOW` on Unix),

@@ -249,9 +249,14 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
             i += 2;
             continue;
         }
+        if bytes[i] == b'<' && i + 1 < bytes.len() && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<')
+        {
+            i += 2;
+            continue;
+        }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     close = Some(i);
@@ -286,9 +291,18 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
             j += 2;
             continue;
         }
+        if ibytes[j] == b'<'
+            && j + 1 < ibytes.len()
+            && (ibytes[j + 1] == b'=' || ibytes[j + 1] == b'<')
+        {
+            j += 2;
+            continue;
+        }
         match ibytes[j] {
-            b'<' if p_brace == 0 => p_angle += 1,
-            b'>' if p_brace == 0 => p_angle = p_angle.saturating_sub(1),
+            b'<' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => p_angle += 1,
+            b'>' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
+                p_angle = p_angle.saturating_sub(1);
+            }
             b'(' => p_paren += 1,
             b')' => p_paren = p_paren.saturating_sub(1),
             b'[' => p_bracket += 1,
@@ -334,9 +348,18 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
                 k += 2;
                 continue;
             }
+            if pbytes[k] == b'<'
+                && k + 1 < pbytes.len()
+                && (pbytes[k + 1] == b'=' || pbytes[k + 1] == b'<')
+            {
+                k += 2;
+                continue;
+            }
             match pbytes[k] {
-                b'<' if d_brace == 0 => d_angle += 1,
-                b'>' if d_brace == 0 => d_angle = d_angle.saturating_sub(1),
+                b'<' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => d_angle += 1,
+                b'>' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => {
+                    d_angle = d_angle.saturating_sub(1);
+                }
                 b'(' => d_paren += 1,
                 b')' => d_paren = d_paren.saturating_sub(1),
                 b'[' => d_bracket += 1,
@@ -395,9 +418,15 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         j += 2;
                         continue;
                     }
+                    if b == b'<' && j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                        j += 2;
+                        continue;
+                    }
                     match b {
-                        b'<' if brace == 0 => angle += 1,
-                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
+                        b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+                        b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                            angle = angle.saturating_sub(1);
+                        }
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
@@ -431,9 +460,15 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         k += 2;
                         continue;
                     }
+                    if b == b'<' && k + 1 < len && (bytes[k + 1] == b'=' || bytes[k + 1] == b'<') {
+                        k += 2;
+                        continue;
+                    }
                     match b {
-                        b'<' if r_brace == 0 => r_angle += 1,
-                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => r_angle += 1,
+                        b'>' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
+                            r_angle = r_angle.saturating_sub(1);
+                        }
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -3209,6 +3244,15 @@ fn resolve_workspace_member_dirs(
             ));
             continue;
         }
+        if Path::new(&normalized)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(s) if s == "target"))
+        {
+            violations.push(format!(
+                "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
+            ));
+            continue;
+        }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         let mut matched = Vec::new();
         if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
@@ -3742,13 +3786,7 @@ pub fn load_tools_workspace_inventory(repo_root: &Path) -> Result<WorkspaceInven
     load_workspace_inventory(&repo_root.join("tools/Cargo.toml"))
 }
 
-/// Runs compiler/Clippy semantic lint enforcement against the isolated `tools/` workspace
-/// using `tools/clippy.toml` and an isolated `CARGO_TARGET_DIR`.
-pub fn run_tools_semantic_clippy_check(
-    repo_root: &Path,
-    extra_args: &[&str],
-    target_dir: &Path,
-) -> Result<(), String> {
+fn validate_tools_semantic_clippy_paths(repo_root: &Path) -> Result<(), String> {
     let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
     if !manifest_meta.is_some_and(|m| m.is_file()) {
         return Err(format!(
@@ -3763,6 +3801,23 @@ pub fn run_tools_semantic_clippy_check(
             repo_root.display()
         ));
     }
+    if check_path_no_symlinks(repo_root, "tools/.clippy.toml")?.is_some() {
+        return Err(format!(
+            "shadowing tools/.clippy.toml is forbidden under {}",
+            repo_root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Runs compiler/Clippy semantic lint enforcement against the isolated `tools/` workspace
+/// using `tools/clippy.toml` and an isolated `CARGO_TARGET_DIR`.
+pub fn run_tools_semantic_clippy_check(
+    repo_root: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    validate_tools_semantic_clippy_paths(repo_root)?;
     run_semantic_clippy_check(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),
@@ -3779,20 +3834,7 @@ pub fn run_tools_semantic_clippy_check_with_inventory(
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
-    let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
-    if !manifest_meta.is_some_and(|m| m.is_file()) {
-        return Err(format!(
-            "tools/Cargo.toml does not exist or is not a file under {}",
-            repo_root.display()
-        ));
-    }
-    let clippy_meta = check_path_no_symlinks(repo_root, "tools/clippy.toml")?;
-    if !clippy_meta.is_some_and(|m| m.is_file()) {
-        return Err(format!(
-            "tools/clippy.toml does not exist or is not a file under {}",
-            repo_root.display()
-        ));
-    }
+    validate_tools_semantic_clippy_paths(repo_root)?;
     run_semantic_clippy_check_with_preloaded_inventory(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),
@@ -6443,6 +6485,98 @@ status = "verified"
         assert!(
             err.contains("outside workspace root"),
             "expected escaped manifest rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn uccd_facade_const_shift_in_alias_and_default_type_param_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uccd_src = tmp.path().join("crates/uccd/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::write(
+            uccd_src.join("facade.rs"),
+            r#"
+type HiddenLock = [std::sync::Mutex<u8>; 1 << 2];
+pub struct UccdFacade<T = [std::sync::RwLock<u8>; 1 << 1]> {
+    a: HiddenLock,
+    b: T,
+}
+"#,
+        )
+        .unwrap();
+        let rep = check_uccd_facade_complexity(tmp.path());
+        assert!(
+            !rep.passed,
+            "expected const-shift alias and default type param to be flagged: {rep:?}"
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("HiddenLock") || v.contains("Mutex")),
+            "expected Mutex alias violation: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("b: T")),
+            "expected RwLock default type param violation: {:?}",
+            rep.violations
+        );
+    }
+
+    #[test]
+    fn tools_hygiene_rejects_target_member_and_shadowing_dot_clippy_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let sneaky = tools_dir.join("target/sneaky/src");
+        fs::create_dir_all(&sneaky).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["target/sneaky"]
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+"#,
+        )
+        .unwrap();
+        fs::write(tools_dir.join("clippy.toml"), "disallowed-methods = []\n").unwrap();
+        fs::write(
+            tools_dir.join("target/sneaky/Cargo.toml"),
+            r#"[package]
+name = "sneaky"
+version = "0.1.0"
+edition = "2021"
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(sneaky.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let rep = check_tools_workspace_hygiene(tmp.path());
+        assert!(
+            !rep.passed
+                && rep
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("must not reference `target/`")),
+            "expected target/ member rejection: {rep:?}"
+        );
+
+        // Shadowing tools/.clippy.toml must fail closed in run_tools_semantic_clippy_check.
+        fs::write(tools_dir.join(".clippy.toml"), "disallowed-methods = []\n").unwrap();
+        let err =
+            run_tools_semantic_clippy_check(tmp.path(), &[], &tmp.path().join("t")).unwrap_err();
+        assert!(
+            err.contains("tools/.clippy.toml"),
+            "expected tools/.clippy.toml rejection, got: {err}"
         );
     }
 }

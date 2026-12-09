@@ -624,12 +624,10 @@ fn run_semantic_clippy_check_impl(
                 manifest_path.display()
             ));
         }
-        let manifest_dir = manifest_path.parent().ok_or_else(|| {
-            format!(
-                "manifest path has no parent directory: {}",
-                manifest_path.display()
-            )
-        })?;
+        let manifest_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let expected_root = fs::canonicalize(manifest_dir).map_err(|err| {
             format!(
                 "failed to canonicalize manifest directory {}: {err}",
@@ -1016,7 +1014,24 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     }
 }
 
+const MAX_DIR_DEPTH: usize = 64;
+const MAX_CFG_DEPTH: usize = 64;
+
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_prod_rs_files_inner(dir, 0, out)
+}
+
+fn collect_prod_rs_files_inner(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -1035,7 +1050,7 @@ fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
             return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if ft.is_dir() {
-            collect_prod_rs_files(&path, out)?;
+            collect_prod_rs_files_inner(&path, depth + 1, out)?;
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -1130,17 +1145,28 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 }
 
 fn is_cfg_pred_test_only(pred: &str) -> bool {
+    is_cfg_pred_test_only_inner(pred, 0)
+}
+
+fn is_cfg_pred_test_only_inner(pred: &str, depth: usize) -> bool {
+    if depth > MAX_CFG_DEPTH {
+        // Fail closed: deeply nested cfg predicates are never treated as test-only.
+        return false;
+    }
     if pred == "test" {
         return true;
     }
     if let Some(inner) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
         return split_top_level_args(inner)
             .into_iter()
-            .any(is_cfg_pred_test_only);
+            .any(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     if let Some(inner) = pred.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
         let args = split_top_level_args(inner);
-        return !args.is_empty() && args.into_iter().all(is_cfg_pred_test_only);
+        return !args.is_empty()
+            && args
+                .into_iter()
+                .all(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     // Never treat `not(...)` or unknown predicates as test-only.
     false
@@ -2925,6 +2951,31 @@ pub(crate) fn expand_workspace_member_pattern(
     segments: &[&str],
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    let mut collapsed: Vec<&str> = Vec::with_capacity(segments.len());
+    for &seg in segments {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == "**" && collapsed.last().copied() == Some("**") {
+            continue;
+        }
+        collapsed.push(seg);
+    }
+    expand_workspace_member_pattern_inner(base, &collapsed, 0, out)
+}
+
+fn expand_workspace_member_pattern_inner(
+    base: &Path,
+    segments: &[&str],
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            base.display()
+        ));
+    }
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
             let manifest = base.join("Cargo.toml");
@@ -2936,10 +2987,8 @@ pub(crate) fn expand_workspace_member_pattern(
     }
     let seg = segments[0];
     let rest = &segments[1..];
-    if seg.is_empty() || seg == "." {
-        expand_workspace_member_pattern(base, rest, out)?;
-    } else if seg == "**" {
-        expand_workspace_member_pattern(base, rest, out)?;
+    if seg == "**" {
+        expand_workspace_member_pattern_inner(base, rest, depth, out)?;
         let entries = match fs::read_dir(base) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2962,7 +3011,7 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         subdirs.sort();
         for subdir in subdirs {
-            expand_workspace_member_pattern(&subdir, segments, out)?;
+            expand_workspace_member_pattern_inner(&subdir, segments, depth + 1, out)?;
         }
     } else if seg.contains('*') || seg.contains('?') {
         let entries = match fs::read_dir(base) {
@@ -2984,7 +3033,7 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         subdirs.sort();
         for subdir in subdirs {
-            expand_workspace_member_pattern(&subdir, rest, out)?;
+            expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, out)?;
         }
     } else {
         if seg == ".git" {
@@ -2992,21 +3041,28 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         let next = base.join(seg);
         if check_dir_not_symlink(&next)? {
-            expand_workspace_member_pattern(&next, rest, out)?;
+            expand_workspace_member_pattern_inner(&next, rest, depth + 1, out)?;
         }
     }
     Ok(())
 }
 
 fn collect_tools_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_tools_manifest_dirs_inner(dir, dir, out)
+    collect_tools_manifest_dirs_inner(dir, dir, 0, out)
 }
 
 fn collect_tools_manifest_dirs_inner(
     tools_root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     let entries =
         fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -3030,7 +3086,7 @@ fn collect_tools_manifest_dirs_inner(
         if check_file_not_symlink(&manifest)? {
             out.push(path.clone());
         }
-        collect_tools_manifest_dirs_inner(tools_root, &path, out)?;
+        collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
     }
     Ok(())
 }
@@ -3528,7 +3584,10 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     }
     let raw = crate::read_regular_to_string_nofollow(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
-    let ws_root = cargo_toml_path.parent().unwrap_or_else(|| Path::new("."));
+    let ws_root = cargo_toml_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut dirs = Vec::new();
     for member in parse_workspace_members_from_toml(&raw) {
         let normalized = member.replace('\\', "/");
@@ -3945,6 +4004,21 @@ pub(crate) fn collect_all_rs_files(
     skip_dir: Option<&Path>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    collect_all_rs_files_inner(dir, skip_dir, 0, out)
+}
+
+fn collect_all_rs_files_inner(
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -3966,7 +4040,7 @@ pub(crate) fn collect_all_rs_files(
             if skip_dir.is_some_and(|skip| path == skip) {
                 continue;
             }
-            collect_all_rs_files(&path, skip_dir, out)?;
+            collect_all_rs_files_inner(&path, skip_dir, depth + 1, out)?;
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -6038,6 +6112,23 @@ fn check_no_symlinks_and_collect_rs_files(
     violations: &mut Vec<String>,
     rs_files: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    check_no_symlinks_and_collect_rs_files_inner(repo_root, dir, skip_dir, 0, violations, rs_files)
+}
+
+fn check_no_symlinks_and_collect_rs_files_inner(
+    repo_root: &Path,
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    violations: &mut Vec<String>,
+    rs_files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     let rel_dir = dir
         .strip_prefix(repo_root)
         .unwrap_or(dir)
@@ -6087,8 +6178,13 @@ fn check_no_symlinks_and_collect_rs_files(
                 continue;
             }
             Ok(meta) if meta.file_type().is_dir() => {
-                check_no_symlinks_and_collect_rs_files(
-                    repo_root, &path, skip_dir, violations, rs_files,
+                check_no_symlinks_and_collect_rs_files_inner(
+                    repo_root,
+                    &path,
+                    skip_dir,
+                    depth + 1,
+                    violations,
+                    rs_files,
                 )?;
             }
             Ok(meta) if meta.file_type().is_file() => {

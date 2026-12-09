@@ -1457,6 +1457,17 @@ pub fn direct_escapes_and_shorthand<'a>(cond: bool, items: &[u8]) {
         rep.error.is_none(),
         "unexpected IO error in citation check: {rep:?}"
     );
+    assert!(
+        !rep.passed && !rep.violations.is_empty(),
+        "expected shorthand non-literal citations to fail gate: {rep:?}"
+    );
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| v.contains("non-literal field-init shorthand for `citation`")),
+        "expected source shorthand violation: {:?}",
+        rep.violations
+    );
 }
 
 #[test]

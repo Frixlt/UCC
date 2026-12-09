@@ -769,7 +769,7 @@ fn kernel_validation_bounds_and_source_edge_cases() {
         reexport_tmp.path(),
         KERNEL_VALIDATION_REL_PATH,
         concat!(
-            "pub use crate::validation_gen::{\n",
+            "pub use super::validation_gen::{\n",
             "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
             "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
             "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,\n",
