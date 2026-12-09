@@ -896,7 +896,7 @@ fn maintenance_capture_gallery_stale_png_dir_and_non_png_entries() {
     };
     let err = capture_gallery(&args, tmp.path(), &runner).unwrap_err();
     assert!(
-        err.contains("Failed removing stale gallery file"),
+        err.contains("Refusing to remove symlinked or non-regular gallery entry"),
         "expected stale gallery remove error, got: {err}"
     );
     assert!(light_dir.join("keep.txt").is_file());

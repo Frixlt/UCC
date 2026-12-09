@@ -1182,6 +1182,52 @@ fn push_purl_percent_encoded(out: &mut String, raw: &str) {
     }
 }
 
+fn is_cmake_find_package_stop_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "REQUIRED"
+            | "QUIET"
+            | "EXACT"
+            | "CONFIG"
+            | "MODULE"
+            | "NO_MODULE"
+            | "NO_POLICY_SCOPE"
+            | "GLOBAL"
+            | "BYPASS_PROVIDER"
+            | "HINTS"
+            | "PATHS"
+            | "PATH_SUFFIXES"
+            | "NAMES"
+            | "CONFIGS"
+            | "NO_DEFAULT_PATH"
+            | "NO_PACKAGE_ROOT_PATH"
+            | "NO_CMAKE_PATH"
+            | "NO_CMAKE_ENVIRONMENT_PATH"
+            | "NO_SYSTEM_ENVIRONMENT_PATH"
+            | "NO_CMAKE_PACKAGE_REGISTRY"
+            | "NO_CMAKE_SYSTEM_PATH"
+            | "NO_CMAKE_INSTALL_PREFIX"
+            | "NO_CMAKE_SYSTEM_PACKAGE_REGISTRY"
+            | "CMAKE_FIND_ROOT_PATH_BOTH"
+            | "ONLY_CMAKE_FIND_ROOT_PATH"
+            | "NO_CMAKE_FIND_ROOT_PATH"
+            | "REGISTRY_VIEW"
+    )
+}
+
+fn find_package_open_paren(line: &str) -> Option<&str> {
+    let mut search = line;
+    while let Some(idx) = search.find("find_package") {
+        let after_kw = &search[idx + "find_package".len()..];
+        let trimmed = after_kw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('(') {
+            return Some(rest);
+        }
+        search = after_kw;
+    }
+    None
+}
+
 fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
     let mut comps = Vec::new();
     let mut in_find_qt6 = false;
@@ -1192,25 +1238,26 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
             continue;
         }
         if !in_find_qt6 {
-            if let Some(idx) = line.find("find_package(") {
-                let after = &line[idx + "find_package(".len()..];
-                if after.split_whitespace().next() == Some("Qt6") {
+            if let Some(after) = find_package_open_paren(line) {
+                let ends = after.contains(')');
+                let slice = after.split(')').next().unwrap_or("");
+                if slice.split_whitespace().next() == Some("Qt6") {
                     in_find_qt6 = true;
                     saw_components_kw = false;
-                    let tokens = after.trim_end_matches(')');
-                    for tok in tokens.split_whitespace().skip(1) {
-                        if tok == "COMPONENTS" {
+                    for tok in slice.split_whitespace().skip(1) {
+                        if tok == "COMPONENTS" || tok == "OPTIONAL_COMPONENTS" {
                             saw_components_kw = true;
                             continue;
                         }
-                        if saw_components_kw && tok != "REQUIRED" && tok != "OPTIONAL_COMPONENTS" {
-                            let clean = tok.trim_end_matches(')');
-                            if !clean.is_empty() && !comps.iter().any(|c| c == clean) {
-                                comps.push(clean.to_string());
-                            }
+                        if is_cmake_find_package_stop_keyword(tok) {
+                            saw_components_kw = false;
+                            continue;
+                        }
+                        if saw_components_kw && !tok.is_empty() && !comps.iter().any(|c| c == tok) {
+                            comps.push(tok.to_string());
                         }
                     }
-                    if line.contains(')') {
+                    if ends {
                         in_find_qt6 = false;
                         saw_components_kw = false;
                     }
@@ -1220,16 +1267,15 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
             let ends = line.contains(')');
             let slice = line.split(')').next().unwrap_or("");
             for tok in slice.split_whitespace() {
-                if tok == "COMPONENTS" {
+                if tok == "COMPONENTS" || tok == "OPTIONAL_COMPONENTS" {
                     saw_components_kw = true;
                     continue;
                 }
-                if saw_components_kw
-                    && tok != "REQUIRED"
-                    && tok != "OPTIONAL_COMPONENTS"
-                    && !tok.is_empty()
-                    && !comps.iter().any(|c| c == tok)
-                {
+                if is_cmake_find_package_stop_keyword(tok) {
+                    saw_components_kw = false;
+                    continue;
+                }
+                if saw_components_kw && !tok.is_empty() && !comps.iter().any(|c| c == tok) {
                     comps.push(tok.to_string());
                 }
             }

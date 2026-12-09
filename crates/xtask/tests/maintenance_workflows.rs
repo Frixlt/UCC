@@ -709,6 +709,8 @@ fn desktop_transition_quiesce_activate_and_restore_follows_adr01() {
     let mut transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     transition.poll_interval = std::time::Duration::ZERO;
 
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("launch.sh"), "#!/bin/sh\nexit 0\n").unwrap();
     let quiesced = transition.quiesce(&source).unwrap();
     assert_eq!(quiesced.old_units, vec!["tuxedo-power-tray.service"]);
 
