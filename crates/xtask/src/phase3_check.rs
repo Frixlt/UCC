@@ -82,7 +82,8 @@ fn collect_tools_rs_files_inner(
             let name = path.file_name().and_then(|n| n.to_str());
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_root
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
@@ -119,7 +120,8 @@ fn collect_tools_manifest_dirs(
             let name = path.file_name().and_then(|n| n.to_str());
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_root
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
@@ -962,7 +964,7 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let loc = count_non_test_loc(&content);
                 if loc > MAX_DAEMON_CORE_NON_TEST_LOC {
@@ -1011,7 +1013,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let cleaned = preprocess_rust_source(&content, true, true);
                 collect_type_and_use_aliases(&cleaned, &mut aliases);
@@ -1062,7 +1064,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                             .unwrap_or(file)
                                             .to_string_lossy()
                                             .replace('\\', "/");
-                                        match fs::read_to_string(file) {
+                                        match crate::read_regular_to_string_nofollow(file) {
                                             Ok(content) => {
                                                 let cleaned =
                                                     preprocess_rust_source(&content, true, true);
@@ -1386,7 +1388,9 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
             i += 2;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
         let end = i + ch.len_utf8();
         tokens.push(&src[i..end]);
         i = end;
@@ -1938,7 +1942,7 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => raw_files.push((normalize_lexical_path(file), rel, content)),
             Err(err) => errors.push(format!("{rel}: failed reading file: {err}")),
         }
@@ -2080,19 +2084,21 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     let traceability_path = repo_root.join(REQUIREMENTS_TRACEABILITY_REL_PATH);
     let traceability_v1_2_0 =
         match check_path_no_symlinks(repo_root, REQUIREMENTS_TRACEABILITY_REL_PATH) {
-            Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&traceability_path) {
-                Ok(content) => parse_traceability_v1_2_0(&content),
-                Err(err) => {
-                    errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
-                    TraceabilityReleaseSummary {
-                        release: "1.2.0",
-                        total: 0,
-                        verified: 0,
-                        open: 0,
-                        other: 0,
+            Ok(Some(meta)) if meta.is_file() => {
+                match crate::read_regular_to_string_nofollow(&traceability_path) {
+                    Ok(content) => parse_traceability_v1_2_0(&content),
+                    Err(err) => {
+                        errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
+                        TraceabilityReleaseSummary {
+                            release: "1.2.0",
+                            total: 0,
+                            verified: 0,
+                            open: 0,
+                            other: 0,
+                        }
                     }
                 }
-            },
+            }
             Ok(_) => {
                 errors.push(format!(
                     "{REQUIREMENTS_TRACEABILITY_REL_PATH}: file missing"
@@ -2296,7 +2302,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
         violations.push(format!("tools/Cargo.toml: {err}"));
         return Vec::new();
     }
-    let content = match fs::read_to_string(&path) {
+    let content = match crate::read_regular_to_string_nofollow(&path) {
         Ok(c) => c,
         Err(err) => {
             violations.push(format!("tools/Cargo.toml: failed reading file: {err}"));
@@ -2801,7 +2807,7 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
             return;
         }
     }
-    let content = match fs::read_to_string(&path) {
+    let content = match crate::read_regular_to_string_nofollow(&path) {
         Ok(c) => c,
         Err(err) => {
             violations.push(format!("tools/clippy.toml: failed reading file: {err}"));
@@ -2925,7 +2931,8 @@ fn check_no_shadowing_clippy_configs(
         if meta.is_dir() {
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_dir || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_dir
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
@@ -3103,7 +3110,7 @@ fn collect_crate_root_targets_with_statements(
     } else {
         let manifest_path = cdir.join("Cargo.toml");
         if check_file_not_symlink(&manifest_path)? {
-            let manifest = fs::read_to_string(&manifest_path)
+            let manifest = crate::read_regular_to_string_nofollow(&manifest_path)
                 .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
             decoded_owned = combine_multiline_toml_statements(&manifest);
             Some(decoded_owned.as_slice())
@@ -3248,7 +3255,7 @@ fn check_tools_rs_file(
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
-    match fs::read_to_string(file) {
+    match crate::read_regular_to_string_nofollow(file) {
         Ok(content) => {
             let first = content.lines().next().unwrap_or("");
             if first != "// SPDX-License-Identifier: GPL-3.0-or-later" {
@@ -3339,7 +3346,7 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(&manifest_path)
             .to_string_lossy()
             .replace('\\', "/");
-        let manifest_stmts = match fs::read_to_string(&manifest_path) {
+        let manifest_stmts = match crate::read_regular_to_string_nofollow(&manifest_path) {
             Ok(cargo_toml) => {
                 let stmts = combine_multiline_toml_statements(&cargo_toml);
                 if !crate_inherits_workspace_lints(&stmts) {
@@ -3720,7 +3727,7 @@ fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport
             };
         }
     }
-    match fs::read_to_string(&path) {
+    match crate::read_regular_to_string_nofollow(&path) {
         Ok(content) => check_requirements_traceability_content(&content),
         Err(err) => Phase3GateReport {
             rule: "REQUIREMENTS_TRACEABILITY_PRESENT",

@@ -203,6 +203,17 @@ fn open_regular_file_nofollow(
     open_ctx: &str,
     non_regular_verb: &str,
 ) -> Result<(fs::File, fs::Metadata), String> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to {non_regular_verb} symlink {}",
+                path.display()
+            ));
+        }
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -318,7 +329,8 @@ fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
         file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
     }
-    let _ = mode;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 

@@ -1468,7 +1468,7 @@ fn generate_sbom_json_with_contours(
 
 fn read_required_sbom_input(root: &Path, rel: &str) -> Result<String, Box<dyn std::error::Error>> {
     let path = root.join(rel);
-    fs::read_to_string(&path).map_err(|e| {
+    xtask::read_regular_to_string_nofollow(&path).map_err(|e| {
         format!(
             "Failed to read required SBOM input `{rel}` ({}): {e}",
             path.display()

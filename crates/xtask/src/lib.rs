@@ -306,8 +306,11 @@ where
         }
     }
 
+    // Declare `guard` before `file` so on unwind `file` drops/closes before `guard` removes `tmp`
+    // (required on Windows to avoid ERROR_SHARING_VIOLATION).
+    let mut guard = TempFileGuard(None);
     let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
-    let mut guard = TempFileGuard(Some(tmp.clone()));
+    guard.0 = Some(tmp.clone());
     let result = (|| -> io::Result<T> {
         let out = write_fn(&mut file)?;
         #[cfg(unix)]

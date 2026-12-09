@@ -1012,7 +1012,13 @@ fn xtask_cli_dist_rejects_non_regular_gui_binary_in_tempdir() {
         "ucc-sleep",
         "ucc-import-check",
     ] {
-        fs::write(bins.join(format!("{name}{exe_suffix}")), b"stub-bin").unwrap();
+        let p = bins.join(format!("{name}{exe_suffix}"));
+        fs::write(&p, b"stub-bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     // Create `bin/ucc-gui` as a directory so `gui_path.exists()` is true and
@@ -1030,5 +1036,8 @@ fn xtask_cli_dist_rejects_non_regular_gui_binary_in_tempdir() {
         "dist must fail when bin/ucc-gui is a directory"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.is_empty());
+    assert!(
+        stderr.contains("not a regular file"),
+        "expected non-regular file rejection for bin/ucc-gui, got: {stderr}"
+    );
 }
