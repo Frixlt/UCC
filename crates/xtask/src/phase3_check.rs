@@ -3272,8 +3272,8 @@ fn pattern_matches_crate_under_target(
     passed_target: bool,
     depth: usize,
 ) -> bool {
-    if depth > 32 {
-        return false;
+    if depth > 64 {
+        return passed_target;
     }
     let Some((&seg, rest)) = segments.split_first() else {
         return passed_target && dir.join("Cargo.toml").is_file();

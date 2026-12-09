@@ -1252,7 +1252,7 @@ fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn try_skip_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<usize> {
+fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
     let len = bytes.len();
     if start >= len || bytes[start] != b'[' {
         return None;
@@ -1266,7 +1266,8 @@ fn try_skip_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<usize> {
     if j >= len || bytes[j] != b'[' {
         return None;
     }
-    let mut k = j + 1;
+    let inner_start = j + 1;
+    let mut k = inner_start;
     while k < len {
         if bytes[k] == b']' {
             let mut m = k + 1;
@@ -1276,12 +1277,12 @@ fn try_skip_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<usize> {
                 m += 1;
             }
             if matched_eq == eq_count && m < len && bytes[m] == b']' {
-                return Some(m + 1);
+                return Some((inner_start, k, m + 1));
             }
         }
         k += 1;
     }
-    Some(len)
+    Some((inner_start, len, len))
 }
 
 fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -1311,7 +1312,7 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
         }
         // Skip bracket arguments and quoted strings outside command names.
         if bytes[i] == b'[' {
-            if let Some(end) = try_skip_cmake_bracket_arg(bytes, i) {
+            if let Some((_, _, end)) = try_scan_cmake_bracket_arg(bytes, i) {
                 i = end;
                 continue;
             }
@@ -1349,6 +1350,25 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                     if pos >= len {
                         break;
                     }
+                    if bytes[pos] == b'[' {
+                        if let Some((inner_start, inner_end, end)) =
+                            try_scan_cmake_bracket_arg(bytes, pos)
+                        {
+                            if depth == 1 {
+                                let mut content = &cmake_raw[inner_start..inner_end];
+                                if let Some(stripped) = content.strip_prefix("\r\n") {
+                                    content = stripped;
+                                } else if let Some(stripped) = content.strip_prefix('\n') {
+                                    content = stripped;
+                                }
+                                if !content.is_empty() {
+                                    tokens.push(content.to_string());
+                                }
+                            }
+                            pos = end;
+                            continue;
+                        }
+                    }
                     match bytes[pos] {
                         b'(' => {
                             depth += 1;
@@ -1357,11 +1377,6 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                         b')' => {
                             depth -= 1;
                             pos += 1;
-                        }
-                        b'[' if try_skip_cmake_bracket_arg(bytes, pos).is_some() => {
-                            if let Some(end) = try_skip_cmake_bracket_arg(bytes, pos) {
-                                pos = end;
-                            }
                         }
                         b'"' => {
                             pos += 1;
@@ -4269,5 +4284,12 @@ mod tests {
         "#;
         let comps = parse_cmake_qt6_components(cmake);
         assert_eq!(comps, vec!["Core", "Widgets"]);
+    }
+
+    #[test]
+    fn round9_parse_cmake_qt6_components_extracts_bracket_arg_components() {
+        let cmake = "find_package(Qt6 COMPONENTS [[Core]] [=[Widgets]=] [[\nCharts]] REQUIRED)\n";
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
     }
 }
