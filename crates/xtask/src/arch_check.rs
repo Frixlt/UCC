@@ -1254,8 +1254,8 @@ fn split_top_level_generic_args(s: &str) -> Vec<&str> {
             continue;
         }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => angle = angle.saturating_sub(1),
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => angle = angle.saturating_sub(1),
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
@@ -1298,8 +1298,8 @@ fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
             continue;
         }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     close = Some(i);
@@ -1342,8 +1342,10 @@ fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
                         continue;
                     }
                     match pbytes[k] {
-                        b'<' if p_brace == 0 => p_angle += 1,
-                        b'>' if p_brace == 0 => p_angle = p_angle.saturating_sub(1),
+                        b'<' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => p_angle += 1,
+                        b'>' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => {
+                            p_angle = p_angle.saturating_sub(1)
+                        }
                         b'(' => p_paren += 1,
                         b')' => p_paren = p_paren.saturating_sub(1),
                         b'[' => p_bracket += 1,
@@ -1381,8 +1383,8 @@ fn find_matching_angle(bytes: &[u8], open_pos: usize) -> Option<usize> {
             continue;
         }
         match bytes[j] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     return Some(j);
@@ -1845,8 +1847,10 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' if brace == 0 => angle += 1,
-                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
+                        b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+                        b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                            angle = angle.saturating_sub(1)
+                        }
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
@@ -1881,8 +1885,10 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' if r_brace == 0 => r_angle += 1,
-                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => r_angle += 1,
+                        b'>' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => {
+                            r_angle = r_angle.saturating_sub(1)
+                        }
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -2100,7 +2106,7 @@ fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, 
             continue;
         }
         match bytes[j] {
-            b'<' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => {
                 if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
                     j += 2;
                 } else {
@@ -2108,7 +2114,7 @@ fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, 
                     j += 1;
                 }
             }
-            b'>' if brace == 0 => {
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 if angle > 0 {
                     angle -= 1;
                     j += 1;
@@ -7190,7 +7196,11 @@ fn skip_turbofish_backward(
     gt_end: usize,
     require_leading_colons: bool,
 ) -> Option<usize> {
-    if gt_end == 0 || bytes[gt_end - 1] != b'>' {
+    if gt_end == 0
+        || gt_end > bytes.len()
+        || bytes[gt_end - 1] != b'>'
+        || (gt_end >= 2 && matches!(bytes[gt_end - 2], b'-' | b'='))
+    {
         return None;
     }
     let mut la = gt_end - 1;
@@ -7267,6 +7277,8 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
     }
     pos -= 1;
 
+    let mut just_skipped_colons = false;
+    let mut just_skipped_delim = false;
     loop {
         while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
             pos -= 1;
@@ -7291,13 +7303,21 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                     depth -= 1;
                 }
             }
-        } else if prev == b'.' || prev == b'*' {
+            just_skipped_colons = false;
+            just_skipped_delim = true;
+        } else if matches!(prev, b'.' | b'*' | b'?') || (prev == b'!' && just_skipped_delim) {
             pos -= 1;
+            just_skipped_colons = false;
+            just_skipped_delim = false;
         } else if prev == b':' && pos >= 2 && bytes[pos - 2] == b':' {
             pos -= 2;
+            just_skipped_colons = true;
+            just_skipped_delim = false;
         } else if prev == b'>' {
-            if let Some(new_pos) = skip_turbofish_backward(bytes, pos, true) {
+            if let Some(new_pos) = skip_turbofish_backward(bytes, pos, !just_skipped_colons) {
                 pos = new_pos;
+                just_skipped_colons = false;
+                just_skipped_delim = false;
             } else {
                 break;
             }
@@ -7321,6 +7341,8 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                 break;
             }
             pos = if is_raw { ws - 2 } else { ws };
+            just_skipped_colons = false;
+            just_skipped_delim = false;
         } else {
             break;
         }
@@ -8034,7 +8056,8 @@ fn scan_safety_contract_source_preprocessed(
                                                 {
                                                     pre -= 1;
                                                 }
-                                                if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
+                                                if pre > 0
+                                                    && matches!(mbytes[pre - 1], b')' | b']' | b'!')
                                                 {
                                                     aborted_block_or_kw = true;
                                                 } else if pre > 0
@@ -8094,11 +8117,18 @@ fn scan_safety_contract_source_preprocessed(
                                                 {
                                                     pre -= 1;
                                                 }
-                                                // Skip optional turbofish `::<...>` before `(`.
+                                                // Skip optional turbofish `::<...>` or macro `!` before `(`.
                                                 if let Some(new_pre) =
                                                     skip_turbofish_backward(mbytes, pre, true)
                                                 {
                                                     pre = new_pre;
+                                                } else if pre > 0 && mbytes[pre - 1] == b'!' {
+                                                    pre -= 1;
+                                                    while pre > 0
+                                                        && mbytes[pre - 1].is_ascii_whitespace()
+                                                    {
+                                                        pre -= 1;
+                                                    }
                                                 }
                                                 if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
                                                 {
@@ -14756,6 +14786,81 @@ struct Fields {
         assert!(
             good_violations.is_empty(),
             "array-len turbofish and macro arg inside addr_of_mut must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round15_ufcs_try_macro_receiver_deref_macro_and_clock_hygiene_array_len() {
+        let bad_src = r#"
+            fn bad(holder: &mut Holder) -> Result<(), ()> {
+                let _p1 = &mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p2 = &raw mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p3 = &mut <Holder>::get_inv(holder).citation;
+                let _p4 = std::ptr::addr_of_mut!((<Holder as GetInv>::get_inv(holder).citation));
+                let _p5 = &mut holder.get_opt()?.citation;
+                let _p6 = &raw mut holder.get_opt()?.citation;
+                let _p7 = &mut get_inv_mac!(holder).citation;
+                Ok(())
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 Round 15 UFCS/try/macro receiver patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant) {
+                *slot_mac!(inv.citation) = 1;
+                *path::slot_mac!(inv.citation) = 1;
+                *slot_mac![inv.citation] = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced macro calls must not false-positive: {good_violations:?}"
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/round15_clock_array_len.rs",
+            concat!(
+                "pub trait Project { type Out; }
+",
+                "impl Project for [u8; 8 >> 1] { type Out = std::time::Instant; }
+",
+                "pub type ClockR = <[u8; 8 >> 1] as Project>::Out;
+",
+                "pub type ClockL = <[u8; 1 << 2] as Project>::Out;
+",
+                "pub fn a() {
+",
+                "    let _ = ClockR::now();
+",
+                "    let _ = ClockL::now();
+",
+                "}
+",
+                "impl Trait<[u8; (1 < 2) as usize]> for std::time::Instant {
+",
+                "    fn f() { let _ = Self::now(); }
+",
+                "}
+",
+            ),
+        );
+        let clock_report = check_clock_hygiene(dir.path());
+        assert!(!clock_report.passed);
+        assert!(
+            clock_report.violations.len() >= 3,
+            "expected CLOCK_HYGIENE to catch array-len shift/comparison aliases & impl Self::now, got: {:?}",
+            clock_report.violations
         );
     }
 }
