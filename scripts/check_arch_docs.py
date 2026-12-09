@@ -1242,7 +1242,7 @@ def _verify_signed_evidence_record(
     anchors: dict[str, dict],
     expected_revision: str | None,
     has_git: bool,
-    git_cache: dict[str, object],
+    git_cache: dict[object, object],
     pqc_verifier_bin: Path | None = None,
     artifact_sha_cache: dict[Path, str] | None = None,
     verify_revision: bool = True,
@@ -1454,7 +1454,7 @@ def check_release_evidence_gate(
     anchors_errors: list[str] = []
     anchors_loaded = False
     has_git = repo_root is not None and (repo_root / ".git").exists()
-    git_cache: dict[str, object] = {}
+    git_cache: dict[object, object] = {}
     git_ancestor_cache: dict[tuple[str, str], bool] = {}
     artifact_sha_cache: dict[Path, str] = {}
 
