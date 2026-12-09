@@ -1252,7 +1252,7 @@ fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usize, usize, bool)> {
     let len = bytes.len();
     if start >= len || bytes[start] != b'[' {
         return None;
@@ -1277,12 +1277,12 @@ fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usiz
                 m += 1;
             }
             if matched_eq == eq_count && m < len && bytes[m] == b']' {
-                return Some((inner_start, k, m + 1));
+                return Some((inner_start, k, m + 1, true));
             }
         }
         k += 1;
     }
-    Some((inner_start, len, len))
+    Some((inner_start, len, len, false))
 }
 
 fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -1312,7 +1312,7 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
         }
         // Skip bracket arguments and quoted strings outside command names.
         if bytes[i] == b'[' {
-            if let Some((_, _, end)) = try_scan_cmake_bracket_arg(bytes, i) {
+            if let Some((_, _, end, _)) = try_scan_cmake_bracket_arg(bytes, i) {
                 i = end;
                 continue;
             }
@@ -1351,9 +1351,13 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                         break;
                     }
                     if bytes[pos] == b'[' {
-                        if let Some((inner_start, inner_end, end)) =
+                        if let Some((inner_start, inner_end, end, closed)) =
                             try_scan_cmake_bracket_arg(bytes, pos)
                         {
+                            pos = end;
+                            if !closed {
+                                break;
+                            }
                             if depth == 1 {
                                 let mut content = &cmake_raw[inner_start..inner_end];
                                 if let Some(stripped) = content.strip_prefix("\r\n") {
@@ -1365,7 +1369,6 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                                     tokens.push(content.to_string());
                                 }
                             }
-                            pos = end;
                             continue;
                         }
                     }
@@ -1381,6 +1384,7 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                         b'"' => {
                             pos += 1;
                             let mut val = String::new();
+                            let mut closed_quote = false;
                             while pos < len {
                                 if bytes[pos] == b'\\' && pos + 1 < len {
                                     let ch = cmake_raw[pos + 1..].chars().next().unwrap_or('\0');
@@ -1390,11 +1394,15 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                                 }
                                 if bytes[pos] == b'"' {
                                     pos += 1;
+                                    closed_quote = true;
                                     break;
                                 }
                                 let ch = cmake_raw[pos..].chars().next().unwrap_or('\0');
                                 val.push(ch);
                                 pos += ch.len_utf8();
+                            }
+                            if !closed_quote {
+                                break;
                             }
                             if depth == 1 && !val.is_empty() {
                                 tokens.push(val);
@@ -1423,7 +1431,8 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                     }
                 }
                 i = pos;
-                if ident.eq_ignore_ascii_case("find_package")
+                if depth == 0
+                    && ident.eq_ignore_ascii_case("find_package")
                     && tokens.first().map(String::as_str) == Some("Qt6")
                 {
                     let mut saw_components_kw = false;
@@ -4291,5 +4300,17 @@ mod tests {
         let cmake = "find_package(Qt6 COMPONENTS [[Core]] [=[Widgets]=] [[\nCharts]] REQUIRED)\n";
         let comps = parse_cmake_qt6_components(cmake);
         assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
+    }
+
+    #[test]
+    fn round10_parse_cmake_qt6_components_ignores_unclosed_bracket_and_call() {
+        let unclosed_bracket = "find_package(Qt6 COMPONENTS [[Core trailing text";
+        assert!(parse_cmake_qt6_components(unclosed_bracket).is_empty());
+
+        let unclosed_quote = "find_package(Qt6 COMPONENTS \"Core trailing text";
+        assert!(parse_cmake_qt6_components(unclosed_quote).is_empty());
+
+        let unclosed_call = "find_package(Qt6 COMPONENTS Core";
+        assert!(parse_cmake_qt6_components(unclosed_call).is_empty());
     }
 }

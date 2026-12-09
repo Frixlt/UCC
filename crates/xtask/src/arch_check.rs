@@ -7814,6 +7814,7 @@ fn scan_safety_contract_source_preprocessed(
             if matches!(mbytes[next_pos], b')' | b']' | b'}' | b',') {
                 let mut p_after = next_pos;
                 let mut depth: isize = 0;
+                let mut min_depth: isize = 0;
                 let mut just_closed = false;
                 let mut aborted_block_or_kw = false;
                 while p_after < mbytes.len() {
@@ -7822,15 +7823,16 @@ fn scan_safety_contract_source_preprocessed(
                         p_after += 1;
                         continue;
                     }
-                    if b == b'{' && depth < 0 {
-                        // A `{` after closing an enclosing delimiter begins a control-flow block body
+                    if b == b'{' && just_closed {
+                        // A `{` immediately after `)`/`]`/`}` begins a control-flow block body
                         // (e.g., `if check(inv.citation) { let x = 1; }`), not a destructuring LHS.
                         aborted_block_or_kw = true;
                         break;
                     }
-                    if b == b'.' && just_closed {
-                        // Field/method access after closing `)`/`]`/`}` (e.g.,
-                        // `cache.get_mut(inv.citation).field = 1`) mutates the returned field, not `.citation`.
+                    if matches!(b, b'.' | b'[' | b'(') && just_closed {
+                        // Postfix field/method/index/call after closing `)`/`]`/`}` (e.g.,
+                        // `cache.get_mut(inv.citation).field = 1`, `foo(inv.citation)[0] = 1`)
+                        // mutates the returned place, not `.citation`.
                         aborted_block_or_kw = true;
                         break;
                     }
@@ -7843,36 +7845,120 @@ fn scan_safety_contract_source_preprocessed(
                     if matches!(b, b')' | b']' | b'}') {
                         depth -= 1;
                         just_closed = true;
-                        if b == b']' && depth == -1 {
-                            // Distinguish indexing (`map[inv.citation] = 1`) from array destructuring
-                            // (`[inv.citation] = ["x"]`) by inspecting the token before the matching `[`.
-                            let mut lb = abs;
-                            let mut bracket_depth = 0usize;
-                            while lb > 0 {
-                                lb -= 1;
-                                match mbytes[lb] {
-                                    b']' => bracket_depth += 1,
-                                    b'[' => {
-                                        if bracket_depth == 0 {
-                                            let mut pre = lb;
-                                            while pre > 0 && mbytes[pre - 1].is_ascii_whitespace() {
-                                                pre -= 1;
+                        if depth < min_depth {
+                            min_depth = depth;
+                            if b == b']' {
+                                // Distinguish indexing (`map[inv.citation] = 1`, `map[foo(inv.citation)] = 1`)
+                                // from array destructuring (`[inv.citation] = ["x"]`, `return [inv.citation] = ["x"]`)
+                                // by scanning backward from `p_after` to the matching `[`.
+                                let mut lb = p_after;
+                                let mut bracket_depth = 0usize;
+                                while lb > 0 {
+                                    lb -= 1;
+                                    match mbytes[lb] {
+                                        b']' => bracket_depth += 1,
+                                        b'[' => {
+                                            if bracket_depth == 0 {
+                                                let mut pre = lb;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
+                                                {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    let is_raw = w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#';
+                                                    let word = &prod_masked[w_start..pre];
+                                                    if is_raw
+                                                        || !matches!(
+                                                            word,
+                                                            "return"
+                                                                | "break"
+                                                                | "match"
+                                                                | "in"
+                                                                | "else"
+                                                                | "yield"
+                                                        )
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    }
+                                                }
+                                                break;
                                             }
-                                            if pre > 0
-                                                && (is_ident_continue(mbytes[pre - 1])
-                                                    || matches!(mbytes[pre - 1], b')' | b']'))
-                                            {
-                                                aborted_block_or_kw = true;
-                                            }
-                                            break;
+                                            bracket_depth -= 1;
                                         }
-                                        bracket_depth -= 1;
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
-                            }
-                            if aborted_block_or_kw {
-                                break;
+                                if aborted_block_or_kw {
+                                    break;
+                                }
+                            } else if b == b')' {
+                                // Distinguish method calls (`*cache.get_mut(inv.citation) = 1`)
+                                // from tuple-struct destructuring (`Wrapper(inv.citation) = w`).
+                                let mut lp = p_after;
+                                let mut paren_depth = 0usize;
+                                while lp > 0 {
+                                    lp -= 1;
+                                    match mbytes[lp] {
+                                        b')' => paren_depth += 1,
+                                        b'(' => {
+                                            if paren_depth == 0 {
+                                                let mut pre = lp;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                if pre > 0 && is_ident_continue(mbytes[pre - 1]) {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    if w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#'
+                                                    {
+                                                        w_start -= 2;
+                                                    }
+                                                    let mut dot_pos = w_start;
+                                                    while dot_pos > 0
+                                                        && mbytes[dot_pos - 1].is_ascii_whitespace()
+                                                    {
+                                                        dot_pos -= 1;
+                                                    }
+                                                    if dot_pos > 0
+                                                        && mbytes[dot_pos - 1] == b'.'
+                                                        && (dot_pos < 2
+                                                            || mbytes[dot_pos - 2] != b'.')
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            paren_depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if aborted_block_or_kw {
+                                    break;
+                                }
                             }
                         }
                         p_after += 1;
@@ -7917,6 +8003,7 @@ fn scan_safety_contract_source_preprocessed(
                                 | "break"
                                 | "continue"
                                 | "in"
+                                | "as"
                         ) {
                             aborted_block_or_kw = true;
                             break;
@@ -14039,38 +14126,22 @@ struct Fields {
     #[test]
     fn round9_deadman_max_gen_jump_missing_and_duplicate_reported_exactly_once() {
         let base_gen = concat!(
-            "pub const UWCC_SMRW_MAX_LEN: usize = 64;
-",
-            "pub const UWCC_SMRW_TABLE_LIMIT: usize = 16;
-",
-            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 3;
-",
-            "pub const UWCC_PWBT_MAX_WATTS: u16 = 800;
-",
-            "pub const UWCC_PWDB_MAX_WATTS: u16 = 400;
-",
-            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
-",
-            "pub const UWCC_DEADMAN_MIN_MS: u32 = 8000;
-",
-            "pub const UWCC_DEADMAN_MAX_MS: u32 = 20000;
-",
-            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10000;
-",
-            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;
-",
-            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;
-",
-            "pub const UWCC_MUX_MODE_MIN: u8 = 1;
-",
-            "pub const UWCC_MUX_MODE_MAX: u8 = 4;
-",
-            "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {
-",
-            "    match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }
-",
-            "}
-",
+            "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+            "pub const UWCC_SMRW_TABLE_LIMIT: usize = 16;\n",
+            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 3;\n",
+            "pub const UWCC_PWBT_MAX_WATTS: u16 = 800;\n",
+            "pub const UWCC_PWDB_MAX_WATTS: u16 = 400;\n",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;\n",
+            "pub const UWCC_DEADMAN_MIN_MS: u32 = 8000;\n",
+            "pub const UWCC_DEADMAN_MAX_MS: u32 = 20000;\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10000;\n",
+            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+            "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+            "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {\n",
+            "    match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }\n",
+            "}\n",
         );
         let bounds = KernelSafetyBounds::default();
 
@@ -14092,10 +14163,7 @@ struct Fields {
         );
 
         // 2. Duplicated (re-exported AND redefined) UWCC_DEADMAN_MAX_GEN_JUMP -> exactly 1 violation.
-        let full_gen = format!(
-            "{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;
-"
-        );
+        let full_gen = format!("{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n");
         let (gen_v, gen_vals) = validate_kernel_validation_source_with_gen_vals(
             VALIDATION_GEN_REL_PATH,
             "ec_write_clear_mask_gen",
@@ -14106,28 +14174,17 @@ struct Fields {
         assert!(gen_v.is_empty(), "expected clean full_gen, got: {gen_v:?}");
 
         let dup_val = concat!(
-            "pub use super::validation_gen::{
-",
-            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,
-",
-            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,
-",
-            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,
-",
-            "    UWCC_DEADMAN_MAX_GEN_JUMP, EC_READ_ADDR_MIN, EC_READ_ADDR_MAX,
-",
-            "    UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,
-",
-            "};
-",
-            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;
-",
-            "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {
-",
-            "    super::validation_gen::ec_write_clear_mask_gen(addr)
-",
-            "}
-",
+            "pub use super::validation_gen::{\n",
+            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
+            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
+            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,\n",
+            "    UWCC_DEADMAN_MAX_GEN_JUMP, EC_READ_ADDR_MIN, EC_READ_ADDR_MAX,\n",
+            "    UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,\n",
+            "};\n",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+            "    super::validation_gen::ec_write_clear_mask_gen(addr)\n",
+            "}\n",
         );
         let (dup_v, _) = validate_kernel_validation_source_with_gen_vals(
             KERNEL_VALIDATION_REL_PATH,
@@ -14143,6 +14200,72 @@ struct Fields {
                 .count(),
             1,
             "expected exactly 1 duplicate violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {dup_v:?}"
+        );
+
+        // 3. Parse error (`Some(Err(_))`, e.g. redefined twice in one module) -> exactly 1 violation.
+        let dup_in_same_file = format!(
+            "{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\npub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n"
+        );
+        let (err_v, _) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &dup_in_same_file,
+            bounds,
+            None,
+        );
+        assert_eq!(
+            err_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 parse-error violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {err_v:?}"
+        );
+    }
+
+    #[test]
+    fn round10_citation_destructuring_nested_struct_kw_array_and_postfix_deref_edge_cases() {
+        // Must catch nested struct destructuring after closed tuple/array/struct, keyword-prefixed
+        // array destructuring, and tuple-struct destructuring.
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S, t: T, w: Wrapper) {
+                let (mut a, mut y) = (0, 0);
+                ((inv.citation), S { a }) = ("", s);
+                ([inv.citation], S { a }) = ([""], s);
+                (S { x: inv.citation }, T { y }) = (s, t);
+                Wrapper(inv.citation) = w;
+                match [inv.citation] = [""] { () => {} }
+                loop { break [inv.citation] = [""]; }
+                return [inv.citation] = [""];
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 destructuring assignments to be flagged, got: {bad_violations:?}"
+        );
+
+        // Must NOT false-positive on nested indexing, postfix indexing, dereferenced method calls,
+        // or `as`-cast conditions before blocks.
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, map: &mut Map, table: &mut Table, cache: &mut Cache) {
+                map[foo(inv.citation)] = 1;
+                map[(inv.citation)] = 1;
+                map[[inv.citation]] = 1;
+                table.row_mut(inv.citation)[0] = 1;
+                foo(inv.citation)[0] = 1;
+                *cache.get_mut(inv.citation) = 1;
+                if check(inv.citation) as bool { let x = 1; let _ = x; }
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "nested indexing, postfix indexing, method deref, and as-cast must not false-positive: {good_violations:?}"
         );
     }
 }
