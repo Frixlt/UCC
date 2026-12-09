@@ -391,6 +391,11 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
         .status()
         .is_ok_and(|s| s.success());
     if !unshare_ok {
+        assert!(
+            std::env::var_os("UCC_REQUIRE_USERNS_TESTS").is_none(),
+            "unshare -r failed under UCC_REQUIRE_USERNS_TESTS=1"
+        );
+        eprintln!("skipping ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot: unshare -r unavailable");
         return;
     }
 

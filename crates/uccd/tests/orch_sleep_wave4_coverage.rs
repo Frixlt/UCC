@@ -1076,6 +1076,13 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
         .status()
         .is_ok_and(|s| s.success());
     if !ns_probe {
+        assert!(
+            std::env::var_os("UCC_REQUIRE_USERNS_TESTS").is_none(),
+            "unprivileged user/mount namespace probe failed under UCC_REQUIRE_USERNS_TESTS=1"
+        );
+        eprintln!(
+            "skipping ucc-sleep namespace e2e test: unprivileged user/mount namespace unavailable"
+        );
         return;
     }
 

@@ -80,6 +80,12 @@ fn open_nofollow_read_rejects_directory_as_non_regular_file() {
 fn open_nofollow_read_maps_eacces_on_unreadable_file() {
     // Only meaningful when running as non-root (root bypasses 0o000 read checks).
     if nix::unistd::geteuid().is_root() {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_none(),
+            "open_nofollow_read_maps_eacces_on_unreadable_file cannot be skipped under CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1"
+        );
+        eprintln!("skipping open_nofollow_read_maps_eacces_on_unreadable_file: running as root");
         return;
     }
 
