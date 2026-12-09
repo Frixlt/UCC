@@ -746,47 +746,49 @@ fn maintenance_desktop_transition_error_and_rollback_paths() {
     // 5. activate rolls back desktop_override (both when prev_override_existed=true and false)
     // when self.save(&state) fails (state_dir made read-only during is-active).
     #[cfg(unix)]
-    for prev_existed in [true, false] {
-        let h = tmp.path().join(format!("home_save_fail_{prev_existed}"));
-        let st = tmp.path().join(format!("st_save_fail_{prev_existed}"));
-        fs::create_dir_all(&h).unwrap();
-        let override_path = h.join(".config/autostart/control-center.desktop");
-        if prev_existed {
-            fs::create_dir_all(override_path.parent().unwrap()).unwrap();
-            fs::write(&override_path, b"[Desktop Entry]\nName=Original\n").unwrap();
-        }
-        let dt_q = DesktopTransition::new(&st, &h, &quiesce_runner).without_user_unit_dir();
-        dt_q.quiesce(&source).unwrap();
-
-        let st_clone = st.clone();
-        let lock_on_active = ScriptedRunner::new(move |prog, args| {
-            if prog == "systemctl"
-                && args.len() >= 2
-                && args[0] == "--user"
-                && args[1] == "is-active"
-            {
-                fs::set_permissions(&st_clone, fs::Permissions::from_mode(0o500)).unwrap();
+    if require_non_root_or_skip("DesktopTransition::activate read-only state dir") {
+        for prev_existed in [true, false] {
+            let h = tmp.path().join(format!("home_save_fail_{prev_existed}"));
+            let st = tmp.path().join(format!("st_save_fail_{prev_existed}"));
+            fs::create_dir_all(&h).unwrap();
+            let override_path = h.join(".config/autostart/control-center.desktop");
+            if prev_existed {
+                fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+                fs::write(&override_path, b"[Desktop Entry]\nName=Original\n").unwrap();
             }
-            Ok(CmdOutput::ok(""))
-        });
-        let dt_a = DesktopTransition::new(&st, &h, &lock_on_active).without_user_unit_dir();
-        let res = dt_a.activate(&prefs);
-        // Always restore write permissions before asserting so TempDir cleans up cleanly.
-        fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            res.is_err(),
-            "expected save failure for prev_existed={prev_existed}"
-        );
-        if prev_existed {
-            assert_eq!(
-                fs::read_to_string(&override_path).unwrap(),
-                "[Desktop Entry]\nName=Original\n"
-            );
-        } else {
+            let dt_q = DesktopTransition::new(&st, &h, &quiesce_runner).without_user_unit_dir();
+            dt_q.quiesce(&source).unwrap();
+
+            let st_clone = st.clone();
+            let lock_on_active = ScriptedRunner::new(move |prog, args| {
+                if prog == "systemctl"
+                    && args.len() >= 2
+                    && args[0] == "--user"
+                    && args[1] == "is-active"
+                {
+                    fs::set_permissions(&st_clone, fs::Permissions::from_mode(0o500)).unwrap();
+                }
+                Ok(CmdOutput::ok(""))
+            });
+            let _st_guard = ChmodGuard::new(st.clone(), 0o700);
+            let dt_a = DesktopTransition::new(&st, &h, &lock_on_active).without_user_unit_dir();
+            let res = dt_a.activate(&prefs);
+            drop(_st_guard);
             assert!(
-                !override_path.exists(),
-                "newly created override should be removed on save failure"
+                res.is_err(),
+                "expected save failure for prev_existed={prev_existed}"
             );
+            if prev_existed {
+                assert_eq!(
+                    fs::read_to_string(&override_path).unwrap(),
+                    "[Desktop Entry]\nName=Original\n"
+                );
+            } else {
+                assert!(
+                    !override_path.exists(),
+                    "newly created override should be removed on save failure"
+                );
+            }
         }
     }
 

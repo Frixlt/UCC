@@ -1165,79 +1165,88 @@ fn maintenance_desktop_transition_symlink_escape_and_rollback_warnings() {
         let prefs = tmp.path().join("prefs.json");
         fs::write(&prefs, b"{}").unwrap();
 
-        // Case A: prev_override_existed = true, backup file deleted before save fails.
-        let h_a = tmp.path().join("h_warn_a");
-        let st_a = tmp.path().join("st_warn_a");
-        fs::create_dir_all(h_a.join(".config/autostart")).unwrap();
-        fs::write(
-            h_a.join(".config/autostart/control-center.desktop"),
-            b"[Desktop Entry]\nName=Old\n",
-        )
-        .unwrap();
-        let dt_q = DesktopTransition::new(&st_a, &h_a, &ok_runner).without_user_unit_dir();
-        dt_q.quiesce(&source).unwrap();
-        // Remove the backed-up desktop file so rollback restore logs a warning.
-        fs::remove_file(st_a.join("files/.config/autostart/control-center.desktop")).unwrap();
-        let st_a_clone = st_a.clone();
-        let lock_a = ScriptedRunner::new(move |prog, args| {
-            if prog == "systemctl" && args.len() >= 2 && args[1] == "is-active" {
-                fs::set_permissions(&st_a_clone, fs::Permissions::from_mode(0o500)).unwrap();
-            }
-            Ok(CmdOutput::ok(""))
-        });
-        let dt_a = DesktopTransition::new(&st_a, &h_a, &lock_a).without_user_unit_dir();
-        let res_a = dt_a.activate(&prefs);
-        fs::set_permissions(&st_a, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(res_a.is_err());
+        if require_non_root_or_skip(
+            "DesktopTransition::activate and capture_gallery read-only 0o500 checks",
+        ) {
+            // Case A: prev_override_existed = true, backup file deleted before save fails.
+            let h_a = tmp.path().join("h_warn_a");
+            let st_a = tmp.path().join("st_warn_a");
+            fs::create_dir_all(h_a.join(".config/autostart")).unwrap();
+            fs::write(
+                h_a.join(".config/autostart/control-center.desktop"),
+                b"[Desktop Entry]\nName=Old\n",
+            )
+            .unwrap();
+            let dt_q = DesktopTransition::new(&st_a, &h_a, &ok_runner).without_user_unit_dir();
+            dt_q.quiesce(&source).unwrap();
+            // Remove the backed-up desktop file so rollback restore logs a warning.
+            fs::remove_file(st_a.join("files/.config/autostart/control-center.desktop")).unwrap();
+            let st_a_clone = st_a.clone();
+            let lock_a = ScriptedRunner::new(move |prog, args| {
+                if prog == "systemctl" && args.len() >= 2 && args[1] == "is-active" {
+                    fs::set_permissions(&st_a_clone, fs::Permissions::from_mode(0o500)).unwrap();
+                }
+                Ok(CmdOutput::ok(""))
+            });
+            let _st_a_guard = ChmodGuard::new(st_a.clone(), 0o700);
+            let dt_a = DesktopTransition::new(&st_a, &h_a, &lock_a).without_user_unit_dir();
+            let res_a = dt_a.activate(&prefs);
+            drop(_st_a_guard);
+            assert!(res_a.is_err());
 
-        // Case B: prev_override_existed = false, autostart dir locked read-only before save fails.
-        let h_b = tmp.path().join("h_warn_b");
-        let st_b = tmp.path().join("st_warn_b");
-        let autostart_b = h_b.join(".config/autostart");
-        fs::create_dir_all(&autostart_b).unwrap();
-        let dt_qb = DesktopTransition::new(&st_b, &h_b, &ok_runner).without_user_unit_dir();
-        dt_qb.quiesce(&source).unwrap();
-        let st_b_clone = st_b.clone();
-        let autostart_b_clone = autostart_b.clone();
-        let lock_b = ScriptedRunner::new(move |prog, args| {
-            if prog == "systemctl" && args.len() >= 2 && args[1] == "is-active" {
-                fs::set_permissions(&st_b_clone, fs::Permissions::from_mode(0o500)).unwrap();
-                fs::set_permissions(&autostart_b_clone, fs::Permissions::from_mode(0o500)).unwrap();
-            }
-            Ok(CmdOutput::ok(""))
-        });
-        let dt_b = DesktopTransition::new(&st_b, &h_b, &lock_b).without_user_unit_dir();
-        let res_b = dt_b.activate(&prefs);
-        fs::set_permissions(&st_b, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&autostart_b, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(res_b.is_err());
+            // Case B: prev_override_existed = false, autostart dir locked read-only before save fails.
+            let h_b = tmp.path().join("h_warn_b");
+            let st_b = tmp.path().join("st_warn_b");
+            let autostart_b = h_b.join(".config/autostart");
+            fs::create_dir_all(&autostart_b).unwrap();
+            let dt_qb = DesktopTransition::new(&st_b, &h_b, &ok_runner).without_user_unit_dir();
+            dt_qb.quiesce(&source).unwrap();
+            let st_b_clone = st_b.clone();
+            let autostart_b_clone = autostart_b.clone();
+            let lock_b = ScriptedRunner::new(move |prog, args| {
+                if prog == "systemctl" && args.len() >= 2 && args[1] == "is-active" {
+                    fs::set_permissions(&st_b_clone, fs::Permissions::from_mode(0o500)).unwrap();
+                    fs::set_permissions(&autostart_b_clone, fs::Permissions::from_mode(0o500))
+                        .unwrap();
+                }
+                Ok(CmdOutput::ok(""))
+            });
+            let _st_b_guard = ChmodGuard::new(st_b.clone(), 0o700);
+            let _autostart_b_guard = ChmodGuard::new(autostart_b.clone(), 0o700);
+            let dt_b = DesktopTransition::new(&st_b, &h_b, &lock_b).without_user_unit_dir();
+            let res_b = dt_b.activate(&prefs);
+            drop(_autostart_b_guard);
+            drop(_st_b_guard);
+            assert!(res_b.is_err());
 
-        // 4. `capture_gallery` fails cleanly when stale PNG cannot be removed (read-only theme dir).
-        let g_repo = tmp.path().join("g_repo");
-        let g_build = tmp.path().join("g_build");
-        let g_out = tmp.path().join("g_out");
-        fs::create_dir_all(&g_repo).unwrap();
-        fs::create_dir_all(g_build.join("include")).unwrap();
-        fs::write(
-            g_build.join("include/version.h"),
-            "#define UCC_VERSION_FULL \"1.2.0\"\n",
-        )
-        .unwrap();
-        let light_dir = g_out.join("light");
-        fs::create_dir_all(&light_dir).unwrap();
-        fs::write(light_dir.join("stale.png"), b"png").unwrap();
-        fs::set_permissions(&light_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let g_args = CaptureGalleryArgs {
-            build_dir: g_build,
-            output_dir: g_out,
-        };
-        let g_res = capture_gallery(&g_args, &g_repo, &ok_runner);
-        fs::set_permissions(&light_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let g_err = g_res.unwrap_err();
-        assert!(
-            g_err.contains("Failed removing stale gallery file"),
-            "{g_err}"
-        );
+            // 4. `capture_gallery` fails cleanly when stale PNG cannot be removed (read-only theme dir).
+            let g_repo = tmp.path().join("g_repo");
+            let g_build = tmp.path().join("g_build");
+            let g_out = tmp.path().join("g_out");
+            fs::create_dir_all(&g_repo).unwrap();
+            fs::create_dir_all(g_build.join("include")).unwrap();
+            fs::write(
+                g_build.join("include/version.h"),
+                "#define UCC_VERSION_FULL \"1.2.0\"\n",
+            )
+            .unwrap();
+            let light_dir = g_out.join("light");
+            fs::create_dir_all(&light_dir).unwrap();
+            fs::write(light_dir.join("stale.png"), b"png").unwrap();
+            fs::set_permissions(&light_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let _light_guard = ChmodGuard::new(light_dir.clone(), 0o700);
+            let g_args = CaptureGalleryArgs {
+                build_dir: g_build,
+                output_dir: g_out,
+            };
+            let g_res = capture_gallery(&g_args, &g_repo, &ok_runner);
+            drop(_light_guard);
+            let g_err = g_res.unwrap_err();
+            assert!(
+                g_err.contains("Failed removing stale gallery file"),
+                "{g_err}"
+            );
+        }
     }
 
     // 5. Verify recorded_calls helper is exercised.
