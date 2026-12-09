@@ -82,6 +82,34 @@ impl Drop for ChmodGuard {
     }
 }
 
+#[cfg(unix)]
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn require_non_root_or_skip(context: &str) -> bool {
+    if xtask::maintenance::current_euid_is_root() {
+        if env_is_truthy("CI") || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
+            panic!(
+                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!("skipping {context}: running as root (DAC 0o000/0o555 bypass)");
+        false
+    } else {
+        true
+    }
+}
+
 fn build_minimal_tcc_asar() -> Vec<u8> {
     let payload = concat!(
         "export const defaultFanProfiles = [\n",
@@ -271,22 +299,24 @@ mod inline_tests {
         );
 
         // Exercise unreadable subdirectory inside `crates/uccd/src` -> `collect_rs_files` error.
-        let tmp_unreadable = TempDir::new().unwrap();
-        let ur_root = tmp_unreadable.path();
-        let locked_sub = ur_root.join("crates/uccd/src/locked");
-        fs::create_dir_all(&locked_sub).unwrap();
-        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
-        let _guard = ChmodGuard::new(locked_sub, 0o755);
-        let ur_report = run_wiring_check(ur_root);
-        assert!(!ur_report.passed);
-        assert!(
-            ur_report
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("crates/uccd/src")),
-            "expected read_dir error for crates/uccd/src, got: {:?}",
-            ur_report.error
-        );
+        if require_non_root_or_skip("run_wiring_check unreadable crates/uccd/src/locked") {
+            let tmp_unreadable = TempDir::new().unwrap();
+            let ur_root = tmp_unreadable.path();
+            let locked_sub = ur_root.join("crates/uccd/src/locked");
+            fs::create_dir_all(&locked_sub).unwrap();
+            fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let _guard = ChmodGuard::new(locked_sub, 0o755);
+            let ur_report = run_wiring_check(ur_root);
+            assert!(!ur_report.passed);
+            assert!(
+                ur_report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("crates/uccd/src")),
+                "expected read_dir error for crates/uccd/src, got: {:?}",
+                ur_report.error
+            );
+        }
     }
 }
 
@@ -468,6 +498,9 @@ style.level = "warn"
 #[cfg(unix)]
 #[test]
 fn phase3_check_fs_errors_in_daemon_core_uccd_and_member_crates() {
+    if !require_non_root_or_skip("phase3_check_fs_errors_in_daemon_core_uccd_and_member_crates") {
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
@@ -809,6 +842,9 @@ fn maintenance_deployment_manager_and_copy_dir_fs_error_paths() {
     )
     .unwrap();
 
+    if !require_non_root_or_skip("DeploymentManager::install unreadable var/lib/ucc") {
+        return;
+    }
     // Make `var/lib/ucc` unreadable/unsearchable (0o000) so `symlink_metadata(deployments_root)`
     // returns `PermissionDenied` (non-NotFound error branch in `DeploymentManager::install`).
     let var_lib_ucc = root.join("var/lib/ucc");
@@ -854,6 +890,9 @@ fn maintenance_desktop_transition_activate_save_failure_removes_override_and_rol
     let dt_q = DesktopTransition::new(&state, &home, &ok_runner);
     dt_q.quiesce(&source).expect("quiesce should succeed");
 
+    if !require_non_root_or_skip("DesktopTransition::activate read-only state dir") {
+        return;
+    }
     // Make `state` directory read-only so `self.save(&state)` fails inside `activate`.
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
     let _guard = ChmodGuard::new(state.clone(), 0o755);

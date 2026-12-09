@@ -20,6 +20,54 @@ use xtask::phase3_check::{
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+#[cfg(unix)]
+struct ChmodGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl ChmodGuard {
+    fn new(path: PathBuf, mode: u32) -> Self {
+        Self { path, mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChmodGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn require_non_root_or_skip(context: &str) -> bool {
+    if xtask::maintenance::current_euid_is_root() {
+        if env_is_truthy("CI") || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
+            panic!(
+                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!("skipping {context}: running as root (DAC 0o000 bypass)");
+        false
+    } else {
+        true
+    }
+}
+
 fn xtask_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xtask")
 }
@@ -282,35 +330,27 @@ fn phase3_check_filesystem_errors_empty_dirs_and_unreadable_files() {
         )
         .unwrap();
 
-        for p in [
-            &core_rs,
-            &uccd_rs,
-            &dep_rs,
-            &trace_toml,
-            &clippy_toml,
-            &locked_sub,
-            &bad_crate_toml,
-            &bad_crate_rs,
+        if !require_non_root_or_skip("phase3_check/wiring_check unreadable fixture files") {
+            return;
+        }
+        let mut _chmod_guards = Vec::new();
+        for (p, restore_mode) in [
+            (&core_rs, 0o600),
+            (&uccd_rs, 0o600),
+            (&dep_rs, 0o600),
+            (&trace_toml, 0o600),
+            (&clippy_toml, 0o600),
+            (&locked_sub, 0o700),
+            (&bad_crate_toml, 0o600),
+            (&bad_crate_rs, 0o600),
         ] {
             fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+            _chmod_guards.push(ChmodGuard::new(p.clone(), restore_mode));
         }
 
         let rep = run_phase3_check(pr);
         let wire_rep = run_wiring_check(pr);
-
-        // Restore permissions before asserting so TempDir cleans up reliably.
-        for p in [
-            &core_rs,
-            &uccd_rs,
-            &dep_rs,
-            &trace_toml,
-            &clippy_toml,
-            &bad_crate_toml,
-            &bad_crate_rs,
-        ] {
-            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(_chmod_guards);
 
         assert!(
             rep.daemon_core_file_loc_limit

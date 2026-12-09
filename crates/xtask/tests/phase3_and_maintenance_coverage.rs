@@ -30,6 +30,52 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 #[cfg(unix)]
 use xtask::atomic_symlink;
 
+#[cfg(unix)]
+struct ChmodGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl ChmodGuard {
+    fn new(path: PathBuf, mode: u32) -> Self {
+        Self { path, mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChmodGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+}
+
+fn require_non_root_or_skip(context: &str) -> bool {
+    if current_euid_is_root() {
+        if env_is_truthy("CI") || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
+            panic!(
+                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!("skipping {context}: running as root");
+        false
+    } else {
+        true
+    }
+}
+
 fn xtask_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xtask")
 }
@@ -425,7 +471,9 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
     let runner = ScriptedRunner::new(|_, _| Ok(CmdOutput::ok("")));
 
     // Verify current_euid_is_root() returns false in unprivileged sandbox.
-    assert!(!current_euid_is_root());
+    if require_non_root_or_skip("current_euid_is_root non-root check") {
+        assert!(!current_euid_is_root());
+    }
 
     // from_backup fails when /var/lib/ucc/deployments does not exist.
     let err = DeploymentManager::from_backup(&bundle, &root, &runner)
@@ -532,19 +580,22 @@ fn maintenance_deployment_manager_from_backup_install_and_rollback_safety() {
         fs::remove_dir_all(root.join("etc/ucc")).unwrap();
 
         // Rollback cleans up restore temp dir when copy_dir_recursive fails on an unreadable file.
-        let b_unreadable = deployments_dir.join("b-unreadable");
-        fs::create_dir_all(b_unreadable.join("etc/ucc")).unwrap();
-        let secret = b_unreadable.join("etc/ucc/secret.json");
-        fs::write(&secret, b"{}").unwrap();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-        write_state(&b_unreadable);
-        let mut mgr = DeploymentManager::from_backup(&b_unreadable, &root, &runner).unwrap();
-        let res = mgr.rollback();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(
-            res.is_err(),
-            "expected rollback failure on unreadable backup file"
-        );
+        if require_non_root_or_skip("DeploymentManager::rollback unreadable backup file") {
+            let b_unreadable = deployments_dir.join("b-unreadable");
+            fs::create_dir_all(b_unreadable.join("etc/ucc")).unwrap();
+            let secret = b_unreadable.join("etc/ucc/secret.json");
+            fs::write(&secret, b"{}").unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let _secret_guard = ChmodGuard::new(secret.clone(), 0o600);
+            write_state(&b_unreadable);
+            let mut mgr = DeploymentManager::from_backup(&b_unreadable, &root, &runner).unwrap();
+            let res = mgr.rollback();
+            drop(_secret_guard);
+            assert!(
+                res.is_err(),
+                "expected rollback failure on unreadable backup file"
+            );
+        }
     }
 
     // Happy-path rollback retires existing /etc/ucc and restores backup/etc/ucc.
@@ -1487,11 +1538,14 @@ fn xtask_cli_maintenance_and_capture_gallery_arg_validation() {
             vec!["maintenance", "deploy", "--install", d, "--root", d],
             "Custom --root",
         ),
-        (
+    ];
+    let mut deploy_cases = deploy_cases.to_vec();
+    if require_non_root_or_skip("maintenance deploy --install requires root") {
+        deploy_cases.push((
             vec!["maintenance", "deploy", "--install", d],
             "System installation requires root",
-        ),
-    ];
+        ));
+    }
     for (args, expected) in deploy_cases {
         let out = Command::new(xtask_bin()).args(&args).output().unwrap();
         assert!(!out.status.success());
