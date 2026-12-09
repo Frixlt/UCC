@@ -564,6 +564,7 @@ fn run_semantic_clippy_check_impl(
     target_dir: &Path,
     preloaded_inventory: Option<&WorkspaceInventory>,
 ) -> Result<(), String> {
+    check_existing_ancestors_no_symlinks(manifest_path, "manifest_path")?;
     if !check_file_not_symlink(manifest_path)? {
         return Err(format!(
             "manifest path does not exist or is not a file: {}",
