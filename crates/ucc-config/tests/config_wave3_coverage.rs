@@ -30,6 +30,7 @@ use ucc_config::migration::{
     downgrade_settings_v1_2_to_v1_0, MigrationGuardState, CONFIG_V1_2_META_KEY,
     REVOCATION_FLOOR_KEY,
 };
+#[cfg(unix)]
 use ucc_config::persistence::cleanup_temp_files;
 #[cfg(unix)]
 use ucc_config::persistence::write_atomic;
@@ -143,6 +144,7 @@ fn write_atomic_rejects_symlink_target_inside_symlink_parent_directory() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn cleanup_temp_files_skips_malformed_temp_names_without_pid_and_removes_dead_pid() {
     let dir = TempDir::new().expect("tempdir");

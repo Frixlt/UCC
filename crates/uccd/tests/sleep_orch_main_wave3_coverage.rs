@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -358,6 +359,7 @@ fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -
 // SECTION 1: `ucc-sleep` CLI, user-namespace root check & session D-Bus capture
 // ===========================================================================
 
+#[cfg(unix)]
 #[test]
 fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
