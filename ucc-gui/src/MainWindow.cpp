@@ -2795,7 +2795,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
@@ -3384,7 +3384,10 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
 
 void MainWindow::applyWaterCoolerSupported( bool supported )
 {
+  const bool becameSupported = supported && !m_waterCoolerSupported;
   m_waterCoolerSupported = supported;
+  if ( !supported )
+    ++m_wcAutoControlReadGen;
   if ( m_systemMonitor )
     m_systemMonitor->setWaterCoolerSupported( supported );
   if ( m_fanControlTab )
@@ -3426,6 +3429,31 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     m_dashboardTab->setWaterCoolerSupported( supported );
     if ( supported )
       m_dashboardTab->refreshWaterCoolerStatus();
+  }
+  if ( becameSupported && !m_initializing && !m_profileChanged && !m_saveOp.busy
+       && m_profileManager && !m_currentLoadedProfile.isEmpty()
+       && m_currentLoadedProfile == m_profileManager->activeProfileId()
+       && m_UccdClient && m_UccdClient->isConnected() )
+  {
+    const quint64 loadGen = m_profileLoadGen;
+    const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
+    readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
+      [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+          return;
+        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        if ( runtimeFan.contains( "autoControlWC" ) )
+        {
+          const bool autoControl = runtimeFan["autoControlWC"].toBool( true );
+          if ( m_autoWaterControlCheckBox )
+          {
+            const QSignalBlocker blocked( m_autoWaterControlCheckBox );
+            m_autoWaterControlCheckBox->setChecked( autoControl );
+          }
+          if ( m_fanControlTab )
+            m_fanControlTab->setWaterCoolerAutoControl( autoControl );
+        }
+      } );
   }
 }
 
