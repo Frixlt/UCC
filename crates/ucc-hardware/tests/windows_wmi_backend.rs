@@ -1022,3 +1022,124 @@ fn windows_wmi_0x1a_set_fans_auto_is_best_effort_and_returns_first_error() {
     );
     transport.set_fail_write_reg(None);
 }
+
+#[test]
+fn windows_wmi_0x1a_disable_custom_mode_is_best_effort_on_0x0727_failure() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+    transport.set_reg(
+        ec_reg::CUSTOM_MODE_ENABLE,
+        ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT,
+    );
+    transport.set_reg(
+        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+        0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+    );
+    transport.set_reg(
+        uwcc_ec_reg::CUSTOM_MODE_CTRL,
+        0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+    );
+
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    // Fail write to 0x0727 (CUSTOM_MODE_ENABLE): 0x07E8 and 0x0726 must still be cleared,
+    // and set_fans_auto() must return the error from 0x0727.
+    transport.set_fail_write_reg(Some(ec_reg::CUSTOM_MODE_ENABLE));
+    assert!(matches!(
+        backend.set_fans_auto(),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+        Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT),
+        "0x0727 write failed so CUME bit remained set"
+    );
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A),
+        "0x07E8 BIT(5) must still be cleared when 0x0727 fails"
+    );
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+        Some(0x18),
+        "0x0726 BIT(7) must still be cleared when 0x0727 fails"
+    );
+    transport.set_fail_write_reg(None);
+}
+
+#[test]
+fn windows_wmi_0x1a_preview_custom_mode_clears_high_tbme_without_latching_ufme() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+    transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0x00);
+
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+    assert!(
+        !backend.capabilities().device.fan_control,
+        "preview mode must have fan_control == false"
+    );
+
+    // Profile 1 (Balanced/High) sets FAN_MODE_HIGH_BIT in 0x0751.
+    backend.set_perf_profile(1).unwrap();
+    assert_ne!(
+        transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+        0,
+        "set_perf_profile(1) must assert FAN_MODE_HIGH_BIT"
+    );
+
+    // Entering Custom mode via set_perf_profile(3) in preview mode clears HIGH/TBME
+    // without ever setting UFME (BIT(7)) or FAN_BOOST (BIT(6)).
+    backend.set_perf_profile(3).unwrap();
+    let fan_mode = transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap();
+    assert_eq!(
+        fan_mode & (uwcc_ec_reg::FAN_MODE_HIGH_BIT | uwcc_ec_reg::FAN_MODE_TURBO_BIT),
+        0,
+        "set_perf_profile(3) must clear HIGH and TBME bits"
+    );
+    assert_eq!(
+        fan_mode & (ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT),
+        0,
+        "preview mode must never set BIT(7) UFME or BIT(6) FAN_BOOST"
+    );
+
+    // Same check via set_tdp after set_perf_profile(1).
+    backend.set_perf_profile(1).unwrap();
+    assert_ne!(
+        transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+        0
+    );
+    backend.set_tdp(0, 55).unwrap();
+    let fan_mode_tdp = transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap();
+    assert_eq!(
+        fan_mode_tdp & (uwcc_ec_reg::FAN_MODE_HIGH_BIT | uwcc_ec_reg::FAN_MODE_TURBO_BIT),
+        0,
+        "set_tdp must clear HIGH and TBME bits"
+    );
+    assert_eq!(
+        fan_mode_tdp & (ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT),
+        0,
+        "set_tdp in preview mode must never set BIT(7) UFME or BIT(6) FAN_BOOST"
+    );
+
+    // When HIGH and TBME bits are already clear, 0x0751 must not be written at all.
+    transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0x05);
+    let ops_before = transport.ops().len();
+    backend.set_perf_profile(3).unwrap();
+    let fan_mode_writes = transport.ops()[ops_before..]
+        .iter()
+        .filter(
+            |op| matches!(op, WmiEcOp::WriteByte { addr, .. } if *addr == ec_reg::FAN_MANUAL_MODE),
+        )
+        .count();
+    assert_eq!(
+        fan_mode_writes, 0,
+        "0x0751 must not be written when HIGH and TBME bits are already clear"
+    );
+    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x05));
+}

@@ -23,9 +23,8 @@ use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
-    effective_domain_health, effective_ownership, effective_temp_or_base,
-    hardware_unavailable_error, is_profile_mutation, is_state_blocked,
-    journal_recovery_blocked_error, lease_temp_profile_id,
+    effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
+    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
@@ -345,27 +344,12 @@ impl ActionExecutor {
             let fan_expired = expired
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
-            let needs_temp = if temp_expired {
-                true
-            } else {
-                let snap = self.state_store.load();
-                let active_temp = self.lease_manager.effective_lease_dual(
-                    &LeaseResource::TempProfile,
-                    now_ns,
-                    now_boot,
-                );
-                let expected =
-                    effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
-                (!expected.is_empty() && snap.desired.active_profile_id != expected)
-                    || (active_temp.is_none()
-                        && snap.desired.base_profile_id.is_empty()
-                        && !snap.desired.active_profile_id.is_empty())
-            };
+            let needs_temp = self.needs_temp_profile_reconcile(temp_expired, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan_expired, now_ns, now_boot);
             (now_ns, now_boot, needs_temp, needs_fan)
         };
         let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };
@@ -385,7 +369,7 @@ impl ActionExecutor {
     /// `TempFanCurves` state (`F-11`, `R5-5`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
-        let (now_ns, now_boot, count, temp_revoked, needs_fan) = {
+        let (now_ns, now_boot, count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -396,17 +380,18 @@ impl ActionExecutor {
             let fan = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
+            let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
-            (now_ns, now_boot, revoked.len(), temp, needs_fan)
+            (now_ns, now_boot, revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if temp_revoked {
+        let temp_res = if needs_temp {
             self.reconcile_temp_profile_io(now_ns, now_boot, true)
                 .map(|_| ())
         } else {
             Ok(())
         };
         let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };
@@ -422,7 +407,7 @@ impl ActionExecutor {
     /// `TempProfile` and `TempFanCurves` state (`F-05`, `F-11`, `R5-5`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
-        let (now_ns, now_boot, count, temp_revoked, needs_fan) = {
+        let (now_ns, now_boot, count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -435,17 +420,18 @@ impl ActionExecutor {
             let fan = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
+            let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
-            (now_ns, now_boot, revoked.len(), temp, needs_fan)
+            (now_ns, now_boot, revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if temp_revoked {
+        let temp_res = if needs_temp {
             self.reconcile_temp_profile_io(now_ns, now_boot, true)
                 .map(|_| ())
         } else {
             Ok(())
         };
         let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };

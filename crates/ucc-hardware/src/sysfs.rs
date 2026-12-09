@@ -180,14 +180,19 @@ impl SysfsRoot {
     /// Creates a SysfsRoot rooted at a custom directory (test mode).
     pub fn custom(path: impl Into<PathBuf>) -> Self {
         let root_path = path.into();
-        let is_production = root_path == Path::new("/");
         let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+        let is_production = root_path == Path::new("/") || canonical_root == Path::new("/");
         Self {
             root_path,
             canonical_root,
             is_production,
             journal: SysfsWriteJournal::new(),
         }
+    }
+
+    /// Returns `true` when this sysfs root targets the host root filesystem (`/`).
+    pub fn is_production(&self) -> bool {
+        self.is_production
     }
 
     /// Returns the underlying base path of this sysfs root.

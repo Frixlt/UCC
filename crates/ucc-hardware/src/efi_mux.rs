@@ -71,7 +71,7 @@ fn verify_efivar_fd_containment(root: &SysfsRoot, file: &std::fs::File) -> io::R
     use std::os::fd::AsRawFd;
 
     let proc_link = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    if root.root_path() == Path::new("/") {
+    if root.is_production() {
         let efivars_dir = Path::new("/sys/firmware/efi/efivars");
         if !proc_link.starts_with(efivars_dir) || proc_link == efivars_dir {
             return Err(io::Error::new(
@@ -136,14 +136,27 @@ fn open_write_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::Fil
     Ok(file)
 }
 
+struct ReadOemMagicVariable {
+    buf: [u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN],
+    mode: MuxBootMode,
+    #[cfg(target_os = "linux")]
+    dev_ino: (u64, u64),
+}
+
 fn read_uniwill_oem_magic_bytes_with_root(
     root: &SysfsRoot,
-) -> io::Result<Option<([u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN], MuxBootMode)>> {
+) -> io::Result<Option<ReadOemMagicVariable>> {
     let path = resolve_efivar_path_in_root(root)?;
     let mut file = match open_read_nofollow(root, &path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
+    };
+    #[cfg(target_os = "linux")]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        (meta.dev(), meta.ino())
     };
 
     let mut raw = Vec::with_capacity(UNIWILL_OEM_MAGIC_EFIVAR_LEN + 1);
@@ -168,7 +181,12 @@ fn read_uniwill_oem_magic_bytes_with_root(
         return Ok(None);
     }
 
-    Ok(Some((buf, mode)))
+    Ok(Some(ReadOemMagicVariable {
+        buf,
+        mode,
+        #[cfg(target_os = "linux")]
+        dev_ino,
+    }))
 }
 
 /// Reads the staged/current Display MUX mode from `OemMagicVariable` using a caller-owned [`SysfsRoot`].
@@ -176,7 +194,7 @@ pub fn read_uniwill_oem_mux_mode_with_root(root: &SysfsRoot) -> Option<MuxBootMo
     read_uniwill_oem_magic_bytes_with_root(root)
         .ok()
         .flatten()
-        .map(|(_, mode)| mode)
+        .map(|entry| entry.mode)
 }
 
 /// Reads the staged/current Display MUX mode from `OemMagicVariable` when valid.
@@ -228,7 +246,11 @@ mod immutable_guard {
             self.ino
         }
 
-        pub(super) fn clear_if_set(root: &SysfsRoot, path: &Path) -> io::Result<Self> {
+        pub(super) fn clear_if_set(
+            root: &SysfsRoot,
+            path: &Path,
+            expected_dev_ino: (u64, u64),
+        ) -> io::Result<Self> {
             let file = open_read_nofollow(root, path)?;
             let meta = file.metadata()?;
             if !meta.is_file() {
@@ -239,6 +261,12 @@ mod immutable_guard {
             }
             let dev = meta.dev();
             let ino = meta.ino();
+            if (dev, ino) != expected_dev_ino {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "efivar inode changed between read verification and immutable flag check",
+                ));
+            }
             const MAX_EINTR_RETRIES: usize = 16;
             let mut flags: libc::c_int = 0;
             for attempt in 0..=MAX_EINTR_RETRIES {
@@ -345,9 +373,11 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
     let Some(target_raw) = target.to_raw() else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
-    let Some((mut buf, current_oem_mode)) = read_uniwill_oem_magic_bytes_with_root(root)? else {
+    let Some(entry) = read_uniwill_oem_magic_bytes_with_root(root)? else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
+    let mut buf = entry.buf;
+    let current_oem_mode = entry.mode;
     let Some(boot_mode) = current_boot_mode else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
@@ -367,7 +397,8 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
     let path = resolve_efivar_path_in_root(root)?;
 
     #[cfg(target_os = "linux")]
-    let mut flag_guard = immutable_guard::ImmutableFlagGuard::clear_if_set(root, &path)?;
+    let mut flag_guard =
+        immutable_guard::ImmutableFlagGuard::clear_if_set(root, &path, entry.dev_ino)?;
 
     let write_res: io::Result<()> = (|| {
         let mut file = open_write_nofollow(root, &path)?;
@@ -605,5 +636,49 @@ mod tests {
             entries[0].path,
             path.canonicalize().expect("canonicalize mock efivar path")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w5_16_clear_if_set_rejects_mismatched_dev_ino_before_ioctl() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = write_mock_efivar(tmp.path(), &make_valid_efivar_bytes(3));
+        let root = SysfsRoot::custom(tmp.path());
+
+        let entry = read_uniwill_oem_magic_bytes_with_root(&root)
+            .expect("read efivar")
+            .expect("valid efivar entry");
+        let guard = immutable_guard::ImmutableFlagGuard::clear_if_set(&root, &path, entry.dev_ino)
+            .expect("matching dev/ino must succeed");
+        assert_eq!((guard.dev(), guard.ino()), entry.dev_ino);
+        drop(guard);
+
+        // Replace the file with a different inode at the same path (simulating TOCTOU swap).
+        let replacement = tmp.path().join("replacement_efivar");
+        fs::write(&replacement, make_valid_efivar_bytes(3)).expect("write replacement");
+        fs::rename(&replacement, &path).expect("atomic rename to new inode");
+
+        let err =
+            match immutable_guard::ImmutableFlagGuard::clear_if_set(&root, &path, entry.dev_ino) {
+                Ok(_) => panic!("clear_if_set must reject swapped inode before FS_IOC_SETFLAGS"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w5_11_verify_efivar_fd_containment_treats_root_alias_as_production() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file_path = tmp.path().join("not_an_efivar");
+        fs::write(&file_path, b"hello").expect("write temp file");
+        let file = std::fs::File::open(&file_path).expect("open temp file");
+
+        let alias_root = SysfsRoot::custom("/.");
+        assert!(alias_root.is_production());
+        let err = verify_efivar_fd_containment(&alias_root, &file).expect_err(
+            "root alias '/.' must enforce production /sys/firmware/efi/efivars containment",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

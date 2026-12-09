@@ -139,7 +139,11 @@ impl LeaseManager {
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_expired_locked_dual(&mut st, now_awake_ns, now_boot);
+        Self::prune_expired_locked_dual(
+            &mut st,
+            now_awake_ns,
+            now_boot.filter(|b| b.boot_id != [0u8; 16]),
+        );
 
         if req.scope == LeaseScope::SessionBound {
             if let Some(ref sess) = req.session {

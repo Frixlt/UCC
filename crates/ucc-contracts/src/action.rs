@@ -1385,10 +1385,9 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             {
                 return true;
             }
-            let wc_primary = obj.get("tableWaterCoolerFan");
-            let wc_alias = obj.get("waterCoolerFan");
-            if wc_primary.is_some_and(wc_fan_table_has_zero_speed)
-                || wc_alias.is_some_and(wc_fan_table_has_zero_speed)
+            if ["tableWaterCoolerFan", "waterCoolerFan", "water_cooler_fan"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed))
             {
                 return true;
             }
@@ -1411,6 +1410,7 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                         | "pump"
                         | "tableWaterCoolerFan"
                         | "waterCoolerFan"
+                        | "water_cooler_fan"
                         | "tableCPU"
                         | "cpu"
                         | "tableGPU"

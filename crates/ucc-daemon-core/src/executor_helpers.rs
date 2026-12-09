@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure helper predicates and error mappers for [`crate::ActionExecutor`].
 
+use std::sync::atomic::Ordering;
+
+use serde_json::Value;
 use ucc_contracts::{
-    ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand, LeaseHandle,
-    LeaseResource, LifecycleState, OwnershipState,
+    ActionError, ActionErrorCode, ActionOutcome, ActionPayload, AuthContext, CallerPrincipal,
+    CoreCommand, LeaseHandle, LeaseResource, LifecycleState, OwnershipState, PrivilegeLevel,
+    TrustZone,
 };
 use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
 use crate::lease::LeaseError;
-use crate::state::HardwareHealth;
+use crate::state::{HardwareHealth, TransitionStatus};
 
 pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) -> Option<&str> {
     lease.and_then(|h| {
@@ -29,6 +33,17 @@ pub(crate) fn effective_temp_or_base<'a>(
 
 pub(crate) fn temp_fan_lease_key(lease: Option<&LeaseHandle>) -> Option<(u64, u64)> {
     lease.map(|h| (h.lease_id, h.acquired_seq))
+}
+
+pub(crate) fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
+    if let Some(raw) = lease
+        .payload
+        .get("fan_profiles_json")
+        .and_then(Value::as_str)
+    {
+        return raw.to_owned();
+    }
+    serde_json::to_string(&lease.payload).unwrap_or_else(|_| "{}".to_owned())
 }
 
 pub(crate) fn effective_domain_health(
@@ -241,6 +256,28 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner()) = key;
     }
 
+    /// Determines whether `TempProfile` hardware/desired state must be reconciled, catching both
+    /// explicit expiry/revocation and silent pruning or prior transient I/O errors (`W5-06`).
+    pub(crate) fn needs_temp_profile_reconcile(
+        &self,
+        temp_changed: bool,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+    ) -> bool {
+        if temp_changed {
+            return true;
+        }
+        let snap = self.state_store.load();
+        let active_temp =
+            self.lease_manager
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot);
+        let expected = effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
+        (!expected.is_empty() && snap.desired.active_profile_id != expected)
+            || (active_temp.is_none()
+                && snap.desired.base_profile_id.is_empty()
+                && !snap.desired.active_profile_id.is_empty())
+    }
+
     /// Determines whether `TempFanCurves` hardware state must be reconciled, catching both
     /// explicit expiry/revocation and silent pruning or prior transient I/O errors (`W4-03`).
     pub(crate) fn needs_temp_fan_reconcile(
@@ -258,6 +295,119 @@ impl ActionExecutor {
             now_boot,
         );
         self.applied_temp_fan_key() != temp_fan_lease_key(current_eff.as_ref())
+    }
+
+    /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
+    /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`, `W5-09`).
+    pub(crate) fn reconcile_temp_fan_curves_io(
+        &self,
+        degrade_on_error: bool,
+    ) -> Result<(), ActionError> {
+        const MAX_PASSES: usize = 8;
+        let _fan_io = self
+            .fan_curves_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cur_now_ns = self.clock.awake_now().as_nanos();
+        let mut cur_now_boot = self.clock.boot_now();
+        let mut applied_any = false;
+
+        for _ in 0..MAX_PASSES {
+            let pre_err = if self.read_only_preview.load(Ordering::Acquire) {
+                Some(ActionError::non_retryable(
+                    ActionErrorCode::ReadOnlyPreview,
+                    "TempFanCurves reconciliation blocked in ReadOnlyPreview mode",
+                ))
+            } else {
+                let snap = self.state_store.load();
+                if self.is_exec_blocked(&snap) {
+                    Some(hardware_unavailable_error())
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = pre_err {
+                if applied_any {
+                    self.mark_reconcile_partial_degraded();
+                    return if degrade_on_error { Err(err) } else { Ok(()) };
+                }
+                return Err(err);
+            }
+
+            let next_fan = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempFanCurves,
+                cur_now_ns,
+                cur_now_boot,
+            );
+            let target_key = temp_fan_lease_key(next_fan.as_ref());
+            if self.applied_temp_fan_key() == target_key {
+                return Ok(());
+            }
+
+            let cmd = if let Some(eff) = next_fan.as_ref() {
+                CoreCommand::ApplyFanProfiles {
+                    fan_profiles_json: fan_profiles_json_from_lease(eff),
+                }
+            } else {
+                CoreCommand::RevertFanProfiles
+            };
+            let Some(port) = self.hardware_port.as_ref() else {
+                let err = ActionError::non_retryable(
+                    ActionErrorCode::CapabilityUnavailable,
+                    "ActionHardwarePort is not bound on ActionExecutor",
+                );
+                if applied_any {
+                    self.mark_reconcile_partial_degraded();
+                    return if degrade_on_error { Err(err) } else { Ok(()) };
+                }
+                return Err(err);
+            };
+            let internal_auth = AuthContext {
+                principal: CallerPrincipal::internal("lease_reconciler"),
+                granted: PrivilegeLevel::ManageHardware,
+                trust_zone: TrustZone::Zone1Core,
+            };
+            if let Err(err) =
+                port.execute_domain_command(&cmd, &internal_auth, None, None, cur_now_ns)
+            {
+                if degrade_on_error || applied_any {
+                    self.mark_reconcile_partial_degraded();
+                }
+                return if applied_any && !degrade_on_error {
+                    Ok(())
+                } else {
+                    Err(err)
+                };
+            }
+            self.set_applied_temp_fan_key(target_key);
+            applied_any = true;
+
+            let post_io_now_ns = self.clock.awake_now().as_nanos();
+            let post_io_now_boot = self.clock.boot_now();
+            let post_eff = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempFanCurves,
+                post_io_now_ns,
+                post_io_now_boot,
+            );
+            if temp_fan_lease_key(post_eff.as_ref()) != target_key {
+                cur_now_ns = post_io_now_ns;
+                cur_now_boot = post_io_now_boot;
+                continue;
+            }
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                st.desired.revisions.cooling_gen =
+                    st.desired.revisions.cooling_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
+                if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                    *st.transition_status = TransitionStatus::Converged;
+                }
+            });
+            self.event_bus.notify_stream(rev);
+            return Ok(());
+        }
+        self.mark_reconcile_partial_degraded();
+        Ok(())
     }
 }
 

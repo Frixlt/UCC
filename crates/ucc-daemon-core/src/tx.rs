@@ -2,6 +2,7 @@
 //! `ProfileTxEngine` Saga FSM, `TxStep`, composite `OdmTdpStep`, and conditional compensation
 //! (`M16.TRANS`, `ADR-10`, `C04`, `C05`).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,7 @@ pub struct ProfileTxEngine {
     p0_latch: AtomicBool,
     cancel_check: Option<CancelCheckHook>,
     startup_journal_error: Option<String>,
+    unresolved_resources: Mutex<BTreeSet<String>>,
 }
 
 impl ProfileTxEngine {
@@ -40,36 +42,41 @@ impl ProfileTxEngine {
     #[must_use]
     pub fn new(state_store: Arc<StateStore>, journal: Arc<TxJournal>) -> Self {
         let initial_gen = state_store.load().desired.revisions.profile_gen;
-        let (start_tx_id, startup_journal_error) = match journal.replay_and_recover() {
-            Ok(report) => {
-                if !report.unresolved_tx_ids.is_empty() {
-                    state_store.commit_transition(|st| {
-                        st.applied.mode_reapply_pending = true;
-                        st.applied.durability_unknown = true;
-                        st.mark_unknown_outcome();
-                    });
-                }
-                match report.max_tx_id.checked_add(1) {
-                    Some(next) => (next.max(1), None),
-                    None => {
+        let (start_tx_id, startup_journal_error, initial_unresolved) =
+            match journal.replay_and_recover_with_resources() {
+                Ok((report, unresolved_res)) => {
+                    if !report.unresolved_tx_ids.is_empty() {
                         state_store.commit_transition(|st| {
                             st.applied.mode_reapply_pending = true;
                             st.applied.durability_unknown = true;
                             st.mark_unknown_outcome();
                         });
-                        (u64::MAX, Some("journal tx_id space exhausted".to_owned()))
+                    }
+                    match report.max_tx_id.checked_add(1) {
+                        Some(next) => (next.max(1), None, unresolved_res),
+                        None => {
+                            state_store.commit_transition(|st| {
+                                st.applied.mode_reapply_pending = true;
+                                st.applied.durability_unknown = true;
+                                st.mark_unknown_outcome();
+                            });
+                            (
+                                u64::MAX,
+                                Some("journal tx_id space exhausted".to_owned()),
+                                unresolved_res,
+                            )
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                state_store.commit_transition(|st| {
-                    st.applied.mode_reapply_pending = true;
-                    st.applied.durability_unknown = true;
-                    st.mark_unknown_outcome();
-                });
-                (1, Some(err.to_string()))
-            }
-        };
+                Err(err) => {
+                    state_store.commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        st.applied.durability_unknown = true;
+                        st.mark_unknown_outcome();
+                    });
+                    (1, Some(err.to_string()), BTreeSet::new())
+                }
+            };
         Self {
             state_store,
             journal,
@@ -79,6 +86,7 @@ impl ProfileTxEngine {
             p0_latch: AtomicBool::new(false),
             cancel_check: None,
             startup_journal_error,
+            unresolved_resources: Mutex::new(initial_unresolved),
         }
     }
 
@@ -356,6 +364,7 @@ impl ProfileTxEngine {
 
         // If a step timed out (`OutcomeUnknown`), do NOT auto-compensate before retire (`C04`).
         if has_unknown_outcome {
+            self.record_unresolved_resources(&entries);
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
             let mut effective_dur_unknown = journal_write_degraded;
             self.state_store.commit_transition(|st| {
@@ -483,6 +492,9 @@ impl ProfileTxEngine {
 
         match persist {
             PersistOutcome::Durable => {
+                if !degraded && any_hw_applied {
+                    self.clear_resolved_resources(&entries);
+                }
                 let (pending, dur_unknown) =
                     self.commit_persist_state(req, any_hw_applied, degraded, false);
                 TxExecutionReport {
@@ -498,6 +510,7 @@ impl ProfileTxEngine {
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
                 // F-09 / C05: AppliedButDurabilityUnknown MUST return TxOutcome::Unknown and call
                 // st.mark_unknown_outcome().
+                self.record_unresolved_resources(&entries);
                 let (pending, _) = self.commit_persist_state(req, any_hw_applied, degraded, true);
                 TxExecutionReport {
                     tx_id,
@@ -510,6 +523,7 @@ impl ProfileTxEngine {
                 }
             }
             PersistOutcome::RecoveryRequired { reason } => {
+                self.record_unresolved_resources(&entries);
                 self.state_store.commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;
                     st.applied.durability_unknown = true;
@@ -711,6 +725,9 @@ impl ProfileTxEngine {
         };
         let mode_reapply_pending = any_compensation_failure
             || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);
+        if mode_reapply_pending {
+            self.record_unresolved_resources(&entries);
+        }
 
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;

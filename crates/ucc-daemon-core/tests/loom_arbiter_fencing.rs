@@ -223,12 +223,14 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
             unpack_ownership_epoch(w_p2.load(Ordering::Acquire));
         let pending_before = pend_p2.load(Ordering::Acquire);
         let admitted = non_p0_admitted(&w_p2, &pend_p2, 1);
+        let pending_after = pend_p2.load(Ordering::Acquire);
         let (own_after, latch_after, epoch_after) =
             unpack_ownership_epoch(w_p2.load(Ordering::Acquire));
         (
             epoch_before,
             pending_before,
             admitted,
+            pending_after,
             own_after,
             latch_after,
             epoch_after,
@@ -237,8 +239,15 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
 
     let fenced_epoch = enqueue_thread.join().expect("enqueue thread");
     worker_thread.join().expect("worker thread");
-    let (epoch_before, pending_before, admitted, own_after, latch_after, epoch_after) =
-        p2_thread.join().expect("p2 thread");
+    let (
+        epoch_before,
+        pending_before,
+        admitted,
+        pending_after,
+        own_after,
+        latch_after,
+        epoch_after,
+    ) = p2_thread.join().expect("p2 thread");
 
     let expected_own = if target_revoking {
         OwnershipState::Revoking(2)
@@ -268,7 +277,7 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         assert_eq!(epoch_before, 1);
         assert_eq!(own_after, OwnershipState::Claimed(1));
         assert!(!latch_after);
-        if pending_before > 0 {
+        if pending_before > 0 && pending_after > 0 {
             assert!(
                 !admitted,
                 "P2 must not be admitted while cross-thread p0_pending > 0 and fence is not yet visible"

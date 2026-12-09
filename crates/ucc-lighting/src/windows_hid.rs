@@ -583,10 +583,37 @@ pub(crate) fn verify_windows_hid_attributes(
     Ok(())
 }
 
+/// Pre-checks that `normalized_key` was enumerated in `known_ids` before opening a Windows HID
+/// handle, then verifies `HidD_GetAttributes` against the expected `(vendor_id, product_id)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn open_verified_windows_hid_handle<H>(
+    known_ids: &Mutex<BTreeMap<String, (u16, u16)>>,
+    path: &str,
+    normalized_key: &str,
+    open_handle: impl FnOnce(&str) -> Result<H, LightingError>,
+    get_attributes: impl FnOnce(&H) -> (bool, (u16, u16)),
+) -> Result<H, LightingError> {
+    let expected_id = known_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(normalized_key)
+        .copied()
+        .ok_or_else(|| {
+            LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("HID device path not enumerated: {path}"),
+            ))
+        })?;
+    let handle = open_handle(path)?;
+    let (attr_ok, actual_id) = get_attributes(&handle);
+    verify_windows_hid_attributes(path, attr_ok, actual_id, Some(expected_id))?;
+    Ok(handle)
+}
+
 #[cfg(windows)]
 mod win_hid_ffi {
     use super::{
-        validate_windows_hid_device_path, verify_windows_hid_attributes, WinHidDeviceRecord,
+        open_verified_windows_hid_handle, validate_windows_hid_device_path, WinHidDeviceRecord,
         WinHidSysApi,
     };
     use crate::handle_cache::HandleSlotCache;
@@ -884,30 +911,23 @@ mod win_hid_ffi {
             self.open_handles.with_handle(
                 &key,
                 || {
-                    let handle = WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE)?;
-                    let mut attrs = HiddAttributes {
-                        size: size_of::<HiddAttributes>() as u32,
-                        vendor_id: 0,
-                        product_id: 0,
-                        version_number: 0,
-                    };
-                    let attr_ok = unsafe { HidD_GetAttributes(handle.as_raw(), &mut attrs) };
-                    let expected_id = if attr_ok != 0 {
-                        self.known_ids
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(key.as_ref())
-                            .copied()
-                    } else {
-                        None
-                    };
-                    verify_windows_hid_attributes(
+                    open_verified_windows_hid_handle(
+                        &self.known_ids,
                         path,
-                        attr_ok != 0,
-                        (attrs.vendor_id, attrs.product_id),
-                        expected_id,
-                    )?;
-                    Ok(handle)
+                        key.as_ref(),
+                        |p| WinHandleGuard::open(p, GENERIC_READ | GENERIC_WRITE),
+                        |handle| {
+                            let mut attrs = HiddAttributes {
+                                size: size_of::<HiddAttributes>() as u32,
+                                vendor_id: 0,
+                                product_id: 0,
+                                version_number: 0,
+                            };
+                            let attr_ok =
+                                unsafe { HidD_GetAttributes(handle.as_raw(), &mut attrs) };
+                            (attr_ok != 0, (attrs.vendor_id, attrs.product_id))
+                        },
+                    )
                 },
                 |handle| op(handle),
             )
@@ -1309,5 +1329,74 @@ mod tests {
         );
         let sent = sys.sent_paths.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(sent.last().map(String::as_str), Some(NEW_PATH));
+    }
+
+    #[test]
+    fn open_verified_windows_hid_handle_prechecks_known_ids_before_opening() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = r"\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}";
+        let key = path.to_ascii_lowercase();
+        let known_ids: Mutex<BTreeMap<String, (u16, u16)>> = Mutex::new(BTreeMap::new());
+        let open_calls = AtomicUsize::new(0);
+
+        // Missing path in known_ids must fail immediately with NotFound without calling open_handle.
+        let err = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(42usize)
+            },
+            |_h| (true, (0x048D, 0x600B)),
+        )
+        .expect_err("unenumerated path must fail before opening handle");
+        assert!(
+            matches!(err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected Io(NotFound) for unenumerated path, got {err:?}"
+        );
+        assert_eq!(
+            open_calls.load(Ordering::Acquire),
+            0,
+            "CreateFileW / open_handle must not be invoked when path is absent from known_ids"
+        );
+
+        // Once enumerated in known_ids, open_handle is called and matching attributes succeed.
+        known_ids
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (0x048D, 0x600B));
+        let handle = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(42usize)
+            },
+            |_h| (true, (0x048D, 0x600B)),
+        )
+        .expect("enumerated path with matching VID/PID must succeed");
+        assert_eq!(handle, 42);
+        assert_eq!(open_calls.load(Ordering::Acquire), 1);
+
+        // Mismatched attributes after opening still fail with NotFound.
+        let mismatch_err = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(43usize)
+            },
+            |_h| (true, (0x1234, 0x5678)),
+        )
+        .expect_err("VID/PID mismatch after open must fail");
+        assert!(
+            matches!(mismatch_err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected Io(NotFound) for mismatched VID/PID, got {mismatch_err:?}"
+        );
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
     }
 }

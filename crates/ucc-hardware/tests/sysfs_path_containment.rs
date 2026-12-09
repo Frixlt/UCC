@@ -169,6 +169,7 @@ fn exists_rejects_symlinks_and_accepts_regular_files_and_dirs() {
 
 #[test]
 fn production_exists_allows_kernel_sysfs_symlinks_and_rejects_escapes() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sysfs = SysfsRoot::production();
 
     // Find a real kernel symlink inside /sys (e.g. /sys/class/net/lo or any /sys/class/*/*).
@@ -216,4 +217,30 @@ fn production_exists_allows_kernel_sysfs_symlinks_and_rejects_escapes() {
             "production SysfsRoot::exists must reject /proc symlinks resolving outside /sys and /proc"
         );
     }
+}
+
+#[test]
+fn w5_11_custom_root_aliases_resolving_to_slash_are_marked_production() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let link_to_root = dir.path().join("root_link");
+    std::os::unix::fs::symlink("/", &link_to_root).unwrap();
+
+    for alias in [Path::new("/."), Path::new("//"), link_to_root.as_path()] {
+        let sysfs = SysfsRoot::custom(alias);
+        assert!(
+            sysfs.is_production(),
+            "SysfsRoot::custom({}) must detect canonical '/' as production",
+            alias.display()
+        );
+        assert!(
+            !sysfs.exists("/etc/passwd"),
+            "production alias {} must reject paths outside /sys and /proc",
+            alias.display()
+        );
+    }
+
+    let custom_dir = dir.path().join("custom");
+    fs::create_dir(&custom_dir).unwrap();
+    assert!(!SysfsRoot::custom(&custom_dir).is_production());
 }

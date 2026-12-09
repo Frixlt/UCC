@@ -668,6 +668,15 @@ impl WindowsWmiEcBackend {
                         .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
                     snap.prev_fan_mode = Some(prev_fan_mode);
                 }
+            } else {
+                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let next_fan_mode = prev_fan_mode
+                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                if next_fan_mode != prev_fan_mode {
+                    self.transport
+                        .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
+                    snap.prev_fan_mode = Some(prev_fan_mode);
+                }
             }
             Ok(())
         })();
@@ -683,25 +692,25 @@ impl WindowsWmiEcBackend {
         &self,
         guard: &MutexGuard<'_, ()>,
     ) -> Result<(), PlatformError> {
-        self.rmw_ec_bits_locked(
-            guard,
-            ec_reg::CUSTOM_MODE_ENABLE,
-            0,
-            ec_reg::CUSTOM_MODE_CUME_BIT,
-        )?;
-        self.rmw_ec_bits_locked(
-            guard,
-            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-            0,
-            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-        )?;
-        self.rmw_ec_bits_locked(
-            guard,
-            uwcc_ec_reg::CUSTOM_MODE_CTRL,
-            0,
-            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-        )?;
-        Ok(())
+        let mut first_err: Option<PlatformError> = None;
+        for (addr, clear_bits) in [
+            (ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_CUME_BIT),
+            (
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+            ),
+            (
+                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+            ),
+        ] {
+            if let Err(err) = self.rmw_ec_bits_locked(guard, addr, 0, clear_bits) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     fn decode_charge_end(raw: u8) -> u8 {

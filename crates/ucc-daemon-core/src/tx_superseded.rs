@@ -5,6 +5,38 @@
 use super::*;
 
 impl ProfileTxEngine {
+    pub(super) fn clear_resolved_resources(&self, entries: &[JournalEntry]) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        for e in entries {
+            if e.state == WriteState::ConfirmedApplied && e.resource.0 != "__tx_persisted__" {
+                guard.remove(&e.resource.0);
+            }
+        }
+    }
+
+    pub(super) fn record_unresolved_resources(&self, entries: &[JournalEntry]) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for e in entries {
+            if e.resource.0 != "__tx_persisted__"
+                && !matches!(
+                    e.state,
+                    WriteState::ConfirmedNotApplied | WriteState::Compensated
+                )
+            {
+                guard.insert(e.resource.0.clone());
+            }
+        }
+    }
+
     pub(super) fn commit_persist_state(
         &self,
         req: &TxRequest,
@@ -12,6 +44,11 @@ impl ProfileTxEngine {
         degraded: bool,
         force_durability_unknown: bool,
     ) -> (bool, bool) {
+        let all_unresolved_cleared = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let mut pending = false;
         let mut dur_unknown = degraded || force_durability_unknown;
         self.state_store.commit_transition(|st| {
@@ -45,13 +82,17 @@ impl ProfileTxEngine {
                 ) {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if any_hw_applied {
+            } else if any_hw_applied && all_unresolved_cleared {
                 st.applied.mode_reapply_pending = false;
             }
             if force_durability_unknown {
                 st.applied.durability_unknown = true;
                 st.mark_unknown_outcome();
-            } else if any_hw_applied && is_newest_desired && is_newest_committed {
+            } else if any_hw_applied
+                && is_newest_desired
+                && is_newest_committed
+                && all_unresolved_cleared
+            {
                 st.applied.durability_unknown = degraded;
             } else {
                 st.applied.durability_unknown |= degraded;
@@ -157,6 +198,9 @@ impl ProfileTxEngine {
             outcome
         };
         let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending {
+            self.record_unresolved_resources(&entries);
+        }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         if mode_reapply_pending
@@ -316,6 +360,9 @@ impl ProfileTxEngine {
             || has_reconcile_work
             || prior_uncompensated_superseded
             || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending {
+            self.record_unresolved_resources(&entries);
+        }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         if mode_reapply_pending

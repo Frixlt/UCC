@@ -21,8 +21,9 @@ use ucc_contracts::{
 
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
-    lease_temp_profile_id, map_lease_error, temp_fan_lease_key, unbound_hw_error,
+    effective_temp_or_base, fan_profiles_json_from_lease, hardware_unavailable_error,
+    journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, temp_fan_lease_key,
+    unbound_hw_error,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
 use crate::state::TransitionStatus;
@@ -34,17 +35,6 @@ pub(super) struct DispatchContext {
     pub(super) auth: AuthContext,
     pub(super) session: Option<SessionIdentity>,
     pub(super) lease: Option<LeaseSpec>,
-}
-
-pub(super) fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
-    if let Some(raw) = lease
-        .payload
-        .get("fan_profiles_json")
-        .and_then(Value::as_str)
-    {
-        return raw.to_owned();
-    }
-    serde_json::to_string(&lease.payload).unwrap_or_else(|_| "{}".to_owned())
 }
 
 impl ActionExecutor {
@@ -497,34 +487,37 @@ impl ActionExecutor {
             );
         }
 
-        // F-12: Connect TempFanCurves lease to hardware port (ApplyFanProfiles).
+        // F-12 / W5-08: Connect TempFanCurves lease to hardware port only when effective lease changed.
         if is_temp_fan {
             if let Some(eff_fan) = effective.as_ref() {
-                let cmd = CoreCommand::ApplyFanProfiles {
-                    fan_profiles_json: fan_profiles_json_from_lease(eff_fan),
-                };
-                let prev_unknown = self.snapshot_unknown_cursor();
-                let io_res = if let Some(port) = self.hardware_port.as_ref() {
-                    port.execute_domain_command(
-                        &cmd,
-                        &ctx.auth,
-                        ctx.session.as_ref(),
-                        ctx.lease.as_ref(),
-                        now_ns,
-                    )
-                } else {
-                    Err(unbound_hw_error(&ctx.action_id))
-                };
-                if let Err(err) = io_res {
-                    if self.is_outcome_unknown(&err, prev_unknown) {
-                        return ActionOutcome::OutcomeUnknown {
-                            correlation_id: ctx.correlation_id,
-                        };
+                let target_key = temp_fan_lease_key(Some(eff_fan));
+                if target_key != self.applied_temp_fan_key() {
+                    let cmd = CoreCommand::ApplyFanProfiles {
+                        fan_profiles_json: fan_profiles_json_from_lease(eff_fan),
+                    };
+                    let prev_unknown = self.snapshot_unknown_cursor();
+                    let io_res = if let Some(port) = self.hardware_port.as_ref() {
+                        port.execute_domain_command(
+                            &cmd,
+                            &ctx.auth,
+                            ctx.session.as_ref(),
+                            ctx.lease.as_ref(),
+                            now_ns,
+                        )
+                    } else {
+                        Err(unbound_hw_error(&ctx.action_id))
+                    };
+                    if let Err(err) = io_res {
+                        if self.is_outcome_unknown(&err, prev_unknown) {
+                            return ActionOutcome::OutcomeUnknown {
+                                correlation_id: ctx.correlation_id,
+                            };
+                        }
+                        self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
+                        return ActionOutcome::Rejected(err);
                     }
-                    self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
-                    return ActionOutcome::Rejected(err);
+                    self.set_applied_temp_fan_key(target_key);
                 }
-                self.set_applied_temp_fan_key(Some((eff_fan.lease_id, eff_fan.acquired_seq)));
             }
         }
 
@@ -691,7 +684,7 @@ impl ActionExecutor {
             };
         }
 
-        // F-12: Reconcile TempFanCurves release against hardware port (next lease or RevertFanProfiles).
+        // F-12 / W5-08: Reconcile TempFanCurves release against hardware port only when effective lease changed.
         if resource == LeaseResource::TempFanCurves {
             let _late_fan_io = if _fan_io.is_none() {
                 Some(
@@ -707,41 +700,44 @@ impl ActionExecutor {
                 now_ns,
                 now_boot,
             );
-            let cmd = if let Some(eff) = next_fan.as_ref() {
-                CoreCommand::ApplyFanProfiles {
-                    fan_profiles_json: fan_profiles_json_from_lease(eff),
+            let target_key = temp_fan_lease_key(next_fan.as_ref());
+            if target_key != self.applied_temp_fan_key() {
+                let cmd = if let Some(eff) = next_fan.as_ref() {
+                    CoreCommand::ApplyFanProfiles {
+                        fan_profiles_json: fan_profiles_json_from_lease(eff),
+                    }
+                } else {
+                    CoreCommand::RevertFanProfiles
+                };
+                let prev_unknown = self.snapshot_unknown_cursor();
+                let io_res = if let Some(port) = self.hardware_port.as_ref() {
+                    port.execute_domain_command(
+                        &cmd,
+                        &ctx.auth,
+                        ctx.session.as_ref(),
+                        ctx.lease.as_ref(),
+                        now_ns,
+                    )
+                } else {
+                    Err(unbound_hw_error(&ctx.action_id))
+                };
+                if let Err(err) = io_res {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: ctx.correlation_id,
+                        };
+                    }
+                    let post_io_now_ns = self.clock.awake_now().as_nanos();
+                    let post_io_now_boot = self.clock.boot_now();
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        vec![lease_snap],
+                        Some(post_io_now_ns),
+                        Some(post_io_now_boot),
+                    );
+                    return ActionOutcome::Rejected(err);
                 }
-            } else {
-                CoreCommand::RevertFanProfiles
-            };
-            let prev_unknown = self.snapshot_unknown_cursor();
-            let io_res = if let Some(port) = self.hardware_port.as_ref() {
-                port.execute_domain_command(
-                    &cmd,
-                    &ctx.auth,
-                    ctx.session.as_ref(),
-                    ctx.lease.as_ref(),
-                    now_ns,
-                )
-            } else {
-                Err(unbound_hw_error(&ctx.action_id))
-            };
-            if let Err(err) = io_res {
-                if self.is_outcome_unknown(&err, prev_unknown) {
-                    return ActionOutcome::OutcomeUnknown {
-                        correlation_id: ctx.correlation_id,
-                    };
-                }
-                let post_io_now_ns = self.clock.awake_now().as_nanos();
-                let post_io_now_boot = self.clock.boot_now();
-                self.lease_manager.restore_removed_snapshots_at_dual(
-                    vec![lease_snap],
-                    Some(post_io_now_ns),
-                    Some(post_io_now_boot),
-                );
-                return ActionOutcome::Rejected(err);
+                self.set_applied_temp_fan_key(target_key);
             }
-            self.set_applied_temp_fan_key(temp_fan_lease_key(next_fan.as_ref()));
         }
 
         // F-12: Commit StateStore revision for ALL released LeaseResource mutations.

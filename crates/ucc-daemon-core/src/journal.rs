@@ -202,6 +202,17 @@ impl TxJournal {
         self.replay_and_recover_locked()
     }
 
+    /// Replays the journal and also returns the union of unresolved resource keys across all
+    /// unresolved transactions (`W5-15`).
+    pub(crate) fn replay_and_recover_with_resources(
+        &self,
+    ) -> io::Result<(JournalReplayReport, BTreeSet<String>)> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (report, unresolved_map, _) = self.replay_and_recover_with_unresolved_locked()?;
+        let resources: BTreeSet<String> = unresolved_map.into_values().flatten().collect();
+        Ok((report, resources))
+    }
+
     #[allow(clippy::type_complexity)]
     fn replay_and_recover_with_unresolved_locked(
         &self,

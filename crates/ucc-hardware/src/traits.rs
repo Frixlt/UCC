@@ -368,7 +368,7 @@ impl Sysfs for ScopedSysfs {
     }
 
     fn is_host_sysfs(&self) -> bool {
-        self.root.root_path() == Path::new("/")
+        self.root.is_production()
     }
 }
 
@@ -767,7 +767,7 @@ const REAL_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[cfg(not(unix))]
-fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let mut eintr_retries = 0usize;
@@ -788,10 +788,10 @@ fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
                 eintr_retries += 1;
                 continue;
             }
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(unix)]
@@ -942,10 +942,10 @@ fn drain_nonblocking_pipe<R: std::io::Read>(
     out: &mut Vec<u8>,
     cap: usize,
     deadline: Instant,
-) {
+) -> std::io::Result<()> {
     const MAX_CHUNKS_PER_DRAIN: usize = 64;
     let Some(reader) = pipe.as_mut() else {
-        return;
+        return Ok(());
     };
     let mut buf = [0u8; 4096];
     let mut eintr_retries = 0usize;
@@ -975,12 +975,13 @@ fn drain_nonblocking_pipe<R: std::io::Read>(
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(_) => {
+            Err(e) => {
                 *pipe = None;
-                break;
+                return Err(e);
             }
         }
     }
+    Ok(())
 }
 
 impl ProcessRunner for RealProcessRunner {
@@ -1024,18 +1025,28 @@ impl ProcessRunner for RealProcessRunner {
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
 
         loop {
-            drain_nonblocking_pipe(
+            if let Err(e) = drain_nonblocking_pipe(
                 &mut stdout_pipe,
                 &mut stdout_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
                 deadline,
-            );
-            drain_nonblocking_pipe(
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(e);
+            }
+            if let Err(e) = drain_nonblocking_pipe(
                 &mut stderr_pipe,
                 &mut stderr_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
                 deadline,
-            );
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(e);
+            }
 
             let mut wait_interrupted = false;
             if status.is_none() {
@@ -1204,7 +1215,7 @@ impl ProcessRunner for RealProcessRunner {
                     REAL_PROCESS_TIMEOUT.as_secs()
                 ),
             )
-        })?;
+        })??;
         let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
         let stderr_bytes = stderr_rx.recv_timeout(rem).map_err(|_| {
             std::io::Error::new(
@@ -1214,7 +1225,7 @@ impl ProcessRunner for RealProcessRunner {
                     REAL_PROCESS_TIMEOUT.as_secs()
                 ),
             )
-        })?;
+        })??;
 
         Ok(ProcessOutput {
             status_code: status.code().unwrap_or(-1),
@@ -1916,7 +1927,8 @@ mod tests {
         let mut pipe = Some(InfiniteReader { reads: 0 });
         let mut out = Vec::new();
         let future_deadline = RealClock::monotonic_now() + Duration::from_secs(30);
-        drain_nonblocking_pipe(&mut pipe, &mut out, 8192, future_deadline);
+        drain_nonblocking_pipe(&mut pipe, &mut out, 8192, future_deadline)
+            .expect("chunk cap stop must return Ok");
         assert!(
             pipe.is_some(),
             "pipe must remain open when chunk cap is hit"
@@ -1931,13 +1943,107 @@ mod tests {
         let mut expired_pipe = Some(InfiniteReader { reads: 0 });
         let mut expired_out = Vec::new();
         let expired_deadline = RealClock::monotonic_now();
-        drain_nonblocking_pipe(&mut expired_pipe, &mut expired_out, 8192, expired_deadline);
+        drain_nonblocking_pipe(&mut expired_pipe, &mut expired_out, 8192, expired_deadline)
+            .expect("deadline stop must return Ok");
         assert!(expired_pipe.is_some());
         assert!(expired_out.is_empty());
         assert_eq!(
             expired_pipe.as_ref().unwrap().reads,
             0,
             "drain_nonblocking_pipe must stop immediately when deadline is reached"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w5_10_drain_nonblocking_pipe_fails_closed_on_read_error_and_eintr_exhaustion() {
+        struct ErrorReader {
+            kind: std::io::ErrorKind,
+            reads: usize,
+        }
+        impl std::io::Read for ErrorReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                Err(std::io::Error::new(self.kind, "simulated read failure"))
+            }
+        }
+
+        let deadline = RealClock::monotonic_now() + Duration::from_secs(30);
+
+        // Non-WouldBlock I/O error must clear pipe and propagate Err.
+        let mut io_err_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::BrokenPipe,
+            reads: 0,
+        });
+        let mut out = Vec::new();
+        let err = drain_nonblocking_pipe(&mut io_err_pipe, &mut out, 8192, deadline)
+            .expect_err("non-WouldBlock read error must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(io_err_pipe.is_none());
+
+        // Exhausting DEFAULT_MAX_EINTR_RETRIES consecutive EINTR errors must clear pipe and return Interrupted.
+        let mut eintr_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::Interrupted,
+            reads: 0,
+        });
+        let err = drain_nonblocking_pipe(&mut eintr_pipe, &mut out, 8192, deadline)
+            .expect_err("exhausted EINTR retries must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(eintr_pipe.is_none());
+
+        // WouldBlock must keep pipe open and return Ok(()).
+        let mut wb_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::WouldBlock,
+            reads: 0,
+        });
+        drain_nonblocking_pipe(&mut wb_pipe, &mut out, 8192, deadline)
+            .expect("WouldBlock must not fail");
+        assert!(wb_pipe.is_some());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn w5_10_read_bounded_stream_propagates_read_error_and_eintr_exhaustion() {
+        struct ErrorReader {
+            kind: std::io::ErrorKind,
+        }
+        impl std::io::Read for ErrorReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.kind, "simulated read failure"))
+            }
+        }
+
+        let err = read_bounded_stream(
+            ErrorReader {
+                kind: std::io::ErrorKind::BrokenPipe,
+            },
+            1024,
+        )
+        .expect_err("read error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let err = read_bounded_stream(
+            ErrorReader {
+                kind: std::io::ErrorKind::Interrupted,
+            },
+            1024,
+        )
+        .expect_err("EINTR exhaustion must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w5_11_scoped_sysfs_detects_canonical_host_root_aliases() {
+        let alias = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom("/."));
+        assert!(
+            alias.is_host_sysfs(),
+            "ScopedSysfs rooted at '/.' must be treated as host sysfs"
+        );
+        let double_slash = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom("//"));
+        assert!(
+            double_slash.is_host_sysfs(),
+            "ScopedSysfs rooted at '//' must be treated as host sysfs"
         );
     }
 }

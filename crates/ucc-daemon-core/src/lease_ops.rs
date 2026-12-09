@@ -161,7 +161,11 @@ impl LeaseManager {
         {
             return Err(LeaseError::InvalidBootClock);
         }
-        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        Self::prune_expired_locked_dual(
+            &mut st,
+            now_awake_ns,
+            Some(now_boot).filter(|b| b.boot_id != [0u8; 16]),
+        );
         let Some(existing) = st.leases.get(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
@@ -477,6 +481,7 @@ impl LeaseManager {
         now_awake_ns: Option<u64>,
         now_boot: Option<BootTimestamp>,
     ) -> bool {
+        let now_boot = now_boot.filter(|b| b.boot_id != [0u8; 16]);
         if let Some(now) = now_awake_ns {
             Self::is_lease_expired(&snap.handle, snap.deadline.as_ref(), now, now_boot)
         } else if let (Some(boot), Some(OpDeadline::Boot(bt))) = (now_boot, snap.deadline) {
@@ -491,6 +496,7 @@ impl LeaseManager {
         now_awake_ns: Option<u64>,
         now_boot: Option<BootTimestamp>,
     ) {
+        let now_boot = now_boot.filter(|b| b.boot_id != [0u8; 16]);
         if let Some(now) = now_awake_ns {
             Self::prune_expired_locked_dual(st, now, now_boot);
         } else if let Some(boot) = now_boot {
@@ -586,6 +592,7 @@ impl LeaseManager {
         now_awake_ns: u64,
         now_boot: Option<BootTimestamp>,
     ) -> bool {
+        let now_boot = now_boot.filter(|b| b.boot_id != [0u8; 16]);
         match deadline {
             Some(OpDeadline::Boot(bt)) => {
                 let boot_expired = now_boot.is_some_and(|bn| bt.is_expired_relative_to(bn));
@@ -610,6 +617,7 @@ impl LeaseManager {
         now_awake_ns: u64,
         now_boot: Option<BootTimestamp>,
     ) {
+        let now_boot = now_boot.filter(|b| b.boot_id != [0u8; 16]);
         if now_awake_ns < st.min_expiry_awake_ns && !(now_boot.is_some() && st.has_boot_deadlines) {
             return;
         }
@@ -676,6 +684,7 @@ impl LeaseManager {
         now_awake_ns: u64,
         now_boot: Option<BootTimestamp>,
     ) -> Vec<LeaseHandle> {
+        let now_boot = now_boot.filter(|b| b.boot_id != [0u8; 16]);
         if now_awake_ns < st.min_expiry_awake_ns && !(now_boot.is_some() && st.has_boot_deadlines) {
             return Vec::new();
         }

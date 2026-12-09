@@ -13,17 +13,17 @@ use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, AuthContext,
-    CallerPrincipal, CoreCommand, LeaseResource, PrivilegeLevel, TrustZone,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
+    LeaseResource,
 };
 use ucc_core::clock::BootTimestamp;
 
-use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
+use self::executor_leases::DispatchContext;
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
-    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, temp_fan_lease_key,
-    unbound_hw_error, ActionDispatchScope, DispatchInFlightGuard,
+    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
+    ActionDispatchScope, DispatchInFlightGuard,
 };
 use crate::state::{Observation, TransitionStatus};
 
@@ -144,72 +144,6 @@ impl ActionExecutor {
         }
         self.mark_reconcile_partial_degraded();
         Ok(applied_any)
-    }
-
-    pub(crate) fn reconcile_temp_fan_curves_io(
-        &self,
-        now_ns: u64,
-        now_boot: BootTimestamp,
-        degrade_on_error: bool,
-    ) -> Result<(), ActionError> {
-        let _fan_io = self
-            .fan_curves_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.read_only_preview.load(Ordering::Acquire) {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::ReadOnlyPreview,
-                "TempFanCurves reconciliation blocked in ReadOnlyPreview mode",
-            ));
-        }
-        let snap = self.state_store.load();
-        if self.is_exec_blocked(&snap) {
-            return Err(hardware_unavailable_error());
-        }
-        drop(snap);
-
-        let next_fan = self.lease_manager.effective_lease_dual(
-            &LeaseResource::TempFanCurves,
-            now_ns,
-            now_boot,
-        );
-        let cmd = if let Some(eff) = next_fan.as_ref() {
-            CoreCommand::ApplyFanProfiles {
-                fan_profiles_json: fan_profiles_json_from_lease(eff),
-            }
-        } else {
-            CoreCommand::RevertFanProfiles
-        };
-        let Some(port) = self.hardware_port.as_ref() else {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::CapabilityUnavailable,
-                "ActionHardwarePort is not bound on ActionExecutor",
-            ));
-        };
-        let internal_auth = AuthContext {
-            principal: CallerPrincipal::internal("lease_reconciler"),
-            granted: PrivilegeLevel::ManageHardware,
-            trust_zone: TrustZone::Zone1Core,
-        };
-        if let Err(err) = port.execute_domain_command(&cmd, &internal_auth, None, None, now_ns) {
-            if degrade_on_error {
-                self.mark_reconcile_partial_degraded();
-            }
-            return Err(err);
-        }
-        self.set_applied_temp_fan_key(temp_fan_lease_key(next_fan.as_ref()));
-
-        let post_io_now_ns = self.clock.awake_now().as_nanos();
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-            if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                *st.transition_status = TransitionStatus::Converged;
-            }
-        });
-        self.event_bus.notify_stream(rev);
-        Ok(())
     }
 
     pub(crate) fn dispatch_command(

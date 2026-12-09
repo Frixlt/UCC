@@ -326,3 +326,65 @@ fn w1_19_set_nvidia_power_offset_ssot_boundaries() {
         );
     }
 }
+
+#[test]
+fn w5_01_temporary_fan_curves_water_cooler_fan_zero_speed_requires_manage_hardware() {
+    let zero_curves = ucc_core::TemporaryFanCurves {
+        water_cooler_fan: vec![ucc_core::FanPoint::new(40, 0)],
+        ..Default::default()
+    };
+    let zero_value = serde_json::to_value(&zero_curves).expect("serialize TemporaryFanCurves");
+    let zero_json = serde_json::to_string(&zero_curves).expect("serialize TemporaryFanCurves");
+
+    let lease_req = temp_fan_curves_lease_request(zero_value);
+    assert_eq!(
+        lease_req.payload.required_privilege(),
+        PrivilegeLevel::ManageHardware,
+        "W5-01: AcquireLease(TempFanCurves) with 0% water_cooler_fan must require ManageHardware"
+    );
+
+    let apply_payload = ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+        fan_profiles_json: zero_json,
+    });
+    assert_eq!(
+        apply_payload.required_privilege(),
+        PrivilegeLevel::ManageHardware,
+        "W5-01: ApplyFanProfiles with 0% water_cooler_fan must require ManageHardware"
+    );
+
+    // Non-null, non-array water_cooler_fan must also fail-closed to ManageHardware.
+    let malformed_wc = temp_fan_curves_lease_request(json!({
+        "water_cooler_fan": "invalid"
+    }));
+    assert_eq!(
+        malformed_wc.payload.required_privilege(),
+        PrivilegeLevel::ManageHardware
+    );
+
+    // Non-zero water_cooler_fan curve remains Control tier.
+    let safe_curves = ucc_core::TemporaryFanCurves {
+        water_cooler_fan: vec![
+            ucc_core::FanPoint::new(40, 30),
+            ucc_core::FanPoint::new(80, 100),
+        ],
+        ..Default::default()
+    };
+    let safe_value = serde_json::to_value(&safe_curves).expect("serialize TemporaryFanCurves");
+    let safe_json = serde_json::to_string(&safe_curves).expect("serialize TemporaryFanCurves");
+
+    let safe_lease_req = temp_fan_curves_lease_request(safe_value);
+    assert_eq!(
+        safe_lease_req.payload.required_privilege(),
+        PrivilegeLevel::Control,
+        "W5-01: AcquireLease(TempFanCurves) with non-zero water_cooler_fan must remain Control"
+    );
+
+    let safe_apply_payload = ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+        fan_profiles_json: safe_json,
+    });
+    assert_eq!(
+        safe_apply_payload.required_privilege(),
+        PrivilegeLevel::Control,
+        "W5-01: ApplyFanProfiles with non-zero water_cooler_fan must remain Control"
+    );
+}
