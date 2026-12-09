@@ -300,6 +300,9 @@ fn f12_lease_revisions_temp_fan_curves_hw_port_and_zero_double_write_set_active_
         clear_count: AtomicUsize,
     }
     impl ActionHardwarePort for RecordingPort {
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
         fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
             self.applied_temps
                 .lock()
@@ -1033,6 +1036,9 @@ fn r5_2_set_active_profile_reapplies_underlying_session_lease_and_rolls_back_on_
         fail_temp: AtomicBool,
     }
     impl ActionHardwarePort for ProfilePort {
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
         fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
             if self.fail_temp.load(Ordering::SeqCst) {
                 return Err(ActionError::non_retryable(

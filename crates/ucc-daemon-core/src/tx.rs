@@ -34,6 +34,7 @@ pub struct ProfileTxEngine {
     cancel_check: Option<CancelCheckHook>,
     startup_journal_error: Option<String>,
     unresolved_resources: Mutex<BTreeSet<String>>,
+    owned_unknown_epoch: AtomicU64,
 }
 
 impl ProfileTxEngine {
@@ -42,18 +43,23 @@ impl ProfileTxEngine {
     #[must_use]
     pub fn new(state_store: Arc<StateStore>, journal: Arc<TxJournal>) -> Self {
         let initial_gen = state_store.load().desired.revisions.profile_gen;
-        let (start_tx_id, startup_journal_error, initial_unresolved) =
+        let (start_tx_id, startup_journal_error, initial_unresolved, initial_owned_unknown_epoch) =
             match journal.replay_and_recover_with_resources() {
                 Ok((report, unresolved_res)) => {
+                    let mut replay_owned_epoch = 0u64;
                     if !report.unresolved_tx_ids.is_empty() {
                         state_store.commit_transition(|st| {
+                            let claim = !st.has_latched_unknown();
                             st.applied.mode_reapply_pending = true;
                             st.applied.durability_unknown = true;
                             st.mark_unknown_outcome();
+                            if claim {
+                                replay_owned_epoch = st.unknown_outcome_epoch().saturating_add(1);
+                            }
                         });
                     }
                     match report.max_tx_id.checked_add(1) {
-                        Some(next) => (next.max(1), None, unresolved_res),
+                        Some(next) => (next.max(1), None, unresolved_res, replay_owned_epoch),
                         None => {
                             state_store.commit_transition(|st| {
                                 st.applied.mode_reapply_pending = true;
@@ -64,6 +70,7 @@ impl ProfileTxEngine {
                                 u64::MAX,
                                 Some("journal tx_id space exhausted".to_owned()),
                                 unresolved_res,
+                                0u64,
                             )
                         }
                     }
@@ -74,7 +81,7 @@ impl ProfileTxEngine {
                         st.applied.durability_unknown = true;
                         st.mark_unknown_outcome();
                     });
-                    (1, Some(err.to_string()), BTreeSet::new())
+                    (1, Some(err.to_string()), BTreeSet::new(), 0u64)
                 }
             };
         Self {
@@ -87,6 +94,7 @@ impl ProfileTxEngine {
             cancel_check: None,
             startup_journal_error,
             unresolved_resources: Mutex::new(initial_unresolved),
+            owned_unknown_epoch: AtomicU64::new(initial_owned_unknown_epoch),
         }
     }
 
@@ -380,7 +388,7 @@ impl ProfileTxEngine {
                     st.observed
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
-                st.mark_unknown_outcome();
+                self.mark_tx_unknown_outcome(st);
             });
             return TxExecutionReport {
                 tx_id,
@@ -534,7 +542,7 @@ impl ProfileTxEngine {
                 self.state_store.commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;
                     st.applied.durability_unknown = true;
-                    st.mark_unknown_outcome();
+                    self.mark_tx_unknown_outcome(st);
                 });
                 TxExecutionReport {
                     tx_id,
@@ -757,7 +765,7 @@ impl ProfileTxEngine {
                     .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
             }
             match outcome {
-                TxOutcome::Unknown => st.mark_unknown_outcome(),
+                TxOutcome::Unknown => self.mark_tx_unknown_outcome(st),
                 TxOutcome::PartiallyApplied => {
                     if matches!(
                         *st.transition_status,
@@ -784,6 +792,7 @@ impl ProfileTxEngine {
                             *st.transition_status = TransitionStatus::PartialDegraded;
                         }
                     } else if !st.applied.mode_reapply_pending
+                        && !st.has_latched_unknown()
                         && matches!(
                             *st.transition_status,
                             TransitionStatus::Converged | TransitionStatus::InProgress

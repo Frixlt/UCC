@@ -1918,3 +1918,293 @@ fn w12_05_run_compensation_clean_rollback_does_not_promote_converged_when_therma
         "clean rollback must NOT promote InProgress to Converged while thermal_safety is Emergency"
     );
 }
+
+// ===========================================================================
+// Wave 13 regressions (W13-01, W13-02, W13-03, W13-04)
+// ===========================================================================
+
+#[test]
+fn w13_01_unbound_hardware_port_rejects_deferred_set_active_profile_fail_closed() {
+    use ucc_daemon_core::UnboundHardwarePort;
+
+    struct TempOnlyPort;
+    impl ActionHardwarePort for TempOnlyPort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+    }
+
+    let unbound = UnboundHardwarePort;
+    let err = unbound
+        .persist_deferred_base_profile("silent")
+        .expect_err("UnboundHardwarePort must reject persist_deferred_base_profile fail-closed");
+    assert_eq!(err.code, ActionErrorCode::CapabilityUnavailable);
+
+    let store = running_store();
+    let leases = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let clock = Arc::new(MockDeterministicClock::new([0x13; 16], 10_000, 10_000, 0));
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&leases),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::default()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::new(TempOnlyPort),
+    );
+    let session = SessionIdentity::new(":1.0", 1, "uid:0");
+    let mut env1 = make_env(
+        1,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload: json!({"profile_id": "gaming"}),
+        }),
+        None,
+    );
+    env1.session = Some(session);
+    assert!(matches!(
+        exec.execute(env1).outcome,
+        ActionOutcome::Applied { .. }
+    ));
+
+    let set_base = exec.execute(make_env(
+        2,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "silent".into(),
+        }),
+        None,
+    ));
+    match set_base.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::CapabilityUnavailable);
+        }
+        other => panic!("expected Rejected(CapabilityUnavailable), got {other:?}"),
+    }
+    assert_eq!(store.load().desired.base_profile_id, "default");
+}
+
+#[test]
+fn w13_02_commit_persist_state_preserves_latched_unknown_status() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError,
+        TransitionStatus, TxJournal, TxRequest, TxStep,
+    };
+
+    struct OkStep;
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey("res_cpu".into())
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Bool(false))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::Bool(true),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx_w13_02.jsonl")));
+    let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| {
+        st.mark_unknown_outcome();
+    });
+    assert_eq!(store.load().transition_status, TransitionStatus::Unknown);
+
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+    let req = TxRequest {
+        target_profile_id: "p1".into(),
+        generation: 1,
+        expected_resource_rev: 0,
+        now_awake_ns: 1_000,
+        read_only_preview: false,
+        software_only: false,
+        steps: vec![Box::new(OkStep)],
+    };
+    let _ = engine.execute(req, || PersistOutcome::Durable);
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::Unknown,
+        "ProfileTxEngine::commit_persist_state must NOT clear latched TransitionStatus::Unknown"
+    );
+}
+
+#[test]
+fn w13_03_controller_success_does_not_overwrite_arbiter_degraded_health() {
+    use ucc_daemon_core::{ArbiterPriority, CpuDomainController, HardwareDomain, HardwareHealth};
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+
+    let panic_res = arbiter.execute_sync(
+        HardwareDomain::SysfsCpu,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| -> () { panic!("simulated cpu driver panic") },
+    );
+    assert!(panic_res.is_err());
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsCpu),
+        HardwareHealth::Degraded
+    );
+    store.commit_transition(|st| {
+        st.observed
+            .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Degraded);
+    });
+
+    let ctrl = CpuDomainController::new(Arc::clone(&arbiter), Arc::clone(&store));
+    ctrl.apply_cpu_policy(1_000, || Ok(()))
+        .expect("subsequent interactive write succeeds while degraded");
+    assert_eq!(
+        store.load().observed.domain_health.get("sysfs_cpu"),
+        Some(&HardwareHealth::Degraded),
+        "controller success must NOT overwrite arbiter-latched Degraded health with Healthy"
+    );
+}
+
+#[test]
+fn w13_04_deferred_set_active_profile_applies_temp_profile_before_persist() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct OrderedPort {
+        fail_apply: AtomicBool,
+        fail_persist: AtomicBool,
+        persist_calls: AtomicUsize,
+    }
+    impl ActionHardwarePort for OrderedPort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            if self.fail_apply.load(Ordering::SeqCst) {
+                Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "apply_temp_profile failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.persist_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_persist.load(Ordering::SeqCst) {
+                Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "disk write failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let store = running_store();
+    let leases = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let clock = Arc::new(MockDeterministicClock::new([0x14; 16], 10_000, 10_000, 0));
+    let port = Arc::new(OrderedPort {
+        fail_apply: AtomicBool::new(false),
+        fail_persist: AtomicBool::new(false),
+        persist_calls: AtomicUsize::new(0),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&leases),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::default()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    );
+
+    let session = SessionIdentity::new(":1.0", 1, "uid:0");
+    let mut env1 = make_env(
+        1,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload: json!({"profile_id": "session_p"}),
+        }),
+        None,
+    );
+    env1.session = Some(session);
+    assert!(matches!(
+        exec.execute(env1).outcome,
+        ActionOutcome::Applied { .. }
+    ));
+
+    let env2 = make_env(
+        2,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({"profile_id": "bound_p"}),
+        }),
+        None,
+    );
+    assert!(matches!(
+        exec.execute(env2).outcome,
+        ActionOutcome::Applied { .. }
+    ));
+
+    // Case 1: apply_temp_profile fails -> persist_deferred_base_profile MUST NOT be called.
+    port.fail_apply.store(true, Ordering::SeqCst);
+    let res1 = exec.execute(make_env(
+        3,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "silent".into(),
+        }),
+        None,
+    ));
+    assert!(matches!(res1.outcome, ActionOutcome::Rejected(_)));
+    assert_eq!(
+        port.persist_calls.load(Ordering::SeqCst),
+        0,
+        "persist_deferred_base_profile must NOT run before apply_temp_profile succeeds"
+    );
+
+    // Case 2: apply_temp_profile succeeds, persist_deferred_base_profile fails -> PartiallyApplied.
+    port.fail_apply.store(false, Ordering::SeqCst);
+    port.fail_persist.store(true, Ordering::SeqCst);
+    let res2 = exec.execute(make_env(
+        4,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "silent".into(),
+        }),
+        None,
+    ));
+    assert!(
+        matches!(res2.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "expected PartiallyApplied when apply_temp_profile mutated hw but persist failed, got {:?}",
+        res2.outcome
+    );
+    assert_eq!(store.load().desired.base_profile_id, "default");
+    assert_eq!(store.load().desired.active_profile_id, "session_p");
+}

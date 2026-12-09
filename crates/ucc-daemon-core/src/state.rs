@@ -548,6 +548,11 @@ impl StateTransition<'_> {
         *self.transition_status == TransitionStatus::Unknown
             && (self.unknown_outcome_epoch > 0 || self.unknown_outcome_marked)
     }
+
+    #[inline]
+    pub(crate) fn unknown_outcome_epoch(&self) -> u64 {
+        self.unknown_outcome_epoch
+    }
 }
 
 /// Outcome of a P4 telemetry observation patch (`M16 §1.3`).

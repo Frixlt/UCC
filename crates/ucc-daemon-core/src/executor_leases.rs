@@ -725,10 +725,15 @@ impl ActionExecutor {
             } else {
                 None
             };
+            let (fan_now_ns, fan_now_boot) = if _late_fan_io.is_some() {
+                (self.clock.awake_now().as_nanos(), self.clock.boot_now())
+            } else {
+                (now_ns, now_boot)
+            };
             let next_fan = self.lease_manager.effective_lease_dual(
                 &LeaseResource::TempFanCurves,
-                now_ns,
-                now_boot,
+                fan_now_ns,
+                fan_now_boot,
             );
             let target_key = temp_fan_lease_key(next_fan.as_ref());
             if target_key != self.applied_temp_fan_key() {
@@ -746,7 +751,7 @@ impl ActionExecutor {
                         &ctx.auth,
                         ctx.session.as_ref(),
                         ctx.lease.as_ref(),
-                        now_ns,
+                        fan_now_ns,
                     )
                 } else {
                     Err(unbound_hw_error(&ctx.action_id))

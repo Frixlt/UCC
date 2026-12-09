@@ -366,3 +366,157 @@ fn round6_apply_cpu_profile_rolls_back_max_freq_and_online_cores_on_epp_error() 
         "2400000"
     );
 }
+
+#[test]
+fn w13_06_acpi_cpufreq_no_turbo_disables_boost_and_validates_drift() {
+    use ucc_core::profile::UccProfile;
+    use ucc_hardware::cpu::CpuWorker;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let cpu0 = root.join("cpu0/cpufreq");
+    let cpufreq = root.join("cpufreq");
+    std::fs::create_dir_all(&cpu0).unwrap();
+    std::fs::create_dir_all(&cpufreq).unwrap();
+
+    std::fs::write(root.join("possible"), "0\n").unwrap();
+    std::fs::write(root.join("present"), "0\n").unwrap();
+    std::fs::write(root.join("online"), "0\n").unwrap();
+    std::fs::write(cpu0.join("scaling_driver"), "acpi-cpufreq\n").unwrap();
+    std::fs::write(
+        cpu0.join("scaling_available_governors"),
+        "powersave performance\n",
+    )
+    .unwrap();
+    std::fs::write(cpu0.join("scaling_governor"), "powersave\n").unwrap();
+    std::fs::write(cpu0.join("cpuinfo_min_freq"), "800000\n").unwrap();
+    std::fs::write(cpu0.join("cpuinfo_max_freq"), "3600000\n").unwrap();
+    std::fs::write(cpu0.join("scaling_min_freq"), "800000\n").unwrap();
+    std::fs::write(cpu0.join("scaling_max_freq"), "3600000\n").unwrap();
+    std::fs::write(
+        cpu0.join("scaling_available_frequencies"),
+        "3600000 2400000 800000\n",
+    )
+    .unwrap();
+    std::fs::write(cpufreq.join("boost"), "1\n").unwrap();
+
+    let mut worker = CpuWorker::new(root);
+    let mut profile = UccProfile::new("w13", "w13");
+    profile.cpu.governor = "powersave".into();
+    profile.cpu.no_turbo = true;
+    profile.cpu.max_freq_khz = None;
+
+    worker
+        .apply_cpu_profile(&profile)
+        .expect("apply acpi-cpufreq profile");
+    assert_eq!(
+        std::fs::read_to_string(cpufreq.join("boost"))
+            .unwrap()
+            .trim(),
+        "0",
+        "acpi-cpufreq must disable cpufreq/boost when profile.cpu.no_turbo is true"
+    );
+    assert!(worker.validate_cpu_freq(&profile));
+
+    // Simulate external service re-enabling boost -> validate_cpu_freq must detect drift.
+    std::fs::write(cpufreq.join("boost"), "1\n").unwrap();
+    assert!(
+        !worker.validate_cpu_freq(&profile),
+        "validate_cpu_freq must detect cpufreq/boost drift on acpi-cpufreq"
+    );
+}
+
+#[test]
+fn w13_07_and_08_topology_preserves_cache_on_transient_error_and_skips_phantom_possible_cpus() {
+    use ucc_hardware::cpu::CpuTopology;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    // No `present` file, only `possible = "0-7"`, while only cpu0 and cpu1 directories exist.
+    std::fs::write(root.join("possible"), "0-7\n").unwrap();
+    std::fs::create_dir_all(root.join("cpu0/topology")).unwrap();
+    std::fs::create_dir_all(root.join("cpu1/topology")).unwrap();
+    std::fs::write(root.join("cpu0/topology/core_id"), "0\n").unwrap();
+    std::fs::write(root.join("cpu0/topology/thread_siblings_list"), "0-1\n").unwrap();
+    std::fs::write(root.join("cpu1/online"), "1\n").unwrap();
+    std::fs::write(root.join("cpu1/topology/core_id"), "0\n").unwrap();
+    std::fs::write(root.join("cpu1/topology/thread_siblings_list"), "0-1\n").unwrap();
+
+    let mut topo = CpuTopology::new(root);
+    let infos1 = topo.read();
+    assert_eq!(
+        infos1.len(),
+        2,
+        "fallback to `possible` must skip phantom cpu2..cpu7 without cpuN directories"
+    );
+    assert_eq!(infos1[1].physical_core, 0);
+    assert_eq!(infos1[1].siblings, "0-1");
+
+    // Simulate transient removal of cpu1/topology/* while cpu1/online still reads "1".
+    std::fs::remove_file(root.join("cpu1/topology/core_id")).unwrap();
+    std::fs::remove_file(root.join("cpu1/topology/thread_siblings_list")).unwrap();
+
+    let infos2 = topo.read();
+    assert_eq!(infos2.len(), 2);
+    assert_eq!(
+        infos2[1].physical_core, 0,
+        "transient topology read failure must preserve cached physical_core"
+    );
+    assert_eq!(
+        infos2[1].siblings, "0-1",
+        "transient topology read failure must preserve cached siblings"
+    );
+}
+
+#[test]
+fn w13_09_validate_cpu_freq_detects_hwp_dynamic_boost_drift() {
+    use ucc_core::profile::UccProfile;
+    use ucc_hardware::cpu::CpuWorker;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let cpu0 = root.join("cpu0/cpufreq");
+    let pstate = root.join("intel_pstate");
+    std::fs::create_dir_all(&cpu0).unwrap();
+    std::fs::create_dir_all(&pstate).unwrap();
+
+    std::fs::write(root.join("possible"), "0\n").unwrap();
+    std::fs::write(root.join("present"), "0\n").unwrap();
+    std::fs::write(root.join("online"), "0\n").unwrap();
+    std::fs::write(cpu0.join("scaling_driver"), "intel_pstate\n").unwrap();
+    std::fs::write(
+        cpu0.join("scaling_available_governors"),
+        "powersave performance\n",
+    )
+    .unwrap();
+    std::fs::write(cpu0.join("scaling_governor"), "powersave\n").unwrap();
+    std::fs::write(cpu0.join("cpuinfo_min_freq"), "800000\n").unwrap();
+    std::fs::write(cpu0.join("cpuinfo_max_freq"), "4500000\n").unwrap();
+    std::fs::write(cpu0.join("scaling_min_freq"), "800000\n").unwrap();
+    std::fs::write(cpu0.join("scaling_max_freq"), "4500000\n").unwrap();
+    std::fs::write(pstate.join("no_turbo"), "0\n").unwrap();
+    std::fs::write(pstate.join("hwp_dynamic_boost"), "0\n").unwrap();
+
+    let mut worker = CpuWorker::new(root);
+    let mut profile = UccProfile::new("w13", "w13");
+    profile.cpu.governor = "powersave".into();
+    profile.cpu.hwp_dynamic_boost = true;
+
+    worker
+        .apply_cpu_profile(&profile)
+        .expect("apply intel_pstate profile");
+    assert_eq!(
+        std::fs::read_to_string(pstate.join("hwp_dynamic_boost"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    assert!(worker.validate_cpu_freq(&profile));
+
+    // External drift resets hwp_dynamic_boost back to 0.
+    std::fs::write(pstate.join("hwp_dynamic_boost"), "0\n").unwrap();
+    assert!(
+        !worker.validate_cpu_freq(&profile),
+        "validate_cpu_freq must detect intel_pstate/hwp_dynamic_boost drift"
+    );
+}

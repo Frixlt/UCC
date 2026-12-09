@@ -59,8 +59,9 @@ pub trait ActionHardwarePort: Send + Sync {
 
     /// Validates and persists a base profile selection (`SetActiveProfile`) that is deferred
     /// without hardware writes while an overriding `TempProfile` lease is active (`W12-06`).
-    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
-        Ok(())
+    fn persist_deferred_base_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        let _ = profile_id;
+        Err(unbound_error("core.profile.set_active"))
     }
 
     /// Executes any of the 26 hardware/config domain `CoreCommand` variants (profiles, fan curves,

@@ -192,9 +192,11 @@ impl CpuWorker {
             let _ = self
                 .cpu_ctrl
                 .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
-            let _ = self
-                .cpu_ctrl
-                .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
+            let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+                None,
+                false,
+                &mut freq_snapshots,
+            );
         }
 
         // 4. Resolve and apply governor
@@ -320,6 +322,7 @@ impl CpuWorker {
         }
         if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
             cpu.max_freq_khz.map(|f| f as i64),
+            cpu.no_turbo,
             &mut freq_snapshots,
         ) {
             rollback_pstate(&self.cpu_ctrl);
@@ -370,9 +373,11 @@ impl CpuWorker {
         let _ = self
             .cpu_ctrl
             .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
-        let _ = self
-            .cpu_ctrl
-            .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
+        let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+            None,
+            false,
+            &mut freq_snapshots,
+        );
 
         // Restore default governor before EPP so intel_pstate does not reject EPP with EBUSY
         if let Some(ref default_gov) = self.system_default_governor {
@@ -427,6 +432,11 @@ impl CpuWorker {
         let cur_no_turbo = self.cpu_ctrl.read_intel_pstate_no_turbo();
         if let Some(nt) = cur_no_turbo {
             if nt != cpu.no_turbo {
+                return false;
+            }
+        }
+        if let Some(hwp) = self.cpu_ctrl.read_intel_hwp_dynamic_boost() {
+            if hwp != cpu.hwp_dynamic_boost {
                 return false;
             }
         }
@@ -593,6 +603,39 @@ impl CpuWorker {
                                 "CpuWorker: Core {} max freq mismatch or missing nodes",
                                 core.core_index
                             );
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cur_no_turbo.is_none() && self.cpu_ctrl.has_boost() {
+            if let Some(first_core) = self.cpu_ctrl.first_online_core() {
+                let driver = cached_driver
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| first_core.read_scaling_driver());
+                if driver.as_deref() == Some("acpi-cpufreq") {
+                    if let Some(cur_boost) = self.cpu_ctrl.read_boost() {
+                        let expected_boost = if cpu.no_turbo {
+                            false
+                        } else {
+                            match cpu.max_freq_khz {
+                                None => true,
+                                Some(req) => {
+                                    let snap = CoreFreqSnapshot::read(first_core, false);
+                                    let max_freq = snap.cpuinfo_max.unwrap_or(0);
+                                    let max_avail = snap
+                                        .available_freqs
+                                        .as_ref()
+                                        .and_then(|v| v.iter().copied().max())
+                                        .unwrap_or(max_freq);
+                                    (req as i64) > max_avail as i64
+                                }
+                            }
+                        };
+                        if cur_boost != expected_boost {
                             return false;
                         }
                     }

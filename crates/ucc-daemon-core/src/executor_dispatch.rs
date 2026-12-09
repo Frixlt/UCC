@@ -625,16 +625,6 @@ impl ActionExecutor {
         };
 
         if let Some(temp_id) = overriding_temp_id {
-            if let Err(err) = port.persist_deferred_base_profile(&profile_id) {
-                let (post_ns, post_boot) =
-                    (self.clock.awake_now().as_nanos(), self.clock.boot_now());
-                self.lease_manager.restore_removed_snapshots_at_dual(
-                    revoked_profile_bound,
-                    Some(post_ns),
-                    Some(post_boot),
-                );
-                return ActionOutcome::Rejected(err);
-            }
             let needs_hw_apply = cur_active != temp_id;
             if needs_hw_apply {
                 let prev_unknown = self.snapshot_unknown_cursor();
@@ -653,6 +643,34 @@ impl ActionExecutor {
                     );
                     return ActionOutcome::Rejected(err);
                 }
+            }
+            if let Err(err) = port.persist_deferred_base_profile(&profile_id) {
+                if !needs_hw_apply {
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
+                    return ActionOutcome::Rejected(err);
+                }
+                let post_ns = self.clock.awake_now().as_nanos();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    st.desired.active_profile_id = temp_id.clone();
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                });
+                self.mark_reconcile_partial_degraded();
+                let post_snap = self.state_store.load();
+                return ActionOutcome::PartiallyApplied {
+                    details: json!({
+                        "generation": rev,
+                        "active_profile_id": temp_id,
+                        "persist_error": err.message,
+                        "transition_status": post_snap.transition_status.as_str(),
+                    }),
+                };
             }
             let post_io_now_ns = self.clock.awake_now().as_nanos();
             let post_io_now_boot = self.clock.boot_now();

@@ -52,6 +52,21 @@ impl ProfileTxEngine {
         }
     }
 
+    pub(super) fn mark_tx_unknown_outcome(&self, st: &mut crate::state::StateTransition<'_>) {
+        let cur_owned = self.owned_unknown_epoch.load(Ordering::Acquire);
+        let claim =
+            !st.has_latched_unknown() || (cur_owned > 0 && st.unknown_outcome_epoch() == cur_owned);
+        st.mark_unknown_outcome();
+        if claim {
+            self.owned_unknown_epoch.store(
+                st.unknown_outcome_epoch().saturating_add(1),
+                Ordering::Release,
+            );
+        } else {
+            self.owned_unknown_epoch.store(0, Ordering::Release);
+        }
+    }
+
     pub(super) fn commit_persist_state(
         &self,
         req: &TxRequest,
@@ -102,7 +117,7 @@ impl ProfileTxEngine {
             }
             if force_durability_unknown {
                 st.applied.durability_unknown = true;
-                st.mark_unknown_outcome();
+                self.mark_tx_unknown_outcome(st);
             } else if any_hw_applied
                 && is_newest_desired
                 && is_newest_committed
@@ -131,15 +146,24 @@ impl ProfileTxEngine {
                 ) {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if !force_durability_unknown
-                && !pending
-                && (any_hw_applied
-                    || matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    ))
-            {
-                *st.transition_status = TransitionStatus::Converged;
+            } else if !force_durability_unknown && !pending {
+                let tx_owned_epoch = self.owned_unknown_epoch.load(Ordering::Acquire);
+                let own_unknown_reconciled = all_unresolved_cleared
+                    && any_hw_applied
+                    && tx_owned_epoch > 0
+                    && st.unknown_outcome_epoch() == tx_owned_epoch;
+                if (!st.has_latched_unknown() || own_unknown_reconciled)
+                    && (any_hw_applied
+                        || matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        ))
+                {
+                    *st.transition_status = TransitionStatus::Converged;
+                    if own_unknown_reconciled {
+                        self.owned_unknown_epoch.store(0, Ordering::Release);
+                    }
+                }
             }
         });
         (pending, dur_unknown)
@@ -254,7 +278,7 @@ impl ProfileTxEngine {
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
                 if outcome == TxOutcome::Unknown {
-                    st.mark_unknown_outcome();
+                    self.mark_tx_unknown_outcome(st);
                 } else if any_mutated
                     && matches!(
                         *st.transition_status,
@@ -427,7 +451,7 @@ impl ProfileTxEngine {
                             HardwareHealth::Unknown,
                         );
                     }
-                    st.mark_unknown_outcome();
+                    self.mark_tx_unknown_outcome(st);
                 } else if (prior_comp_failure
                     || has_reconcile_work
                     || prior_uncompensated_superseded)

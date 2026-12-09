@@ -90,12 +90,15 @@ impl CpuTopology {
         let mut result = Vec::new();
 
         // Read present cores (fallback to possible if present is unavailable)
-        let present_ids = self
-            .read_id_list("present")
-            .or_else(|| self.read_id_list("possible"))
-            .unwrap_or_default();
+        let (present_ids, from_possible) = match self.read_id_list("present") {
+            Some(ids) => (ids, false),
+            None => (self.read_id_list("possible").unwrap_or_default(), true),
+        };
 
         for id in present_ids {
+            if from_possible && !self.root_path.join(format!("cpu{id}")).is_dir() {
+                continue;
+            }
             let (hotplug, online) = match self.read_node(&format!("cpu{id}/online")) {
                 Ok(content) => (true, parse_bool_str(&content).unwrap_or(false)),
                 Err(SysfsError::NotFound(_)) => (false, true),
@@ -127,8 +130,16 @@ impl CpuTopology {
             let cached = self.cache.entry(id).or_default();
 
             if online {
-                cached.physical_core = Some(core_id_val.unwrap_or(id));
-                cached.siblings = siblings_val.unwrap_or_else(|| id.to_string());
+                if let Some(cid) = core_id_val {
+                    cached.physical_core = Some(cid);
+                } else if cached.physical_core.is_none() {
+                    cached.physical_core = Some(id);
+                }
+                if let Some(sib) = siblings_val {
+                    cached.siblings = sib;
+                } else if cached.siblings.is_empty() {
+                    cached.siblings = id.to_string();
+                }
                 if let Some(t) = probed_type {
                     cached.core_type = t;
                     cached.probed = true;
