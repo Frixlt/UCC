@@ -17,8 +17,8 @@ override_dh_auto_clean:
 	rm -rf "$(RUST_TARGET_DIR)"
 
 override_dh_auto_configure:
+	# Keep dh_auto_configure default (-DCMAKE_BUILD_TYPE=None) so dpkg-buildflags / DEB_BUILD_OPTIONS=noopt win.
 	dh_auto_configure -- \
-		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
 		-DBUILD_GUI=ON \
 		-DBUILD_TRAY=OFF \
 		-DBUILD_GNOME=ON \
