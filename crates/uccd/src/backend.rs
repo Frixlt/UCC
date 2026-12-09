@@ -1240,7 +1240,20 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        if self.write_aborted_by_shutdown()
+        self.set_webcam_internal_checked(enabled, false)
+    }
+
+    pub(super) fn set_webcam_internal_checked(
+        &self,
+        enabled: bool,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let shutdown_aborted = if allow_during_shutdown_rollback {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+        } else {
+            self.write_aborted_by_shutdown()
+        };
+        if shutdown_aborted
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.webcam_sw_available_impl()
@@ -3454,5 +3467,71 @@ impl LiveUccdBackend {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod r4_w3_2_tests {
+    use super::*;
+    use ucc_hardware::{
+        DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs, PlatformBackendKind,
+        PlatformCapabilities, PlatformWrite,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r4_w3_2_webcam_rollback_allowed_during_graceful_shutdown_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let caps = PlatformCapabilities {
+            backend: PlatformBackendKind::Mock,
+            device: DeviceCapabilities {
+                vendor: DeviceVendor::Uniwill,
+                number_of_fans: 2,
+                webcam_switch: true,
+                ..Default::default()
+            },
+            tdp_channels: 3,
+            perf_profiles_available: 3,
+        };
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestWebcamRollback".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+        assert!(backend.set_webcam_internal(false));
+        platform.clear_journal();
+
+        backend.begin_shutdown();
+        // Normal writes abort once graceful shutdown starts, while rollback writes remain
+        // permitted until `shutdown_wait_expired` is set.
+        assert!(
+            !backend.set_webcam_internal(true),
+            "normal webcam write must abort during graceful shutdown"
+        );
+        assert!(
+            backend.set_webcam_internal_checked(true, true),
+            "rollback webcam restore must succeed while graceful shutdown rollback window is open"
+        );
+        assert!(
+            platform.journal().contains(&PlatformWrite::SetWebcam(true)),
+            "rollback must write SetWebcam(true) to platform"
+        );
+
+        backend.mark_shutdown_wait_expired();
+        assert!(
+            !backend.set_webcam_internal_checked(false, true),
+            "rollback webcam restore must abort once shutdown_wait_expired is set"
+        );
     }
 }

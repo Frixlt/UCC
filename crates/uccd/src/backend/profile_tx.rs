@@ -103,7 +103,10 @@ impl LiveUccdBackend {
             }
             if profile.webcam.use_status
                 && self.webcam_sw_available_impl()
-                && !self.set_webcam_internal(profile.webcam.status)
+                && !self.set_webcam_internal_checked(
+                    profile.webcam.status,
+                    allow_during_shutdown_rollback,
+                )
             {
                 device_ok = false;
             }

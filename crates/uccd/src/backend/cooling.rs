@@ -2101,52 +2101,70 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
         {
             return;
         }
-        let _cooler_guard = self.lock_mutex(&self.cooler_controller);
-        if self.is_ec_poisoned() {
-            return;
-        }
         if enabled
-            && (self.write_aborted_by_shutdown()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.water_cooler_connected.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+            && (!self.water_cooler_connected.load(Ordering::SeqCst)
                 || self.facade.is_profile_journal_blocked())
         {
             return;
         }
-        let level = if enabled {
-            match self.platform.read_pwup_level() {
-                Ok(raw) if raw > 0 => raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL),
-                Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
-                Err(err) => {
-                    debug!(
-                        "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
-                    );
-                    1
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let _cooler_guard = self.lock_mutex(&self.cooler_controller);
+                if self.is_ec_poisoned()
+                    || self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    return;
                 }
-            }
-        } else {
-            0
-        };
-        match self.platform.set_pwup(enabled, level) {
-            Ok(()) => {
-                self.invalidate_nvml_power_caches();
-                debug!(
-                    enabled,
-                    level, "Updated platform PWUP state for water cooler"
-                );
-            }
-            Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
-            Err(err) => {
-                warn!(
-                    enabled,
-                    level, "Failed to update platform PWUP state: {err}"
-                );
-            }
-        }
+                if enabled
+                    && (!self.water_cooler_connected.load(Ordering::SeqCst)
+                        || self.facade.is_profile_journal_blocked())
+                {
+                    return;
+                }
+                let level = if enabled {
+                    match self.platform.read_pwup_level() {
+                        Ok(raw) if raw > 0 => {
+                            raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL)
+                        }
+                        Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
+                        Err(err) => {
+                            debug!(
+                                "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
+                            );
+                            1
+                        }
+                    }
+                } else {
+                    0
+                };
+                match self.platform.set_pwup(enabled, level) {
+                    Ok(()) => {
+                        self.invalidate_nvml_power_caches();
+                        debug!(
+                            enabled,
+                            level, "Updated platform PWUP state for water cooler"
+                        );
+                    }
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        warn!(
+                            enabled,
+                            level, "Failed to update platform PWUP state: {err}"
+                        );
+                    }
+                }
+            },
+        );
     }
 
     pub fn set_cooler_connected_state(&self, connected: bool) {
@@ -2211,7 +2229,7 @@ async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     let b = Arc::clone(backend);
     if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
         if let Some(_guard) = b.enter_worker_hw_op() {
-            if !enabled || !b.cooler_suspending.load(Ordering::SeqCst) {
+            if !b.cooler_suspending.load(Ordering::SeqCst) {
                 b.sync_water_cooler_pwup(enabled);
             }
         }
@@ -2264,10 +2282,10 @@ pub async fn run_water_cooler_ble_loop(
                     cooler.on_disconnected();
                 }
             }
+            // P0 suspend handoff (`on_system_suspend_epoch`) already fenced EC and cleared
+            // PWUP via the P0 triad; never issue an extra EC write while `cooler_suspending`
+            // is active.
             let was_connected = backend.water_cooler_connected.swap(false, Ordering::SeqCst);
-            if was_connected || had_session {
-                sync_wc_pwup_blocking(&backend, false).await;
-            }
             if was_connected {
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),

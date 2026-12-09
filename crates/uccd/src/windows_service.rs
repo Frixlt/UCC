@@ -647,12 +647,12 @@ impl Drop for BackendShutdownGuard<'_> {
         self.backend.begin_shutdown();
         let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
         if !self.backend.wait_in_flight_hw_ops_until(deadline) {
+            self.backend.mark_shutdown_wait_expired();
             tracing::warn!(
                 "Windows service backend shutdown timed out waiting for in-flight hardware ops; running emergency EC handoff"
             );
             self.backend.emergency_ec_handoff();
-        }
-        if let Err(err) = self.backend.shutdown_checked() {
+        } else if let Err(err) = self.backend.shutdown_checked() {
             tracing::error!(
                 error = %err,
                 "Windows service backend shutdown reported P0 hardware handoff failure"
@@ -1199,3 +1199,65 @@ pub use win32_scm::{
     bind_active_service_backend, run_windows_service, run_windows_service_with_readiness,
     ActiveServiceBackendGuard, Win32ServiceStatusReporter,
 };
+
+#[cfg(test)]
+mod r3_w3_1_tests {
+    use super::*;
+    use crate::{LidPolicyConfig, UccdDependencies};
+    use std::sync::Arc;
+    use ucc_config::ConfigManager;
+    use ucc_hardware::{
+        MockPlatformBackend, MockSysfs, PlatformBackend, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r3_w3_1_backend_shutdown_guard_timeout_marks_expired_and_skips_shutdown_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(MockPlatformBackend::uniwill_default());
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestWinSvcTimeout".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+
+        // Hold both an in-flight worker hardware op guard and `cooler_controller` mutex:
+        // if BackendShutdownGuard::drop fell through to `shutdown_checked()` after timing
+        // out, it would deadlock on `cooler_controller` instead of returning after
+        // `mark_shutdown_wait_expired()` + `emergency_ec_handoff()`.
+        let _hw_guard = backend
+            .enter_worker_hw_op()
+            .expect("worker hw op guard should be acquired before shutdown");
+        let _cooler_lock = backend
+            .cooler_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        platform.clear_journal();
+
+        {
+            let _shutdown_guard = BackendShutdownGuard { backend: &backend };
+        }
+
+        assert!(
+            backend
+                .shutdown_wait_expired
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "BackendShutdownGuard::drop must mark shutdown_wait_expired on drain timeout"
+        );
+        let journal = platform.journal();
+        assert!(
+            journal.contains(&ucc_hardware::PlatformWrite::SetFansAuto),
+            "emergency_ec_handoff must still release fans to EC auto: {journal:?}"
+        );
+    }
+}

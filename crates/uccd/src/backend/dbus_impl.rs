@@ -39,7 +39,7 @@ impl LiveUccdBackend {
     /// re-entry returns `None` (fail-closed) to prevent AB-BA deadlocks (`R10-W4-3`).
     /// Also returns `None` without running `op` when the domain is `Poisoned`, ownership is
     /// `Fenced`/`Revoking`, or the arbiter rejects/times out the admission.
-    fn run_arbited_write<T>(
+    pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,

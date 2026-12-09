@@ -1966,3 +1966,42 @@ fn r3_1_p0_pwup_panic_returns_err_runs_cleanup_and_fails_handoff_guard() {
         "unexpected handoff_guard failure reason: {handoff_err}"
     );
 }
+
+#[test]
+fn r4_w3_1_sync_water_cooler_pwup_blocked_during_suspend_fence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    platform.set_pwup(true, 3).expect("seed mock pwup level");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestPwupSuspendFence".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.set_cooler_connected_state(true);
+
+    // Enter P0 suspend fence (runs P0 triad including SetPwup(false, 0)).
+    backend.on_system_suspend();
+    platform.clear_journal();
+
+    // Late cooler disconnect/PWUP clear during suspend MUST NOT write to EC behind the P0 fence.
+    backend.set_cooler_connected_state(false);
+    let journal = platform.journal();
+    assert!(
+        !journal
+            .iter()
+            .any(|w| matches!(w, ucc_hardware::PlatformWrite::SetPwup { .. })),
+        "SetPwup must not bypass P0 suspend fence while suspended: {journal:?}"
+    );
+}
