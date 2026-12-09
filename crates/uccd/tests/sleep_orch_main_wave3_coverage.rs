@@ -108,7 +108,7 @@ impl PlatformBackend for Wave3Platform {
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         if let Some(notify) = self.on_set_fans_auto_notify.lock().unwrap().clone() {
-            notify.notify_waiters();
+            notify.notify_one();
         }
         let delay = self.delay_set_fans_auto_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -385,7 +385,13 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
 #[test]
 fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
     let unshare_ok = Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", "mount -t tmpfs tmpfs /run"])
+        .args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            "mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices)",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1013,7 +1019,9 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
             rt1.shutdown(Duration::from_secs(3)).await;
         });
 
-        fan_auto_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), fan_auto_started.notified())
+            .await
+            .expect("timed out waiting for set_fans_auto notification");
 
         let tmp2 = tempfile::tempdir().unwrap();
         let h2 = build_harness(tmp2.path(), None, LidPolicyConfig::default());
@@ -1139,6 +1147,7 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
 
 #[tokio::test]
 async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() {
+    let _bus_guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(
         tmp.path(),

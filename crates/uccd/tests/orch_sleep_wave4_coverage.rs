@@ -1091,7 +1091,7 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
             "-m",
             "sh",
             "-c",
-            "mount -t tmpfs tmpfs /mnt && command -v dbus-run-session >/dev/null",
+            "[ -e /usr/bin/systemctl ] && mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices) && command -v dbus-run-session >/dev/null",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1148,6 +1148,8 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
     .to_string();
     fs::write(xdg_cfg_dir.join("ucc/settings.json"), &settings_json).unwrap();
     fs::write(etc_ucc_dir.join("settings.json"), &settings_json).unwrap();
+    let empty_wakeup = ns_root.join("empty_acpi_wakeup");
+    fs::write(&empty_wakeup, "").unwrap();
 
     // Fake systemctl script driven by FAKE_SYSTEMCTL_MODE.
     let fake_systemctl = tmp.path().join("fake_systemctl.sh");
@@ -1316,6 +1318,9 @@ fi
 if [ -d /etc/ucc ]; then
     mount --bind "$FAKE_ETC_UCC" /etc/ucc
 fi
+if [ -f /proc/acpi/wakeup ]; then
+    mount --bind "$EMPTY_ACPI_WAKEUP" /proc/acpi/wakeup
+fi
 exec dbus-run-session -- "$DRIVER_SCRIPT"
 "#;
 
@@ -1325,6 +1330,7 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
         .env("FAKE_SYSTEMCTL", &fake_systemctl)
         .env("FAKE_RUN_DIR", &run_dir)
         .env("FAKE_ETC_UCC", &etc_ucc_dir)
+        .env("EMPTY_ACPI_WAKEUP", &empty_wakeup)
         .env("XDG_CFG_DIR", &xdg_cfg_dir)
         .env("XDG_CONFIG_HOME", &xdg_cfg_dir)
         .env("UCCD_RT_DIR", &uccd_rt_dir)
