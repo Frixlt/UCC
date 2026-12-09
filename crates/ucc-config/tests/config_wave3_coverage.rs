@@ -34,6 +34,7 @@ use ucc_config::platform_paths::{resolve_platform_paths, PathPlatform};
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+#[cfg(unix)]
 #[test]
 fn open_nofollow_read_rejects_root_path_without_file_name() {
     // Path "/" has no file_name(), hitting InvalidInput in open_nofollow_read_unix.

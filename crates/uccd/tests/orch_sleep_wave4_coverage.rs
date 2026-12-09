@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use ucc_config::ConfigManager;
@@ -49,11 +49,15 @@ fn init_tracing() {
 // Configurable mock PlatformBackend, Sysfs, Clock & LightingTransport
 // ---------------------------------------------------------------------------
 
+type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
+
 struct Wave4Platform {
     inner: MockPlatformBackend,
     override_kind: Option<PlatformBackendKind>,
     delay_set_fans_auto_ms: AtomicUsize,
     on_set_fans_auto_notify: Mutex<Option<Arc<Notify>>>,
+    set_fans_auto_release: Mutex<Option<ReleaseGate>>,
+    on_set_fans_auto_finished: Mutex<Option<Arc<Notify>>>,
     wmi_queue: Mutex<VecDeque<UwccWmiEvent>>,
     wmi_polled_count: AtomicUsize,
     wmi_notify_at: AtomicUsize,
@@ -68,6 +72,8 @@ impl Wave4Platform {
             override_kind: None,
             delay_set_fans_auto_ms: AtomicUsize::new(0),
             on_set_fans_auto_notify: Mutex::new(None),
+            set_fans_auto_release: Mutex::new(None),
+            on_set_fans_auto_finished: Mutex::new(None),
             wmi_queue: Mutex::new(VecDeque::new()),
             wmi_polled_count: AtomicUsize::new(0),
             wmi_notify_at: AtomicUsize::new(0),
@@ -123,11 +129,28 @@ impl PlatformBackend for Wave4Platform {
         if let Some(notify) = self.on_set_fans_auto_notify.lock().unwrap().clone() {
             notify.notify_one();
         }
+        if let Some(gate) = self.set_fans_auto_release.lock().unwrap().clone() {
+            let (lock, cvar) = &*gate;
+            let mut released = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = cvar.wait_timeout(released, remaining).unwrap();
+                released = g;
+            }
+        }
         let delay = self.delay_set_fans_auto_ms.load(Ordering::SeqCst);
         if delay > 0 {
             std::thread::sleep(Duration::from_millis(delay as u64));
         }
-        self.inner.set_fans_auto()
+        let res = self.inner.set_fans_auto();
+        if let Some(done) = self.on_set_fans_auto_finished.lock().unwrap().clone() {
+            done.notify_one();
+        }
+        res
     }
 
     fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
@@ -652,13 +675,18 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
         .expect("start predecessor");
 
         let fans_auto_started = Arc::new(Notify::new());
+        let fans_auto_finished = Arc::new(Notify::new());
+        let fans_auto_release = Arc::new((Mutex::new(false), Condvar::new()));
         *h1.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fans_auto_started.clone());
-        h1.platform
-            .delay_set_fans_auto_ms
-            .store(500, Ordering::SeqCst);
+        *h1.platform.on_set_fans_auto_finished.lock().unwrap() = Some(fans_auto_finished.clone());
+        *h1.platform.set_fans_auto_release.lock().unwrap() = Some(fans_auto_release.clone());
 
-        // Short shutdown budget so predecessor leaves an in-flight handoff entry on DBUS_SERVICE.
+        // Short shutdown budget so predecessor leaves an in-flight handoff entry on DBUS_SERVICE
+        // while `set_fans_auto` remains deterministically parked on `fans_auto_release`.
         rt1.shutdown(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(2), fans_auto_started.notified())
+            .await
+            .expect("predecessor set_fans_auto must have started");
 
         let h2 = build_harness(tmp.path(), None, LidPolicyConfig::default());
         let conn2 = zbus::Connection::session().await.expect("session bus");
@@ -667,9 +695,13 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
 
         let check_conn = zbus::Connection::session().await.expect("session bus");
         let canceller = tokio::spawn(async move {
-            let _ =
-                wait_for_bus_name_owned(&check_conn, DBUS_SERVICE_ALT, Duration::from_millis(400))
+            let owned =
+                wait_for_bus_name_owned(&check_conn, DBUS_SERVICE_ALT, Duration::from_secs(2))
                     .await;
+            assert!(
+                owned,
+                "successor must acquire DBUS_SERVICE_ALT before cancellation"
+            );
             cancel_notify.notify_one();
         });
 
@@ -686,10 +718,24 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
         .await
         .expect("cancelled startup should return Ok(None)");
         assert!(res.is_none(), "expected Ok(None) on cancellation");
-        let _ = canceller.await;
+        canceller.await.expect("canceller task panicked");
 
-        // Wait for predecessor's 500ms cleanup to finish so subsequent tests start cleanly.
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        let verify_conn = zbus::Connection::session().await.expect("session bus");
+        assert!(
+            !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
+                .await,
+            "DBUS_SERVICE_ALT must be released after cancelled successor startup"
+        );
+
+        // Release predecessor cleanup barrier and wait deterministically for completion.
+        {
+            let (lock, cvar) = &*fans_auto_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        tokio::time::timeout(Duration::from_secs(2), fans_auto_finished.notified())
+            .await
+            .expect("predecessor set_fans_auto did not finish after barrier release");
     }
 }
 
@@ -703,8 +749,9 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
 
-    // Case A: cancel right after activate_hardware completes so shutdown_fut wins the
-    // biased select during LinuxUinputEmitter::open_default on a UWCC backend.
+    // Case A: notify shutdown_fut synchronously inside `set_perf_profile()` during
+    // `activate_hardware()` on a UWCC backend so cancellation deterministically aborts
+    // startup (either in the activation select or the biased uinput select) with Ok(None).
     {
         let h = build_harness(
             tmp.path(),
@@ -727,9 +774,14 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
         )
         .await
         .expect("cancellable uwcc start should succeed with Ok(None)");
-        if let Some(rt) = res {
-            rt.shutdown(Duration::from_secs(2)).await;
-        }
+        assert!(
+            res.is_none(),
+            "expected Ok(None) when cancellation triggers during UWCC startup"
+        );
+        assert!(
+            h.backend.is_shutting_down(),
+            "backend must be marked shutting down after cancelled UWCC startup"
+        );
     }
 
     // Case B: push 18 WMI events so `uccd-worker-wmi` drains 16 (`more_pending = true`),
@@ -819,11 +871,21 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
         .await
         .expect("timed out waiting for power read notification");
     // Queue another power event while the worker is still inside the 120ms read.
+    let reads_during_coalesce = h.sysfs.power_read_count.load(Ordering::SeqCst);
     h.backend.notify_power_event();
     h.backend.notify_power_event();
     h.sysfs.power_read_delay_ms.store(0, Ordering::SeqCst);
     *h.sysfs.on_power_read_notify.lock().unwrap() = None;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let coal_deadline = Instant::now() + Duration::from_secs(2);
+    while h.sysfs.power_read_count.load(Ordering::SeqCst) <= reads_during_coalesce
+        && Instant::now() < coal_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.sysfs.power_read_count.load(Ordering::SeqCst) > reads_during_coalesce,
+        "power worker must perform a follow-up read for coalesced power events"
+    );
 
     // 3. Power worker panic isolation (`catch_unwind` error branch): inject single-shot panic
     // in sysfs power_supply read and verify the worker survives and handles a subsequent event.
@@ -930,6 +992,10 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
 
         // Let logind monitor subscribe to PrepareForSleep.
         tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            h.backend.set_webcam(true),
+            "webcam write should succeed before PrepareForSleep(true)"
+        );
 
         let fans_auto_started = Arc::new(Notify::new());
         *h.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fans_auto_started.clone());
@@ -952,6 +1018,10 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         // Wait past the 4s PrepareForSleep teardown timeout.
         tokio::time::sleep(Duration::from_millis(4350)).await;
         h.platform.delay_set_fans_auto_ms.store(0, Ordering::SeqCst);
+        assert!(
+            !h.backend.set_webcam(false),
+            "P0 suspend fence must remain active after PrepareForSleep(true) teardown timeout"
+        );
 
         rt.shutdown(Duration::from_secs(2)).await;
         let _ = login_conn.release_name("org.freedesktop.login1").await;
@@ -1356,10 +1426,61 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
 // ===========================================================================
 
 #[cfg(unix)]
+fn uccd_dbus_command_isolated_run(bin: &str) -> Option<Command> {
+    use nix::unistd::{access, geteuid, AccessFlags};
+    let run_writable =
+        access("/run/ucc", AccessFlags::W_OK).is_ok() || access("/run", AccessFlags::W_OK).is_ok();
+    if !run_writable {
+        return Some(Command::new(bin));
+    }
+    let bus_under_run = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .is_some_and(|v| v.contains("=/run/"));
+    let can_unshare_ro_run = !bus_under_run
+        && geteuid().is_root()
+        && Command::new("unshare")
+            .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if can_unshare_ro_run {
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            "mount -t tmpfs -o ro tmpfs /run && exec \"$@\"",
+            "--",
+            bin,
+        ]);
+        Some(cmd)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let _guard = dbus_name_lock().lock().await;
     let bin = env!("CARGO_BIN_EXE_uccd");
+    let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin) else {
+        let ci = std::env::var("CI").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+        });
+        assert!(
+            !ci,
+            "/run is writable and unshare -r -m isolation is unavailable under CI"
+        );
+        eprintln!(
+            "skipping uccd_main_session_bus_name_contention_and_clean_sigterm: /run is writable without unshare isolation"
+        );
+        return;
+    };
+    let Some(mut cmd2) = uccd_dbus_command_isolated_run(bin) else {
+        return;
+    };
     let tmp1 = tempfile::tempdir().unwrap();
     let tmp2 = tempfile::tempdir().unwrap();
 
@@ -1382,8 +1503,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     }
 
     let mut child1 = ChildGuard::new(
-        Command::new(bin)
-            .arg("--start")
+        cmd1.arg("--start")
             .env("UCC_READ_ONLY_PREVIEW", "1")
             .env("UCC_ALLOW_SESSION_BUS", "1")
             .env("UCC_PLATFORM_BACKEND", "unsupported")
@@ -1407,7 +1527,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     );
 
     // Second instance with its own runtime dir must fail cleanly due to exclusive bus ownership.
-    let out2 = Command::new(bin)
+    let out2 = cmd2
         .arg("--start")
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .env("UCC_ALLOW_SESSION_BUS", "1")
@@ -1424,6 +1544,15 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     assert!(
         !out2.status.success(),
         "second uccd instance should fail when DBUS_SERVICE is already owned"
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("already owned") || stderr2.contains(DBUS_SERVICE),
+        "second uccd instance should fail due to D-Bus name contention, not PID lock; stderr={stderr2}"
+    );
+    assert!(
+        !stderr2.contains("Daemon is already running with PID"),
+        "second uccd instance unexpectedly hit PID lock instead of D-Bus contention; stderr={stderr2}"
     );
 
     // Cleanly stop first instance via SIGTERM.

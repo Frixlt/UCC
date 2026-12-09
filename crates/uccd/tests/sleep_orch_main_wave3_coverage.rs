@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use ucc_config::ConfigManager;
@@ -44,12 +44,15 @@ fn dbus_name_lock() -> &'static tokio::sync::Mutex<()> {
 // Configurable mock PlatformBackend & harness
 // ---------------------------------------------------------------------------
 
+type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
+
 struct Wave3Platform {
     inner: MockPlatformBackend,
     override_kind: Option<PlatformBackendKind>,
     panic_on_set_fans_auto: AtomicBool,
     delay_set_fans_auto_ms: AtomicUsize,
     on_set_fans_auto_notify: Mutex<Option<Arc<Notify>>>,
+    set_fans_auto_release: Mutex<Option<ReleaseGate>>,
     delay_activate_tdp_ms: AtomicUsize,
     on_activate_tdp_notify: Mutex<Option<Arc<Notify>>>,
 }
@@ -62,6 +65,7 @@ impl Wave3Platform {
             panic_on_set_fans_auto: AtomicBool::new(false),
             delay_set_fans_auto_ms: AtomicUsize::new(0),
             on_set_fans_auto_notify: Mutex::new(None),
+            set_fans_auto_release: Mutex::new(None),
             delay_activate_tdp_ms: AtomicUsize::new(0),
             on_activate_tdp_notify: Mutex::new(None),
         }
@@ -109,6 +113,19 @@ impl PlatformBackend for Wave3Platform {
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         if let Some(notify) = self.on_set_fans_auto_notify.lock().unwrap().clone() {
             notify.notify_one();
+        }
+        if let Some(gate) = self.set_fans_auto_release.lock().unwrap().clone() {
+            let (lock, cvar) = &*gate;
+            let mut released = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = cvar.wait_timeout(released, remaining).unwrap();
+                released = g;
+            }
         }
         let delay = self.delay_set_fans_auto_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -666,10 +683,18 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     assert!(stderr_bad.contains("Unknown argument: --invalid-wave3-flag"));
     assert!(stdout_bad.contains("Usage:"));
 
-    // `--debug --start` with isolated XDG_RUNTIME_DIR and unreachable system bus fails closed
-    // before backend initialization (never touches /sys).
+    // `--debug --start` and PidLock contention require `/run` isolation so `resolve_pid_file()`
+    // always uses `XDG_RUNTIME_DIR` even under root or writable `/run`.
+    let Some(mut cmd_dbg) = uccd_cmd_isolated_run_no_dbus(bin) else {
+        assert!(
+            !env_is_truthy("CI"),
+            "/run isolation required for uccd --debug/--start PID lock tests under CI"
+        );
+        eprintln!("skipping --debug/--start PID lock subcases: /run is not isolated");
+        return;
+    };
     let tmp_dbg = tempfile::tempdir().unwrap();
-    let out_dbg = Command::new(bin)
+    let out_dbg = cmd_dbg
         .args(["--debug", "--start"])
         .env("XDG_RUNTIME_DIR", tmp_dbg.path())
         .env(
@@ -687,10 +712,11 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     );
 
     // Held PidLock forces immediate exit(1) at PidLock::acquire error path.
+    let mut cmd_lock = uccd_cmd_isolated_run_no_dbus(bin).expect("isolated /run command");
     let tmp_lock = tempfile::tempdir().unwrap();
     let pid_file = tmp_lock.path().join("uccd.pid");
     let _held = PidLock::acquire(&pid_file).expect("acquire test PidLock");
-    let out_lock = Command::new(bin)
+    let out_lock = cmd_lock
         .arg("--start")
         .env("XDG_RUNTIME_DIR", tmp_lock.path())
         .env(
@@ -701,21 +727,140 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         .output()
         .expect("run uccd while PID lock held");
     assert!(!out_lock.status.success());
+    let combined_lock = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_lock.stdout),
+        String::from_utf8_lossy(&out_lock.stderr)
+    );
+    assert!(
+        combined_lock.contains("Daemon is already running with PID")
+            || combined_lock.contains("PID lock"),
+        "expected PidLock contention error in stdout/stderr, got: {combined_lock}"
+    );
+    assert!(
+        !combined_lock.contains("System D-Bus unavailable"),
+        "expected PidLock failure before D-Bus init, got: {combined_lock}"
+    );
+}
+
+#[cfg(unix)]
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+#[cfg(unix)]
+fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
+    use nix::unistd::{access, geteuid, AccessFlags};
+    let writable =
+        access("/run/ucc", AccessFlags::W_OK).is_ok() || access("/run", AccessFlags::W_OK).is_ok();
+    let user_pid = format!("/run/user/{}/uccd.pid", geteuid().as_raw());
+    let has_pid = fs::symlink_metadata("/run/ucc/uccd.pid").is_ok()
+        || fs::symlink_metadata("/run/uccd.pid").is_ok()
+        || fs::symlink_metadata(&user_pid).is_ok();
+    (writable, has_pid)
+}
+
+#[cfg(unix)]
+fn unshare_ro_run_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("unshare")
+            .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Builds a `Command` for `uccd` with `/run` isolated as an empty read-only `tmpfs` via
+/// `unshare -r -m` (for non-D-Bus CLI/PID tests), or directly when `/run` is already
+/// read-only and contains no host `uccd.pid`. Returns `None` if isolation is required but
+/// unavailable so tests never touch host `/run/uccd.pid` or signal a host `uccd`.
+#[cfg(unix)]
+fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
+    if unshare_ro_run_supported() {
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            "mount -t tmpfs -o ro tmpfs /run && exec \"$@\"",
+            "--",
+            bin,
+        ]);
+        return Some(cmd);
+    }
+    let (writable, has_pid) = host_run_has_uccd_pid_or_is_writable();
+    if !writable && !has_pid {
+        Some(Command::new(bin))
+    } else {
+        None
+    }
+}
+
+/// Builds a `Command` for `uccd` that must also authenticate to the test session `dbus-daemon`.
+/// Uses direct execution when `/run` is non-writable (so `resolve_pid_file` uses
+/// `XDG_RUNTIME_DIR`), or `unshare -r -m` when running as root (`geteuid() == 0`, preserving
+/// UID 0 for D-Bus EXTERNAL auth) and the session bus socket is not under `/run/`.
+#[cfg(unix)]
+fn uccd_cmd_isolated_run_dbus(bin: &str) -> Option<Command> {
+    use nix::unistd::geteuid;
+    let (writable, _) = host_run_has_uccd_pid_or_is_writable();
+    if !writable {
+        return Some(Command::new(bin));
+    }
+    let bus_under_run = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .is_some_and(|v| v.contains("=/run/"));
+    if !bus_under_run && geteuid().is_root() && unshare_ro_run_supported() {
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            "mount -t tmpfs -o ro tmpfs /run && exec \"$@\"",
+            "--",
+            bin,
+        ]);
+        Some(cmd)
+    } else {
+        None
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let bin = env!("CARGO_BIN_EXE_uccd");
+    let run_stop = |dir: &Path| -> Option<std::process::Output> {
+        let mut cmd = uccd_cmd_isolated_run_no_dbus(bin)?;
+        Some(
+            cmd.arg("--stop")
+                .env("XDG_RUNTIME_DIR", dir)
+                .output()
+                .expect("run uccd --stop"),
+        )
+    };
     let tmp = tempfile::tempdir().unwrap();
     let pid_path = tmp.path().join("uccd.pid");
 
     // 1. Missing PID file -> exit 1.
-    let out_missing = Command::new(bin)
-        .arg("--stop")
-        .env("XDG_RUNTIME_DIR", tmp.path())
-        .output()
-        .expect("run uccd --stop missing");
+    let Some(out_missing) = run_stop(tmp.path()) else {
+        assert!(
+            !env_is_truthy("CI"),
+            "/run isolation required for uccd --stop PID tests under CI"
+        );
+        eprintln!(
+            "skipping uccd_stop_pid_file_validation_and_stale_inode_cleanup: /run is not isolated"
+        );
+        return;
+    };
     assert!(!out_missing.status.success());
     assert!(String::from_utf8_lossy(&out_missing.stderr).contains("PID file not found"));
 
@@ -723,33 +868,21 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let target = tmp.path().join("real.pid");
     fs::write(&target, "99999\n").unwrap();
     std::os::unix::fs::symlink(&target, &pid_path).unwrap();
-    let out_sym = Command::new(bin)
-        .arg("--stop")
-        .env("XDG_RUNTIME_DIR", tmp.path())
-        .output()
-        .expect("run uccd --stop symlink");
+    let out_sym = run_stop(tmp.path()).expect("isolated /run stop");
     assert!(!out_sym.status.success());
     assert!(String::from_utf8_lossy(&out_sym.stderr).contains("is a symlink"));
     fs::remove_file(&pid_path).unwrap();
 
     // 3. Non-numeric PID -> exit 1.
     fs::write(&pid_path, "not-a-pid\n").unwrap();
-    let out_nan = Command::new(bin)
-        .arg("--stop")
-        .env("XDG_RUNTIME_DIR", tmp.path())
-        .output()
-        .expect("run uccd --stop invalid pid");
+    let out_nan = run_stop(tmp.path()).expect("isolated /run stop");
     assert!(!out_nan.status.success());
     assert!(String::from_utf8_lossy(&out_nan.stderr).contains("Invalid PID in file"));
 
     // 4. PID <= 1 -> refused.
     for sys_pid in ["0\n", "1\n"] {
         fs::write(&pid_path, sys_pid).unwrap();
-        let out_sys = Command::new(bin)
-            .arg("--stop")
-            .env("XDG_RUNTIME_DIR", tmp.path())
-            .output()
-            .expect("run uccd --stop system pid");
+        let out_sys = run_stop(tmp.path()).expect("isolated /run stop");
         assert!(!out_sys.status.success());
         assert!(
             String::from_utf8_lossy(&out_sys.stderr).contains("refusing to send signal to system")
@@ -758,11 +891,7 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
 
     // 5. Live non-uccd process (our own test binary PID) -> refused by comm check.
     fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
-    let out_self = Command::new(bin)
-        .arg("--stop")
-        .env("XDG_RUNTIME_DIR", tmp.path())
-        .output()
-        .expect("run uccd --stop non-uccd pid");
+    let out_self = run_stop(tmp.path()).expect("isolated /run stop");
     assert!(!out_self.status.success());
     assert!(String::from_utf8_lossy(&out_self.stderr).contains("does not match daemon name 'uccd'"));
 
@@ -774,11 +903,7 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let dead_pid = short_child.id();
     let _ = short_child.wait();
     fs::write(&pid_path, format!("{dead_pid}\n")).unwrap();
-    let out_stale = Command::new(bin)
-        .arg("--stop")
-        .env("XDG_RUNTIME_DIR", tmp.path())
-        .output()
-        .expect("run uccd --stop stale pid");
+    let out_stale = run_stop(tmp.path()).expect("isolated /run stop");
     assert!(
         out_stale.status.success(),
         "expected stale PID cleanup to exit 0; stderr={}",
@@ -795,6 +920,16 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
 async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     let _guard = dbus_name_lock().lock().await;
     let bin = env!("CARGO_BIN_EXE_uccd");
+    if uccd_cmd_isolated_run_dbus(bin).is_none() {
+        assert!(
+            !env_is_truthy("CI"),
+            "/run is writable and unshare isolation is unavailable under CI"
+        );
+        eprintln!(
+            "skipping uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss: /run is writable without unshare isolation"
+        );
+        return;
+    }
     let session_conn = zbus::Connection::session()
         .await
         .expect("private session bus via dbus-run-session");
@@ -822,7 +957,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
-            Command::new(bin)
+            uccd_cmd_isolated_run_dbus(bin)
+                .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
                 .env("UCC_ALLOW_SESSION_BUS", "1")
@@ -845,7 +981,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             "uccd failed to acquire {DBUS_SERVICE} on session bus"
         );
 
-        let stop_out = Command::new(bin)
+        let stop_out = uccd_cmd_isolated_run_dbus(bin)
+            .expect("isolated /run command")
             .arg("--stop")
             .env("XDG_RUNTIME_DIR", tmp.path())
             .output()
@@ -866,7 +1003,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
-            Command::new(bin)
+            uccd_cmd_isolated_run_dbus(bin)
+                .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
                 .env("UCC_ALLOW_SESSION_BUS", "1")
@@ -926,7 +1064,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             if !addr.is_empty() {
                 let tmp = tempfile::tempdir().unwrap();
                 let mut uccd_child = ChildGuard::new(
-                    Command::new(bin)
+                    uccd_cmd_isolated_run_dbus(bin)
+                        .expect("isolated /run command")
                         .arg("--start")
                         .env("UCC_READ_ONLY_PREVIEW", "1")
                         .env("UCC_ALLOW_SESSION_BUS", "1")
@@ -996,11 +1135,10 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
     {
         let tmp1 = tempfile::tempdir().unwrap();
         let h1 = build_harness(tmp1.path(), None, LidPolicyConfig::default());
-        h1.platform
-            .delay_set_fans_auto_ms
-            .store(250, Ordering::SeqCst);
         let fan_auto_started = Arc::new(Notify::new());
+        let fan_auto_release = Arc::new((Mutex::new(false), Condvar::new()));
         *h1.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fan_auto_started.clone());
+        *h1.platform.set_fans_auto_release.lock().unwrap() = Some(fan_auto_release.clone());
 
         let conn1 = zbus::Connection::session().await.unwrap();
         let rt1 = DaemonRuntime::start_on_connection(
@@ -1013,8 +1151,8 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         .await
         .expect("start predecessor runtime");
 
-        // Start predecessor shutdown in background; it releases DBUS_SERVICE before running
-        // the 250ms set_fans_auto() cleanup, keeping an in-flight shutdown token registered.
+        // Start predecessor shutdown in background; it releases DBUS_SERVICE before blocking
+        // inside `set_fans_auto()`, keeping an in-flight shutdown token registered deterministically.
         let shutdown_task = tokio::spawn(async move {
             rt1.shutdown(Duration::from_secs(3)).await;
         });
@@ -1030,8 +1168,13 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         let cancel_trigger = cancel_notify.clone();
         let watch_conn = zbus::Connection::session().await.unwrap();
         let watcher = tokio::spawn(async move {
-            let _ =
-                wait_for_bus_name_owned(&watch_conn, DBUS_SERVICE, Duration::from_secs(2)).await;
+            let owned =
+                wait_for_bus_name_owned(&watch_conn, DBUS_SERVICE_ALT, Duration::from_secs(2))
+                    .await;
+            assert!(
+                owned,
+                "successor must acquire DBUS_SERVICE_ALT before cancellation"
+            );
             cancel_trigger.notify_one();
         });
 
@@ -1049,7 +1192,19 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         .expect("cancellable startup should return Ok(None)");
         assert!(res.is_none());
 
-        let _ = watcher.await;
+        watcher.await.expect("watcher task panicked");
+        let verify_conn = zbus::Connection::session().await.unwrap();
+        assert!(
+            !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
+                .await,
+            "DBUS_SERVICE_ALT must be released when successor startup is cancelled"
+        );
+
+        {
+            let (lock, cvar) = &*fan_auto_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         shutdown_task.await.unwrap();
     }
 
@@ -1079,6 +1234,12 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         .expect("cancelled during activate should return Ok(None)");
         assert!(res.is_none());
         assert!(h.backend.is_shutting_down());
+        let verify_conn = zbus::Connection::session().await.unwrap();
+        assert!(
+            !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
+                .await,
+            "DBUS_SERVICE_ALT must be released when cancelled during activate_hardware"
+        );
     }
 }
 
@@ -1180,6 +1341,10 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
         },
         None,
     );
+    assert!(
+        h.backend.is_recent_daemon_win_lock(5_000),
+        "daemon-initiated win_lock hotkey action must record recent win_lock timestamp"
+    );
     h.platform.inner.push_wmi_event(UwccWmiEvent {
         timestamp_ns: 2,
         code: wmi_code::WIN_LOCK_TOGGLE,
@@ -1189,20 +1354,47 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     // 2. Power-source switching (AC -> Battery -> AC) with rapid power-wake notifications so
     // `uccd-worker-pow` exercises both wake and coalesced `*guard != last_seq` paths.
     let ac_online = tmp.path().join("sys/class/power_supply/AC/online");
+    let initial_power_state = h.backend.get_power_state();
     h.sysfs.set_file(&ac_online, "0");
+    h.backend.invalidate_power_supply_cache();
     h.backend.notify_power_event();
     h.backend.notify_power_event();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bat_deadline = Instant::now() + Duration::from_secs(2);
+    while h.backend.get_power_state() == initial_power_state && Instant::now() < bat_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let bat_power_state = h.backend.get_power_state();
+    assert_ne!(
+        bat_power_state, initial_power_state,
+        "power state must transition away from {initial_power_state} when AC goes offline"
+    );
     h.sysfs.set_file(&ac_online, "1");
+    h.backend.invalidate_power_supply_cache();
     h.backend.notify_power_event();
+    let ac_deadline = Instant::now() + Duration::from_secs(2);
+    while h.backend.get_power_state() != initial_power_state && Instant::now() < ac_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.backend.get_power_state(),
+        initial_power_state,
+        "power state must return to {initial_power_state} when AC comes back online"
+    );
 
     // 3. Exercise water-cooler enable / reconnect loop gracefully when no BlueZ daemon exists.
     let _ = h.backend.enable_water_cooler(true);
 
-    // 4. Enable sensor collection and wait > 850ms so `uccd-worker-tel` completes a real
-    // polling cycle and records a thermal sample, then disable to exercise 0 Hz parking.
+    // 4. Enable sensor collection and wait for `uccd-worker-tel` to complete a real
+    // polling cycle and record a thermal sample, then disable to exercise 0 Hz parking.
     h.backend.set_sensor_data_collection_status(true).unwrap();
-    tokio::time::sleep(Duration::from_millis(950)).await;
+    let tel_deadline = Instant::now() + Duration::from_secs(3);
+    while h.backend.latest_fan_rpm(0).is_none() && Instant::now() < tel_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        h.backend.latest_fan_rpm(0).is_some() || !h.backend.get_fan_data_cpu().is_empty(),
+        "telemetry worker must record a fan/thermal sample while sensor collection is enabled"
+    );
     h.backend.set_sensor_data_collection_status(false).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1212,6 +1404,8 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
 
 struct Wave3MockLogin1 {
     lid_closed: AtomicBool,
+    lid_closed_reads: Arc<AtomicUsize>,
+    inhibit_calls: Arc<AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -1229,12 +1423,14 @@ impl Wave3MockLogin1 {
         _why: &str,
         _mode: &str,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
         let (r, _w) = nix::unistd::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         Ok(zbus::zvariant::OwnedFd::from(r))
     }
 
     #[zbus(property)]
     fn lid_closed(&self) -> bool {
+        self.lid_closed_reads.fetch_add(1, Ordering::SeqCst);
         self.lid_closed.load(Ordering::SeqCst)
     }
 }
@@ -1255,6 +1451,8 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
 
+    let holder1_lid_reads = Arc::new(AtomicUsize::new(0));
+    let holder1_inhibit_calls = Arc::new(AtomicUsize::new(0));
     let holder1 = zbus::Connection::session().await.unwrap();
     holder1
         .object_server()
@@ -1262,6 +1460,8 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
             "/org/freedesktop/login1",
             Wave3MockLogin1 {
                 lid_closed: AtomicBool::new(false),
+                lid_closed_reads: holder1_lid_reads.clone(),
+                inhibit_calls: holder1_inhibit_calls.clone(),
             },
         )
         .await
@@ -1322,6 +1522,10 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         .unwrap();
 
     // 3. Emit PrepareForSleep(true) -> suspend, then PrepareForSleep(false) -> resume.
+    assert!(
+        h.backend.set_webcam(true),
+        "webcam write should succeed before PrepareForSleep(true)"
+    );
     let login_iface = holder1
         .object_server()
         .interface::<_, Wave3MockLogin1>("/org/freedesktop/login1")
@@ -1330,11 +1534,25 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
     Wave3MockLogin1::prepare_for_sleep(login_iface.signal_emitter(), true)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let susp_deadline = Instant::now() + Duration::from_secs(2);
+    while h.backend.set_webcam(false) && Instant::now() < susp_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !h.backend.set_webcam(false),
+        "PrepareForSleep(true) must engage P0 suspend fence and block hardware writes"
+    );
     Wave3MockLogin1::prepare_for_sleep(login_iface.signal_emitter(), false)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let resume_deadline = Instant::now() + Duration::from_secs(2);
+    while !h.backend.set_webcam(true) && Instant::now() < resume_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.backend.set_webcam(true),
+        "PrepareForSleep(false) must clear P0 suspend fence and re-allow hardware writes"
+    );
 
     // 4. Simulate systemd-logind restart: holder1 releases `org.freedesktop.login1` and
     // holder2 acquires it -> triggers `login_noc_stream` NameOwnerChanged re-seed & re-inhibit.
@@ -1343,6 +1561,8 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         .await
         .expect("release mock login1 on holder1");
 
+    let holder2_lid_reads = Arc::new(AtomicUsize::new(0));
+    let holder2_inhibit_calls = Arc::new(AtomicUsize::new(0));
     let holder2 = zbus::Connection::session().await.unwrap();
     holder2
         .object_server()
@@ -1350,6 +1570,8 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
             "/org/freedesktop/login1",
             Wave3MockLogin1 {
                 lid_closed: AtomicBool::new(true),
+                lid_closed_reads: holder2_lid_reads.clone(),
+                inhibit_calls: holder2_inhibit_calls.clone(),
             },
         )
         .await
@@ -1359,7 +1581,21 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         .await
         .expect("acquire mock login1 on holder2");
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reseed_deadline = Instant::now() + Duration::from_secs(2);
+    while (holder2_lid_reads.load(Ordering::SeqCst) == 0
+        || holder2_inhibit_calls.load(Ordering::SeqCst) == 0)
+        && Instant::now() < reseed_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        holder2_lid_reads.load(Ordering::SeqCst) > 0,
+        "logind restart must re-seed LidClosed property from the new owner"
+    );
+    assert!(
+        holder2_inhibit_calls.load(Ordering::SeqCst) > 0,
+        "logind restart must re-acquire sleep inhibitor from the new owner"
+    );
 
     runtime.shutdown(Duration::from_secs(3)).await;
     let _ = holder2.release_name("org.freedesktop.login1").await;
