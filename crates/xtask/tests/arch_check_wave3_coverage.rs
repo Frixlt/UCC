@@ -80,11 +80,22 @@ fn is_root() -> bool {
 }
 
 #[cfg(unix)]
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
 fn require_non_root_or_skip(context: &str) -> bool {
     if is_root() {
-        if std::env::var_os("CI").is_some()
-            || std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_some()
-        {
+        if env_is_truthy("CI") || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
             panic!(
                 "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
             );

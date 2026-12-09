@@ -5814,9 +5814,15 @@ disallowed_types.priority = 0xZZ
         fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         if !unreadable {
-            if std::env::var_os("CI").is_some()
-                || std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_some()
-            {
+            let env_truthy = |name: &str| {
+                std::env::var(name).ok().is_some_and(|v| {
+                    let trimmed = v.trim();
+                    !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("0")
+                        && !trimmed.eq_ignore_ascii_case("false")
+                })
+            };
+            if env_truthy("CI") || env_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
                 panic!(
                     "chmod 0o111 did not prevent read_dir (running as root?); \
                      non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"

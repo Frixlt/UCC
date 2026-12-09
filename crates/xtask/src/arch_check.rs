@@ -734,7 +734,7 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let cleaned = preprocess_rust_source(&content, true, true);
                 for (idx, line) in cleaned.lines().enumerate() {
@@ -890,7 +890,7 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(path) {
+        match crate::read_regular_to_string_nofollow(path) {
             Ok(content) => {
                 let preprocessed = if content.contains("type") || content.contains("use") {
                     let p = preprocess_rust_source(&content, true, true);
@@ -3040,7 +3040,7 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
             ));
         }
         Ok(m) if m.is_file() => {
-            let ws_content = fs::read_to_string(&tools_manifest)
+            let ws_content = crate::read_regular_to_string_nofollow(&tools_manifest)
                 .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
             for member in parse_workspace_members_from_toml(&ws_content) {
                 let normalized = member.replace('\\', "/");
@@ -3073,7 +3073,7 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
     let mut names = Vec::new();
     for dir in dirs {
         let manifest_path = dir.join("Cargo.toml");
-        let content = fs::read_to_string(&manifest_path)
+        let content = crate::read_regular_to_string_nofollow(&manifest_path)
             .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
         let mut section: Vec<String> = Vec::new();
         for_each_toml_statement(&content, |_, stmt| {
@@ -3155,7 +3155,7 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
             error: Some(err),
         };
     }
-    let content = match fs::read_to_string(&lock_path) {
+    let content = match crate::read_regular_to_string_nofollow(&lock_path) {
         Ok(c) => c,
         Err(err) => {
             return SimDepsLockReport {
@@ -3361,59 +3361,64 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 
     // 3. specs/perf-baseline-v1.0.json presence, schema validity, and strict count parity (F-54)
     let spec_valid = match check_path_no_symlinks(repo_root, PERF_BASELINE_SPEC_REL_PATH) {
-        Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&spec_path) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(json) => {
-                    let mut schema_errors = validate_perf_baseline_schema(&json);
-                    if let Some(counts) = json.get("workspace_counts").and_then(Value::as_object) {
-                        if let Some(spec_crates) =
-                            counts.get("workspace_crates").and_then(Value::as_u64)
+        Ok(Some(meta)) if meta.is_file() => {
+            match crate::read_regular_to_string_nofollow(&spec_path) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(json) => {
+                        let mut schema_errors = validate_perf_baseline_schema(&json);
+                        if let Some(counts) =
+                            json.get("workspace_counts").and_then(Value::as_object)
                         {
-                            if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
-                                schema_errors.push(format!(
+                            if let Some(spec_crates) =
+                                counts.get("workspace_crates").and_then(Value::as_u64)
+                            {
+                                if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.workspace_crates` ({spec_crates}) != actual workspace crates ({workspace_crates})"
                                 ));
+                                }
                             }
-                        }
-                        if let Some(spec_manifests) =
-                            counts.get("versioned_manifests").and_then(Value::as_u64)
-                        {
-                            if spec_manifests != versioned_manifests as u64 {
-                                schema_errors.push(format!(
+                            if let Some(spec_manifests) =
+                                counts.get("versioned_manifests").and_then(Value::as_u64)
+                            {
+                                if spec_manifests != versioned_manifests as u64 {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.versioned_manifests` ({spec_manifests}) != actual versioned manifests ({versioned_manifests})"
                                 ));
+                                }
                             }
-                        }
-                        if let Some(crates_table) = counts.get("crates").and_then(Value::as_object)
-                        {
-                            if workspace_crates > 0 && crates_table.len() != workspace_crates {
-                                schema_errors.push(format!(
+                            if let Some(crates_table) =
+                                counts.get("crates").and_then(Value::as_object)
+                            {
+                                if workspace_crates > 0 && crates_table.len() != workspace_crates {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.crates` has {} entries, expected {workspace_crates}",
                                     crates_table.len()
                                 ));
+                                }
                             }
                         }
+                        let ok = schema_errors.is_empty();
+                        errors.append(&mut schema_errors);
+                        ok
                     }
-                    let ok = schema_errors.is_empty();
-                    errors.append(&mut schema_errors);
-                    ok
-                }
+                    Err(err) => {
+                        errors.push(format!(
+                            "Invalid JSON in {}: {err}",
+                            PERF_BASELINE_SPEC_REL_PATH
+                        ));
+                        false
+                    }
+                },
                 Err(err) => {
                     errors.push(format!(
-                        "Invalid JSON in {}: {err}",
+                        "Missing or unreadable {}: {err}",
                         PERF_BASELINE_SPEC_REL_PATH
                     ));
                     false
                 }
-            },
-            Err(err) => {
-                errors.push(format!(
-                    "Missing or unreadable {}: {err}",
-                    PERF_BASELINE_SPEC_REL_PATH
-                ));
-                false
             }
-        },
+        }
         Ok(_) => {
             errors.push(format!(
                 "Missing or unreadable {}: not a regular file",
@@ -3445,7 +3450,7 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
             cargo_toml_path.display()
         ));
     }
-    let raw = fs::read_to_string(cargo_toml_path)
+    let raw = crate::read_regular_to_string_nofollow(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
     let ws_root = cargo_toml_path.parent().unwrap_or_else(|| Path::new("."));
     let mut dirs = Vec::new();
@@ -3801,7 +3806,7 @@ fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyCo
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(content) = fs::read_to_string(&file) else {
+        let Ok(content) = crate::read_regular_to_string_nofollow(&file) else {
             return None;
         };
         let (prod, prod_masked) = preprocess_rust_source_pair(&content, true);
@@ -5089,6 +5094,7 @@ fn preprocess_rust_source_impl(
             && is_ident_start(b)
             && !(i > 0 && is_ident_continue(bytes[i - 1]))
             && !(i > 0 && bytes[i - 1] == b'\'')
+            && !(i > 0 && bytes[i - 1] == b'#')
         {
             if let Some((kw, kw_end)) = read_ident(bytes, i) {
                 let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
@@ -5604,7 +5610,7 @@ fn check_safety_contract_isolation_with_preloaded(
             };
         }
     }
-    let content = match fs::read_to_string(&manifest_path) {
+    let content = match crate::read_regular_to_string_nofollow(&manifest_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -5659,7 +5665,7 @@ fn check_safety_contract_isolation_with_preloaded(
                 )),
             };
         }
-        Ok(_) => match fs::read_to_string(&tools_manifest_path) {
+        Ok(_) => match crate::read_regular_to_string_nofollow(&tools_manifest_path) {
             Ok(tools_manifest) => {
                 violations.extend(check_tools_workspace_manifest_for_safety_contract(
                     &tools_manifest,
@@ -5726,7 +5732,7 @@ fn check_safety_contract_isolation_with_preloaded(
         let owned_src;
         let src_res: Result<&str, std::io::Error> = match preloaded_content {
             Some(c) => Ok(c),
-            None => match fs::read_to_string(&file) {
+            None => match crate::read_regular_to_string_nofollow(&file) {
                 Ok(s) => {
                     owned_src = s;
                     Ok(owned_src.as_str())
@@ -6676,7 +6682,7 @@ fn check_safety_contract_citations_with_preloaded(
                 .unwrap_or(file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let content = match fs::read_to_string(file) {
+            let content = match crate::read_regular_to_string_nofollow(file) {
                 Ok(c) => c,
                 Err(err) => {
                     return Phase2GateReport {
@@ -7885,7 +7891,7 @@ fn check_kernel_validation_bounds_with_preloaded(
             };
         }
     }
-    let content = match fs::read_to_string(&val_path) {
+    let content = match crate::read_regular_to_string_nofollow(&val_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -7922,7 +7928,7 @@ fn check_kernel_validation_bounds_with_preloaded(
             };
         }
     }
-    let gen_content = match fs::read_to_string(&val_gen_path) {
+    let gen_content = match crate::read_regular_to_string_nofollow(&val_gen_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -8004,7 +8010,7 @@ fn check_kernel_validation_bounds_with_preloaded(
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let csrc = match fs::read_to_string(&file) {
+            let csrc = match crate::read_regular_to_string_nofollow(&file) {
                 Ok(s) => s,
                 Err(err) => {
                     return Phase2GateReport {
@@ -13539,5 +13545,123 @@ impl Default for SafetyLimits {
                 && errs[0].contains("2"),
             "unexpected error: {errs:?}"
         );
+    }
+
+    #[test]
+    fn r3_validate_perf_baseline_schema_reports_u64_overflow() {
+        let overflow_json: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            r#""rust_source_files": 10, "rust_loc": 100, "rust_tests": 5, "crates": { "a": { "rs_files": 18446744073709551615, "loc": 50, "tests": 2 }, "b": { "rs_files": 1, "loc": 50, "tests": 3 } }"#,
+        ))
+        .unwrap();
+        let errs = validate_perf_baseline_schema(&overflow_json);
+        assert!(
+            errs.iter().any(|e| e
+                .contains("Numeric overflow accumulating `workspace_counts.crates.b.rs_files`")),
+            "expected checked_add overflow error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r3_preprocess_cfg_test_handles_multi_bound_where_and_raw_where_ident() {
+        // Multi-bound `where` clause inside `impl` must keep `pending_cfg_test` active across `,`
+        // so the test-only method body is stripped.
+        let src_where = "\
+impl Foo {
+    #[cfg(test)]
+    fn helper<T, U>()
+    where
+        T: Clone,
+        U: std::fmt::Debug,
+    {
+        let _ = std::time::Instant::now();
+    }
+    fn prod_fn() {
+        let _ = std::time::Instant::now();
+    }
+}
+";
+        let stripped_where = preprocess_rust_source(src_where, true, true);
+        assert_eq!(
+            stripped_where.matches("Instant::now").count(),
+            1,
+            "multi-bound where clause must strip #[cfg(test)] fn body but keep prod_fn: {stripped_where}"
+        );
+
+        // Raw identifier `r#where` in a struct field must NOT set `in_where_clause = true`;
+        // the trailing comma must terminate `#[cfg(test)]` so the next production field remains visible.
+        let src_raw = "\
+struct Fields {
+    #[cfg(test)]
+    r#where: u32,
+    prod: std::time::Instant,
+}
+";
+        let stripped_raw = preprocess_rust_source(src_raw, true, true);
+        assert!(
+            stripped_raw.contains("prod: std::time::Instant"),
+            "raw ident r#where must not mask subsequent production field: {stripped_raw}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_regular_to_string_nofollow_rejects_fifo_and_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "hello").unwrap();
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let sym_err = crate::read_regular_to_string_nofollow(&link)
+            .expect_err("symlink must be rejected by O_NOFOLLOW");
+        assert!(
+            sym_err.raw_os_error() == Some(libc::ELOOP)
+                || sym_err.kind() == std::io::ErrorKind::InvalidInput,
+            "unexpected symlink error: {sym_err:?}"
+        );
+
+        let fifo = dir.path().join("pipe.fifo");
+        let mkfifo_status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        match mkfifo_status {
+            Ok(st) if st.success() => {
+                let (tx, rx) = mpsc::channel();
+                let fifo_clone = fifo.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::read_regular_to_string_nofollow(&fifo_clone));
+                });
+                let res = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("read_regular_to_string_nofollow blocked on FIFO");
+                let err = res.expect_err("FIFO must be rejected as non-regular file");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            Ok(st) => panic!("mkfifo failed with status {st}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let ci = std::env::var("CI").ok().is_some_and(|v| {
+                    let t = v.trim();
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("0")
+                        && !t.eq_ignore_ascii_case("false")
+                });
+                let req = std::env::var("UCC_REQUIRE_MKFIFO_TESTS")
+                    .ok()
+                    .is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("0")
+                            && !t.eq_ignore_ascii_case("false")
+                    });
+                assert!(
+                    !ci && !req,
+                    "mkfifo required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}"
+                );
+            }
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        }
     }
 }
