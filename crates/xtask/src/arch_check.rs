@@ -7181,6 +7181,19 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
     None
 }
 
+fn ends_with_addr_of_mut_bang(s: &str) -> bool {
+    let Some(before_bang) = s.trim_end().strip_suffix('!') else {
+        return false;
+    };
+    let Some(prefix) = before_bang.trim_end().strip_suffix("addr_of_mut") else {
+        return false;
+    };
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_rust_ident_char(c))
+}
+
 fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -> bool {
     let bytes = prod_masked.as_bytes();
     let mut pos = citation_abs;
@@ -7221,6 +7234,8 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
             }
         } else if prev == b'.' || prev == b'*' {
             pos -= 1;
+        } else if prev == b':' && pos >= 2 && bytes[pos - 2] == b':' {
+            pos -= 2;
         } else if let Some(ch) = prod_masked[..pos]
             .chars()
             .next_back()
@@ -7236,17 +7251,20 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                 }
             }
             let word = &prod_masked[ws..word_end];
-            if word == "mut" || word == "raw" {
+            let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+            if !is_raw && (word == "mut" || word == "raw") {
                 break;
             }
-            pos = ws;
+            pos = if is_raw { ws - 2 } else { ws };
         } else {
             break;
         }
     }
 
-    // Peel matched surrounding parentheses around the place expression
-    // (e.g. `&mut (inv.citation)`, `&raw mut ((inv.citation))`, `addr_of_mut!((inv.citation))`).
+    // Peel matched surrounding parentheses and unary derefs around the place expression
+    // (e.g. `&mut (inv.citation)`, `&mut *(inv.citation)`, `&raw mut ((inv.citation))`,
+    // `addr_of_mut!((inv.citation))`), while never peeling function-call argument lists
+    // like `addr_of_mut!(*foo(inv.citation))`.
     let mut right = citation_abs + "citation".len();
     loop {
         let mut left_ws = pos;
@@ -7260,15 +7278,68 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
         if left_ws > 0 && right_ws < bytes.len() {
             let pair = (bytes[left_ws - 1], bytes[right_ws]);
             if matches!(pair, (b'(', b')') | (b'[', b']') | (b'{', b'}')) {
-                if prod_masked[..left_ws - 1]
-                    .trim_end()
-                    .ends_with("addr_of_mut!")
-                {
+                if ends_with_addr_of_mut_bang(&prod_masked[..left_ws - 1]) {
                     return true;
                 }
                 if pair == (b'(', b')') {
+                    let mut before_open = left_ws - 1;
+                    while before_open > 0 && bytes[before_open - 1].is_ascii_whitespace() {
+                        before_open -= 1;
+                    }
+                    let is_call_args = if before_open > 0
+                        && matches!(bytes[before_open - 1], b')' | b']' | b'>')
+                    {
+                        true
+                    } else if let Some(ch) = prod_masked[..before_open]
+                        .chars()
+                        .next_back()
+                        .filter(|&c| is_rust_ident_char(c))
+                    {
+                        let mut ws = before_open - ch.len_utf8();
+                        while let Some(c) = prod_masked[..ws].chars().next_back() {
+                            if is_rust_ident_char(c) {
+                                ws -= c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        let word = &prod_masked[ws..before_open];
+                        let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+                        is_raw
+                            || !matches!(
+                                word,
+                                "mut"
+                                    | "raw"
+                                    | "ref"
+                                    | "return"
+                                    | "yield"
+                                    | "break"
+                                    | "match"
+                                    | "if"
+                                    | "while"
+                                    | "else"
+                                    | "in"
+                                    | "move"
+                            )
+                    } else {
+                        false
+                    };
+                    if is_call_args {
+                        break;
+                    }
                     pos = left_ws - 1;
                     right = right_ws + 1;
+                    while pos > 0 {
+                        let mut star_ws = pos;
+                        while star_ws > 0 && bytes[star_ws - 1].is_ascii_whitespace() {
+                            star_ws -= 1;
+                        }
+                        if star_ws > 0 && bytes[star_ws - 1] == b'*' {
+                            pos = star_ws - 1;
+                        } else {
+                            break;
+                        }
+                    }
                     continue;
                 }
             }
@@ -7284,8 +7355,7 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
             break;
         }
         if matches!(b, b'(' | b'[' | b'{') {
-            let before_delim = prod_masked[..scan - 1].trim_end();
-            if before_delim.ends_with("addr_of_mut!") {
+            if ends_with_addr_of_mut_bang(&prod_masked[..scan - 1]) {
                 return true;
             }
             break;
@@ -7963,15 +8033,27 @@ fn scan_safety_contract_source_preprocessed(
                                                 if pre > 0 && mbytes[pre - 1] == b'>' {
                                                     let mut la = pre - 1;
                                                     let mut angle_depth = 1usize;
+                                                    let mut brace_depth = 0usize;
                                                     while la > 0 && angle_depth > 0 {
                                                         la -= 1;
                                                         match mbytes[la] {
-                                                            b'>' if la == 0
-                                                                || mbytes[la - 1] != b'-' =>
-                                                            {
-                                                                angle_depth += 1
+                                                            b'}' => brace_depth += 1,
+                                                            b'{' => {
+                                                                brace_depth =
+                                                                    brace_depth.saturating_sub(1);
                                                             }
-                                                            b'<' => angle_depth -= 1,
+                                                            b'>' if brace_depth == 0
+                                                                && (la == 0
+                                                                    || !matches!(
+                                                                        mbytes[la - 1],
+                                                                        b'-' | b'='
+                                                                    )) =>
+                                                            {
+                                                                angle_depth += 1;
+                                                            }
+                                                            b'<' if brace_depth == 0 => {
+                                                                angle_depth -= 1;
+                                                            }
                                                             _ => {}
                                                         }
                                                     }
@@ -7997,7 +8079,8 @@ fn scan_safety_contract_source_preprocessed(
                                                         }
                                                     }
                                                 }
-                                                if pre > 0 && mbytes[pre - 1] == b'*' {
+                                                if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
+                                                {
                                                     aborted_block_or_kw = true;
                                                 } else if pre > 0
                                                     && is_ident_continue(mbytes[pre - 1])
@@ -8048,19 +8131,36 @@ fn scan_safety_contract_source_preprocessed(
                                                                 {
                                                                     let mut la = path_pos - 1;
                                                                     let mut angle_depth = 1usize;
+                                                                    let mut brace_depth = 0usize;
                                                                     while la > 0 && angle_depth > 0
                                                                     {
                                                                         la -= 1;
                                                                         match mbytes[la] {
-                                                                            b'>' if la == 0
-                                                                                || mbytes
-                                                                                    [la - 1]
-                                                                                    != b'-' =>
-                                                                            {
-                                                                                angle_depth += 1
+                                                                            b'}' => {
+                                                                                brace_depth += 1
                                                                             }
-                                                                            b'<' => {
-                                                                                angle_depth -= 1
+                                                                            b'{' => {
+                                                                                brace_depth =
+                                                                                    brace_depth
+                                                                                        .saturating_sub(
+                                                                                            1,
+                                                                                        );
+                                                                            }
+                                                                            b'>' if brace_depth
+                                                                                == 0
+                                                                                && (la == 0
+                                                                                    || !matches!(
+                                                                                        mbytes[la
+                                                                                            - 1],
+                                                                                        b'-' | b'='
+                                                                                    )) =>
+                                                                            {
+                                                                                angle_depth += 1;
+                                                                            }
+                                                                            b'<' if brace_depth
+                                                                                == 0 =>
+                                                                            {
+                                                                                angle_depth -= 1;
                                                                             }
                                                                             _ => {}
                                                                         }
@@ -8122,6 +8222,17 @@ fn scan_safety_contract_source_preprocessed(
                                                             }
                                                             break;
                                                         }
+                                                        while path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'('
+                                                        {
+                                                            path_pos -= 1;
+                                                            while path_pos > 0
+                                                                && mbytes[path_pos - 1]
+                                                                    .is_ascii_whitespace()
+                                                            {
+                                                                path_pos -= 1;
+                                                            }
+                                                        }
                                                         if path_pos > 0
                                                             && mbytes[path_pos - 1] == b'*'
                                                         {
@@ -8155,12 +8266,18 @@ fn scan_safety_contract_source_preprocessed(
                         }
                         if prev >= 2 && mbytes[prev - 1] == b':' && mbytes[prev - 2] == b':' {
                             let mut angle_depth = 1usize;
+                            let mut brace_depth = 0usize;
                             p_after += 1;
                             while p_after < mbytes.len() && angle_depth > 0 {
                                 match mbytes[p_after] {
-                                    b'<' => angle_depth += 1,
-                                    b'>' if p_after == 0 || mbytes[p_after - 1] != b'-' => {
-                                        angle_depth -= 1
+                                    b'{' => brace_depth += 1,
+                                    b'}' => brace_depth = brace_depth.saturating_sub(1),
+                                    b'<' if brace_depth == 0 => angle_depth += 1,
+                                    b'>' if brace_depth == 0
+                                        && (p_after == 0
+                                            || !matches!(mbytes[p_after - 1], b'-' | b'=')) =>
+                                    {
+                                        angle_depth -= 1;
                                     }
                                     _ => {}
                                 }
@@ -14579,6 +14696,51 @@ struct Fields {
         assert!(
             good_violations.is_empty(),
             "arrow turbofish and parenthesized deref calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round13_citation_raw_receiver_const_generic_turbofish_and_indirect_call() {
+        let bad_src = r#"
+            fn bad(r#type: &mut SafetyInvariant, s: S<true>, holder: &mut Holder) {
+                let mut x = 0;
+                let _p1 = &mut r#type.citation;
+                let _p2 = &raw mut r#type.citation;
+                let _p3 = &mut (r#type.citation);
+                let _p4 = &mut holder.r#in.citation;
+                let _p5 = std::ptr::addr_of_mut!((r#type.citation));
+                let _p6 = &mut Mod::get_inv().citation;
+                let _p7 = &mut *(r#type.citation);
+                let _p8 = std::ptr::addr_of_mut ! (r#type.citation);
+                (r#type.citation, S::<{ 2 > 1 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ 1 < 2 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ match 0 { _ => 1 } }> { a: x }) = ("", s);
+                *(r#type.citation) = "";
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 12,
+            "expected all 12 Round 13 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache, handlers: &[fn(&str) -> &mut u32]) {
+                *cache.get_mut::<{ 2 > 1 }>(inv.citation) = 1;
+                *Cache::<{ 2 > 1 }>::get_mut(cache, inv.citation) = 1;
+                let _p = std::ptr::addr_of_mut!(*foo(inv.citation));
+                *get_mut_fn()(inv.citation) = 1;
+                *handlers[0](inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "const-generic turbofish, addr_of_mut call arg, and indirect calls must not false-positive: {good_violations:?}"
         );
     }
 }
