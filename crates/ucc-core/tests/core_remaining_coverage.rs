@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use serde::de::{self, Deserializer, IntoDeserializer, MapAccess};
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
 use ucc_core::cooling::{FanControlLogic, FanLogicType, ThermalSafetyPolicy};

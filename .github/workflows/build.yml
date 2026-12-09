@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**']
+    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**', 'polish/**']
   pull_request:
   workflow_dispatch:
 
@@ -292,6 +292,7 @@ jobs:
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
           target/debug/xtask semantic-check --inventory-only
+          target/debug/xtask parser-check
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
