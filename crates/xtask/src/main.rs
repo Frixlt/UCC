@@ -1252,6 +1252,38 @@ fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+fn try_skip_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'[' {
+        return None;
+    }
+    let mut eq_count = 0usize;
+    let mut j = start + 1;
+    while j < len && bytes[j] == b'=' {
+        eq_count += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'[' {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < len {
+        if bytes[k] == b']' {
+            let mut m = k + 1;
+            let mut matched_eq = 0usize;
+            while m < len && matched_eq < eq_count && bytes[m] == b'=' {
+                matched_eq += 1;
+                m += 1;
+            }
+            if matched_eq == eq_count && m < len && bytes[m] == b']' {
+                return Some(m + 1);
+            }
+        }
+        k += 1;
+    }
+    Some(len)
+}
+
 fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     while i < len {
@@ -1277,19 +1309,27 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
         if i >= len {
             break;
         }
-        // Skip quoted strings outside command names.
+        // Skip bracket arguments and quoted strings outside command names.
+        if bytes[i] == b'[' {
+            if let Some(end) = try_skip_cmake_bracket_arg(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
         if bytes[i] == b'"' {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    let ch = cmake_raw[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
-                i += 1;
+                let ch = cmake_raw[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
             }
             continue;
         }
@@ -1318,13 +1358,19 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                             depth -= 1;
                             pos += 1;
                         }
+                        b'[' if try_skip_cmake_bracket_arg(bytes, pos).is_some() => {
+                            if let Some(end) = try_skip_cmake_bracket_arg(bytes, pos) {
+                                pos = end;
+                            }
+                        }
                         b'"' => {
                             pos += 1;
                             let mut val = String::new();
                             while pos < len {
                                 if bytes[pos] == b'\\' && pos + 1 < len {
-                                    val.push(bytes[pos + 1] as char);
-                                    pos += 2;
+                                    let ch = cmake_raw[pos + 1..].chars().next().unwrap_or('\0');
+                                    val.push(ch);
+                                    pos += 1 + ch.len_utf8();
                                     continue;
                                 }
                                 if bytes[pos] == b'"' {
@@ -1340,15 +1386,23 @@ fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
                             }
                         }
                         _ => {
-                            let tok_start = pos;
+                            let mut val = String::new();
                             while pos < len
                                 && !bytes[pos].is_ascii_whitespace()
                                 && !matches!(bytes[pos], b'(' | b')' | b'#' | b'"')
                             {
-                                pos += 1;
+                                if bytes[pos] == b'\\' && pos + 1 < len {
+                                    let ch = cmake_raw[pos + 1..].chars().next().unwrap_or('\0');
+                                    val.push(ch);
+                                    pos += 1 + ch.len_utf8();
+                                    continue;
+                                }
+                                let ch = cmake_raw[pos..].chars().next().unwrap_or('\0');
+                                val.push(ch);
+                                pos += ch.len_utf8();
                             }
-                            if depth == 1 && pos > tok_start {
-                                tokens.push(cmake_raw[tok_start..pos].to_string());
+                            if depth == 1 && !val.is_empty() {
+                                tokens.push(val);
                             }
                         }
                     }
@@ -4202,5 +4256,18 @@ mod tests {
         "#;
         let comps = parse_cmake_qt6_components(cmake);
         assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
+    }
+
+    #[test]
+    fn round8_parse_cmake_qt6_components_handles_utf8_escapes_and_bracket_args() {
+        let cmake = r#"
+            set(UTF8_ESC "\я \é")
+            set(DOC [[ " ) find_package(Qt6 COMPONENTS FakeBracketArg) ]])
+            set(DOC2 [=[ " ) find_package(Qt6 COMPONENTS FakeBracketArg2) ]=])
+            message(STATUS foo\)bar\")
+            find_package(Qt6 COMPONENTS Core Widgets REQUIRED)
+        "#;
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets"]);
     }
 }

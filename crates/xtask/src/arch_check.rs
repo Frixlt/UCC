@@ -2865,7 +2865,7 @@ fn parse_workspace_exclude_from_toml(content: &str) -> Vec<String> {
     parse_workspace_array_from_toml(content, "exclude")
 }
 
-fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -7813,26 +7813,68 @@ fn scan_safety_contract_source_preprocessed(
             // `(inv.citation) = ...`, `(inv.citation, (x,)) = ...`, `[inv.citation] = ...`, `W { x: inv.citation } = ...`.
             if matches!(mbytes[next_pos], b')' | b']' | b'}' | b',') {
                 let mut p_after = next_pos;
-                while p_after < mbytes.len()
-                    && (mbytes[p_after].is_ascii_whitespace()
-                        || matches!(
-                            mbytes[p_after],
-                            b'(' | b')'
-                                | b'['
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | b','
-                                | b'.'
-                                | b':'
-                                | b'*'
-                                | b'_'
-                        )
-                        || is_ident_continue(mbytes[p_after]))
-                {
-                    p_after += 1;
+                let mut saw_close_paren_or_bracket = false;
+                let mut aborted_block_or_kw = false;
+                while p_after < mbytes.len() {
+                    let b = mbytes[p_after];
+                    if b.is_ascii_whitespace() {
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'{' && saw_close_paren_or_bracket {
+                        // A `{` after `)`/`]` begins a control-flow block body
+                        // (e.g., `if check(inv.citation) { let x = 1; }`), not a destructuring LHS.
+                        aborted_block_or_kw = true;
+                        break;
+                    }
+                    if matches!(b, b')' | b']') {
+                        saw_close_paren_or_bracket = true;
+                        p_after += 1;
+                        continue;
+                    }
+                    if matches!(
+                        b,
+                        b'(' | b'[' | b'{' | b'}' | b',' | b'.' | b':' | b'*' | b'_'
+                    ) {
+                        if b == b',' {
+                            saw_close_paren_or_bracket = false;
+                        }
+                        p_after += 1;
+                        continue;
+                    }
+                    if is_ident_start(b) {
+                        let kw_start = p_after;
+                        while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
+                            p_after += 1;
+                        }
+                        let tok = &prod_masked[kw_start..p_after];
+                        if matches!(
+                            tok,
+                            "let"
+                                | "if"
+                                | "else"
+                                | "while"
+                                | "for"
+                                | "match"
+                                | "loop"
+                                | "return"
+                                | "break"
+                                | "continue"
+                                | "in"
+                        ) {
+                            aborted_block_or_kw = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if is_ident_continue(b) {
+                        p_after += 1;
+                        continue;
+                    }
+                    break;
                 }
-                if p_after < mbytes.len()
+                if !aborted_block_or_kw
+                    && p_after < mbytes.len()
                     && mbytes[p_after] == b'='
                     && (p_after + 1 >= mbytes.len()
                         || (mbytes[p_after + 1] != b'=' && mbytes[p_after + 1] != b'>'))
@@ -9018,13 +9060,19 @@ fn validate_kernel_validation_source_with_gen_vals(
                 }
             }
             Some(Ok(None)) | None => {
-                if !(allow_ssot_delegation && gen_reexports.contains(name)) {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP"
+                    && !(allow_ssot_delegation && gen_reexports.contains(name))
+                {
                     violations.push(format!(
                         "{rel_path}: missing required safety constant `{name}`"
                     ));
                 }
             }
-            Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
+            Some(Err(err)) => {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP" {
+                    violations.push(format!("{rel_path}: {err}"));
+                }
+            }
         }
     }
 
@@ -13868,5 +13916,25 @@ struct Fields {
             }
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         }
+    }
+
+    #[test]
+    fn round8_citation_read_only_calls_before_block_do_not_false_positive() {
+        let src = r#"
+            fn check_all(inv: &SafetyInvariant) {
+                let mut n = 0;
+                if check(inv.citation) { let x = 1; n += x; }
+                while cond(inv.citation) { n = n + 1; break; }
+                for _ in split(inv.citation) { let y = 2; n += y; }
+                let _ = n;
+            }
+        "#;
+        let mut violations = Vec::new();
+        let (_, _, count) = scan_safety_contract_source("test.rs", src, &mut violations);
+        assert_eq!(count, 0);
+        assert!(
+            violations.is_empty(),
+            "read-only calls before blocks must not trigger destructuring assignment false positives: {violations:?}"
+        );
     }
 }

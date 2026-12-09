@@ -323,7 +323,7 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
         let Some((param_name, after_param)) = read_rust_ident(p.as_bytes(), 0) else {
             continue;
         };
-        if param_name == "const" {
+        if !p.starts_with("r#") && param_name == "const" {
             continue;
         }
         let pbytes = p.as_bytes();
@@ -3224,8 +3224,18 @@ fn resolve_workspace_member_dirs(
             continue;
         }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let mut norm_target_segs: Vec<&str> = Vec::with_capacity(segments.len());
+        for &seg in &segments {
+            if seg == "." {
+                continue;
+            }
+            if seg == "**" && norm_target_segs.last() == Some(&"**") {
+                continue;
+            }
+            norm_target_segs.push(seg);
+        }
         if (rel_member.contains('*') || rel_member.contains('?'))
-            && pattern_matches_crate_under_target(tools_dir, &segments, false, 0)
+            && pattern_matches_crate_under_target(tools_dir, &norm_target_segs, false, 0)
         {
             violations.push(format!(
                 "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
@@ -3256,34 +3266,6 @@ fn resolve_workspace_member_dirs(
     crate_dirs
 }
 
-fn glob_seg_matches_simple(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 fn pattern_matches_crate_under_target(
     dir: &Path,
     segments: &[&str],
@@ -3311,9 +3293,6 @@ fn pattern_matches_crate_under_target(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -3321,12 +3300,17 @@ fn pattern_matches_crate_under_target(
             if name_str == ".git" {
                 continue;
             }
-            if pattern_matches_crate_under_target(
-                &path,
-                segments,
-                passed_target || name_str == "target",
-                depth + 1,
-            ) {
+            let next_target = passed_target || name_str == "target";
+            if meta.file_type().is_symlink() {
+                if next_target {
+                    return true;
+                }
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            if pattern_matches_crate_under_target(&path, segments, next_target, depth + 1) {
                 return true;
             }
         }
@@ -3340,22 +3324,24 @@ fn pattern_matches_crate_under_target(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == ".git" || !glob_seg_matches_simple(seg, name_str) {
+        if name_str == ".git" || !crate::arch_check::glob_segment_matches(seg, name_str) {
             continue;
         }
-        if pattern_matches_crate_under_target(
-            &path,
-            rest,
-            passed_target || name_str == "target",
-            depth + 1,
-        ) {
+        let next_target = passed_target || name_str == "target";
+        if meta.file_type().is_symlink() {
+            if next_target {
+                return true;
+            }
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        if pattern_matches_crate_under_target(&path, rest, next_target, depth + 1) {
             return true;
         }
     }
@@ -6594,9 +6580,7 @@ pub struct UccdFacade<T = [std::sync::RwLock<u8>; 1 << 1]> {
             "expected const-shift alias and default type param to be flagged: {rep:?}"
         );
         assert!(
-            rep.violations
-                .iter()
-                .any(|v| v.contains("HiddenLock") || v.contains("forbidden business lock")),
+            rep.violations.iter().any(|v| v.contains("a: HiddenLock")),
             "expected Mutex alias violation: {:?}",
             rep.violations
         );
@@ -6747,5 +6731,42 @@ workspace = true
                 .any(|v| v.contains("must not reference `target/`")),
             "expected glob matching tools/target/sneaky to be rejected, got: {violations:?}"
         );
+    }
+
+    #[test]
+    fn round8_raw_const_generic_and_symlink_under_target_are_rejected() {
+        let src_raw = r#"
+            pub struct UccdFacade<r#const = std::sync::Mutex<u8>> {
+                lock: r#const,
+            }
+        "#;
+        let violations = check_uccd_facade_struct("facade.rs", src_raw).unwrap_or_default();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "expected raw ident r#const default Mutex to be detected, got: {violations:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let tools_dir = tmp.path().join("tools");
+            let ext_crate = tmp.path().join("ext_crate");
+            fs::create_dir_all(ext_crate.join("src")).unwrap();
+            fs::write(
+                ext_crate.join("Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::create_dir_all(tools_dir.join("target")).unwrap();
+            std::os::unix::fs::symlink(&ext_crate, tools_dir.join("target/sneaky")).unwrap();
+            let mut v = Vec::new();
+            let _ = resolve_workspace_member_dirs(&tools_dir, &["t*/*".to_string()], &mut v);
+            assert!(
+                v.iter().any(|m| m.contains("must not reference `target/`")),
+                "expected symlink under tools/target/ to be rejected fail-closed, got: {v:?}"
+            );
+        }
     }
 }
