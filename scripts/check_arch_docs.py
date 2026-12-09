@@ -3642,9 +3642,21 @@ def check_firmware_leak_guard(
             )
             continue
 
+        max_read_bytes = 16 * 1024 * 1024
         try:
             with open(full_path, "rb") as fh:
-                data = fh.read()
+                st = os.fstat(fh.fileno())
+                if st.st_size > max_read_bytes:
+                    errors.append(
+                        f"Leak-Guard (B5): tracked file exceeds {max_read_bytes} byte scan limit ({st.st_size} bytes): `{rel_posix}`."
+                    )
+                    continue
+                data = fh.read(max_read_bytes + 1)
+                if len(data) > max_read_bytes:
+                    errors.append(
+                        f"Leak-Guard (B5): tracked file grew past {max_read_bytes} byte scan limit during read: `{rel_posix}`."
+                    )
+                    continue
         except OSError as exc:
             errors.append(
                 f"Leak-Guard (B5): unable to read tracked file `{rel_posix}` ({exc})."

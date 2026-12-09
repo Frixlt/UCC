@@ -727,7 +727,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
             if proc.returncode == 0:
                 existing_is_descendant = True
-            elif proc.returncode > 1:
+            elif proc.returncode not in (0, 1):
                 err_detail = proc.stderr.strip() or f"exit status {proc.returncode}"
                 print(
                     f"warning: git merge-base --is-ancestor {norm_cand_sha[:12]} {norm_prev_sha[:12]} "
@@ -736,7 +736,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
 
-            if not existing_is_descendant and proc.returncode <= 1:
+            if not existing_is_descendant and proc.returncode in (0, 1):
                 try:
                     proc_cand = subprocess.run(
                         [
@@ -768,7 +768,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
                 if proc_cand.returncode == 0:
                     candidate_is_descendant = True
-                elif proc_cand.returncode > 1:
+                elif proc_cand.returncode not in (0, 1):
                     err_detail = (
                         proc_cand.stderr.strip() or f"exit status {proc_cand.returncode}"
                     )

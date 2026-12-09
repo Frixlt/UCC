@@ -681,10 +681,14 @@ jobs:
             tools -> tools/target
 
       - name: Check workspace targets (MSRV)
-        run: cargo check --workspace --all-targets --locked
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo check --manifest-path tools/Cargo.toml --workspace --all-targets --locked
 
       - name: Clippy workspace (MSRV)
-        run: cargo clippy --workspace --locked -- -D clippy::correctness
+        run: |
+          cargo clippy --workspace --locked -- -D clippy::correctness
+          cargo clippy --manifest-path tools/Cargo.toml --workspace --locked -- -D clippy::correctness
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
@@ -813,13 +817,7 @@ jobs:
             fi
             NOTES_TMP="$(mktemp)"
             trap 'rm -f "$NOTES_TMP"' EXIT
-            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::${AUTH_B64}"
-            GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
-              git fetch --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
-            if git show "FETCH_HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
+            if git show "HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
               && grep -q '[^[:space:]]' "$NOTES_TMP"; then
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
                 --title "$GITHUB_REF_NAME" \
