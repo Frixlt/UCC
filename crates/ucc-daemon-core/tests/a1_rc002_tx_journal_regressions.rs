@@ -799,3 +799,69 @@ fn r4_2_p0_latch_cancel_after_comp_failed_and_stale_rev_reconcile_error() {
         "unknown domain health must be applied on p0_latch cancel"
     );
 }
+
+/// W1-07 (RC-P04): Idempotency sidecar reader rejects Unix FIFOs non-blockingly with
+/// `InvalidInput` (never hangs) and rejects oversized files (`MAX_SIDECAR_BYTES + 1`) with
+/// `InvalidData`.
+#[cfg(unix)]
+#[test]
+fn w1_07_idempotency_sidecar_rejects_fifo_and_oversized_file() {
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::process::Command;
+    use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
+    use ucc_daemon_core::{
+        ActionExecutor, ArbiterLimits, CapabilityRegistry, EventBus, HardwareArbiter, LeaseManager,
+    };
+
+    const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+
+    let make_executor = || {
+        let store = Arc::new(StateStore::default());
+        let leases = Arc::new(LeaseManager::default());
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let caps = Arc::new(CapabilityRegistry::default());
+        let events = Arc::new(EventBus::new());
+        let clock = Arc::new(MockDeterministicClock::new([0x55; 16], 1_000, 1_000, 0));
+        ActionExecutor::new(
+            store,
+            leases,
+            arbiter,
+            caps,
+            events,
+            clock as Arc<dyn DeterministicClock>,
+            false,
+        )
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 1. FIFO must fail immediately with ErrorKind::InvalidInput (O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC + fstat).
+    let fifo_path = dir.path().join("idempotency_sidecar.fifo");
+    let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+    let fifo_err = match make_executor().with_idempotency_store(&fifo_path) {
+        Ok(_) => panic!("FIFO idempotency sidecar must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        fifo_err.kind(),
+        ErrorKind::InvalidInput,
+        "expected InvalidInput for FIFO sidecar, got: {fifo_err}"
+    );
+
+    // 2. Oversized regular file (MAX_SIDECAR_BYTES + 1) must fail with ErrorKind::InvalidData.
+    let oversized_path = dir.path().join("idempotency_oversized.json");
+    let f = File::create(&oversized_path).unwrap();
+    f.set_len(MAX_SIDECAR_BYTES + 1).unwrap();
+    drop(f);
+    let size_err = match make_executor().with_idempotency_store(&oversized_path) {
+        Ok(_) => panic!("oversized idempotency sidecar must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        size_err.kind(),
+        ErrorKind::InvalidData,
+        "expected InvalidData for oversized sidecar, got: {size_err}"
+    );
+}

@@ -46,6 +46,7 @@ fn verify_write_state_dag_and_outcome_unknown_never_rolled_back() {
 /// Proves that `PumpVoltage::V12` (hardware code `1`, curve level `4`) is unconditionally
 /// rejected by `PumpVoltage::from_discrete_code` and `PumpPoint::validate`.
 #[kani::proof]
+#[allow(deprecated)]
 fn verify_pump_voltage_v12_always_rejected() {
     let code: i32 = kani::any();
     let res = PumpVoltage::from_discrete_code(code);

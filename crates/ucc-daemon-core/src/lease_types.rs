@@ -86,6 +86,10 @@ pub enum LeaseError {
     NotFound { lease_id: u64 },
     #[error("principal `{caller}` is not authorized to release lease {lease_id}")]
     NotOwner { caller: String, lease_id: u64 },
+    #[error("lease {lease_id} requires dual-clock boot renewal (OpDeadline::Boot cannot be renewed via awake-only renew)")]
+    BootClockRequired { lease_id: u64 },
+    #[error("invalid boot clock timestamp (all-zero boot_id) for Boot-axis lease operation")]
+    InvalidBootClock,
 }
 
 pub(crate) struct LeaseState {

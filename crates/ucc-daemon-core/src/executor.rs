@@ -33,6 +33,16 @@ use crate::lease::LeaseManager;
 pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
 use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
 
+/// In-flight dispatch barrier coordinating optimistic CAS (`expected_revision: Some(r)`)
+/// and concurrent non-CAS (`None`) mutations without holding `dispatch_lock` across blocking I/O
+/// (`W1-08`, `R3-02`, `F-11`).
+#[derive(Default)]
+pub(crate) struct DispatchInFlight {
+    pub(crate) active_cas_rev: Option<u64>,
+    pub(crate) active_non_cas: usize,
+    pub(crate) waiters: usize,
+}
+
 /// Typed `ActionExecutor` implementing the 7-step ingress pipeline (`M16 §2.1`).
 ///
 /// Global lock ordering invariant (`F-11`, `C02`):
@@ -48,7 +58,8 @@ pub struct ActionExecutor {
     pub(crate) clock: Arc<dyn DeterministicClock>,
     pub(crate) read_only_preview: AtomicBool,
     pub(crate) hardware_port: Option<Arc<dyn ActionHardwarePort>>,
-    pub(crate) dispatch_lock: Mutex<Option<u64>>,
+    pub(crate) dispatch_lock: Mutex<DispatchInFlight>,
+    pub(crate) dispatch_cv: Condvar,
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
@@ -76,7 +87,8 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: None,
-            dispatch_lock: Mutex::new(None),
+            dispatch_lock: Mutex::new(DispatchInFlight::default()),
+            dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -107,7 +119,8 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: Some(hardware_port),
-            dispatch_lock: Mutex::new(None),
+            dispatch_lock: Mutex::new(DispatchInFlight::default()),
+            dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),

@@ -39,20 +39,30 @@ pub(crate) fn is_ambiguous_io_error(err: &ActionError) -> bool {
     )
 }
 
-struct CasGuard<'a> {
+struct DispatchInFlightGuard<'a> {
     exec: &'a ActionExecutor,
-    reserved_rev: u64,
+    reserved_cas: Option<u64>,
 }
 
-impl Drop for CasGuard<'_> {
+impl Drop for DispatchInFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut cas = self
-            .exec
-            .dispatch_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *cas == Some(self.reserved_rev) {
-            *cas = None;
+        let notify = {
+            let mut in_flight = self
+                .exec
+                .dispatch_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rev) = self.reserved_cas {
+                if in_flight.active_cas_rev == Some(rev) {
+                    in_flight.active_cas_rev = None;
+                }
+            } else {
+                in_flight.active_non_cas = in_flight.active_non_cas.saturating_sub(1);
+            }
+            in_flight.waiters > 0
+        };
+        if notify {
+            self.exec.dispatch_cv.notify_all();
         }
     }
 }
@@ -261,49 +271,111 @@ impl ActionExecutor {
         env: ActionEnvelope,
         deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
-        // Short in-memory admission & atomic CAS reservation under dispatch_lock,
-        // released BEFORE hardware I/O (F-11, R5-4).
+        // Short in-memory admission & atomic CAS/non-CAS barrier reservation under dispatch_lock,
+        // released BEFORE hardware I/O (F-11, R5-4, R3-02).
         let (now_ns, prev_unknown_epoch, reserved_cas) = {
-            let mut cas_in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
-                return ActionOutcome::Rejected(err);
-            }
-            if self.read_only_preview.load(Ordering::Acquire)
-                && !env.request.payload.is_read_only_preview_exempt()
-            {
-                return ActionOutcome::Rejected(ActionError::non_retryable(
-                    ActionErrorCode::ReadOnlyPreview,
-                    "mutations are blocked in ReadOnlyPreview mode",
-                ));
-            }
-
-            let now_ns = self.clock.awake_now().as_nanos();
+            let wait_deadline_ns = deadline_awake_ns.unwrap_or_else(|| {
+                self.clock
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(ucc_contracts::MAX_ACTION_DEADLINE_MS.saturating_mul(1_000_000))
+            });
             let expected_rev = env.request.expected_revision;
-            let snap = self.state_store.load();
-            if let Some(exp) = expected_rev {
-                if snap.published_revision != exp || *cas_in_flight == Some(exp) {
-                    return stale_rev_outcome(exp, snap.published_revision);
+            let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
+                    return ActionOutcome::Rejected(err);
+                }
+                if self.read_only_preview.load(Ordering::Acquire)
+                    && !env.request.payload.is_read_only_preview_exempt()
+                {
+                    return ActionOutcome::Rejected(ActionError::non_retryable(
+                        ActionErrorCode::ReadOnlyPreview,
+                        "mutations are blocked in ReadOnlyPreview mode",
+                    ));
+                }
+
+                let snap = self.state_store.load();
+                if self.is_exec_blocked(&snap) {
+                    return ActionOutcome::Rejected(hardware_unavailable_error());
+                }
+                if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
+                    return ActionOutcome::Rejected(journal_recovery_blocked_error());
+                }
+
+                if let Some(exp) = expected_rev {
+                    if in_flight.active_cas_rev.is_some() {
+                        return stale_rev_outcome(exp, snap.published_revision);
+                    }
+                    if in_flight.active_non_cas > 0 {
+                        drop(snap);
+                        let now_ns = self.clock.awake_now().as_nanos();
+                        if now_ns >= wait_deadline_ns {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight mutations before CAS",
+                            ));
+                        }
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        in_flight.waiters = in_flight.waiters.saturating_add(1);
+                        let (mut next_guard, wait_res) = self
+                            .dispatch_cv
+                            .wait_timeout(in_flight, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        next_guard.waiters = next_guard.waiters.saturating_sub(1);
+                        in_flight = next_guard;
+                        if wait_res.timed_out() && in_flight.active_non_cas > 0 {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight mutations before CAS",
+                            ));
+                        }
+                        continue;
+                    }
+                    if snap.published_revision != exp {
+                        return stale_rev_outcome(exp, snap.published_revision);
+                    }
+                    let now_ns = self.clock.awake_now().as_nanos();
+                    let prev_unknown_epoch = snap.unknown_outcome_epoch;
+                    in_flight.active_cas_rev = Some(exp);
+                    break (now_ns, prev_unknown_epoch, Some(exp));
+                } else {
+                    if in_flight.active_cas_rev.is_some() {
+                        drop(snap);
+                        let now_ns = self.clock.awake_now().as_nanos();
+                        if now_ns >= wait_deadline_ns {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight CAS operation",
+                            ));
+                        }
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        in_flight.waiters = in_flight.waiters.saturating_add(1);
+                        let (mut next_guard, wait_res) = self
+                            .dispatch_cv
+                            .wait_timeout(in_flight, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        next_guard.waiters = next_guard.waiters.saturating_sub(1);
+                        in_flight = next_guard;
+                        if wait_res.timed_out() && in_flight.active_cas_rev.is_some() {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight CAS operation",
+                            ));
+                        }
+                        continue;
+                    }
+                    let now_ns = self.clock.awake_now().as_nanos();
+                    let prev_unknown_epoch = snap.unknown_outcome_epoch;
+                    in_flight.active_non_cas = in_flight.active_non_cas.saturating_add(1);
+                    break (now_ns, prev_unknown_epoch, None);
                 }
             }
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
-            let prev_unknown_epoch = snap.unknown_outcome_epoch;
-            let reserved_cas = if let Some(exp) = expected_rev {
-                *cas_in_flight = Some(exp);
-                Some(exp)
-            } else {
-                None
-            };
-            (now_ns, prev_unknown_epoch, reserved_cas)
         };
-        let _cas_guard = reserved_cas.map(|reserved_rev| CasGuard {
+        let _dispatch_guard = DispatchInFlightGuard {
             exec: self,
-            reserved_rev,
-        });
+            reserved_cas,
+        };
 
         let ctx = DispatchContext {
             correlation_id: env.correlation_id,
@@ -347,9 +419,12 @@ impl ActionExecutor {
                     data: json!({ "sensor_data_collection": enabled }),
                 }
             }
-            ActionPayload::Core(cmd @ CoreCommand::SetModeButtonAction { .. }) => {
+            ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+                };
+                let cmd = CoreCommand::SetModeButtonAction {
+                    action: action.clone(),
                 };
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
@@ -365,10 +440,6 @@ impl ActionExecutor {
                     }
                     return ActionOutcome::Rejected(err);
                 }
-                let action = match cmd {
-                    CoreCommand::SetModeButtonAction { action } => action,
-                    _ => unreachable!(),
-                };
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     st.desired.mode_button_action = action.clone();
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);

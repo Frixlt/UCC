@@ -1218,6 +1218,7 @@ impl UwccBackend {
     ///   before invoking `claim_fan_owner(0)`, updates lease state under the lock, releases the
     ///   lock, and retries `ec_write(0x0786, raw)`.
     fn write_tcc_reg_compat(&self, raw: u8) -> Result<(), PlatformError> {
+        let prev_gen = self.current_deadman_gen();
         match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw) {
             Ok(()) => Ok(()),
             Err(err)
@@ -1226,7 +1227,20 @@ impl UwccBackend {
             {
                 let issued_gen = {
                     let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-                    let issued_gen = self.transport.claim_fan_owner(0)?;
+                    if let Some(expected_gen) = prev_gen {
+                        if lease.claimed && lease.owner_generation == expected_gen {
+                            lease.claimed = false;
+                            self.deadman_claimed.store(false, Ordering::Release);
+                        }
+                    }
+                    let issued_gen = match self.transport.claim_fan_owner(0) {
+                        Ok(new_gen) => new_gen,
+                        Err(claim_err) => {
+                            lease.claimed = false;
+                            self.deadman_claimed.store(false, Ordering::Release);
+                            return Err(claim_err);
+                        }
+                    };
                     lease.claimed = true;
                     lease.owner_generation = issued_gen;
                     lease.next_seq = 1;

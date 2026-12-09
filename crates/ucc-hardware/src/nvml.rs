@@ -534,9 +534,12 @@ impl NvidiaPowerGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         }
         let mut file = opts.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         let mut raw = [0u8; 256];
         let mut n = 0;
         let mut eintr_retries = 0usize;
@@ -606,11 +609,13 @@ impl NvidiaPowerGuard {
     /// Finds all NVIDIA PCI devices (vendor 0x10de) in the specified sysfs path
     pub fn find_nvidia_devices(&self) -> Result<Vec<PathBuf>, NvmlError> {
         let mut devices = Vec::new();
-        if !self.sysfs_pci_root.exists() {
-            return Ok(devices);
-        }
+        let entries = match fs::read_dir(&self.sysfs_pci_root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(devices),
+            Err(e) => return Err(e.into()),
+        };
 
-        for entry in fs::read_dir(&self.sysfs_pci_root)? {
+        for entry in entries {
             let entry = entry?;
             let mut path = entry.path();
             if Self::is_nvidia_display_device(&mut path) {
@@ -665,6 +670,13 @@ impl NvidiaPowerGuard {
 
     /// Checks the runtime PM status of an NVIDIA device
     pub fn get_runtime_status(&self, device_path: &Path) -> GpuRuntimeStatus {
+        if device_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !device_path.starts_with(&self.sysfs_pci_root)
+        {
+            return GpuRuntimeStatus::Unknown;
+        }
         let mut status_path = device_path.to_path_buf();
         Self::get_runtime_status_in_place(&mut status_path)
     }
@@ -811,22 +823,23 @@ impl NvApiState {
         let mut verified_bus_slot_owner = HashMap::new();
         let mut conflicted_bus_slots = HashSet::new();
         for bdf in initial_bdfs {
-            if let Some(key) = parse_bdf_bus_slot(bdf) {
+            let normalized = bdf.to_ascii_lowercase();
+            if let Some(key) = parse_bdf_bus_slot(&normalized) {
                 if conflicted_bus_slots.contains(&key) {
                     continue;
                 }
                 if let Some(prev) = verified_bus_slot_owner.get(&key) {
-                    if prev != bdf {
+                    if *prev != normalized {
                         verified_bus_slot_owner.remove(&key);
                         conflicted_bus_slots.insert(key);
                     }
                 } else {
-                    verified_bus_slot_owner.insert(key, bdf.clone());
+                    verified_bus_slot_owner.insert(key, normalized);
                 }
             }
         }
         let unverified_bound_bdf = if initial_bdfs.len() == 1 {
-            Some(initial_bdfs[0].clone())
+            Some(initial_bdfs[0].to_ascii_lowercase())
         } else {
             None
         };
@@ -1001,14 +1014,14 @@ impl NvApiState {
             return None;
         }
         if let Some(existing) = self.verified_bus_slot_owner.get(&want_key) {
-            if existing != target_bdf {
+            if !existing.eq_ignore_ascii_case(target_bdf) {
                 self.verified_bus_slot_owner.remove(&want_key);
                 self.conflicted_bus_slots.insert(want_key);
                 return None;
             }
         } else {
             self.verified_bus_slot_owner
-                .insert(want_key, target_bdf.to_string());
+                .insert(want_key, target_bdf.to_ascii_lowercase());
         }
 
         self.bus_slot_handles
@@ -1018,11 +1031,11 @@ impl NvApiState {
     }
 
     fn read_voltage_mv_for_bdf(&mut self, target_bdf: &str, current_bdfs: &[&str]) -> Option<u32> {
-        if current_bdfs.len() != 1 || current_bdfs[0] != target_bdf {
+        if current_bdfs.len() != 1 || !current_bdfs[0].eq_ignore_ascii_case(target_bdf) {
             self.unverified_fallback_disabled = true;
             self.unverified_bound_bdf = None;
         } else if let Some(ref bound) = self.unverified_bound_bdf {
-            if bound != target_bdf {
+            if !bound.eq_ignore_ascii_case(target_bdf) {
                 self.unverified_fallback_disabled = true;
                 self.unverified_bound_bdf = None;
             }
@@ -1036,7 +1049,7 @@ impl NvApiState {
         } else {
             if self.unverified_fallback_disabled
                 || current_bdfs.len() != 1
-                || current_bdfs[0] != target_bdf
+                || !current_bdfs[0].eq_ignore_ascii_case(target_bdf)
                 || self.gpu_handles.len() != 1
             {
                 self.unverified_fallback_disabled = true;
@@ -1044,7 +1057,7 @@ impl NvApiState {
                 return None;
             }
             if self.unverified_bound_bdf.is_none() {
-                self.unverified_bound_bdf = Some(target_bdf.to_string());
+                self.unverified_bound_bdf = Some(target_bdf.to_ascii_lowercase());
             }
             self.gpu_handles[0] as *mut c_void
         };
@@ -1368,12 +1381,6 @@ impl NvmlWrapper {
                     *lib.get(b"nvmlDeviceGetMemoryInfo")?;
             }
 
-            let devices = power_guard.find_nvidia_devices().unwrap_or_default();
-            let initial_bdfs: Vec<String> = devices
-                .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-                .collect();
-
             let fn_device_get_clock_info = lib
                 .get::<unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint>(
                     b"nvmlDeviceGetClockInfo",
@@ -1427,32 +1434,44 @@ impl NvmlWrapper {
             // awake (ADR-04). Do NOT use NVML_INIT_FLAG_NO_ATTACH because real NVIDIA drivers
             // report count=0 and NVML_ERROR_NOT_FOUND for all BDFs under that flag.
             let is_bdf_capable = fn_device_get_handle_by_pci_bus_id.is_some();
-            let (all_awake, any_awake) = if let Some(probe_res) = power_guard.probe_windows_gpus() {
-                // F-15 / ADR-04: strictly fail-closed on Windows D3cold probe errors, empty
-                // lists, or any non-D0 state — NEVER bypass D3cold with all_awake = true.
-                match probe_res {
-                    Ok(entries) if !entries.is_empty() => {
-                        let any = entries.iter().any(|e| e.status.is_awake());
-                        let all = entries.iter().all(|e| e.status.is_awake());
-                        (all, any)
+            let (initial_bdfs, all_awake, any_awake) =
+                if let Some(probe_res) = power_guard.probe_windows_gpus() {
+                    // F-15 / ADR-04: strictly fail-closed on Windows D3cold probe errors, empty
+                    // lists, or any non-D0 state — NEVER bypass D3cold with all_awake = true.
+                    match probe_res {
+                        Ok(entries) if !entries.is_empty() => {
+                            let bdfs: Vec<String> =
+                                entries.iter().map(|e| e.bdf.to_ascii_lowercase()).collect();
+                            let any = entries.iter().any(|e| e.status.is_awake());
+                            let all = entries.iter().all(|e| e.status.is_awake());
+                            (bdfs, all, any)
+                        }
+                        Ok(_) | Err(_) => (Vec::new(), false, false),
                     }
-                    Ok(_) | Err(_) => (false, false),
-                }
-            } else {
-                let mut all = !devices.is_empty();
-                let mut any = false;
-                for mut dev in devices {
-                    if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
-                        any = true;
-                    } else {
-                        all = false;
-                        if !is_bdf_capable {
-                            break;
+                } else {
+                    let devices = power_guard.find_nvidia_devices().unwrap_or_default();
+                    let bdfs: Vec<String> = devices
+                        .iter()
+                        .filter_map(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_ascii_lowercase)
+                        })
+                        .collect();
+                    let mut all = !devices.is_empty();
+                    let mut any = false;
+                    for mut dev in devices {
+                        if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
+                            any = true;
+                        } else {
+                            all = false;
+                            if !is_bdf_capable {
+                                break;
+                            }
                         }
                     }
-                }
-                (all, any)
-            };
+                    (bdfs, all, any)
+                };
             if (all_awake || (is_bdf_capable && any_awake)) && fn_init() == NVML_SUCCESS {
                 init_ok.store(true, Ordering::SeqCst);
                 if all_awake {
@@ -2314,9 +2333,11 @@ impl NvmlWrapper {
                     let current_devices =
                         self.power_guard.find_nvidia_devices().unwrap_or_default();
                     let all_nvidia_active = !current_devices.is_empty()
-                        && current_devices
-                            .iter()
-                            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
+                        && current_devices.iter().any(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|b| b.eq_ignore_ascii_case(target_bdf))
+                        })
                         && current_devices
                             .iter()
                             .all(|p| self.power_guard.get_runtime_status(p).is_awake());

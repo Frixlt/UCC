@@ -138,6 +138,11 @@ impl LeaseManager {
             .ok_or_else(invalid_ttl)?;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(st.lease_deadlines.get(&lease_id), Some(OpDeadline::Boot(_)))
+            && now_boot.boot_id == [0u8; 16]
+        {
+            return Err(LeaseError::InvalidBootClock);
+        }
         Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
         let Some(existing) = st.leases.get(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
@@ -158,6 +163,9 @@ impl LeaseManager {
             });
         }
         let was_boot = matches!(st.lease_deadlines.get(&lease_id), Some(OpDeadline::Boot(_)));
+        if was_boot && now_boot.boot_id == [0u8; 16] {
+            return Err(LeaseError::InvalidBootClock);
+        }
         let updated = {
             let entry = st
                 .leases
@@ -166,7 +174,7 @@ impl LeaseManager {
             entry.expires_at_awake_ns = Some(new_awake_exp);
             entry.clone()
         };
-        let new_deadline = if was_boot && now_boot.boot_id != [0u8; 16] {
+        let new_deadline = if was_boot {
             st.has_boot_deadlines = true;
             OpDeadline::Boot(BootTimestamp::new(now_boot.boot_id, new_boot_exp))
         } else {

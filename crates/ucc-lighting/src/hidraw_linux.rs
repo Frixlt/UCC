@@ -432,21 +432,21 @@ impl HidrawDeviceTransport {
         };
         let actual_vid = info.vendor as u16;
         let actual_pid = info.product as u16;
-        let expected_id = self
+        let cached_id = self
             .known_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
-            .copied()
-            .or_else(|| {
-                let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
-                read_sysfs_attr_string_bounded(
-                    &uevent_path,
-                    &self.sysfs_hidraw_root,
-                    MAX_SYSFS_UEVENT_BYTES,
-                )
-                .and_then(|u| parse_hid_id_from_uevent(&u))
-            });
+            .copied();
+        let expected_id = cached_id.or_else(|| {
+            let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
+            read_sysfs_attr_string_bounded(
+                &uevent_path,
+                &self.sysfs_hidraw_root,
+                MAX_SYSFS_UEVENT_BYTES,
+            )
+            .and_then(|u| parse_hid_id_from_uevent(&u))
+        });
         let Some((expected_vid, expected_pid)) = expected_id else {
             return Err(LightingError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,

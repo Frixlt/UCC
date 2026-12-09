@@ -746,3 +746,185 @@ fn windows_wmi_pl4_doubled_scaling_via_0x0727_bit7() {
     backend.set_tdp(2, 420).unwrap();
     assert_eq!(transport.read_ec_byte(ec_reg::PL4_WATTS).unwrap(), 210);
 }
+
+#[test]
+fn windows_wmi_0x1a_custom_mode_sets_rolls_back_and_clears_ac_shadow_0x07e8() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+    transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, 0x0A);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+    transport.set_reg(uwcc_ec_reg::AP_OEM_6, 0x40);
+
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    // Entering Custom mode via set_tdp sets 0x07E8 BIT(5) while preserving unrelated bits.
+    backend.set_tdp(0, 55).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT)
+    );
+
+    // Exiting Custom mode via set_fans_auto clears 0x07E8 BIT(5) while preserving 0x0A.
+    backend.set_fans_auto().unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A)
+    );
+
+    // Failure after latching 0x07E8 during set_tdp rolls 0x07E8 back to 0x0A.
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+    transport.set_fail_write_reg(Some(ec_reg::PL1_WATTS));
+    assert!(matches!(
+        backend.set_tdp(0, 65),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A)
+    );
+
+    // Failure on 0x0706 during set_perf_profile(3) also rolls 0x07E8 back to 0x0A.
+    transport.set_fail_write_reg(Some(uwcc_ec_reg::CUSTOM_MODE_0706));
+    assert!(matches!(
+        backend.set_perf_profile(3),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A)
+    );
+    transport.set_fail_write_reg(None);
+
+    // set_perf_profile(3) sets 0x07E8 BIT(5); set_perf_profile(2) and (1) clear it.
+    backend.set_perf_profile(3).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT)
+    );
+    backend.set_perf_profile(2).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A)
+    );
+
+    backend.set_perf_profile(3).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT)
+    );
+    backend.set_perf_profile(1).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A)
+    );
+
+    // Mid-sequence failures in set_perf_profile(1) and (2) with all 5 registers dirty roll back 0x07E8.
+    transport.set_reg(
+        uwcc_ec_reg::AP_OEM_6,
+        0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+    );
+    transport.set_reg(
+        ec_reg::CUSTOM_MODE_ENABLE,
+        ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT,
+    );
+    transport.set_reg(
+        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+        0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+    );
+    transport.set_reg(
+        uwcc_ec_reg::CUSTOM_MODE_CTRL,
+        0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+    );
+    transport.set_reg(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT);
+
+    transport.set_fail_write_reg(Some(ec_reg::FAN_MANUAL_MODE));
+    assert!(matches!(
+        backend.set_perf_profile(1),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT)
+    );
+
+    transport.set_fail_write_reg(Some(uwcc_ec_reg::CUSTOM_MODE_CTRL));
+    assert!(matches!(
+        backend.set_perf_profile(2),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x0A | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT)
+    );
+}
+
+#[test]
+fn windows_wmi_non_0x1a_set_tdp_latches_ap_oem_and_rolls_back_on_error() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x05);
+    transport.set_reg(ec_reg::AP_OEM, 0x10);
+    transport.set_reg(ec_reg::PL1_WATTS, 35);
+
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    // Failed write to PL1 rolls back AP_OEM BIT(0) while preserving unrelated bit 0x10.
+    transport.set_fail_write_reg(Some(ec_reg::PL1_WATTS));
+    assert!(matches!(
+        backend.set_tdp(0, 50),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(transport.get_reg(ec_reg::AP_OEM), Some(0x10));
+    assert_eq!(transport.get_reg(ec_reg::PL1_WATTS), Some(35));
+
+    // Successful set_tdp latches AP_OEM BIT(0) and writes PL1_WATTS.
+    transport.set_fail_write_reg(None);
+    backend.set_tdp(0, 50).unwrap();
+    assert_eq!(
+        transport.get_reg(ec_reg::AP_OEM),
+        Some(0x10 | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT)
+    );
+    assert_eq!(transport.get_reg(ec_reg::PL1_WATTS), Some(50));
+
+    // When AP_OEM BIT(0) was already set prior to a failing write, rollback preserves it.
+    transport.set_fail_write_reg(Some(ec_reg::PL2_WATTS));
+    assert!(matches!(
+        backend.set_tdp(1, 80),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        transport.get_reg(ec_reg::AP_OEM),
+        Some(0x10 | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT)
+    );
+}
+
+#[test]
+fn windows_wmi_non_0x1a_read_perf_profile_rejects_out_of_range_codes() {
+    use ucc_hardware::uwcc::uwcc_ec_reg;
+
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x05);
+
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    for invalid in [0u8, 4, 0xFF] {
+        transport.set_reg(ec_reg::PERF_MODE, invalid);
+        assert!(
+            matches!(backend.read_perf_profile(), Err(PlatformError::Unavailable)),
+            "expected Unavailable for invalid PERF_MODE byte {invalid:#x}"
+        );
+    }
+
+    for valid in [1u8, 2, 3] {
+        transport.set_reg(ec_reg::PERF_MODE, valid);
+        assert_eq!(backend.read_perf_profile().unwrap(), i32::from(valid));
+    }
+}

@@ -403,6 +403,7 @@ struct CustomMode0x1aSnapshot {
     prev_ap_oem: Option<u8>,
     prev_ctrl: Option<u8>,
     prev_cume: Option<u8>,
+    prev_ac_shadow: Option<u8>,
     prev_0706: Option<u8>,
     prev_fan_mode: Option<u8>,
 }
@@ -550,6 +551,16 @@ impl WindowsWmiEcBackend {
                 .transport
                 .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706, prev);
         }
+        if let Some(prev) = snapshot.prev_ac_shadow {
+            let mask = uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+            let set_bits = prev & mask;
+            let _ = self.rmw_ec_bits_locked(
+                guard,
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                set_bits,
+                mask & !set_bits,
+            );
+        }
         if let Some(prev) = snapshot.prev_cume {
             let mask = ec_reg::CUSTOM_MODE_CUME_BIT;
             let set_bits = prev & mask;
@@ -610,6 +621,16 @@ impl WindowsWmiEcBackend {
                 snap.prev_cume = Some(prev_cume);
             }
 
+            let prev_ac_shadow = self
+                .transport
+                .read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)?;
+            let next_ac_shadow = prev_ac_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+            if next_ac_shadow != prev_ac_shadow {
+                self.transport
+                    .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, next_ac_shadow)?;
+                snap.prev_ac_shadow = Some(prev_ac_shadow);
+            }
+
             let prev_0706 = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706)?;
             if prev_0706 != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
                 self.transport.write_ec_byte(
@@ -648,6 +669,12 @@ impl WindowsWmiEcBackend {
             ec_reg::CUSTOM_MODE_ENABLE,
             0,
             ec_reg::CUSTOM_MODE_CUME_BIT,
+        )?;
+        self.rmw_ec_bits_locked(
+            guard,
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+            0,
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
         )?;
         self.rmw_ec_bits_locked(
             guard,
@@ -1155,7 +1182,24 @@ impl PlatformBackend for WindowsWmiEcBackend {
             }
             return Ok(());
         }
-        self.transport.write_ec_byte(reg, watts_u8)
+        let prev_ap_oem = self.transport.read_ec_byte(ec_reg::AP_OEM)?;
+        let next_ap_oem = prev_ap_oem | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
+        let mutated_ap_oem = next_ap_oem != prev_ap_oem;
+        if mutated_ap_oem {
+            self.transport.write_ec_byte(ec_reg::AP_OEM, next_ap_oem)?;
+        }
+        if let Err(err) = self.transport.write_ec_byte(reg, watts_u8) {
+            if mutated_ap_oem {
+                let _ = self.rmw_ec_bits_locked(
+                    &guard,
+                    ec_reg::AP_OEM,
+                    0,
+                    ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
@@ -1176,7 +1220,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
             }
             return Ok(2);
         }
-        Ok(i32::from(self.transport.read_ec_byte(ec_reg::PERF_MODE)?))
+        let code = i32::from(self.transport.read_ec_byte(ec_reg::PERF_MODE)?);
+        if !(1..=3).contains(&code) {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(code)
     }
 
     fn set_perf_profile(&self, value: i32) -> Result<(), PlatformError> {
@@ -1195,7 +1243,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
                 1 | 2 => {
-                    let mut mutated = [(0u16, 0u8, 0u8); 4];
+                    let mut mutated = [(0u16, 0u8, 0u8); 5];
                     let mut mutated_len = 0usize;
                     let mut rmw_tracked =
                         |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
@@ -1225,6 +1273,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
                                 ec_reg::CUSTOM_MODE_CUME_BIT,
                             )?;
                             rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                            )?;
+                            rmw_tracked(
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL,
                                 0,
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
@@ -1247,6 +1300,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
                                 uwcc_ec_reg::CUSTOM_MODE_ENABLE,
                                 0,
                                 ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
                             )?;
                             rmw_tracked(
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL,

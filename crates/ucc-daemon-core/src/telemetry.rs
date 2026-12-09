@@ -57,10 +57,7 @@ impl CapabilityRegistry {
         let cur = self.inner.load_full();
         let mut next = (*cur).clone();
         next.entries.insert(descriptor.id.0.clone(), descriptor);
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
+        next.generation = next.generation.saturating_add(1);
         let gen = next.generation;
         self.inner.store(Arc::new(next));
         gen
@@ -79,10 +76,7 @@ impl CapabilityRegistry {
                 reason: reason.into(),
             };
         }
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
+        next.generation = next.generation.saturating_add(1);
         let gen = next.generation;
         self.inner.store(Arc::new(next));
         Some(gen)

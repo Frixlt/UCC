@@ -701,9 +701,67 @@ pub trait ProcessRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error>;
 }
 
+/// Default allowlist of trusted absolute executable paths for [`RealProcessRunner`],
+/// synchronized with `devices::controller`.
+pub const DEFAULT_TRUSTED_PROCESS_ALLOWLIST: &[&str] = &[
+    "/usr/bin/nvidia-smi",
+    "/usr/sbin/nvidia-smi",
+    "/bin/nvidia-smi",
+    "/run/current-system/sw/bin/nvidia-smi",
+    "/usr/bin/systemctl",
+    "/bin/systemctl",
+    "/run/current-system/sw/bin/systemctl",
+    "/usr/bin/iw",
+    "/usr/sbin/iw",
+    "/sbin/iw",
+    "/run/current-system/sw/bin/iw",
+    "/run/current-system/sw/sbin/iw",
+];
+
 /// Production implementation of `ProcessRunner` using `std::process::Command`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealProcessRunner;
+///
+/// Only absolute paths present in the configured allowlist are permitted; there is
+/// no open allow-all default.
+#[derive(Debug, Clone, Copy)]
+pub struct RealProcessRunner {
+    allowlist: &'static [&'static str],
+}
+
+impl Default for RealProcessRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealProcessRunner {
+    /// Creates a `RealProcessRunner` using [`DEFAULT_TRUSTED_PROCESS_ALLOWLIST`].
+    pub const fn new() -> Self {
+        Self {
+            allowlist: DEFAULT_TRUSTED_PROCESS_ALLOWLIST,
+        }
+    }
+
+    /// Creates a `RealProcessRunner` restricted to an explicit allowlist of trusted absolute paths.
+    pub const fn with_allowlist(allowlist: &'static [&'static str]) -> Self {
+        Self { allowlist }
+    }
+
+    fn validate_program(&self, program: &str) -> Result<(), std::io::Error> {
+        if !std::path::Path::new(program).is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("program path must be absolute: {program}"),
+            ));
+        }
+        if !self.allowlist.contains(&program) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("program path is not in trusted allowlist: {program}"),
+            ));
+        }
+        Ok(())
+    }
+}
 
 const REAL_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -834,12 +892,7 @@ impl ProcessRunner for RealProcessRunner {
         use std::os::unix::io::AsRawFd;
         use std::os::unix::process::CommandExt;
 
-        if !std::path::Path::new(program).is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("program path must be absolute: {program}"),
-            ));
-        }
+        self.validate_program(program)?;
         let mut cmd = std::process::Command::new(program);
         cmd.env_clear()
             .args(args)
@@ -869,6 +922,7 @@ impl ProcessRunner for RealProcessRunner {
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let mut status = None;
+        let mut wait_eintr_retries = 0usize;
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
 
         loop {
@@ -883,11 +937,26 @@ impl ProcessRunner for RealProcessRunner {
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
             );
 
+            let mut wait_interrupted = false;
             if status.is_none() {
                 match child.try_wait() {
-                    Ok(Some(st)) => status = Some(st),
-                    Ok(None) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Some(st)) => {
+                        wait_eintr_retries = 0;
+                        status = Some(st);
+                    }
+                    Ok(None) => {
+                        wait_eintr_retries = 0;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        wait_eintr_retries += 1;
+                        if wait_eintr_retries > DEFAULT_MAX_EINTR_RETRIES {
+                            drop(stdout_pipe);
+                            drop(stderr_pipe);
+                            terminate_child_tree(&mut child);
+                            return Err(e);
+                        }
+                        wait_interrupted = true;
+                    }
                     Err(e) => {
                         drop(stdout_pipe);
                         drop(stderr_pipe);
@@ -923,6 +992,10 @@ impl ProcessRunner for RealProcessRunner {
                         REAL_PROCESS_TIMEOUT.as_secs()
                     ),
                 ));
+            }
+
+            if wait_interrupted {
+                continue;
             }
 
             let remaining_ms = (deadline - now).as_millis().min(20) as libc::c_int;
@@ -967,12 +1040,7 @@ impl ProcessRunner for RealProcessRunner {
 
     #[cfg(not(unix))]
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
-        if !std::path::Path::new(program).is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("program path must be absolute: {program}"),
-            ));
-        }
+        self.validate_program(program)?;
         let mut child = std::process::Command::new(program)
             .env_clear()
             .args(args)
@@ -995,21 +1063,41 @@ impl ProcessRunner for RealProcessRunner {
         }
 
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
+        let mut wait_eintr_retries = 0usize;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if RealClock::monotonic_now() >= deadline => {
-                    terminate_child_tree(&mut child);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "process timed out after {}s: {program}",
-                            REAL_PROCESS_TIMEOUT.as_secs()
-                        ),
-                    ));
+                Ok(None) => {
+                    wait_eintr_retries = 0;
+                    if RealClock::monotonic_now() >= deadline {
+                        terminate_child_tree(&mut child);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "process timed out after {}s: {program}",
+                                REAL_PROCESS_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    wait_eintr_retries += 1;
+                    if wait_eintr_retries > DEFAULT_MAX_EINTR_RETRIES {
+                        terminate_child_tree(&mut child);
+                        return Err(e);
+                    }
+                    if RealClock::monotonic_now() >= deadline {
+                        terminate_child_tree(&mut child);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "process timed out after {}s: {program}",
+                                REAL_PROCESS_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                }
                 Err(e) => {
                     terminate_child_tree(&mut child);
                     return Err(e);

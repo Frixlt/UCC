@@ -17,7 +17,7 @@ struct PrivateDbusSession {
 }
 
 impl PrivateDbusSession {
-    fn start() -> Option<Self> {
+    fn start() -> Self {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
@@ -31,20 +31,13 @@ impl PrivateDbusSession {
             }
         }
 
-        let child = match Command::new("dbus-daemon")
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipping private D-Bus test: dbus-daemon not installed");
-                return None;
-            }
-            Err(e) => panic!("failed to spawn private dbus-daemon --session: {e}"),
-        };
+            .expect("dbus-daemon must be available to run BlueZ tests");
         let mut guard = ChildGuard(Some(child));
 
         let stdout = guard
@@ -63,7 +56,7 @@ impl PrivateDbusSession {
             "dbus-daemon --session --print-address returned empty address"
         );
         let child = guard.0.take().expect("child present");
-        Some(Self { child, address })
+        Self { child, address }
     }
 
     fn address(&self) -> &str {
@@ -188,9 +181,7 @@ async fn test_fake_bluez_gatt_service_and_characteristics() {
     };
 
     // Connect to a private D-Bus session daemon with a test service name
-    let Some(_dbus) = PrivateDbusSession::start() else {
-        return;
-    };
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.watercooler";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -381,9 +372,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
-    let Some(_dbus) = PrivateDbusSession::start() else {
-        return;
-    };
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.production.stand";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -514,9 +503,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
-    let Some(_dbus) = PrivateDbusSession::start() else {
-        return;
-    };
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.postconnect.stand";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -612,9 +599,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
 async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
     let connected = Arc::new(AtomicBool::new(false));
     let connect_calls = Arc::new(AtomicU32::new(0));
-    let Some(_dbus) = PrivateDbusSession::start() else {
-        return;
-    };
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.timeout.stand";
 
     let server_conn = connection::Builder::address(_dbus.address())
@@ -678,9 +663,7 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     let connect_calls = Arc::new(AtomicU32::new(0));
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
-    let Some(_dbus) = PrivateDbusSession::start() else {
-        return;
-    };
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.notify_timeout.stand";
 
     let server_conn = connection::Builder::address(_dbus.address())
@@ -753,5 +736,150 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     assert!(
         matches!(result, Ok(Err(_))),
         "GATT timeout did not bound StartNotify: {result:?}"
+    );
+}
+
+struct HangOnceTxCharacteristic {
+    written_packets: Arc<Mutex<Vec<Vec<u8>>>>,
+    hang_first_write: Arc<AtomicBool>,
+    write_started: Arc<tokio::sync::Notify>,
+}
+
+#[interface(name = "org.bluez.GattCharacteristic1")]
+impl HangOnceTxCharacteristic {
+    async fn write_value(
+        &self,
+        value: Vec<u8>,
+        _options: HashMap<String, Value<'_>>,
+    ) -> zbus::fdo::Result<()> {
+        if self.hang_first_write.swap(false, Ordering::SeqCst) {
+            self.write_started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let mut packets = self.written_packets.lock().await;
+        packets.push(value);
+        Ok(())
+    }
+
+    #[zbus(property)]
+    async fn uuid(&self) -> String {
+        NORDIC_UART_CHAR_TX.to_string()
+    }
+}
+
+#[tokio::test]
+async fn cancelled_flush_controller_still_enforces_ble_write_gap() {
+    let connected = Arc::new(AtomicBool::new(false));
+    let connect_calls = Arc::new(AtomicU32::new(0));
+    let written_packets = Arc::new(Mutex::new(Vec::new()));
+    let notifying = Arc::new(AtomicBool::new(false));
+    let hang_first_write = Arc::new(AtomicBool::new(true));
+    let write_started = Arc::new(tokio::sync::Notify::new());
+
+    let _dbus = PrivateDbusSession::start();
+    let bus_name = "org.test.bluez.flush_cancel.stand";
+    let server_conn = connection::Builder::address(_dbus.address())
+        .unwrap()
+        .name(bus_name)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let client_conn = connection::Builder::address(_dbus.address())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    server_conn
+        .object_server()
+        .at(
+            "/",
+            MockObjectManager {
+                dev_name: "CoolingSystem LCT22002".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
+                connected: connected.clone(),
+                require_connected_for_gatt: false,
+                hang_when_connected: false,
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+            MockBluezDevice {
+                connected: connected.clone(),
+                connect_calls: connect_calls.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002",
+            HangOnceTxCharacteristic {
+                written_packets: written_packets.clone(),
+                hang_first_write: hang_first_write.clone(),
+                write_started: write_started.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003",
+            MockRxCharacteristic {
+                notifying: notifying.clone(),
+                hang_start_notify: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let bluez = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+    let found = bluez.discover_coolers().await.unwrap();
+    let session = bluez.connect_cooler(&found[0]).await.unwrap();
+
+    let mut controller = CoolerController::new();
+    controller.on_connected();
+    controller.set_fan_speed(70).unwrap();
+
+    let t0 = std::time::Instant::now();
+    // Cancel flush_controller mid-WriteValue once the D-Bus write is in flight.
+    tokio::select! {
+        res = session.flush_controller(&mut controller, t0) => {
+            panic!("first flush_controller unexpectedly completed instead of hanging: {res:?}");
+        }
+        _ = write_started.notified() => {}
+    }
+
+    // Immediate retry within BLE_WRITE_GAP (< 80ms) must be throttled (Ok(0)).
+    let t_too_soon = t0 + std::time::Duration::from_millis(40);
+    assert_eq!(
+        session
+            .flush_controller(&mut controller, t_too_soon)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(written_packets.lock().await.is_empty());
+
+    // Once BLE_WRITE_GAP (80ms) has elapsed, the queued command retries and succeeds.
+    let t_ready = t0 + BLE_WRITE_GAP;
+    assert_eq!(
+        session
+            .flush_controller(&mut controller, t_ready)
+            .await
+            .unwrap(),
+        1
+    );
+    let pkts = written_packets.lock().await;
+    assert_eq!(
+        pkts.as_slice(),
+        &[[0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef]]
     );
 }

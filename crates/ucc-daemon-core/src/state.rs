@@ -650,9 +650,7 @@ impl StateStore {
         let (applied_arc, _) = applied.into_arc_if_mutated();
         let (observed_arc, _) = observed.into_arc_if_mutated();
 
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
+        let next_rev = prev_rev.saturating_add(1);
         let entered_unknown = tx_marked_unknown
             || (!prev_transition_unknown && transition_status == TransitionStatus::Unknown)
             || (!prev_durability_unknown && applied_arc.durability_unknown);
@@ -759,9 +757,7 @@ impl StateStore {
         observed.preserve_poison_against(&prev_observed);
         observed.arbiter_epoch = observed.arbiter_epoch.max(prev_arbiter_epoch);
 
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
+        let next_rev = prev_rev.saturating_add(1);
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             unknown_outcome_epoch: prev_unknown_epoch,

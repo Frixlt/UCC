@@ -175,6 +175,16 @@ impl LifecycleCoordinator {
         inner.resume_safety_check = Some(check);
     }
 
+    /// Returns the most recently verified C02 [`ResumePreconditions`] for the current resume
+    /// cycle, or `None` if not yet verified or already consumed by transitioning to `Running`.
+    #[must_use]
+    pub fn resume_preconditions_verified(&self) -> Option<ResumePreconditions> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_preconditions_verified
+    }
+
     /// Validates all C02 resume preconditions (`AutoVerified`/`NotApplicable`, `Boot` leases
     /// expired, non-zero & monotonic `BootTimestamp`/`AwakeInstant`, healthy thermal safety)
     /// without mutating lifecycle phase (`F-13`).
@@ -267,6 +277,11 @@ impl LifecycleCoordinator {
     ///
     /// Preserves any existing `TransitionStatus::Unknown` or `TransitionStatus::PartialDegraded`
     /// state until explicit full reconciliation via [`Self::mark_reconciled`] (`F-13`).
+    ///
+    /// # Note on C02 Resume Preconditions
+    /// For strict C02 resume validation (`AutoVerified`/`NotApplicable`, expired `Boot`-axis
+    /// leases, and monotonic `BootTimestamp`/`AwakeInstant`), callers transitioning from
+    /// `Resuming -> Running` should prefer [`Self::mark_running_from_resume`].
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::is_valid_transition(inner.phase, LifecycleState::Running) {

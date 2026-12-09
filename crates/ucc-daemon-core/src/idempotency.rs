@@ -8,14 +8,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome, ActionPayload, LeaseSpec};
 
-use crate::journal_guard::ensure_parent_dir_durable;
+use crate::journal_guard::{ensure_parent_dir_durable, read_regular_file_bounded};
 
 /// Bounded per-principal idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
@@ -109,12 +109,19 @@ impl IdempotencyCache {
 
     /// Attaches a durable sidecar path, loading any previously persisted unresolved
     /// (`OutcomeUnknown` / `PartiallyApplied`) entries into pinned slots (`F-08`).
+    ///
+    /// Stages and validates all entries before mutating `self` so any capacity or I/O error
+    /// leaves the cache untouched (`W1-07`).
     pub(crate) fn attach_sidecar(&mut self, path: PathBuf) -> io::Result<usize> {
         let loaded = match Self::read_sidecar(&path) {
             Ok(records) => records,
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(err),
         };
+        let mut staged_entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>> =
+            HashMap::new();
+        let mut staged_pinned_per_principal: HashMap<Arc<str>, usize> = HashMap::new();
+        let mut staged_pinned_global = 0usize;
         let mut restored = 0usize;
         for rec in loaded {
             if !is_unresolved_outcome(&rec.outcome) {
@@ -124,16 +131,30 @@ impl IdempotencyCache {
                 .entries
                 .get(rec.principal.as_str())
                 .is_some_and(|m| m.contains_key(rec.key.as_str()))
+                || staged_entries
+                    .get(rec.principal.as_str())
+                    .is_some_and(|m| m.contains_key(rec.key.as_str()))
             {
                 continue;
             }
-            let p_pinned = self
+            let existing_p_in_flight = self
+                .in_flight_per_principal
+                .get(rec.principal.as_str())
+                .copied()
+                .unwrap_or(0);
+            let existing_p_pinned = self
                 .pinned_per_principal
                 .get(rec.principal.as_str())
                 .copied()
                 .unwrap_or(0);
-            if self.in_flight_global + self.pinned_global >= MAX_IDEMPOTENCY_GLOBAL
-                || p_pinned >= MAX_IDEMPOTENCY_PER_PRINCIPAL
+            let staged_p_pinned = staged_pinned_per_principal
+                .get(rec.principal.as_str())
+                .copied()
+                .unwrap_or(0);
+            if self.in_flight_global + self.pinned_global + staged_pinned_global
+                >= MAX_IDEMPOTENCY_GLOBAL
+                || existing_p_in_flight + existing_p_pinned + staged_p_pinned
+                    >= MAX_IDEMPOTENCY_PER_PRINCIPAL
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -144,9 +165,14 @@ impl IdempotencyCache {
                 .entries
                 .get_key_value(rec.principal.as_str())
                 .map(|(k, _)| Arc::clone(k))
+                .or_else(|| {
+                    staged_entries
+                        .get_key_value(rec.principal.as_str())
+                        .map(|(k, _)| Arc::clone(k))
+                })
                 .unwrap_or_else(|| Arc::from(rec.principal.as_str()));
             let key_arc: Arc<str> = Arc::from(rec.key.as_str());
-            self.entries
+            staged_entries
                 .entry(Arc::clone(&principal_arc))
                 .or_default()
                 .insert(
@@ -156,38 +182,27 @@ impl IdempotencyCache {
                         outcome: rec.outcome,
                     },
                 );
-            self.pinned_global += 1;
-            *self.pinned_per_principal.entry(principal_arc).or_insert(0) += 1;
+            staged_pinned_global += 1;
+            *staged_pinned_per_principal
+                .entry(principal_arc)
+                .or_insert(0) += 1;
             restored += 1;
+        }
+
+        // All entries validated: commit staged state atomically (infallible).
+        for (principal_arc, keys) in staged_entries {
+            self.entries.entry(principal_arc).or_default().extend(keys);
+        }
+        self.pinned_global += staged_pinned_global;
+        for (principal_arc, count) in staged_pinned_per_principal {
+            *self.pinned_per_principal.entry(principal_arc).or_insert(0) += count;
         }
         self.sidecar_path = Some(path);
         Ok(restored)
     }
 
     fn read_sidecar(path: &Path) -> io::Result<Vec<PersistedIdempotencyRecord>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(o_nofollow_flag());
-        }
-        let mut file = opts.open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "idempotency sidecar path must be a regular file",
-            ));
-        }
-        if meta.len() > MAX_SIDECAR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "idempotency sidecar exceeds maximum allowed size",
-            ));
-        }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut buf)?;
+        let buf = read_regular_file_bounded(path, MAX_SIDECAR_BYTES, "idempotency sidecar")?;
         let parsed: PersistedIdempotencySidecar = serde_json::from_slice(&buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if parsed.schema_version != SIDECAR_SCHEMA_VERSION {
@@ -579,10 +594,7 @@ impl IdempotencyCache {
             self.persist_sidecar()?;
         } else {
             let seq = self.next_seq;
-            self.next_seq = self
-                .next_seq
-                .checked_add(1)
-                .expect("IdempotencyCache seq overflow");
+            self.next_seq = self.next_seq.saturating_add(1);
             self.global_order
                 .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
             self.per_principal_order
@@ -862,5 +874,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ActionErrorCode::QueueFull);
         assert!(err.retryable);
+    }
+
+    #[test]
+    fn w1_07_attach_sidecar_capacity_error_leaves_cache_unmodified() {
+        use super::{
+            PersistedIdempotencyRecord, PersistedIdempotencySidecar, SIDECAR_SCHEMA_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sidecar = tmp.path().join("idem_over_cap.json");
+        let entries: Vec<PersistedIdempotencyRecord> = (0..=MAX_IDEMPOTENCY_PER_PRINCIPAL)
+            .map(|i| PersistedIdempotencyRecord {
+                principal: "uid:1000".to_string(),
+                key: format!("k-{i}"),
+                request_digest: [i as u8; 32],
+                outcome: ActionOutcome::OutcomeUnknown {
+                    correlation_id: i as u64,
+                },
+            })
+            .collect();
+        let payload = serde_json::to_vec(&PersistedIdempotencySidecar {
+            schema_version: SIDECAR_SCHEMA_VERSION,
+            entries,
+        })
+        .expect("serialize sidecar");
+        std::fs::write(&sidecar, payload).expect("write sidecar");
+
+        let mut cache = IdempotencyCache::default();
+        let err = cache
+            .attach_sidecar(sidecar)
+            .expect_err("sidecar exceeding per-principal capacity must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            cache.unresolved_count(),
+            0,
+            "failed attach_sidecar must not leave partially mutated pinned count"
+        );
+        assert!(
+            cache.get("uid:1000", "k-0").is_none(),
+            "failed attach_sidecar must not leave partially inserted entries"
+        );
     }
 }

@@ -25,14 +25,18 @@ use crate::state::HardwareHealth;
 #[path = "arbiter_conflict.rs"]
 mod arbiter_conflict;
 use arbiter_conflict::{
-    check_admission, enqueue_into_queue, pack_ownership_epoch, u8_to_health,
-    unpack_ownership_epoch, ConflictLocks, EnqueueOutcome, InFlightGuard, TaskSlot, EPOCH_MASK,
-    HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED, TASK_ABORTED, TASK_PENDING, TASK_STARTED,
+    check_admission, enqueue_into_queue, u8_to_health, ConflictLocks, EnqueueOutcome,
+    InFlightGuard, TaskSlot, HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED, TASK_ABORTED,
+    TASK_PENDING, TASK_STARTED,
 };
 #[cfg(kani)]
 pub(crate) use arbiter_conflict::{
     pack_ownership_epoch as pack_ownership_epoch_for_proof,
     unpack_ownership_epoch as unpack_ownership_epoch_for_proof, EPOCH_MASK as EPOCH_MASK_FOR_PROOF,
+};
+#[doc(hidden)]
+pub use arbiter_conflict::{
+    pack_ownership_epoch, unpack_ownership_epoch, EPOCH_MASK, OWNERSHIP_TAG_SHIFT, P0_LATCH_BIT,
 };
 pub use arbiter_conflict::{PhysicalBus, PhysicalConflictSet};
 
@@ -582,13 +586,12 @@ impl HardwareArbiter {
             },
         );
 
-        let mut boxed_opt = Some(boxed);
         let (outcome, issued_epoch) = {
             let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
             let (ownership, p0_latch, issued_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
             let outcome = if let Some(err) = check_admission(dom, priority, ownership, p0_latch) {
-                EnqueueOutcome::rejected(err)
+                EnqueueOutcome::rejected(err, boxed)
             } else {
                 let (lock, _) = &*exec.queue;
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -603,7 +606,7 @@ impl HardwareArbiter {
                     coalesce_key,
                     is_lifecycle_handoff,
                     slot_state_for_queue,
-                    &mut boxed_opt,
+                    boxed,
                 )
             };
             (outcome, issued_epoch)
@@ -622,7 +625,7 @@ impl HardwareArbiter {
             };
             let _ = catch_unwind(AssertUnwindSafe(|| old.cancel(&self.fence, stale_err)));
         }
-        if let Some(unused_task) = boxed_opt {
+        if let Some(unused_task) = outcome.unused_task {
             let _ = catch_unwind(AssertUnwindSafe(move || drop(unused_task)));
         }
         outcome.result?;

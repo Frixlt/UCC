@@ -140,6 +140,17 @@ pub struct BluezCoolerClient {
 }
 
 #[cfg(feature = "bluez")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordAdapterOutcome {
+    /// This guard already holds a reference for the adapter.
+    AlreadyHeldByGuard,
+    /// Newly recorded on this guard while another guard on this client already had discovery active (`prev_count > 0`).
+    AlreadyActiveOnClient,
+    /// Newly recorded on this guard, transitioning this client's adapter refcount from `0 -> 1`.
+    NewlyActivated,
+}
+
+#[cfg(feature = "bluez")]
 struct DiscoveryGuard {
     client: BluezCoolerClient,
     active_discoveries: Arc<Mutex<HashMap<String, usize>>>,
@@ -159,18 +170,23 @@ impl DiscoveryGuard {
         }
     }
 
-    fn record_adapter(&mut self, path: String) -> bool {
+    fn record_adapter(&mut self, path: String) -> RecordAdapterOutcome {
         if self.adapters.contains(&path) {
-            return false;
+            return RecordAdapterOutcome::AlreadyHeldByGuard;
         }
         let mut counts = self
             .active_discoveries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(path.clone()).or_insert(0);
+        let already_active = *count > 0;
         *count = count.saturating_add(1);
         self.adapters.push(path);
-        true
+        if already_active {
+            RecordAdapterOutcome::AlreadyActiveOnClient
+        } else {
+            RecordAdapterOutcome::NewlyActivated
+        }
     }
 
     fn unrecord_adapter(&mut self, path: &str) {
@@ -768,9 +784,21 @@ impl BluezCoolerClient {
         for path in adapter_paths {
             // Arm the discovery guard BEFORE awaiting StartDiscovery so cancellation or
             // timeout after BlueZ begins scanning still issues StopDiscovery on cleanup.
-            let newly_recorded = guard
-                .as_deref_mut()
-                .is_some_and(|g| g.record_adapter(path.clone()));
+            let newly_recorded = if let Some(g) = guard.as_deref_mut() {
+                match g.record_adapter(path.clone()) {
+                    RecordAdapterOutcome::AlreadyHeldByGuard
+                    | RecordAdapterOutcome::AlreadyActiveOnClient => {
+                        // This client already owns an active discovery session on `path`
+                        // (`prev_count > 0`): skip duplicate StartDiscovery so BlueZ does not
+                        // return `InProgress` and drop this guard's refcount (`W1-25`).
+                        started.push(path.clone());
+                        continue;
+                    }
+                    RecordAdapterOutcome::NewlyActivated => true,
+                }
+            } else {
+                false
+            };
             match tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
                 self.conn.call_method(
@@ -1039,6 +1067,9 @@ impl BluezGattSession {
             return Err(CoolerError::NotConnected);
         }
         let pkt = queued.command.encode()?;
+        // Record write attempt before awaiting D-Bus so cancelling/dropping this future
+        // mid-flight still enforces `BLE_WRITE_GAP >= 80ms` on the next flush (`W1-12`).
+        controller.record_write_attempt_at(now);
         match self.write_packet(pkt).await {
             Ok(()) => {
                 let completed_at = crate::traits::RealClock::monotonic_now().max(now);
@@ -1131,13 +1162,26 @@ mod tests {
     }
 
     struct TestAdapter {
+        start_discovery_calls: Arc<AtomicU32>,
         stop_discovery_calls: Arc<AtomicU32>,
+        discovering: Arc<AtomicBool>,
     }
 
     #[interface(name = "org.bluez.Adapter1")]
     impl TestAdapter {
+        async fn start_discovery(&self) -> zbus::fdo::Result<()> {
+            self.start_discovery_calls.fetch_add(1, Ordering::SeqCst);
+            if self.discovering.swap(true, Ordering::SeqCst) {
+                return Err(zbus::fdo::Error::Failed(
+                    "org.bluez.Error.InProgress".into(),
+                ));
+            }
+            Ok(())
+        }
+
         async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
             self.stop_discovery_calls.fetch_add(1, Ordering::SeqCst);
+            self.discovering.store(false, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1371,7 +1415,9 @@ mod tests {
     async fn discovery_guard_refcount_prevents_premature_stop_discovery() {
         let bus_name = "org.test.bluez.discovery_refcount";
         let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let start_discovery_calls = Arc::new(AtomicU32::new(0));
         let stop_discovery_calls = Arc::new(AtomicU32::new(0));
+        let discovering = Arc::new(AtomicBool::new(false));
         let adapter_path = "/org/bluez/hci0";
 
         server_conn
@@ -1379,36 +1425,104 @@ mod tests {
             .at(
                 adapter_path,
                 TestAdapter {
+                    start_discovery_calls: Arc::clone(&start_discovery_calls),
                     stop_discovery_calls: Arc::clone(&stop_discovery_calls),
+                    discovering: Arc::clone(&discovering),
                 },
             )
             .await
             .unwrap();
 
         let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        let adapters = vec![adapter_path.to_string()];
+
+        // First verify direct refcount bookkeeping via record_adapters.
+        {
+            let mut g_a =
+                DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
+            let mut g_b =
+                DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
+            g_a.record_adapters(adapters.clone());
+            // Recording the same adapter twice on the same guard must not double-increment.
+            g_a.record_adapters(adapters.clone());
+            g_b.record_adapters(adapters.clone());
+            drop(g_a);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
+            drop(g_b);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while stop_discovery_calls.load(Ordering::SeqCst) == 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Now verify concurrent start_discovery_on_adapters (`W1-25`): the second guard sees
+        // `prev_count > 0`, skips duplicate StartDiscovery (avoiding InProgress), and keeps its
+        // refcount so dropping the first guard does not prematurely stop discovery.
         let mut guard1 =
             DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
         let mut guard2 =
             DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
 
-        guard1.record_adapters(vec![adapter_path.to_string()]);
-        // Recording the same adapter twice on the same guard must not double-increment.
-        guard1.record_adapters(vec![adapter_path.to_string()]);
-        guard2.record_adapters(vec![adapter_path.to_string()]);
+        assert_eq!(
+            client
+                .start_discovery_on_adapters(&adapters, Some(&mut guard1))
+                .await,
+            adapters
+        );
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(discovering.load(Ordering::SeqCst));
+
+        // Re-starting on the same guard or on a second guard must not issue another StartDiscovery.
+        assert_eq!(
+            client
+                .start_discovery_on_adapters(&adapters, Some(&mut guard1))
+                .await,
+            adapters
+        );
+        assert_eq!(
+            client
+                .start_discovery_on_adapters(&adapters, Some(&mut guard2))
+                .await,
+            adapters
+        );
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
 
         // Dropping the first guard transitions refcount 2 -> 1 and must NOT stop discovery.
         drop(guard1);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(discovering.load(Ordering::SeqCst));
 
         // Dropping the last active guard transitions refcount 1 -> 0 and issues StopDiscovery once.
         drop(guard2);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while stop_discovery_calls.load(Ordering::SeqCst) == 0
+        while stop_discovery_calls.load(Ordering::SeqCst) < 2
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 2);
+        assert!(!discovering.load(Ordering::SeqCst));
+
+        // External InProgress (when this client had prev_count == 0) must still unrecord so
+        // dropping the guard does not stop an external client's discovery session.
+        discovering.store(true, Ordering::SeqCst);
+        let mut guard3 =
+            DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
+        assert_eq!(
+            client
+                .start_discovery_on_adapters(&adapters, Some(&mut guard3))
+                .await,
+            adapters
+        );
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 2);
+        drop(guard3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 2);
+        assert!(discovering.load(Ordering::SeqCst));
     }
 }

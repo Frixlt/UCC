@@ -152,6 +152,7 @@ impl FanCurve {
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
+    #[deprecated(note = "V12 (0x01) is forbidden on production hardware; use SafePumpVoltage")]
     V12 = 0x01, // Reserved/forbidden on LCT coolers in production
     V7 = 0x02,
     V8 = 0x03,

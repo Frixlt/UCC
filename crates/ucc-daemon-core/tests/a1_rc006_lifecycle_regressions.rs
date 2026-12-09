@@ -27,7 +27,7 @@ use ucc_core::clock::{
 use ucc_daemon_core::lifecycle::{ResumePreconditions, ResumeSafetyCheck};
 use ucc_daemon_core::{
     ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
-    HardwareArbiter, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
+    HardwareArbiter, LeaseError, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
     P0SafetyHardwarePort, StateSnapshot, StateStore, TelemetrySampleInput, TelemetryStore,
     ThermalSafetyState, TransitionStatus, MAX_IDEMPOTENCY_PER_PRINCIPAL,
     SENSOR_WATCHDOG_TIMEOUT_NS,
@@ -1490,7 +1490,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(5_000),
-            payload: json!({ "fan_profiles_json": "curve_ttl" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_ttl\"}" }),
         }),
         None,
         None,
@@ -1503,7 +1503,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
     assert_eq!(store.load().desired.revisions.cooling_gen, cg1 + 1);
     assert_eq!(
         port.cmds.lock().unwrap().as_slice(),
-        &["apply:curve_ttl", "revert"]
+        &["apply:{\"name\":\"curve_ttl\"}", "revert"]
     );
 
     // 2. Session disconnect -> falls back to next eligible TempFanCurves lease!
@@ -1515,7 +1515,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "curve_base" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_base\"}" }),
         }),
         None,
         None,
@@ -1528,7 +1528,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::SessionBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "curve_sess" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_sess\"}" }),
         }),
         None,
         Some(sess.clone()),
@@ -1542,7 +1542,10 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
     let cg2 = store.load().desired.revisions.cooling_gen;
     assert_eq!(exec.on_session_disconnected(&sess).expect("disconnect"), 1);
     assert_eq!(store.load().desired.revisions.cooling_gen, cg2 + 1);
-    assert_eq!(port.cmds.lock().unwrap().as_slice(), &["apply:curve_base"]);
+    assert_eq!(
+        port.cmds.lock().unwrap().as_slice(),
+        &["apply:{\"name\":\"curve_base\"}"]
+    );
 
     // 3. Power state change -> revokes remaining TempFanCurves lease and calls RevertFanProfiles.
     port.cmds.lock().unwrap().clear();
@@ -1791,4 +1794,209 @@ fn r6_w5_1_partial_boot_sample_after_s3_does_not_flap_sensor_invalid() {
         ThermalSafetyState::Normal,
         "fresh post-trip boot samples for both sensors must recover to Normal"
     );
+}
+
+// ---------------------------------------------------------------------------
+// W1-02 (RC-P02): Boot-axis lease fail-closed renewal & zero boot_id rejection
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_02_boot_lease_awake_renew_rejected_and_zero_boot_id_fail_closed() {
+    let boot_a = [0x55; 16];
+    let mgr = LeaseManager::new(LeaseQuotas::default());
+    let auth = make_auth(1000, ":1.88");
+    let start_awake = 10_000_000_000u64;
+    let start_boot = BootTimestamp::new(boot_a, 10_000_000_000);
+
+    // (a) acquire_boot -> S3 sleep (60s elapsed on boot clock, awake clock paused) ->
+    //     awake-only renew() MUST be rejected fail-closed and MUST preserve OpDeadline::Boot.
+    let boot_lease = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "performance" }),
+            },
+            start_awake,
+            start_boot,
+        )
+        .expect("acquire boot lease");
+
+    let original_deadline = mgr
+        .lease_deadline(boot_lease.lease_id)
+        .expect("boot deadline recorded");
+    assert!(matches!(original_deadline, OpDeadline::Boot(_)));
+
+    // Simulate S3 sleep: awake_ns is still 10s, while boot_ns jumped to 70s (> 40s deadline).
+    let renew_err = mgr
+        .renew(boot_lease.lease_id, &auth, 30_000, start_awake)
+        .unwrap_err();
+    assert_eq!(
+        renew_err,
+        LeaseError::BootClockRequired {
+            lease_id: boot_lease.lease_id
+        },
+        "awake-only renew() must reject OpDeadline::Boot leases fail-closed"
+    );
+    assert_eq!(
+        mgr.lease_deadline(boot_lease.lease_id),
+        Some(original_deadline),
+        "failed awake-only renew() must NOT overwrite OpDeadline::Boot with OpDeadline::Awake"
+    );
+
+    // Dual-clock expiration after S3 sleep still expires the boot lease cleanly.
+    let expired = mgr.expire_due_dual(start_awake, BootTimestamp::new(boot_a, 70_000_000_000));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].lease_id, boot_lease.lease_id);
+
+    // (b) acquire_boot and renew_dual with boot_id == [0u8; 16] MUST fail closed.
+    let zero_boot = BootTimestamp::new([0u8; 16], 10_000_000_000);
+    let acq_zero_err = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "zero" }),
+            },
+            start_awake,
+            zero_boot,
+        )
+        .unwrap_err();
+    assert_eq!(
+        acq_zero_err,
+        LeaseError::InvalidBootClock,
+        "acquire_boot with all-zero boot_id must fail closed instead of downgrading to Awake"
+    );
+
+    let active_boot = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "valid" }),
+            },
+            start_awake,
+            start_boot,
+        )
+        .expect("acquire valid boot lease");
+    let valid_deadline = mgr.lease_deadline(active_boot.lease_id);
+    assert!(matches!(valid_deadline, Some(OpDeadline::Boot(_))));
+
+    let renew_zero_err = mgr
+        .renew_dual(
+            active_boot.lease_id,
+            &auth,
+            30_000,
+            start_awake + 1_000_000_000,
+            BootTimestamp::new([0u8; 16], 11_000_000_000),
+        )
+        .unwrap_err();
+    assert_eq!(
+        renew_zero_err,
+        LeaseError::InvalidBootClock,
+        "renew_dual on Boot lease with all-zero boot_id must fail closed"
+    );
+    assert_eq!(
+        mgr.lease_deadline(active_boot.lease_id),
+        valid_deadline,
+        "failed renew_dual with zero boot_id must preserve existing OpDeadline::Boot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1-03 (R2-02): LifecycleCoordinator::resume_preconditions_verified() getter
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_03_resume_preconditions_verified_tracks_c02_verification_state() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let lc = LifecycleCoordinator::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&store),
+        Duration::from_millis(100),
+    );
+
+    assert_eq!(lc.resume_preconditions_verified(), None);
+    lc.mark_running(false).expect("Starting -> Running");
+
+    let boot_id = [0x66; 16];
+    lc.record_suspend_clock(
+        AwakeInstant::from_nanos(2_000_000_000),
+        BootTimestamp::new(boot_id, 2_000_000_000),
+    );
+    let rep = lc.suspend(Arc::new(NoopP0Hw)).expect("suspend");
+    assert!(rep.all_ok());
+    lc.begin_resume().expect("Suspended -> Resuming");
+    assert_eq!(lc.resume_preconditions_verified(), None);
+
+    let pre = ResumePreconditions {
+        safety_check: ResumeSafetyCheck::AutoVerified,
+        boot_leases_expired: true,
+        awake_now: AwakeInstant::from_nanos(2_000_000_000),
+        boot_now: BootTimestamp::new(boot_id, 32_000_000_000),
+    };
+    lc.verify_resume_preconditions(pre)
+        .expect("verify C02 preconditions");
+    assert_eq!(lc.resume_preconditions_verified(), Some(pre));
+
+    lc.mark_running_from_resume(false, pre)
+        .expect("Resuming -> Running");
+    assert_eq!(
+        lc.resume_preconditions_verified(),
+        None,
+        "verified preconditions must clear once Running ownership is claimed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1-04 (RC-P03): StateStore::new with published_revision: u64::MAX saturates without panic
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_04_state_store_published_revision_u64_max_saturates_without_panic() {
+    let initial = StateSnapshot {
+        published_revision: u64::MAX,
+        ..StateSnapshot::default()
+    };
+    let store = StateStore::new(initial);
+
+    let (rev, snap) = store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+    });
+    assert_eq!(rev, u64::MAX);
+    assert_eq!(snap.published_revision, u64::MAX);
+    assert_eq!(store.load().observed.lifecycle, LifecycleState::Running);
+
+    let outcome = store.patch_observed(
+        1_000_000,
+        0,
+        false,
+        |obs| {
+            obs.thermal_safety = ThermalSafetyState::Normal;
+        },
+        |_obs| {},
+    );
+    assert!(matches!(
+        outcome,
+        ucc_daemon_core::TelemetryPatchOutcome::PublishedFull {
+            published_revision: u64::MAX
+        }
+    ));
+    assert_eq!(store.load().published_revision, u64::MAX);
 }

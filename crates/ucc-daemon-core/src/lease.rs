@@ -90,6 +90,10 @@ impl LeaseManager {
             }
         }
 
+        if use_boot_clock && !now_boot.is_some_and(|b| b.boot_id != [0u8; 16]) {
+            return Err(LeaseError::InvalidBootClock);
+        }
+
         let (expires_at_awake_ns, op_deadline) = match req.ttl_ms {
             Some(0) => {
                 return Err(LeaseError::InvalidTtl {
@@ -115,18 +119,17 @@ impl LeaseManager {
                         max_ttl_ms: self.quotas.max_ttl_ms,
                     })?;
                 let dl = if use_boot_clock {
-                    if let Some(bt) = now_boot.filter(|b| b.boot_id != [0u8; 16]) {
-                        let boot_exp =
-                            bt.boot_ns
-                                .checked_add(ttl_ns)
-                                .ok_or(LeaseError::InvalidTtl {
-                                    ttl_ms: ms,
-                                    max_ttl_ms: self.quotas.max_ttl_ms,
-                                })?;
-                        OpDeadline::Boot(BootTimestamp::new(bt.boot_id, boot_exp))
-                    } else {
-                        OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(awake_exp)))
-                    }
+                    let bt = now_boot
+                        .filter(|b| b.boot_id != [0u8; 16])
+                        .ok_or(LeaseError::InvalidBootClock)?;
+                    let boot_exp =
+                        bt.boot_ns
+                            .checked_add(ttl_ns)
+                            .ok_or(LeaseError::InvalidTtl {
+                                ttl_ms: ms,
+                                max_ttl_ms: self.quotas.max_ttl_ms,
+                            })?;
+                    OpDeadline::Boot(BootTimestamp::new(bt.boot_id, boot_exp))
                 } else {
                     OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(awake_exp)))
                 };
@@ -211,18 +214,12 @@ impl LeaseManager {
             Some(id) => id,
             None => {
                 let id = st.next_lease_id;
-                st.next_lease_id = st
-                    .next_lease_id
-                    .checked_add(1)
-                    .expect("LeaseManager lease_id overflow");
+                st.next_lease_id = st.next_lease_id.saturating_add(1);
                 id
             }
         };
         let acquired_seq = st.next_seq;
-        st.next_seq = st
-            .next_seq
-            .checked_add(1)
-            .expect("LeaseManager acquired_seq overflow");
+        st.next_seq = st.next_seq.saturating_add(1);
 
         let handle = LeaseHandle {
             lease_id,
@@ -422,7 +419,7 @@ impl LeaseManager {
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired_locked(&mut st, now_awake_ns);
-        let Some(existing) = st.leases.get_mut(&lease_id) else {
+        let Some(existing) = st.leases.get(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
         if existing.priority == LeasePriority::Safety && caller.trust_zone != TrustZone::Zone1Core {
@@ -440,6 +437,12 @@ impl LeaseManager {
                 lease_id,
             });
         }
+        if matches!(st.lease_deadlines.get(&lease_id), Some(OpDeadline::Boot(_))) {
+            return Err(LeaseError::BootClockRequired { lease_id });
+        }
+        let Some(existing) = st.leases.get_mut(&lease_id) else {
+            return Err(LeaseError::NotFound { lease_id });
+        };
         existing.expires_at_awake_ns = Some(new_exp);
         let updated = existing.clone();
         st.lease_deadlines.insert(
@@ -461,9 +464,7 @@ impl LeaseManager {
         let st = &mut *guard;
         let bump_ticket = |next_ticket: &mut u64| {
             let t = *next_ticket;
-            *next_ticket = next_ticket
-                .checked_add(1)
-                .expect("LeaseManager revoked_ticket overflow");
+            *next_ticket = next_ticket.saturating_add(1);
             t
         };
         if let Some((revoked_gen, old_ticket)) =

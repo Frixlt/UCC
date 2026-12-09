@@ -24,9 +24,9 @@ use crate::state::HardwareHealth;
 /// Packing `p0_latch` into the same `AtomicU64` as `(OwnershipState, epoch)` eliminates the
 /// split-brain window between separate atomics (`F-02`, `A1-RC-001`) and gives exact atomic
 /// isomorphism with `docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla`.
-pub(super) const OWNERSHIP_TAG_SHIFT: u32 = 62;
-pub(super) const P0_LATCH_BIT: u64 = 1u64 << 61;
-pub(crate) const EPOCH_MASK: u64 = P0_LATCH_BIT - 1;
+pub const OWNERSHIP_TAG_SHIFT: u32 = 62;
+pub const P0_LATCH_BIT: u64 = 1u64 << 61;
+pub const EPOCH_MASK: u64 = P0_LATCH_BIT - 1;
 
 const TAG_FREE: u64 = 0;
 const TAG_CLAIMED: u64 = 1;
@@ -42,11 +42,7 @@ pub(super) const TASK_STARTED: u8 = 1;
 pub(super) const TASK_ABORTED: u8 = 2;
 
 #[inline]
-pub(crate) const fn pack_ownership_epoch(
-    ownership: OwnershipState,
-    p0_latch: bool,
-    epoch: u64,
-) -> u64 {
+pub const fn pack_ownership_epoch(ownership: OwnershipState, p0_latch: bool, epoch: u64) -> u64 {
     let tag = match ownership {
         OwnershipState::Free => TAG_FREE,
         OwnershipState::Claimed(_) => TAG_CLAIMED,
@@ -58,7 +54,7 @@ pub(crate) const fn pack_ownership_epoch(
 }
 
 #[inline]
-pub(crate) const fn unpack_ownership_epoch(packed: u64) -> (OwnershipState, bool, u64) {
+pub const fn unpack_ownership_epoch(packed: u64) -> (OwnershipState, bool, u64) {
     let epoch = packed & EPOCH_MASK;
     let p0_latch = (packed & P0_LATCH_BIT) != 0;
     let ownership = match packed >> OWNERSHIP_TAG_SHIFT {
@@ -224,16 +220,18 @@ pub(super) struct EnqueueOutcome {
     pub(super) aborted_to_drop: Vec<QueuedTask>,
     pub(super) evicted_to_cancel: Option<(QueuedTask, ArbiterError)>,
     pub(super) stale_to_cancel: Vec<QueuedTask>,
+    pub(super) unused_task: Option<BoxedTask>,
 }
 
 impl EnqueueOutcome {
-    pub(super) fn rejected(err: ArbiterError) -> Self {
+    pub(super) fn rejected(err: ArbiterError, unused_task: BoxedTask) -> Self {
         Self {
             result: Err(err),
             wake_worker: false,
             aborted_to_drop: Vec::new(),
             evicted_to_cancel: None,
             stale_to_cancel: Vec::new(),
+            unused_task: Some(unused_task),
         }
     }
 }
@@ -275,15 +273,15 @@ pub(super) fn enqueue_into_queue(
     coalesce_key: Option<Cow<'static, str>>,
     is_lifecycle_handoff: bool,
     slot_state: Arc<dyn AbortFlag>,
-    boxed_opt: &mut Option<BoxedTask>,
+    task: BoxedTask,
 ) -> EnqueueOutcome {
     let dom = domain.as_str();
     let dom_idx = domain as usize;
     if q.stopped || fence.shutting_down.load(Ordering::Acquire) {
-        return EnqueueOutcome::rejected(ArbiterError::WorkerStopped { domain: dom });
+        return EnqueueOutcome::rejected(ArbiterError::WorkerStopped { domain: dom }, task);
     }
     if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
-        return EnqueueOutcome::rejected(ArbiterError::DomainPoisoned { domain: dom });
+        return EnqueueOutcome::rejected(ArbiterError::DomainPoisoned { domain: dom }, task);
     }
 
     let lane_at_limit = match priority {
@@ -352,6 +350,7 @@ pub(super) fn enqueue_into_queue(
             aborted_to_drop: aborted,
             evicted_to_cancel: evicted,
             stale_to_cancel: stale_p0,
+            unused_task: Some(task),
         };
     }
 
@@ -360,7 +359,7 @@ pub(super) fn enqueue_into_queue(
         is_p0: priority == ArbiterPriority::P0Safety,
         coalesce_key: stored_key,
         slot_state,
-        task: boxed_opt.take().expect("task present"),
+        task,
     };
     match priority {
         ArbiterPriority::P0Safety if is_lifecycle_handoff => {
@@ -401,5 +400,6 @@ pub(super) fn enqueue_into_queue(
         aborted_to_drop: aborted,
         evicted_to_cancel: evicted,
         stale_to_cancel: stale_p0,
+        unused_task: None,
     }
 }
