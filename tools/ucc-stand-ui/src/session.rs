@@ -921,26 +921,59 @@ impl StandSession {
             }
         }
 
+        let mut runtime_dirty = false;
+        let sync_runtime_or_rollback = |this: &mut Self,
+                                        clock: &PlaybackClock,
+                                        dirty: &mut bool|
+         -> Result<(), StandUiError> {
+            if !*dirty {
+                return Ok(());
+            }
+            match SimRuntime::try_restore(
+                &this.active_branch.frames[this.active_branch.cursor].snapshot,
+            ) {
+                Ok(restored) => {
+                    this.runtime = restored;
+                    *dirty = false;
+                    Ok(())
+                }
+                Err(err) => {
+                    clock.set_status_synced(OperationStatus::failed(0));
+                    this.active_branch.frames.truncate(orig_frames_len);
+                    this.active_branch.cursor = orig_cursor;
+                    Err(StandUiError::RestoreFailed(err))
+                }
+            }
+        };
+
         for step_idx in 1..=steps {
-            if let Err(err) = self.step_forward() {
-                clock.set_status_synced(OperationStatus::failed(0));
-                let restored =
-                    SimRuntime::try_restore(&self.active_branch.frames[orig_cursor].snapshot)
-                        .map_err(StandUiError::RestoreFailed)?;
-                self.runtime = restored;
-                self.active_branch.frames.truncate(orig_frames_len);
-                self.active_branch.cursor = orig_cursor;
-                return Err(err);
+            if self.active_branch.cursor + 1 < self.active_branch.frames.len() {
+                self.active_branch.cursor += 1;
+                runtime_dirty = true;
+            } else {
+                sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
+                if let Err(err) = self.step_forward() {
+                    clock.set_status_synced(OperationStatus::failed(0));
+                    let restored =
+                        SimRuntime::try_restore(&self.active_branch.frames[orig_cursor].snapshot)
+                            .map_err(StandUiError::RestoreFailed)?;
+                    self.runtime = restored;
+                    self.active_branch.frames.truncate(orig_frames_len);
+                    self.active_branch.cursor = orig_cursor;
+                    return Err(err);
+                }
             }
             status.record_step();
             match clock.on_step(step_idx as u64, &status) {
                 PlaybackSignal::Continue => {}
                 PlaybackSignal::Pause => {
+                    sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
                     status.mark_paused();
                     clock.set_status_synced(status.clone());
                     return Ok(status);
                 }
                 PlaybackSignal::Stop => {
+                    sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
                     status.mark_stopped();
                     clock.set_status_synced(status.clone());
                     return Ok(status);
@@ -948,6 +981,7 @@ impl StandSession {
             }
         }
 
+        sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
         status.mark_completed(steps as u64);
         clock.set_status_synced(status.clone());
         Ok(status)

@@ -746,40 +746,44 @@ impl InteractiveGuiServer {
             None
         };
 
+        let mut idle_backoff_ms: u64 = 1;
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 limiter.wait_until_idle();
                 return Ok(());
             }
             let mut slot = limiter.acquire();
-            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                drop(slot);
-                limiter.wait_until_idle();
-                return Ok(());
-            }
-            let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    drop(slot);
-                    thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    drop(slot);
-                    let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
-                    continue;
-                }
-                Err(err) => {
+            let stream = loop {
+                if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     drop(slot);
                     limiter.wait_until_idle();
-                    return Err(err);
+                    return Ok(());
+                }
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        idle_backoff_ms = 1;
+                        break stream;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(idle_backoff_ms));
+                        idle_backoff_ms = (idle_backoff_ms * 2).min(16);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        let _ =
+                            writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
+                    }
+                    Err(err) => {
+                        drop(slot);
+                        limiter.wait_until_idle();
+                        return Err(err);
+                    }
                 }
             };
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
