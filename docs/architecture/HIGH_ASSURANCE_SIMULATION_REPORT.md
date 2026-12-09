@@ -2,7 +2,7 @@
 
 - **Repository**: `Frixlt/UCC`
 - **Branch**: `polish/v1.2.1-agent3` (branched from `origin/phase3/v1.2.0` @ `afe4772e`)
-- **Agent Scope**: Agent 3 (`tools/ucc-sim-runtime/**`, `tools/ucc-sim-cal/**`, `tools/ucc-sim-periph/**`, `tools/ucc-sim-verify/**`, `tools/ucc-safety-contract/**`, `tools/ucc-cleanroom-sim/**`, `tools/ucc-spec-gen/**`, `tools/cleanroom-stubs/**`, `tools/driver-in-vm/**`, `kernel/uwcc-rs/**`)
+- **Agent Scope**: Agent 3 (`tools/ucc-sim-runtime/**`, `tools/ucc-sim-cal/**`, `tools/ucc-sim-periph/**`, `tools/ucc-sim-verify/**`, `tools/ucc-safety-contract/**`, `tools/ucc-cleanroom-sim/**`, `tools/ucc-spec-gen/**`, `tools/cleanroom-stubs/**`, `tools/driver-in-vm/**`, `kernel/uwcc-rs/**`, `specs/hardware/**`, `docs/hardware/N133MRO62_GEN.md`, `docs/architecture/HIGH_ASSURANCE_SIMULATION_REPORT.md`)
 - **Engineering Rigor Standard**: Oriented toward DO-178C DAL A / DO-333 / DO-330 / ARP4754B / ARP4761A / IEC 61508 SIL 4 engineering practices (**explicitly no claim of formal certification or third-party qualification**).
 - **Evidence Integrity Rule**: Every verification claim below is backed by direct test execution, measured benchmarks, or explicit `BLOCKED` / `UNVERIFIED` classification where container/hardware prerequisites (QEMU, KVM, kernel headers, HIL, Kani, Syzkaller, 7-day real canary) are absent.
 
@@ -50,7 +50,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 
 ## 4. Determinism & Execution Mode Contracts (`HA3-03`)
 
-- **Mode A (Bit-Exact Deterministic)**: `#![forbid(unsafe_code)]`, `clippy::disallowed_types = "deny"` (zero `HashMap`/`HashSet`), zero `SystemTime::now()`/`Instant::now()` in Mode A simulation logic (wall-clock `Instant::now()` is confined strictly to `mode_b_ipc.rs` IPC timeouts and benchmarks), canonical `-0.0 -> 0.0` float serialization, streaming FIPS-180-4 SHA-256 `WorldSnapshot` digests, and pinned golden KATs (`ha3_03_mode_a_det_rng_and_snapshot_golden_kat`).
+- **Mode A (Bit-Exact Deterministic)**: `#![forbid(unsafe_code)]`, `clippy::disallowed_types = "deny"` (zero `HashMap`/`HashSet`), zero `SystemTime::now()`/`Instant::now()` in Mode A simulation logic (within `tools/ucc-sim-runtime` and `tools/ucc-sim-periph`, wall-clock `Instant::now()` is confined strictly to `mode_b_ipc.rs` IPC timeouts and benchmarks), canonical `-0.0 -> 0.0` float serialization, streaming FIPS-180-4 SHA-256 `WorldSnapshot` digests, and pinned golden KATs (`ha3_03_mode_a_det_rng_and_snapshot_golden_kat`).
 - **Mode B (Real Multi-Process Native IPC)**: Live `UnixListener`/`UnixStream` child workers communicating with production `ucc-daemon-core::ActionExecutor` + `LeaseManager`, hardened with `env_clear()`, `MAX_IPC_LINE_BYTES = 64 KiB`, and `normal_workers.clamp(1, 32)`. Non-deterministic OS scheduling interleavings are witnessed and SHA-256 digested.
 - **Mode C (In-Process Statistical Monte Carlo Ensemble vs HIL `STAND.MODE-C`)**: `ha3_03_mode_c_statistical_monte_carlo_ensemble` executes 32 independent seeded power-perturbation runs (`DetRng::from_seed_and_label`) in-process and computes mean, standard deviation, 95% confidence interval half-width, and p95 tail temperature. Hardware-in-the-loop `STAND.MODE-C` (real physical hardware target validation) remains `BLOCKED` on external HIL.
 
@@ -114,7 +114,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 - **Total Categories Covered**: **15 / 15** (`C01`–`C15`)
 - **Target Classes Covered**: **3 / 3** (`Production`: 9 fault scenarios, `Simulator`: 5 fault scenarios, `Oracle`: 1 compound fault scenario covering null-exec bypass & limit weakening)
 - **Detection Result**: **15 / 15 negative-input / fault-injection scenarios caught, 0 undetected** (explicitly a deterministic hand-authored fault-injection suite, **not** an automated AST mutation kill rate from `cargo-mutants`)
-- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, 15/16 cases wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware`/`ucc-daemon-core`/`ucc-config` SUTs, 1/16 kernel `BUG-09` shadow check), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**11/11 PASS**).
+- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, 15/16 cases wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware`/`ucc-daemon-core` SUTs, 1/16 kernel `BUG-09` shadow check), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**11/11 PASS**, including `ucc-config` bounds parity).
 
 ---
 
@@ -148,7 +148,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 
 - **Traceability Inventory (`1.2.0` release: 47 total requirements = `11 M16.*` + `36 STAND.*`)**:
   - **Current `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` status: `2` `verified` + `45` `open` (`evidence_status = "required"`):**
-  - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **25 automated** (15 Agent 3 `STAND.*`: `STAND.MODE-A`, `STAND.MODE-B`, `STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.FAULTS`, `STAND.REPLAY`, `STAND.SNAPSHOT`, `STAND.TIME-TRAVEL`, `STAND.TRACE`, `STAND.DIFF`, `STAND.COVERAGE`, `STAND.INTEGRATION`, `STAND.GRAPH`, `STAND.TOOLS`; 6 Agent 1/2 `M16.*` core/contract/daemon-core checks: `M16.CORE`, `M16.STATE`, `M16.PORTS`, `M16.TRANS`, `M16.LEASES`, `M16.IPC`; plus 4 out-of-scope UI/CLI/migration items owned by Agent 1/2: `STAND.GUI`, `STAND.TUI`, `M16.MIGRATE`, `M16.CLI`) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
+  - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **23 automated** (13 Agent 3 `G-SIM`/`G-NUM`/`G-ORACLE` suites: `STAND.MODE-A`, `STAND.MODE-B`, `STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.FAULTS`, `STAND.REPLAY`, `STAND.SNAPSHOT`, `STAND.TIME-TRAVEL`, `STAND.TRACE`, `STAND.DIFF`, `STAND.COVERAGE`, `STAND.INTEGRATION`; 6 Agent 1/2 `M16.*` core/contract/daemon-core checks: `M16.CORE`, `M16.STATE`, `M16.PORTS`, `M16.TRANS`, `M16.LEASES`, `M16.IPC`; plus 4 out-of-scope UI/CLI/migration items owned by Agent 1/2: `STAND.GUI`, `STAND.TUI`, `M16.MIGRATE`, `M16.CLI`) + **2 `G-RELEASE` CI/reproducibility items** (`STAND.GRAPH`, `STAND.TOOLS`, verified via `reproducibility / native packages` in Agent 4 release CI) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
   - **Verified Signed E6 Artifacts (`status = "verified"`)**: 2 (`STAND.TIER2` and `STAND.DRIVER`, both re-attested at `release_revision = "2c03de659d77a7b50d1f6c5cd58cc61db8ad8431"`, `target_release = "1.2.0"`, `status = "passed"`; will require final re-attestation on release HEAD after polish merge).
   - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (7 pure/numerical/workload HIL [`STAND.MODE-C`, `STAND.PM`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`, `STAND.PERIPH`, `STAND.INPUT`] + 2 kernel/driver+HIL [`M16.ARBITER`, `M16.LINUX-DEADMAN`] + 5 VM/Windows/7-day canary [`STAND.LINUX`, `STAND.ISOLATION`, `STAND.WINDOWS`, `M16.WIN-PREVIEW-SAFETY`, `STAND.CANARY`]).
 - **Residual Risks**:
@@ -171,9 +171,9 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ### Handoff for Agent 4 (CI / Release / E6 Evidence / Cross-Component Verification)
 1. **CI Gate Additions (`.github/workflows/**`)**:
    - **DONE in `phase3/v1.2.0`** (`.github/workflows/build.yml` & `.github/workflows/release.yml`): `ha3_09_verifier_mutation`, `ha3_high_assurance_tests`, and `-D warnings` on `kernel/uwcc-rs` host tests are already wired as CI gates.
-   - Add Linux KVM runner job executing `tools/driver-in-vm/run_driver_in_vm.py --require-debug-kernel` against a KASAN+Lockdep kernel (`STAND.DRIVER`).
-   - Add optional nightly benchmark regression job running `ha3_perf_bench` and `periph_perf_bench` (`HA3-13`).
-2. **E6 Evidence Re-Signing & Closure**: Re-attest `STAND.TIER2` & `STAND.DRIVER` (currently verified @ `2c03de65`) on the final release HEAD after merging `polish/v1.2.1-agent3`, generate signed E6 attestations for the 25 automated code-ready `1.2.0` requirements, and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml`.
+   - Upgrade existing `.github/workflows/formal-and-assurance.yml` `driver-in-vm-check` job to run on a KVM+KASAN+Lockdep runner with `--require-debug-kernel` (`STAND.DRIVER`).
+   - Add regression-threshold comparison to existing nightly `.github/workflows/formal-and-assurance.yml` `perf-benchmarks` job (`ha3_perf_bench` and `periph_perf_bench`, `HA3-13`).
+2. **E6 Evidence Re-Signing & Closure**: Re-attest `STAND.TIER2` & `STAND.DRIVER` (currently verified @ `2c03de65`) on the final release HEAD after merging `polish/v1.2.1-agent3`, generate signed E6 attestations for the 23 automated + 2 `G-RELEASE` code-ready `1.2.0` requirements, and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml`.
 
 ### v1.3.0–v2.0.0 High-Assurance Roadmap
 - **v1.3.0**: Ingest real HIL thermal step-response captures into `ucc-sim-cal`, run full KASAN/KCSAN/Lockdep `driver-in-vm` CI gate, and add Kani proofs for `uwcc-rs` `no_std` modules.

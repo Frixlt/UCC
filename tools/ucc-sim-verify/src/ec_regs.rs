@@ -156,34 +156,29 @@ pub const fn validate_oem_byte5_07c5(new_value: u8) -> Result<u8, EcValidationEr
 /// preserving existing `BIT(0)` and `BIT(1)` Dynamic Boost state, matching production backends).
 #[must_use]
 pub const fn rmw_ctgp_only_0743(current_reg: u8, enable: bool) -> u8 {
-    let base = current_reg & mask::CTGP_DB_VALID_BITS;
     if enable {
-        base | mask::CTGP_LATCH_BIT2
+        current_reg | mask::CTGP_LATCH_BIT2
     } else {
-        base & !mask::CTGP_LATCH_BIT2
+        current_reg & !mask::CTGP_LATCH_BIT2
     }
 }
 
-/// Computes `0x0743` RMW value for Dynamic Boost update (`BIT(0)` apply trigger + `BIT(1)` enable).
+/// Computes `0x0743` RMW value for Dynamic Boost update (`BIT(0)` apply trigger + `BIT(1)` enable),
+/// preserving `BITS(7:3)` and `BIT(2)` matching production backends.
 #[must_use]
 pub const fn rmw_dynamic_boost_0743(current_reg: u8, enable_db: bool) -> u8 {
-    let base = current_reg & mask::CTGP_DB_VALID_BITS;
     if enable_db {
-        base | mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1
+        current_reg | mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1
     } else {
-        (base | mask::DB_APPLY_BIT0) & !mask::DB_ENABLE_BIT1
+        (current_reg | mask::DB_APPLY_BIT0) & !mask::DB_ENABLE_BIT1
     }
 }
 
-/// Validates a `0x0743` write for cTGP-only mode: reserved bits must be 0, and `BIT(0)`
-/// (Dynamic Boost trigger) must NOT be newly set when doing a cTGP-only latch (`0x05` bug).
+/// Validates a `0x0743` write for cTGP-only mode: upper bits `BITS(7:3)` and Dynamic Boost bits
+/// (`BIT(0)`, `BIT(1)`) must be preserved unchanged across a cTGP-only RMW (catches `0x00 -> 0x05`
+/// `BUG-03` while permitting `0x03 -> 0x07` and preserving existing `BITS(7:3)`).
 pub const fn validate_ctgp_only_0743(old: u8, new: u8) -> Result<u8, EcValidationError> {
-    if (new & !mask::CTGP_DB_VALID_BITS) != 0 {
-        return Err(EcValidationError::InvalidCtgpDb0743(new));
-    }
-    // Both BIT(0) (DB apply) and BIT(1) (DB enable) must be preserved unchanged across a cTGP-only RMW
-    // (catches 0x00 -> 0x05 BUG-03 while permitting 0x03 -> 0x07 when Dynamic Boost is already active).
-    if ((old ^ new) & (mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1)) != 0 {
+    if ((old ^ new) & !mask::CTGP_LATCH_BIT2) != 0 {
         return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
     Ok(new)

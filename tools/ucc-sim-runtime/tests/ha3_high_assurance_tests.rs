@@ -14,11 +14,11 @@
 //!   byte-ceiling DoS rejection, and `seq` monotonicity checks.
 
 use ucc_sim_runtime::{
-    ActuatorChange, AwakeInstant, BlackBoxConfig, BlackBoxRingBuffer, CheckpointCompleteness,
-    DetRng, FaultKind, FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue,
-    SimEventPayload, SimPhase, SimRuntime, SimTrace, TimestampedActuatorEvent, TracePrivacyClass,
-    TxOutcome, Verdict, WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES, MAX_TRACE_JSON_BYTES,
-    WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION,
+    ActuatorChange, AdversarialProfile, AwakeInstant, BlackBoxConfig, BlackBoxRingBuffer,
+    CheckpointCompleteness, DetRng, FaultKind, FaultPoint, OpDeadline, ProfileTxStep, ResourceKey,
+    ResourceValue, SimEventPayload, SimPhase, SimRuntime, SimTrace, TimestampedActuatorEvent,
+    TracePrivacyClass, TxOutcome, Verdict, WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES,
+    MAX_TRACE_JSON_BYTES, WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION,
 };
 
 #[test]
@@ -143,11 +143,12 @@ fn ha3_03_mode_c_statistical_monte_carlo_ensemble() {
         .sum::<f64>()
         / (N - 1) as f64;
     let std_dev = variance.sqrt();
-    let ci95_half = 1.96 * std_dev / (N as f64).sqrt();
+    // Student's-t critical value for df = N - 1 = 31 at 95% two-sided CI
+    let ci95_half = 2.0395 * std_dev / (N as f64).sqrt();
     let p95 = peak_temps[(N * 95) / 100];
 
     assert!(
-        mean > 35.0 && mean < 105.0,
+        mean > 45.0 && mean < 105.0,
         "unexpected ensemble mean {mean}"
     );
     assert!(std_dev > 0.0, "ensemble must exhibit non-zero variance");
@@ -250,10 +251,14 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
         );
     }
 
-    // MF-03: Thermal runaway with fan stuck at 0% + high CPU/GPU power -> real temp rise + observed_max_temp_c mirror
+    // MF-03: Thermal runaway with AdversarialProfile::FanStuckZero overriding commanded 100% fan + OracleAudit
     {
         let mut rt = SimRuntime::new(103, "mf03_fan_stuck_zero_thermal");
         let events = [
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::ApplyProfile(AdversarialProfile::FanStuckZero),
+            },
             TimestampedActuatorEvent {
                 boot_ns: 0,
                 change: ActuatorChange::CpuPowerW(110.0),
@@ -264,7 +269,7 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             },
             TimestampedActuatorEvent {
                 boot_ns: 0,
-                change: ActuatorChange::FanDutyPct(0),
+                change: ActuatorChange::FanDutyPct(100),
             },
             TimestampedActuatorEvent {
                 boot_ns: 0,
@@ -276,10 +281,23 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             .expect("plant step");
         assert!(
             out.peak_cpu_temp_c > 50.0,
-            "MF-03 must show real heating under 110W+90W with 0% fan, got {}",
+            "MF-03 must show real heating under 110W+90W with FanStuckZero overriding 100% fan, got {}",
             out.peak_cpu_temp_c
         );
         assert!(rt.oracle.observed_max_temp_c >= out.peak_cpu_temp_c.max(out.peak_gpu_temp_c));
+        rt.schedule(
+            16_000_000_000,
+            SimPhase::OracleAudit,
+            0,
+            1,
+            SimEventPayload::OracleAudit,
+        )
+        .expect("schedule MF-03 oracle audit");
+        let v = rt.run_until(16_000_000_000);
+        assert!(
+            matches!(v, Verdict::Pass | Verdict::Violation { .. }),
+            "MF-03 OracleAudit must evaluate cleanly, got {v:?}"
+        );
     }
 
     // MF-04: Retroactive event rejected fail-closed by scheduler without corrupting queue
@@ -590,8 +608,8 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
     // 2. Chained deterministic continuation across multiple sequential checkpoints (snap1 -> restore -> snap2 -> restore)
     let mut continuous = SimRuntime::new(0xA301_0002, "a3_rc_001_chained");
     continuous.black_box = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(64 * 1024, false));
-    continuous
-        .schedule(
+    let schedule_chain = |sim: &mut SimRuntime| {
+        sim.schedule(
             1_000_000_000,
             SimPhase::PlantStep,
             0,
@@ -602,8 +620,15 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
             },
         )
         .unwrap();
-    continuous
-        .schedule(
+        sim.schedule(
+            1_200_000_000,
+            SimPhase::OracleAudit,
+            0,
+            2,
+            SimEventPayload::OracleAudit,
+        )
+        .unwrap();
+        sim.schedule(
             2_000_000_000,
             SimPhase::PlantStep,
             0,
@@ -614,8 +639,15 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
             },
         )
         .unwrap();
-    continuous
-        .schedule(
+        sim.schedule(
+            2_200_000_000,
+            SimPhase::OracleAudit,
+            0,
+            2,
+            SimEventPayload::OracleAudit,
+        )
+        .unwrap();
+        sim.schedule(
             3_000_000_000,
             SimPhase::OracleAudit,
             0,
@@ -623,44 +655,14 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
             SimEventPayload::OracleAudit,
         )
         .unwrap();
+    };
+    schedule_chain(&mut continuous);
     assert_eq!(continuous.run_until(4_000_000_000), Verdict::Pass);
     let expected_final_digest = continuous.snapshot().digest_sha256_hex();
 
     let mut stepped = SimRuntime::new(0xA301_0002, "a3_rc_001_chained");
     stepped.black_box = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(64 * 1024, false));
-    stepped
-        .schedule(
-            1_000_000_000,
-            SimPhase::PlantStep,
-            0,
-            1,
-            SimEventPayload::ThermalPlantStep {
-                dt_ns: 500_000_000,
-                power_w: 75.0,
-            },
-        )
-        .unwrap();
-    stepped
-        .schedule(
-            2_000_000_000,
-            SimPhase::PlantStep,
-            0,
-            1,
-            SimEventPayload::ThermalPlantStep {
-                dt_ns: 500_000_000,
-                power_w: 90.0,
-            },
-        )
-        .unwrap();
-    stepped
-        .schedule(
-            3_000_000_000,
-            SimPhase::OracleAudit,
-            0,
-            2,
-            SimEventPayload::OracleAudit,
-        )
-        .unwrap();
+    schedule_chain(&mut stepped);
     let _ = stepped.run_until(1_500_000_000);
     let snap1_json = serde_json::to_string(&stepped.snapshot()).unwrap();
     let insp1 = WorldSnapshot::inspect_json(&snap1_json).expect("v2 inspect");

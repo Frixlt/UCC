@@ -370,6 +370,12 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
             )));
         }
     }
+    if fd_meta.len() > MAX_SPEC_BYTES {
+        return Err(SpecError::Io(format!(
+            "spec file {} exceeds maximum allowed size ({MAX_SPEC_BYTES} bytes)",
+            path.display()
+        )));
+    }
     let mut bytes =
         Vec::with_capacity((fd_meta.len().min(MAX_SPEC_BYTES) as usize).saturating_add(1));
     file.take(MAX_SPEC_BYTES + 1)

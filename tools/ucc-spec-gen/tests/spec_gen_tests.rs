@@ -221,10 +221,6 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
         kernel_validation_gen::UWCC_HB_CLAIM,
         kernel_validation::UWCC_HB_CLAIM
     );
-    assert_eq!(
-        kernel_validation_gen::UWCC_DEADMAN_MAX_GEN_JUMP,
-        kernel_validation_gen::UWCC_DEADMAN_MAX_GEN_JUMP
-    );
 
     // 2. Exhaustive 65,536-address equivalence across every EC validation predicate
     //    (including safe_fan_auto_write across all 65,536 addresses and full 256 values on hits).
@@ -623,40 +619,40 @@ fn polish_validation_negative_cases_and_symlink_rejection() {
     // 2. Inverted ec_write_range (start > end)
     let mut inverted_write = base.clone();
     inverted_write.push_str(
-        "\n[[ec_write_range]]\nstart = 0x0760\nend = 0x075F\nmanual_fan = false\nevidence = \"E2\"\ndescription = \"inverted\"\n",
+        "\n[[ec_write_range]]\nstart = 0x0760\nend = 0x075F\nmanual_fan = false\nevidence = \"E5\"\ndescription = \"inverted\"\n",
     );
     assert!(parse_hardware_spec(&inverted_write).is_err());
 
     // 3. ec_write_range outside readable bounds
     let mut oob_write = base.clone();
     oob_write.push_str(
-        "\n[[ec_write_range]]\nstart = 0x0200\nend = 0x0200\nmanual_fan = false\nevidence = \"E2\"\ndescription = \"oob\"\n",
+        "\n[[ec_write_range]]\nstart = 0x0200\nend = 0x0200\nmanual_fan = false\nevidence = \"E5\"\ndescription = \"oob\"\n",
     );
     assert!(parse_hardware_spec(&oob_write).is_err());
 
     // 4. Duplicate ec_rmw_rule and non-allowlisted ec_rmw_rule
     let mut dup_rmw = base.clone();
     dup_rmw.push_str(
-        "\n[[ec_rmw_rule]]\naddr = 0x0751\nwrite_mask = 0x40\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E2\"\nnotes = \"dup\"\n",
+        "\n[[ec_rmw_rule]]\naddr = 0x0751\nwrite_mask = 0x40\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E5\"\nnotes = \"dup\"\n",
     );
     assert!(parse_hardware_spec(&dup_rmw).is_err());
 
     let mut unallowlisted_rmw = base.clone();
     unallowlisted_rmw.push_str(
-        "\n[[ec_rmw_rule]]\naddr = 0x0760\nwrite_mask = 0x01\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E2\"\nnotes = \"not writable\"\n",
+        "\n[[ec_rmw_rule]]\naddr = 0x0760\nwrite_mask = 0x01\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E5\"\nnotes = \"not writable\"\n",
     );
     assert!(parse_hardware_spec(&unallowlisted_rmw).is_err());
 
     // 5. safe_fan_auto_rule targeting non-writable addr and violating rmw write_mask
     let mut bad_safe_addr = base.clone();
     bad_safe_addr.push_str(
-        "\n[[safe_fan_auto_rule]]\naddr = 0x0760\nclear_mask = 0x01\nevidence = \"E2\"\nnotes = \"not writable\"\n",
+        "\n[[safe_fan_auto_rule]]\naddr = 0x0760\nclear_mask = 0x01\nevidence = \"E5\"\nnotes = \"not writable\"\n",
     );
     assert!(parse_hardware_spec(&bad_safe_addr).is_err());
 
     let mut bad_safe_mask = base.clone();
     bad_safe_mask.push_str(
-        "\n[[safe_fan_auto_rule]]\naddr = 0x0727\nclear_mask = 0x80\nevidence = \"E2\"\nnotes = \"outside rmw write_mask\"\n",
+        "\n[[safe_fan_auto_rule]]\naddr = 0x0727\nclear_mask = 0x80\nevidence = \"E5\"\nnotes = \"outside rmw write_mask\"\n",
     );
     assert!(parse_hardware_spec(&bad_safe_mask).is_err());
 

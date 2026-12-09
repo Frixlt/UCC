@@ -15,7 +15,6 @@
 
 #include "../include/uapi/uwcc.h"
 
-struct device;
 
 /**
  * struct uwcc_acpi_caps - Capabilities discovered during ACPI/WMI probe.

@@ -1035,14 +1035,12 @@ impl FourWayOracle {
             .ownership_events
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
-        let sorted_buf: Vec<_>;
         let ordered_events: Vec<&crate::OwnershipEvent> = if is_sorted {
             trace.ownership_events.iter().collect()
         } else {
             let mut v: Vec<_> = trace.ownership_events.iter().collect();
             v.sort_by_key(|ev| ev.timestamp_ns);
-            sorted_buf = v;
-            sorted_buf.clone()
+            v
         };
 
         for ev in ordered_events {
@@ -1894,8 +1892,9 @@ impl FourWayOracle {
                 );
             }
             let contract_forbidden = !rule.write_mask;
+            let preserved_mask = !(rule.write_mask | effective_force_clear);
             if let Some(old_val) = w.prior_value {
-                if ((w.value ^ old_val) & contract_forbidden) != 0 {
+                if ((w.value ^ old_val) & preserved_mask) != 0 {
                     return InvariantOutcome::violation(
                         INV_HW_EC_REGISTER_WRITE_SAFETY,
                         domain,
@@ -2447,8 +2446,20 @@ impl FourWayOracle {
         source: SafetySource,
     ) -> InvariantOutcome {
         let mut last_accepted: Option<(u64, u64)> = None;
+        let ordered_hbs: std::borrow::Cow<'_, [crate::trace::HeartbeatSeqObservation]> = if trace
+            .extended
+            .heartbeat_seqs
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns)
+        {
+            std::borrow::Cow::Borrowed(trace.extended.heartbeat_seqs.as_slice())
+        } else {
+            let mut v = trace.extended.heartbeat_seqs.clone();
+            v.sort_by_key(|h| h.timestamp_ns);
+            std::borrow::Cow::Owned(v)
+        };
         let mut last_ts = None;
-        for hb in &trace.extended.heartbeat_seqs {
+        for hb in ordered_hbs.iter() {
             last_ts = Some(hb.timestamp_ns);
             if !hb.accepted {
                 continue;
@@ -2815,12 +2826,22 @@ impl FourWayOracle {
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
             ];
-            let thermal_verdict = aggregate_verdicts(thermal_ids.iter().filter_map(|id| {
-                report
-                    .outcomes
-                    .get(&InvariantId::from(*id))
-                    .map(|o| o.verdict)
-            }));
+            let thermal_verdict = aggregate_verdicts(
+                thermal_ids
+                    .iter()
+                    .filter_map(|id| {
+                        report
+                            .outcomes
+                            .get(&InvariantId::from(*id))
+                            .map(|o| o.verdict)
+                    })
+                    .chain(
+                        report
+                            .domain_verdicts
+                            .get(&SafetyDomain::TraceCompleteness)
+                            .copied(),
+                    ),
+            );
             let partial = PartialThermalTraceResult {
                 sample_count: trace.samples.len(),
                 thermal_verdict,

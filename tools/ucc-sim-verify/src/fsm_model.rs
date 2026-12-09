@@ -605,7 +605,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
 
     // 13. ReconcileRetry (C04: clean model allows bounded retries only when Running & OutcomeUnknown, never CompensationConflict)
     if s.lifecycle == LifecyclePhase::Running
-        && (matches!(s.tx, TxPhase::OutcomeUnknown)
+        && ((matches!(s.tx, TxPhase::OutcomeUnknown) && !s.write_state.is_terminal())
             || (matches!(s.tx, TxPhase::CompensationConflict)
                 && mutant == FsmMutant::UnboundedReconcileRetryOnConflict))
     {

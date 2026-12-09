@@ -235,7 +235,7 @@ fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
     use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
 
     let (start_cand, candidate) = if inject_bug {
-        (10u8, 15u8)
+        (0u8, 15u8)
     } else {
         (20u8, 80u8)
     };
@@ -1002,12 +1002,22 @@ fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), Str
     use ucc_core::clock::BootTimestamp;
 
     let lease_deadline = BootTimestamp::new([0x01; 16], 60_000_000_000); // 60s into boot #1
-    let observed_now = BootTimestamp::new(
-        if inject_bug { [0x01; 16] } else { [0x02; 16] },
-        5_000_000_000,
-    );
-    if !lease_deadline.is_expired_relative_to(observed_now) {
+    let observed_now = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2 (post-reboot)
+    let expired = if inject_bug {
+        // Buggy comparator ignoring boot_id across reboot:
+        observed_now.boot_ns >= lease_deadline.boot_ns
+    } else {
+        lease_deadline.is_expired_relative_to(observed_now)
+    };
+    if !expired {
         return Err("BUG-16 caught: BootTimestamp lease remained valid across reboot".to_string());
+    }
+    if !inject_bug {
+        // Fail-closed all-zero boot_id must also expire immediately.
+        let zero_now = BootTimestamp::new([0u8; 16], 5_000_000_000);
+        if !lease_deadline.is_expired_relative_to(zero_now) {
+            return Err("BUG-16: all-zero boot_id failed to expire closed".to_string());
+        }
     }
     Ok(())
 }

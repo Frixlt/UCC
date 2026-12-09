@@ -358,7 +358,8 @@ def verify_causal_vm_restore(
             if now_manual and manual_entered_idx is None:
                 manual_entered_idx = idx
             if now_manual:
-                manual_c6_val = ec_state.get("07C6", 0)
+                if not (addr == "07C6" and val == "0000"):
+                    manual_c6_val |= ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
 
             if addr == "07C6" and val == "0000":
@@ -392,9 +393,13 @@ def verify_causal_vm_restore(
         else:
             prev_was_c6_zero = False
             prev_was_c6_zero_from_manual = False
+            if ((ec_state.get("07C6", 0) & 0x07) == 0) and ((ec_state.get("0751", 0) & 0x40) == 0):
+                manual_entered_idx = None
+                manual_c6_val = 0
+                manual_51_val = 0
 
-    if restore_pairs < 4:
-        raise RuntimeError(f"expected >= 4 auto-fan restore pairs on host observer, observed {restore_pairs}")
+    if restore_pairs < 4 or restore_pairs > 6:
+        raise RuntimeError(f"expected 4..=6 auto-fan restore pairs on host observer, observed {restore_pairs}")
 
     # Every one of the first 3 tested phases MUST demonstrate physical manual->auto progress
     # (rejects clustered pairs and no-op restores over already-auto EC state).
@@ -414,6 +419,11 @@ def verify_causal_vm_restore(
     # Verify phase-specific manual signatures appear in strict causal order:
     # Phase 1 (timeout): 0x0751=0x40; Phase 2 (SIGKILL): 0x0751=0xC0 (non-boost BIT(7) + boost BIT(6));
     # Phase 3 (PM S3): 0x0751=0x40.
+    for idx_ep, ep in enumerate(progress_episodes[:3], start=1):
+        if (ep["manual_c6"] & 0x07) != 0x04:
+            raise RuntimeError(
+                f"causal phase #{idx_ep} missing expected 0x07C6=0x04 manual bit (observed 0x{ep['manual_c6']:02x})"
+            )
     expected_51_seq = (0x40, 0xC0, 0x40)
     actual_51_seq = tuple(ep["manual_51"] & 0xC0 for ep in progress_episodes[:3])
     if actual_51_seq != expected_51_seq:
@@ -534,6 +544,7 @@ def verify_causal_vm_restore(
                     or not isinstance(hi, int)
                     or lo < 0
                     or lo > hi
+                    or hi >= len(tuples)
                 ):
                     raise RuntimeError(f"invalid causal window bounds for {phase_name!r}: {win}")
                 r_idx = progress_episodes[idx_p]["restore_idx"]
@@ -670,6 +681,10 @@ def qmp_suspend_wakeup_watcher(
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if "error" in msg:
+                        with lock:
+                            qmp_state["error"] = f"QMP returned error response: {msg['error']}"
+                        return
                     ev = msg.get("event")
                     if ev == "SUSPEND":
                         with state_lock:
@@ -997,6 +1012,8 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
 
         with state_lock:
             qmp_snap_final = dict(qmp_state)
+        if qmp_snap_final.get("error"):
+            raise RuntimeError(f"QMP suspend/wakeup watcher failed: {qmp_snap_final['error']}")
         if not qmp_snap_final["suspend_observed"] or not qmp_snap_final["wakeup_observed"]:
             raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_snap_final}")
 

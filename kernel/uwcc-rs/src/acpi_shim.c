@@ -553,23 +553,14 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	return ret1 ? ret1 : ret2;
 }
 
-static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
+static int uwcc_acpi_restore_fan_auto(void)
 {
 	int ret;
 
 	mutex_lock(&uwcc_ec_lock);
-	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
-		mutex_unlock(&uwcc_ec_lock);
-		return 0;
-	}
 	ret = uwcc_ec_restore_fan_auto_locked();
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
-}
-
-static int uwcc_acpi_restore_fan_auto(void)
-{
-	return uwcc_acpi_restore_fan_auto_common(false);
 }
 
 static unsigned int uwcc_deadman_backoff_ms(u8 step)

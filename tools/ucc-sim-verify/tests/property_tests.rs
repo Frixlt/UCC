@@ -158,26 +158,23 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
         |&PairU8(raw_reg, flags)| {
             let enable = (flags & 1) != 0;
             let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
-            // Must never set reserved bits outside 0x07.
-            validate_ctgp_db_0743(ctgp_next)
-                .map_err(|e| format!("ctgp_next 0x{ctgp_next:02X} invalid: {e:?}"))?;
-            // cTGP-only must set/clear BIT(2) according to `enable` and never set BIT(0) (0x05).
+            // cTGP-only must set/clear BIT(2) according to `enable` and preserve BITS(7:3), BIT(1), BIT(0).
             if ((ctgp_next & mask::CTGP_LATCH_BIT2) != 0) != enable {
                 return Err(format!(
                     "cTGP BIT(2) mismatch for enable={enable}: 0x{ctgp_next:02X}"
                 ));
             }
-            if ((ctgp_next ^ raw_reg) & (mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1)) != 0 {
-                return Err(format!(
-                    "cTGP-only must preserve BIT(0)/BIT(1): old=0x{raw_reg:02X} new=0x{ctgp_next:02X}"
-                ));
-            }
-            validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
+            validate_ctgp_only_0743(raw_reg, ctgp_next)
                 .map_err(|e| format!("ctgp-only validator failed: {e:?}"))?;
 
-            // Dynamic Boost RMW must set BIT(0) apply trigger and toggle BIT(1).
+            // Dynamic Boost RMW must set BIT(0) apply trigger, toggle BIT(1), and preserve BITS(7:2).
             let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-            validate_ctgp_db_0743(db_next)
+            if ((db_next ^ raw_reg) & !mask::CTGP_DB_VALID_BITS) != 0 {
+                return Err(format!(
+                    "DB update clobbered BITS(7:3): old=0x{raw_reg:02X} new=0x{db_next:02X}"
+                ));
+            }
+            validate_ctgp_db_0743(db_next & mask::CTGP_DB_VALID_BITS)
                 .map_err(|e| format!("db_next 0x{db_next:02X} invalid: {e:?}"))?;
             if (db_next & mask::DB_APPLY_BIT0) == 0 {
                 return Err(format!("DB update missing BIT(0) trigger: 0x{db_next:02X}"));
@@ -397,13 +394,16 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                 |&PairU8(raw_reg, flags)| {
                     let enable = (flags & 1) != 0;
                     let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
-                    validate_ctgp_only_0743(raw_reg & 0x07, ctgp_next)
+                    validate_ctgp_only_0743(raw_reg, ctgp_next)
                         .map_err(|e| format!("{e:?}"))?;
                     if ((ctgp_next & 0x04) != 0) != enable {
                         return Err(format!("0x0743 BIT(2) mismatch: 0x{ctgp_next:02X}"));
                     }
                     let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-                    validate_ctgp_db_0743(db_next)
+                    if ((db_next ^ raw_reg) & !0x07) != 0 {
+                        return Err(format!("0x0743 DB clobbered BITS(7:3): 0x{db_next:02X}"));
+                    }
+                    validate_ctgp_db_0743(db_next & 0x07)
                         .map_err(|e| format!("{e:?}"))?;
                     if (db_next & 0x01) == 0 || ((db_next & 0x02) != 0) != enable {
                         return Err(format!("0x0743 DB bits mismatch: 0x{db_next:02X}"));

@@ -294,6 +294,7 @@ impl VirtualPeripheral {
 
 /// Single timestamped input frame flowing through the 8000 Hz data plane (`STAND.INPUT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputEventFrame {
     pub seq: u64,
     pub produced_ns: u64,
@@ -305,6 +306,7 @@ pub struct InputEventFrame {
 
 /// Configuration for [`BoundedInputPipeline`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputPipelineConfig {
     /// Hard queue bound (`1..=MAX_PIPELINE_CAPACITY`).
     pub capacity: usize,
@@ -370,6 +372,8 @@ pub struct BoundedInputPipeline {
     latencies_ns: Vec<u64>,
     latency_cursor: usize,
     max_latency_ns: u64,
+    worst_window_p99_ns: u64,
+    worst_window_p999_ns: u64,
     total_produced: u64,
     total_processed: u64,
     total_dropped: u64,
@@ -400,6 +404,8 @@ impl BoundedInputPipeline {
             latencies_ns: Vec::with_capacity(MAX_LATENCY_WINDOW),
             latency_cursor: 0,
             max_latency_ns: 0,
+            worst_window_p99_ns: 0,
+            worst_window_p999_ns: 0,
             total_produced: 0,
             total_processed: 0,
             total_dropped: 0,
@@ -531,6 +537,22 @@ impl BoundedInputPipeline {
                 if self.latencies_ns.len() < MAX_LATENCY_WINDOW {
                     self.latencies_ns.push(latency_ns);
                 } else {
+                    if self.latency_cursor == 0 {
+                        let mut scratch = self.latencies_ns.clone();
+                        let n = scratch.len();
+                        let i99 = percentile_index(n, 990, 1000);
+                        let i999 = percentile_index(n, 999, 1000);
+                        let (_, r99, right99) = scratch.select_nth_unstable(i99);
+                        let win_p99 = *r99;
+                        let win_p999 = if i999 == i99 {
+                            win_p99
+                        } else {
+                            let (_, r999, _) = right99.select_nth_unstable(i999 - (i99 + 1));
+                            *r999
+                        };
+                        self.worst_window_p99_ns = self.worst_window_p99_ns.max(win_p99);
+                        self.worst_window_p999_ns = self.worst_window_p999_ns.max(win_p999);
+                    }
                     self.latencies_ns[self.latency_cursor] = latency_ns;
                     self.latency_cursor = (self.latency_cursor + 1) & (MAX_LATENCY_WINDOW - 1);
                 }
@@ -607,8 +629,11 @@ impl BoundedInputPipeline {
             let (_, r, _) = right99.select_nth_unstable(i999 - base99);
             *r
         };
+        let p99_ns = p99_ns.max(self.worst_window_p99_ns);
+        let p999_ns = p999_ns.max(self.worst_window_p999_ns);
         let max_ns = self.max_latency_ns;
-        let within_budget = self.total_dropped == 0
+        let within_budget = self.is_empty()
+            && self.total_dropped == 0
             && self.seq_gaps == 0
             && self.out_of_order_frames == 0
             && self.clock_regressions == 0
@@ -1169,5 +1194,56 @@ mod tests {
         let report = pipe.report();
         assert_eq!(report.out_of_order_frames, 0);
         assert_eq!(report.total_dropped, 1);
+    }
+
+    #[test]
+    fn polish_r7_v2_historical_tail_latency_burst_is_latched_past_window() {
+        let mut pipe = BoundedInputPipeline::new(InputPipelineConfig {
+            capacity: 64,
+            p99_budget_ns: 100_000,
+            p999_budget_ns: 200_000,
+        })
+        .expect("valid config");
+        let mut seq = 1u64;
+        // Inject 200 high-latency frames (5 ms) in the first window -> p99 violates 100 us budget.
+        for _ in 0..200 {
+            let t = seq * 1_000;
+            pipe.ingest(InputEventFrame {
+                device_id: 1,
+                seq,
+                produced_ns: t,
+                code: 30,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+            pipe.process_batch(t + 5_000_000, 1);
+            seq += 1;
+        }
+        // Follow with MAX_LATENCY_WINDOW + 256 nominal frames (1 us latency) to completely overwrite the ring buffer.
+        for _ in 0..(MAX_LATENCY_WINDOW + 256) {
+            let t = seq * 1_000;
+            pipe.ingest(InputEventFrame {
+                device_id: 1,
+                seq,
+                produced_ns: t,
+                code: 30,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+            pipe.process_batch(t + 1_000, 1);
+            seq += 1;
+        }
+        let rep = pipe.report();
+        assert!(
+            rep.p99_ns >= 5_000_000,
+            "historical p99 burst must remain latched, got {}",
+            rep.p99_ns
+        );
+        assert!(
+            !rep.within_budget,
+            "within_budget must be false after historical p99 violation"
+        );
     }
 }

@@ -23,6 +23,7 @@ use ucc_sim_runtime::solver::BackwardEulerSolver;
 
 /// Single time-ordered thermal observation sample (`C08` monotonic `boot_ns`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalObservation {
     pub boot_ns: u64,
     #[serde(
@@ -112,6 +113,7 @@ pub enum CalibrationStatus {
 
 /// Independent train and holdout trajectories (`G-PLANT`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationDataset {
     pub train: Vec<ThermalObservation>,
     pub holdout: Vec<ThermalObservation>,
@@ -129,6 +131,7 @@ pub struct CertifiedCalibrationDataset {
 
 /// Physical min/max bounds for all 8 `ThermalPlantParams` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParameterBounds {
     pub min: ThermalPlantParams,
     pub max: ThermalPlantParams,
@@ -163,6 +166,7 @@ impl Default for ParameterBounds {
 
 /// Acceptance thresholds for calibration and holdout validation (`STAND.CAL-AC01`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationThresholds {
     #[serde(
         serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
@@ -836,11 +840,7 @@ fn assess_identifiability_validated(
                 let dg = (hg - lg).abs();
                 max_d = max_d.max(dc).max(dg);
             }
-            let scale = if base_arr[i].abs() > 1e-6 {
-                base_arr[i].abs()
-            } else {
-                1.0
-            };
+            let scale = base_arr[i].abs().max(1.0);
             let rel_step = span / scale;
             if max_d == 0.0 || !rel_step.is_finite() || rel_step <= 1e-15 {
                 0.0
@@ -1028,13 +1028,9 @@ pub fn calibrate_thermal_plant(
         for i in 0..8 {
             let span = max_arr[i] - min_arr[i];
             let delta = (cur[i].abs().max(span * 0.05) * step_frac).min(span);
-            let orig_bits = canonicalize_f64(cur[i]).to_bits();
             for dir in [-1.0f64, 1.0f64] {
                 let cand_val = (cur[i] + dir * delta).clamp(min_arr[i], max_arr[i]);
                 if (cand_val - cur[i]).abs() <= 1e-12 {
-                    continue;
-                }
-                if dir > 0.0 && canonicalize_f64(cand_val).to_bits() == orig_bits {
                     continue;
                 }
                 let mut cand = cur;
@@ -1050,6 +1046,7 @@ pub fn calibrate_thermal_plant(
                     cur = cand;
                     best_train = metrics;
                     improved = true;
+                    break;
                 }
             }
         }
@@ -1302,22 +1299,26 @@ pub fn calibrate_thermal_plant_with_mode(
     validate_split("train", &dataset.train)?;
     validate_split("holdout", &dataset.holdout)?;
 
+    // Enforce canonical physical units in BOTH Certification and Diagnostic modes so
+    // non-canonical units (e.g. degF / mW) can never silently enter the (ns, W, degC, pct) solver.
+    let canonical_units = RawUnits::default();
+    if dataset.train_provenance.raw_units != canonical_units
+        || dataset.holdout_provenance.raw_units != canonical_units
+    {
+        return Err(CalibrationError::InvalidProvenance(
+            "train and holdout raw_units must match canonical RawUnits::default()".to_owned(),
+        ));
+    }
+
     if mode == CalibrationMode::Certification {
         validate_series_provenance("train", &dataset.train, &dataset.train_provenance)?;
         validate_series_provenance("holdout", &dataset.holdout, &dataset.holdout_provenance)?;
-        if dataset.train_provenance.raw_units != dataset.holdout_provenance.raw_units {
-            return Err(CalibrationError::InvalidProvenance(
-                "train and holdout raw_units must match".to_owned(),
-            ));
-        }
-        if dataset.train_provenance.acquisition_id.trim()
-            == dataset.holdout_provenance.acquisition_id.trim()
-        {
+        if dataset.train_provenance.acquisition_id == dataset.holdout_provenance.acquisition_id {
             return Err(CalibrationError::DependentHoldout(
                 "train and holdout share identical acquisition_id".to_owned(),
             ));
         }
-        if dataset.train_provenance.run_id.trim() == dataset.holdout_provenance.run_id.trim() {
+        if dataset.train_provenance.run_id == dataset.holdout_provenance.run_id {
             return Err(CalibrationError::DependentHoldout(
                 "train and holdout share identical run_id".to_owned(),
             ));
@@ -1344,6 +1345,30 @@ pub fn calibrate_thermal_plant_with_mode(
                 "holdout trajectory is a timestamp-shifted duplicate of train trajectory"
                     .to_owned(),
             ));
+        }
+        // Reject trimmed / sub-slice holdout leakage (e.g., train[1..] or overlapping windows)
+        // via rolling relative k-sample window digests.
+        let win_k = 4usize.min(dataset.train.len()).min(dataset.holdout.len());
+        if win_k >= 2 {
+            let mut train_windows = std::collections::BTreeSet::new();
+            for w in dataset.train.windows(win_k) {
+                train_windows.insert(compute_relative_trajectory_digest_sha256(
+                    w,
+                    &dataset.train_provenance.raw_units,
+                ));
+            }
+            for w in dataset.holdout.windows(win_k) {
+                let hw = compute_relative_trajectory_digest_sha256(
+                    w,
+                    &dataset.holdout_provenance.raw_units,
+                );
+                if train_windows.contains(&hw) {
+                    return Err(CalibrationError::DependentHoldout(
+                        "holdout shares an identical contiguous sub-window with train trajectory"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
     }
 
@@ -2224,5 +2249,45 @@ train",
             rep.calibrated_params.pump_cooling_gain > 0.0,
             "coordinate descent must move off exact 0.0 using span-scaled step"
         );
+
+        // 4. P1: Trimmed/sub-slice holdout (train[1..]) rebased to disjoint timestamps must be rejected.
+        let sub_holdout: Vec<ThermalObservation> = train[1..]
+            .iter()
+            .map(|o| {
+                let mut c = *o;
+                c.boot_ns += 100_000_000_000;
+                c
+            })
+            .collect();
+        let leaked_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: sub_holdout.clone(),
+            train_provenance: make_prov("acq-train", "run-train", &train, &units),
+            holdout_provenance: make_prov("acq-leaked", "run-leaked", &sub_holdout, &units),
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &leaked_ds,
+                truth,
+                ParameterBounds::default(),
+                CalibrationThresholds::default(),
+                4,
+                CalibrationMode::Certification,
+            ),
+            Err(CalibrationError::DependentHoldout(_))
+        ));
+
+        // 5. P2: Diagnostic mode must also reject non-canonical RawUnits.
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &bad_units_ds,
+                truth,
+                ParameterBounds::default(),
+                CalibrationThresholds::default(),
+                4,
+                CalibrationMode::Diagnostic,
+            ),
+            Err(CalibrationError::InvalidProvenance(_))
+        ));
     }
 }

@@ -289,7 +289,12 @@ class CausalVmRestoreTests(unittest.TestCase):
             link_out = pathlib.Path(td) / "link.json"
             link_out.symlink_to(real_out)
             with self.assertRaises(RuntimeError):
-                RUNNER._write_report_atomic(link_out, {"ok": True})
+                RUNNER._write_report_atomic(link_out, '{"ok": true}')
+            good_out = pathlib.Path(td) / "good.json"
+            RUNNER._write_report_atomic(good_out, '{"ok": true}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": true}')
+            RUNNER._write_report_atomic(good_out, '{"ok": false}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": false}')
 
 
 if __name__ == "__main__":

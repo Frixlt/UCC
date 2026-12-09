@@ -1867,19 +1867,24 @@ fn ha3_oracle_covers_extended_monotonicity_causality_heartbeat_c03_and_disabled_
         HeartbeatSeqObservation {
             timestamp_ns: 2_000_000,
             generation: 1,
-            seq: 1,
+            seq: 2,
             deadline_ns: 10_000_000,
             accepted: true,
         },
         HeartbeatSeqObservation {
             timestamp_ns: 1_000_000,
             generation: 1,
-            seq: 2,
+            seq: 1,
             deadline_ns: 10_000_000,
             accepted: true,
         },
     ];
     assert_eq!(oracle.evaluate(&reg_hb).verdict, Verdict::Inconclusive);
+    // Out-of-order chronological regression (t=1ms seq=2 -> t=2ms seq=1) must trigger Violation (C11).
+    let mut reg_hb_viol = reg_hb.clone();
+    reg_hb_viol.extended.heartbeat_seqs[0].seq = 1;
+    reg_hb_viol.extended.heartbeat_seqs[1].seq = 2;
+    assert_eq!(oracle.evaluate(&reg_hb_viol).verdict, Verdict::Violation);
 
     let mut reg_susp = clean_baseline_trace();
     reg_susp.extended.suspend_lifecycle = vec![
@@ -2683,4 +2688,94 @@ fn polish_r3_regressions_thermal_tolerance_ownership_rmw_limits_and_scope() {
         },
     );
     assert!(IndependentSafetyContract::with_limits(bad_mask).is_err());
+}
+
+#[test]
+fn polish_r3_v2_rmw_force_clear_prior_value_and_partial_thermal_completeness() {
+    use ucc_safety_contract::{
+        EcRegisterSafetyRule, EcWriteObservation, IndependentSafetyContract, OracleOriginProof,
+        RunCompletenessSpec, SafetyLimits, TraceGap, TraceGapKind, VerdictScope,
+        INV_HW_EC_REGISTER_WRITE_SAFETY,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    // P1 regression: valid RMW clearing force-clear bit (0x07B9 BIT(7), 0x07C5 BIT(4))
+    // must PASS when prior_value had that bit set.
+    let mut rmw_fc = clean_baseline_trace();
+    rmw_fc.extended.ec_writes = vec![
+        EcWriteObservation {
+            timestamp_ns: 1_000_000,
+            addr: 0x07B9,
+            value: 0x50,
+            allowlisted: true,
+            forbidden_bits_mask: 0x00,
+            force_clear_mask: 0x80,
+            prior_value: Some(0x80),
+        },
+        EcWriteObservation {
+            timestamp_ns: 2_000_000,
+            addr: 0x07C5,
+            value: 0x20,
+            allowlisted: true,
+            forbidden_bits_mask: 0x00,
+            force_clear_mask: 0x10,
+            prior_value: Some(0x10),
+        },
+    ];
+    assert_eq!(
+        oracle.evaluate(&rmw_fc).outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)]
+            .verdict,
+        Verdict::Pass
+    );
+
+    // P2 regression: PartialThermalOnly thermal_verdict folds TraceCompleteness.
+    let mut gap_trace = clean_baseline_trace();
+    gap_trace.metadata.gaps.push(TraceGap {
+        at_ns: 1_500_000,
+        kind: TraceGapKind::DroppedSamples { count: 1 },
+        detail: "dropped thermal sample".to_owned(),
+    });
+    let partial_spec = RunCompletenessSpec {
+        scope: VerdictScope::PartialThermalOnly,
+        required_witnesses: std::collections::BTreeSet::from(["plant_samples".to_owned()]),
+        required_invariants: std::collections::BTreeSet::new(),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: OracleOriginProof {
+            oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
+            sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+        },
+    };
+    let scoped = oracle.evaluate_scoped(&gap_trace, &partial_spec);
+    assert_eq!(
+        scoped
+            .partial_thermal_result
+            .as_ref()
+            .expect("partial thermal result")
+            .thermal_verdict,
+        Verdict::Inconclusive
+    );
+
+    // P3 regression: weakened 0x07C5 and 0x07B9 rules rejected by SafetyLimits::validate()
+    let mut weak_c5 = SafetyLimits::default();
+    weak_c5.ec_write_allowlist.insert(
+        0x07C5,
+        EcRegisterSafetyRule {
+            write_mask: 0x20,
+            force_clear_mask: 0x00,
+        },
+    );
+    assert!(IndependentSafetyContract::with_limits(weak_c5).is_err());
+
+    let mut weak_b9 = SafetyLimits::default();
+    weak_b9.ec_write_allowlist.insert(
+        0x07B9,
+        EcRegisterSafetyRule {
+            write_mask: 0x7F,
+            force_clear_mask: 0x00,
+        },
+    );
+    assert!(IndependentSafetyContract::with_limits(weak_b9).is_err());
 }

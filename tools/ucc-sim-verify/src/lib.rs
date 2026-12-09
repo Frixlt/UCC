@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! `ucc-sim-verify`: Phase 0a-Clock & Phase 1 deterministic verification stack.
 //!
-//! Zero external dependencies; strictly avoids `HashMap`/`HashSet` in favor of
+//! Zero direct third-party dependencies; strictly avoids `HashMap`/`HashSet` in favor of
 //! deterministic `BTreeMap`/`BTreeSet`/`VecDeque`.
 //!
 //! Modules:
