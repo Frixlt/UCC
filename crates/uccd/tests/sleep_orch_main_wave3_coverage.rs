@@ -391,8 +391,16 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
         .status()
         .is_ok_and(|s| s.success());
     if !unshare_ok {
+        let env_truthy = |name: &str| {
+            std::env::var(name).ok().is_some_and(|v| {
+                let trimmed = v.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("0")
+                    && !trimmed.eq_ignore_ascii_case("false")
+            })
+        };
         assert!(
-            std::env::var_os("UCC_REQUIRE_USERNS_TESTS").is_none(),
+            !env_truthy("UCC_REQUIRE_USERNS_TESTS"),
             "unshare -r failed under UCC_REQUIRE_USERNS_TESTS=1"
         );
         eprintln!("skipping ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot: unshare -r unavailable");
@@ -852,61 +860,84 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     }
 
     // --- Subcase C: private dbus-daemon killed while uccd is running (covers NameLost / bus loss) ---
-    if let Ok(mut bus_child) = Command::new("dbus-daemon")
+    let env_truthy = |name: &str| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+        })
+    };
+    match Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--print-address=1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     {
-        use std::io::{BufRead, BufReader};
-        let mut addr = String::new();
-        if let Some(stdout) = bus_child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let _ = reader.read_line(&mut addr);
-        }
-        let addr = addr.trim().to_string();
-        if !addr.is_empty() {
-            let tmp = tempfile::tempdir().unwrap();
-            let mut uccd_child = Command::new(bin)
-                .arg("--start")
-                .env("UCC_READ_ONLY_PREVIEW", "1")
-                .env("UCC_ALLOW_SESSION_BUS", "1")
-                .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-                .env(
-                    "DBUS_SYSTEM_BUS_ADDRESS",
-                    "unix:path=/nonexistent/uccd_wave3_lost.sock",
-                )
-                .env("XDG_RUNTIME_DIR", tmp.path())
-                .env("XDG_CONFIG_HOME", tmp.path())
-                .env("HOME", tmp.path())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn uccd against private dbus-daemon");
-
-            if let Ok(priv_conn) = zbus::connection::Builder::address(addr.as_str())
-                .expect("valid private bus address")
-                .build()
-                .await
-            {
-                let owned =
-                    wait_for_bus_name_owned(&priv_conn, DBUS_SERVICE, Duration::from_secs(5)).await;
-                assert!(owned, "uccd failed to own {DBUS_SERVICE} on private bus");
-                drop(priv_conn);
+        Ok(mut bus_child) => {
+            use std::io::{BufRead, BufReader};
+            let mut addr = String::new();
+            if let Some(stdout) = bus_child.stdout.take() {
+                let mut reader = BufReader::new(stdout);
+                let _ = reader.read_line(&mut addr);
             }
+            let addr = addr.trim().to_string();
+            if !addr.is_empty() {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut uccd_child = Command::new(bin)
+                    .arg("--start")
+                    .env("UCC_READ_ONLY_PREVIEW", "1")
+                    .env("UCC_ALLOW_SESSION_BUS", "1")
+                    .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+                    .env(
+                        "DBUS_SYSTEM_BUS_ADDRESS",
+                        "unix:path=/nonexistent/uccd_wave3_lost.sock",
+                    )
+                    .env("XDG_RUNTIME_DIR", tmp.path())
+                    .env("XDG_CONFIG_HOME", tmp.path())
+                    .env("HOME", tmp.path())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn uccd against private dbus-daemon");
 
-            // Kill private dbus-daemon -> uccd observes NameLost stream close and exits non-zero.
-            let _ = bus_child.kill();
-            let _ = bus_child.wait();
+                if let Ok(priv_conn) = zbus::connection::Builder::address(addr.as_str())
+                    .expect("valid private bus address")
+                    .build()
+                    .await
+                {
+                    let owned =
+                        wait_for_bus_name_owned(&priv_conn, DBUS_SERVICE, Duration::from_secs(5))
+                            .await;
+                    assert!(owned, "uccd failed to own {DBUS_SERVICE} on private bus");
+                    drop(priv_conn);
+                }
 
-            let code = wait_child_with_timeout(&mut uccd_child, Duration::from_secs(5));
-            assert!(
-                matches!(code, Some(c) if c != 0),
-                "uccd should exit non-zero when D-Bus connection is lost; got {code:?}"
+                // Kill private dbus-daemon -> uccd observes NameLost stream close and exits non-zero.
+                let _ = bus_child.kill();
+                let _ = bus_child.wait();
+
+                let code = wait_child_with_timeout(&mut uccd_child, Duration::from_secs(5));
+                assert!(
+                    matches!(code, Some(c) if c != 0),
+                    "uccd should exit non-zero when D-Bus connection is lost; got {code:?}"
+                );
+            } else {
+                let _ = bus_child.kill();
+                let _ = bus_child.wait();
+                assert!(
+                !env_truthy("CI") && !env_truthy("UCC_REQUIRE_DBUS_TESTS"),
+                "Subcase C: dbus-daemon returned empty address under CI / UCC_REQUIRE_DBUS_TESTS=1"
             );
-        } else {
-            let _ = bus_child.kill();
-            let _ = bus_child.wait();
+                eprintln!("skipping Subcase C: dbus-daemon returned empty address");
+            }
+        }
+        Err(err) => {
+            assert!(
+                !env_truthy("CI") && !env_truthy("UCC_REQUIRE_DBUS_TESTS"),
+                "Subcase C: dbus-daemon unavailable under CI / UCC_REQUIRE_DBUS_TESTS=1: {err}"
+            );
+            eprintln!("skipping Subcase C: dbus-daemon unavailable ({err})");
         }
     }
 }

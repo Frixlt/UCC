@@ -137,6 +137,7 @@ fn convert_mechrevo_tcc_rejects_decreasing_fan_curve_speeds() {
 
 #[test]
 fn config_manager_fails_when_all_unreferenced_profiles_are_invalid() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("settings.json");
 
@@ -181,18 +182,35 @@ fn config_manager_save_with_gate_rejects_read_only_preview_and_validates_chargin
     }
     ConfigManager::validate_settings(&settings).expect("valid thresholds pass");
 
-    let prev = std::env::var_os(ENV_READ_ONLY_PREVIEW);
-    // Safety: serialized by ENV_LOCK within this single-process test binary.
-    unsafe {
-        std::env::set_var(ENV_READ_ONLY_PREVIEW, "1");
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
     }
-    let res = mgr.save_with_gate(&settings, || true);
-    unsafe {
-        match prev {
-            Some(v) => std::env::set_var(ENV_READ_ONLY_PREVIEW, v),
-            None => std::env::remove_var(ENV_READ_ONLY_PREVIEW),
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // Safety: caller holds ENV_LOCK for the lifetime of this guard, and all
+            // tests in this binary that read/mutate environment state acquire ENV_LOCK.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
         }
     }
+    let _env_guard = {
+        let prev = std::env::var_os(ENV_READ_ONLY_PREVIEW);
+        // Safety: serialized by ENV_LOCK across all env-touching tests in this binary.
+        unsafe {
+            std::env::set_var(ENV_READ_ONLY_PREVIEW, "1");
+        }
+        EnvVarGuard {
+            key: ENV_READ_ONLY_PREVIEW,
+            prev,
+        }
+    };
+    let res = mgr.save_with_gate(&settings, || true);
+    drop(_env_guard);
 
     assert!(
         matches!(res, Err(ConfigError::ReadOnlyPreview)),

@@ -1076,8 +1076,16 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
         .status()
         .is_ok_and(|s| s.success());
     if !ns_probe {
+        let env_truthy = |name: &str| {
+            std::env::var(name).ok().is_some_and(|v| {
+                let trimmed = v.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("0")
+                    && !trimmed.eq_ignore_ascii_case("false")
+            })
+        };
         assert!(
-            std::env::var_os("UCC_REQUIRE_USERNS_TESTS").is_none(),
+            !env_truthy("UCC_REQUIRE_USERNS_TESTS"),
             "unprivileged user/mount namespace probe failed under UCC_REQUIRE_USERNS_TESTS=1"
         );
         eprintln!(
