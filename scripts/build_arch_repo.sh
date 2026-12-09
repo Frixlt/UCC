@@ -725,7 +725,7 @@ verify_pacman_db_contents() {
     exit 1
   fi
   for entry in "${desc_entries[@]}"; do
-    if [[ ! "$entry" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*/desc$ ]]; then
+    if [[ ! "$entry" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*/desc$ ]]; then
       echo "ERROR: unexpected desc entry path '${entry}' in ucc-rusted.db.tar.gz" >&2
       exit 1
     fi
