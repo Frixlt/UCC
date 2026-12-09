@@ -696,12 +696,26 @@ impl LiveUccdBackend {
             self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
             let set_res = self.platform.set_tdp(rb_idx, prev_w);
             self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
-            if set_res.is_err() {
+            if let Err(ref err) = set_res {
+                warn!(
+                    channel = rb_idx,
+                    prev_w,
+                    error = %err,
+                    "Failed restoring TDP channel during rollback"
+                );
                 ok = false;
             } else {
                 match self.platform.read_tdp(rb_idx) {
                     Ok(actual) if actual == prev_w => {}
-                    _ => ok = false,
+                    other => {
+                        warn!(
+                            channel = rb_idx,
+                            prev_w,
+                            readback = ?other,
+                            "TDP channel readback mismatch during rollback"
+                        );
+                        ok = false;
+                    }
                 }
             }
         }

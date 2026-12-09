@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 use ucc_dbus::{
     register_uccd_service, Authorizer, UccdBackend, UccdInterface, UccdLegacyInterface, DBUS_PATH,
     DBUS_PATH_ALT,
@@ -1303,10 +1303,15 @@ impl DaemonRuntime {
                             const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
                             const WMI_DGPU_THERMAL_LATCH: u32 = 0x00C8;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+                            const THERMAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
                             const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
                             const DC_ADAPTER_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
+                            let mut cpu_thermal_warn_limiter =
+                                ThermalWarnLimiter::new(THERMAL_WARN_INTERVAL);
+                            let mut dgpu_thermal_warn_limiter =
+                                ThermalWarnLimiter::new(THERMAL_WARN_INTERVAL);
                             let mut last_win_lock_trigger: Option<Instant> = None;
                             let mut last_dc_adapter_trigger: Option<Instant> = None;
                             #[cfg(target_os = "linux")]
@@ -1451,17 +1456,37 @@ impl DaemonRuntime {
                                             }
                                             // Log thermal warnings / dGPU latch events directly without uinput injection.
                                             if evt.code == wmi_code::OSD_STATUS_C1 {
-                                                warn!(
-                                                    code = "0x00c1",
-                                                    "EC CPU thermal warning WMI event received"
-                                                );
+                                                if let Some(suppressed) = cpu_thermal_warn_limiter
+                                                    .record_event(wmi_backend.clock.as_ref())
+                                                {
+                                                    warn!(
+                                                        code = "0x00c1",
+                                                        suppressed,
+                                                        "EC CPU thermal warning WMI event received"
+                                                    );
+                                                } else {
+                                                    debug!(
+                                                        code = "0x00c1",
+                                                        "Suppressed repeated EC CPU thermal warning WMI event"
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             if evt.code == WMI_DGPU_THERMAL_LATCH {
-                                                warn!(
-                                                    code = "0x00c8",
-                                                    "EC dGPU thermal latch (>= 75 C) WMI event received"
-                                                );
+                                                if let Some(suppressed) = dgpu_thermal_warn_limiter
+                                                    .record_event(wmi_backend.clock.as_ref())
+                                                {
+                                                    warn!(
+                                                        code = "0x00c8",
+                                                        suppressed,
+                                                        "EC dGPU thermal latch (>= 75 C) WMI event received"
+                                                    );
+                                                } else {
+                                                    debug!(
+                                                        code = "0x00c8",
+                                                        "Suppressed repeated EC dGPU thermal latch (>= 75 C) WMI event received"
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             // Route system EC events off the 50ms polling thread.
@@ -2471,4 +2496,58 @@ async fn run_logind_monitor_session(
     drop(sleep_inhibitor_fd);
     drop(inhibitor_fd);
     exited_on_stop
+}
+
+struct ThermalWarnLimiter {
+    cooldown: Duration,
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl ThermalWarnLimiter {
+    const fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record_event(&mut self, clock: &dyn Clock) -> Option<u64> {
+        match self.last_logged {
+            Some(prev) if clock.elapsed_since(prev) < self.cooldown => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                let suppressed = self.suppressed;
+                self.last_logged = Some(clock.now());
+                self.suppressed = 0;
+                Some(suppressed)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThermalWarnLimiter;
+    use std::time::Duration;
+    use ucc_hardware::traits::MockClock;
+
+    #[test]
+    fn thermal_warn_limiter_rate_limits_and_reports_suppressed_count() {
+        let clock = MockClock::new();
+        let mut limiter = ThermalWarnLimiter::new(Duration::from_secs(60));
+
+        assert_eq!(limiter.record_event(&clock), Some(0));
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(limiter.record_event(&clock), None);
+        clock.advance(Duration::from_secs(54));
+        assert_eq!(limiter.record_event(&clock), None);
+
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(limiter.record_event(&clock), Some(2));
+        assert_eq!(limiter.record_event(&clock), None);
+    }
 }
