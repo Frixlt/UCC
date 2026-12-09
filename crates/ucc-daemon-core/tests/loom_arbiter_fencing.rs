@@ -21,14 +21,14 @@
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(loom)]
-use loom::sync::{Arc, Mutex};
+use loom::sync::{Arc, Condvar, Mutex};
 #[cfg(loom)]
 use loom::thread;
 
 #[cfg(not(loom))]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(loom))]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(not(loom))]
 use std::thread;
 
@@ -165,7 +165,7 @@ fn run_concurrent_p0_fences_monotonic_epoch_scenario() {
 /// against a concurrent P2 admission check (`W4-05`).
 fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
     let ownership_tx = Arc::new(Mutex::new(()));
-    let queue_len = Arc::new(Mutex::new(0usize));
+    let queue_len = Arc::new((Mutex::new(0usize), Condvar::new()));
     let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
         OwnershipState::Claimed(1),
         false,
@@ -190,31 +190,28 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
     let enqueue_thread = thread::spawn(move || {
         {
             let _tx = tx_enq.lock().unwrap_or_else(|e| e.into_inner());
-            let mut q = q_enq.lock().unwrap_or_else(|e| e.into_inner());
+            let (lock, cvar) = &*q_enq;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             *q += 1;
             pend_enq.fetch_add(1, Ordering::AcqRel);
+            cvar.notify_one();
         }
         engage_p0_fence(&tx_enq, &w_enq, target_revoking)
     });
 
-    // Worker thread: mirrors worker_loop pop -> in_flight=true -> run -> in_flight=false -> p0_pending.fetch_sub.
-    let worker_thread = thread::spawn(move || loop {
-        let popped = {
-            let mut q = q_wrk.lock().unwrap_or_else(|e| e.into_inner());
-            if *q > 0 {
-                *q -= 1;
-                if_wrk.store(true, Ordering::SeqCst);
-                true
-            } else {
-                false
+    // Worker thread: mirrors worker_loop wait -> pop -> in_flight=true -> run -> in_flight=false -> p0_pending.fetch_sub.
+    let worker_thread = thread::spawn(move || {
+        {
+            let (lock, cvar) = &*q_wrk;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *q == 0 {
+                q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
             }
-        };
-        if popped {
-            if_wrk.store(false, Ordering::SeqCst);
-            pend_wrk.fetch_sub(1, Ordering::AcqRel);
-            return;
+            *q -= 1;
+            if_wrk.store(true, Ordering::SeqCst);
         }
-        thread::yield_now();
+        if_wrk.store(false, Ordering::SeqCst);
+        pend_wrk.fetch_sub(1, Ordering::AcqRel);
     });
 
     // Concurrent P2 admission observer.

@@ -633,7 +633,10 @@ mod tests {
         assert!(entries[0].success);
         assert_eq!(entries[0].payload, "mux_boot_mode=2");
         assert_eq!(
-            entries[0].path,
+            entries[0]
+                .path
+                .canonicalize()
+                .expect("canonicalize journaled efivar path"),
             path.canonicalize().expect("canonicalize mock efivar path")
         );
     }

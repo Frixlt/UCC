@@ -461,6 +461,9 @@ impl ActionExecutor {
                 ))
             }
             ActionPayload::Core(
+                cmd @ (CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles),
+            ) => self.dispatch_fan_profiles_command(ctx, cmd),
+            ActionPayload::Core(
                 cmd @ (CoreCommand::ApplyProfile { .. }
                 | CoreCommand::AddCustomProfile { .. }
                 | CoreCommand::SaveCustomProfile { .. }
@@ -469,8 +472,6 @@ impl ActionExecutor {
                 | CoreCommand::SetManualPowerMode { .. }
                 | CoreCommand::SetStateMap { .. }
                 | CoreCommand::SetBatchStateMap { .. }
-                | CoreCommand::ApplyFanProfiles { .. }
-                | CoreCommand::RevertFanProfiles
                 | CoreCommand::SetNvidiaPowerOffset { .. }
                 | CoreCommand::SetMuxBootMode { .. }
                 | CoreCommand::SetChargeThresholds { .. }
@@ -491,18 +492,6 @@ impl ActionExecutor {
                 let _profile_io = if matches!(cmd, CoreCommand::ApplyProfile { .. }) {
                     Some(
                         self.profile_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    )
-                } else {
-                    None
-                };
-                let _fan_io = if matches!(
-                    cmd,
-                    CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles
-                ) {
-                    Some(
-                        self.fan_curves_io_lock
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()),
                     )
@@ -722,6 +711,70 @@ impl ActionExecutor {
                         Some(post_ns),
                         Some(post_boot),
                     );
+                    ActionOutcome::Rejected(err)
+                }
+            }
+        }
+    }
+
+    /// W6-09: Serializes direct `ApplyFanProfiles` / `RevertFanProfiles` under
+    /// `fan_curves_io_lock`, rejects mutations while any `TempFanCurves` lease is active, and
+    /// clears `applied_temp_fan_lease` on success so reconciliation cannot drift.
+    fn dispatch_fan_profiles_command(
+        &self,
+        ctx: DispatchContext,
+        cmd: CoreCommand,
+    ) -> ActionOutcome {
+        let Some(port) = self.hardware_port.as_ref() else {
+            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+        };
+        let _fan_io = self
+            .fan_curves_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snap = self.state_store.load();
+        if self.is_exec_blocked(&snap) {
+            return ActionOutcome::Rejected(hardware_unavailable_error());
+        }
+        drop(snap);
+
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        if let Some(active) =
+            self.lease_manager
+                .effective_lease_dual(&LeaseResource::TempFanCurves, now_ns, now_boot)
+        {
+            return ActionOutcome::Rejected(ActionError::retryable(
+                ActionErrorCode::SafetyRejected,
+                format!(
+                    "direct '{}' rejected while TempFanCurves lease {} is active; release or wait for lease expiry",
+                    ctx.action_id, active.lease_id
+                ),
+            ));
+        }
+
+        let prev_unknown = self.snapshot_unknown_cursor();
+        match port.execute_domain_command(
+            &cmd,
+            &ctx.auth,
+            ctx.session.as_ref(),
+            ctx.lease.as_ref(),
+            now_ns,
+        ) {
+            Ok(data) => {
+                self.set_applied_temp_fan_key(None);
+                let post_snap = self.state_store.load();
+                ActionOutcome::Applied {
+                    generation: post_snap.published_revision,
+                    data,
+                }
+            }
+            Err(err) => {
+                if self.is_outcome_unknown(&err, prev_unknown) {
+                    ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    }
+                } else {
                     ActionOutcome::Rejected(err)
                 }
             }

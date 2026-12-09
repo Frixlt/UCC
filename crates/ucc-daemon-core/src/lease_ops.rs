@@ -150,10 +150,6 @@ impl LeaseManager {
         }
         let ttl_ns = ttl_ms.checked_mul(1_000_000).ok_or_else(invalid_ttl)?;
         let new_awake_exp = now_awake_ns.checked_add(ttl_ns).ok_or_else(invalid_ttl)?;
-        let new_boot_exp = now_boot
-            .boot_ns
-            .checked_add(ttl_ns)
-            .ok_or_else(invalid_ttl)?;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(st.lease_deadlines.get(&lease_id), Some(OpDeadline::Boot(_)))
@@ -188,6 +184,16 @@ impl LeaseManager {
         if was_boot && now_boot.boot_id == [0u8; 16] {
             return Err(LeaseError::InvalidBootClock);
         }
+        let new_deadline = if was_boot {
+            let new_boot_exp = now_boot
+                .boot_ns
+                .checked_add(ttl_ns)
+                .ok_or_else(invalid_ttl)?;
+            st.has_boot_deadlines = true;
+            OpDeadline::Boot(BootTimestamp::new(now_boot.boot_id, new_boot_exp))
+        } else {
+            OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_awake_exp)))
+        };
         let updated = {
             let entry = st
                 .leases
@@ -195,12 +201,6 @@ impl LeaseManager {
                 .ok_or(LeaseError::NotFound { lease_id })?;
             entry.expires_at_awake_ns = Some(new_awake_exp);
             entry.clone()
-        };
-        let new_deadline = if was_boot {
-            st.has_boot_deadlines = true;
-            OpDeadline::Boot(BootTimestamp::new(now_boot.boot_id, new_boot_exp))
-        } else {
-            OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_awake_exp)))
         };
         st.lease_deadlines.insert(lease_id, new_deadline);
         st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
@@ -249,6 +249,57 @@ impl LeaseManager {
             is_core,
             deadline,
         })
+    }
+
+    /// Dual-clock variant of [`Self::revoke_matching`] that prunes both `Awake` and `Boot`
+    /// expired leases at `(now_awake_ns, now_boot)` before revoking authorized matching leases
+    /// (`W6-10`).
+    #[must_use]
+    pub fn revoke_matching_dual<F>(
+        &self,
+        caller: &AuthContext,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+        mut predicate: F,
+    ) -> usize
+    where
+        F: FnMut(&LeaseHandle) -> bool,
+    {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(
+            &mut st,
+            now_awake_ns,
+            Some(now_boot).filter(|b| b.boot_id != [0u8; 16]),
+        );
+        let is_core_zone = caller.trust_zone == TrustZone::Zone1Core;
+        let is_admin = is_core_zone || caller.principal.is_privileged_admin();
+        let mut revoked = 0usize;
+        {
+            let LeaseState {
+                leases,
+                core_lease_ids,
+                lease_deadlines,
+                ..
+            } = &mut *st;
+            leases.retain(|&lease_id, existing| {
+                if !predicate(existing) {
+                    return true;
+                }
+                if existing.priority == LeasePriority::Safety && !is_core_zone {
+                    return true;
+                }
+                let is_owner = existing.principal == caller.principal.quota_key;
+                if !is_owner && !is_admin {
+                    return true;
+                }
+                core_lease_ids.remove(&lease_id);
+                lease_deadlines.remove(&lease_id);
+                revoked += 1;
+                false
+            });
+        }
+        Self::finish_removal(&mut st, revoked > 0);
+        revoked
     }
 
     /// Dual-clock profile-bound revocation with rollback snapshots (`F-05`, `F-12`).

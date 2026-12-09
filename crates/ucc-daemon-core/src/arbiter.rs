@@ -380,9 +380,10 @@ impl HardwareArbiter {
             let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
             if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
                 Err(ArbiterError::DomainPoisoned { domain: "ec" })
-            } else if self.fence.shutting_down.load(Ordering::Acquire) {
+            } else if self.fence.shutting_down.load(Ordering::SeqCst) {
                 Err(ArbiterError::WorkerStopped { domain: "ec" })
             } else {
+                let mut stopped_domain = None;
                 let mut busy_domain = None;
                 for domain in HardwareDomain::ALL {
                     let dom_idx = domain as usize;
@@ -394,16 +395,26 @@ impl HardwareArbiter {
                         self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
                     }
                     aborted_to_drop.extend(aborted);
+                    if q.stopped {
+                        stopped_domain = Some(domain);
+                        break;
+                    }
                     if q.total_len() > 0 || exec.in_flight.load(Ordering::SeqCst) {
                         busy_domain = Some(domain);
                         break;
                     }
                 }
-                if let Some(domain) = busy_domain {
+                if let Some(domain) = stopped_domain {
+                    Err(ArbiterError::WorkerStopped {
+                        domain: domain.as_str(),
+                    })
+                } else if let Some(domain) = busy_domain {
                     Err(ArbiterError::Fenced {
                         domain: domain.as_str(),
                         ownership: self.ownership(),
                     })
+                } else if self.fence.shutting_down.load(Ordering::SeqCst) {
+                    Err(ArbiterError::WorkerStopped { domain: "ec" })
                 } else {
                     let (_, _, cur_epoch) =
                         unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
@@ -857,5 +868,87 @@ mod tests {
             HardwareHealth::Poisoned
         );
         arbiter.shutdown_workers();
+    }
+
+    #[test]
+    fn w6_01_claim_ownership_rejects_stopped_or_concurrently_shutting_down_arbiter() {
+        // 1. After shutdown_workers(), claim_ownership() must return WorkerStopped and never Claimed.
+        let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+        arbiter.shutdown_workers();
+        assert_eq!(
+            arbiter.claim_ownership(),
+            Err(ArbiterError::WorkerStopped { domain: "ec" })
+        );
+        assert_eq!(arbiter.ownership(), OwnershipState::Free);
+
+        // 2. Deterministic TOCTOU check on `q.stopped` inside the domain scan loop.
+        let arbiter = std::sync::Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        {
+            let cpu_idx = HardwareDomain::SysfsCpu as usize;
+            let (lock, _) = &*arbiter.executors[cpu_idx].queue;
+            let mut q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let arb_clone = std::sync::Arc::clone(&arbiter);
+            let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            while arbiter.ownership_tx.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            q_guard.stopped = true;
+            drop(q_guard);
+            assert_eq!(
+                claim_handle.join().expect("claim thread"),
+                Err(ArbiterError::WorkerStopped {
+                    domain: "sysfs_cpu"
+                })
+            );
+        }
+        assert_eq!(arbiter.ownership(), OwnershipState::Free);
+        arbiter.shutdown_workers();
+
+        // 3. Deterministic TOCTOU check on `shutting_down` re-read right before ownership_epoch.store.
+        let arbiter = std::sync::Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        {
+            let last_idx = HardwareDomain::ALL[HardwareDomain::ALL.len() - 1] as usize;
+            let (lock, _) = &*arbiter.executors[last_idx].queue;
+            let q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let arb_clone = std::sync::Arc::clone(&arbiter);
+            let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            while arbiter.ownership_tx.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            arbiter.fence.shutting_down.store(true, Ordering::SeqCst);
+            drop(q_guard);
+            assert_eq!(
+                claim_handle.join().expect("claim thread"),
+                Err(ArbiterError::WorkerStopped { domain: "ec" })
+            );
+        }
+        assert_eq!(arbiter.ownership(), OwnershipState::Free);
+        arbiter.shutdown_workers();
+
+        // 4. Concurrent race between shutdown_workers() and claim_ownership().
+        for _ in 0..16 {
+            let arbiter = std::sync::Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let a1 = std::sync::Arc::clone(&arbiter);
+            let b1 = std::sync::Arc::clone(&barrier);
+            let t_shutdown = std::thread::spawn(move || {
+                b1.wait();
+                a1.shutdown_workers();
+            });
+            barrier.wait();
+            let claim_res = arbiter.claim_ownership();
+            t_shutdown.join().expect("shutdown thread");
+            if let Err(err) = claim_res {
+                assert!(matches!(err, ArbiterError::WorkerStopped { .. }));
+                assert_eq!(arbiter.ownership(), OwnershipState::Free);
+            }
+            // Once shutdown_workers() has completed, any subsequent claim_ownership() must fail closed.
+            let state_after_shutdown = arbiter.ownership_and_epoch();
+            assert_eq!(
+                arbiter.claim_ownership(),
+                Err(ArbiterError::WorkerStopped { domain: "ec" })
+            );
+            assert_eq!(arbiter.ownership_and_epoch(), state_after_shutdown);
+        }
     }
 }

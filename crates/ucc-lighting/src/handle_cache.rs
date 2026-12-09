@@ -101,8 +101,10 @@ impl<H> HandleSlotCache<H> {
         };
 
         let mut guard = slot.lock().unwrap_or_else(|e| {
+            let mut g = e.into_inner();
+            *g = None;
             slot.clear_poison();
-            e.into_inner()
+            g
         });
         if guard.is_none() {
             match open() {
@@ -126,6 +128,24 @@ impl<H> HandleSlotCache<H> {
             self.evict_slot(key, &slot);
         }
         res
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_handle(&self, key: &str, handle: H) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), Arc::new(Mutex::new(Some(handle))));
     }
 }
 
@@ -178,5 +198,54 @@ mod tests {
         .join();
         assert!(slot.is_poisoned());
         assert!(is_slot_empty(&slot));
+    }
+
+    #[test]
+    fn poisoned_slot_drops_panicked_handle_and_opens_fresh_handle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: HandleSlotCache<u32> = HandleSlotCache::default();
+        let open_count = AtomicUsize::new(0);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cache.with_handle(
+                "dev0",
+                || {
+                    open_count.fetch_add(1, Ordering::AcqRel);
+                    Ok(1u32)
+                },
+                |_handle| -> Result<(), LightingError> {
+                    panic!("simulated panic inside handle operation");
+                },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(open_count.load(Ordering::Acquire), 1);
+
+        let seen = cache
+            .with_handle(
+                "dev0",
+                || {
+                    open_count.fetch_add(1, Ordering::AcqRel);
+                    Ok(2u32)
+                },
+                |handle| Ok(*handle),
+            )
+            .expect("recovery after poisoned slot must succeed with fresh handle");
+        assert_eq!(seen, 2u32);
+        assert_eq!(open_count.load(Ordering::Acquire), 2);
+
+        let reused = cache
+            .with_handle(
+                "dev0",
+                || {
+                    open_count.fetch_add(1, Ordering::AcqRel);
+                    Ok(3u32)
+                },
+                |handle| Ok(*handle),
+            )
+            .expect("subsequent call must reuse fresh handle");
+        assert_eq!(reused, 2u32);
+        assert_eq!(open_count.load(Ordering::Acquire), 2);
     }
 }

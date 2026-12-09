@@ -326,7 +326,7 @@ impl ScopedSysfs {
 
     fn normalize<'a>(&self, path: &'a Path) -> &'a Path {
         let root_path = self.root.root_path();
-        if root_path != Path::new("/") {
+        if !self.root.is_production() {
             if let Ok(rel) = path.strip_prefix(root_path) {
                 return rel;
             }
@@ -2045,5 +2045,37 @@ mod tests {
             double_slash.is_host_sysfs(),
             "ScopedSysfs rooted at '//' must be treated as host sysfs"
         );
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root_link = tmp.path().join("host_root_link");
+        std::os::unix::fs::symlink("/", &root_link).expect("symlink to /");
+        let symlink_root = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom(&root_link));
+        assert!(
+            symlink_root.is_host_sysfs(),
+            "ScopedSysfs over symlink to '/' must be treated as host sysfs"
+        );
+        assert_eq!(
+            symlink_root.normalize(Path::new("/sys")),
+            Path::new("/sys"),
+            "ScopedSysfs over symlink to '/' must preserve leading '/' on /sys"
+        );
+        assert_eq!(
+            symlink_root.normalize(Path::new("/proc/uptime")),
+            Path::new("/proc/uptime"),
+            "ScopedSysfs over symlink to '/' must preserve leading '/' on /proc"
+        );
+        if let Err(err) = symlink_root.read_dir(Path::new("/sys")) {
+            assert_ne!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "ScopedSysfs over symlink to '/' must not reject /sys with UnsafePath/PermissionDenied: {err}"
+            );
+        }
+        if Path::new("/sys").exists() {
+            assert!(
+                symlink_root.exists(Path::new("/sys")),
+                "ScopedSysfs over symlink to '/' must resolve /sys"
+            );
+        }
     }
 }

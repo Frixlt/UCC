@@ -135,7 +135,19 @@ type ManagedObjectsMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String
 struct AdapterDiscoveryState {
     active_refs: usize,
     public_refs: usize,
+    public_gen: u64,
     discovering: bool,
+}
+
+#[cfg(feature = "bluez")]
+impl AdapterDiscoveryState {
+    fn acquire_public_ref(&mut self) -> u64 {
+        if self.public_refs == 0 {
+            self.public_gen = self.public_gen.wrapping_add(1);
+        }
+        self.public_refs = self.public_refs.saturating_add(1);
+        self.public_gen
+    }
 }
 
 #[cfg(feature = "bluez")]
@@ -286,7 +298,7 @@ impl Drop for ConnectCleanupGuard {
 #[cfg(feature = "bluez")]
 struct PendingStopGuard {
     client: BluezCoolerClient,
-    remaining: Vec<String>,
+    remaining: Vec<(String, Option<u64>)>,
     public_only: bool,
 }
 
@@ -304,7 +316,8 @@ impl Drop for PendingStopGuard {
                 if public_only {
                     client.release_public_discovery_adapters(remaining).await;
                 } else {
-                    client.release_discovery_adapters(remaining).await;
+                    let paths = remaining.into_iter().map(|(path, _)| path).collect();
+                    client.release_discovery_adapters(paths).await;
                 }
             });
         }
@@ -771,7 +784,6 @@ impl BluezCoolerClient {
         mut guard: Option<&mut DiscoveryGuard>,
         start_timeout: Duration,
     ) -> Vec<String> {
-        let is_public = guard.is_none();
         let mut started = Vec::new();
         let mut unowned_guard = PendingStopGuard {
             client: self.clone(),
@@ -792,25 +804,24 @@ impl BluezCoolerClient {
                 if let Some(g) = guard.as_deref_mut() {
                     g.push_adapter(path.clone());
                 } else {
-                    state.public_refs = state.public_refs.saturating_add(1);
-                    unowned_guard.remaining.push(path.clone());
+                    let public_gen = state.acquire_public_ref();
+                    unowned_guard
+                        .remaining
+                        .push((path.clone(), Some(public_gen)));
                 }
                 started.push(path.clone());
                 continue;
             }
-            // Pre-register active_refs (and public_refs when unguarded, leaving discovering = false)
-            // and arm a cancellation-safe guard before awaiting StartDiscovery so dropping the
-            // future mid-RPC (or timing out after bluetoothd already started discovery) always
-            // triggers best-effort StopDiscovery cleanup, and a concurrent caller never takes the
-            // fast-path while discovery state is unresolved.
+            // Pre-register active_refs (leaving public_refs untouched and discovering = false)
+            // and arm a cancellation-safe guard with public_only = false before awaiting
+            // StartDiscovery so dropping the future mid-RPC (or timing out after bluetoothd
+            // already started discovery) always triggers best-effort StopDiscovery cleanup
+            // without stealing public_refs from a subsequent public session.
             state.active_refs = state.active_refs.saturating_add(1);
-            if is_public {
-                state.public_refs = state.public_refs.saturating_add(1);
-            }
             let mut in_flight_guard = PendingStopGuard {
                 client: self.clone(),
-                remaining: vec![path.clone()],
-                public_only: is_public,
+                remaining: vec![(path.clone(), None)],
+                public_only: false,
             };
             match tokio::time::timeout(
                 start_timeout,
@@ -830,7 +841,10 @@ impl BluezCoolerClient {
                     if let Some(g) = guard.as_deref_mut() {
                         g.push_adapter(path.clone());
                     } else {
-                        unowned_guard.remaining.push(path.clone());
+                        let public_gen = state.acquire_public_ref();
+                        unowned_guard
+                            .remaining
+                            .push((path.clone(), Some(public_gen)));
                     }
                     started.push(path.clone());
                 }
@@ -843,16 +857,16 @@ impl BluezCoolerClient {
                         if let Some(g) = guard.as_deref_mut() {
                             g.push_adapter(path.clone());
                         } else {
-                            unowned_guard.remaining.push(path.clone());
+                            let public_gen = state.acquire_public_ref();
+                            unowned_guard
+                                .remaining
+                                .push((path.clone(), Some(public_gen)));
                         }
                     } else {
-                        // External discovery is already running; roll back active_refs (and
-                        // public_refs) to 0 and do not register on the guard so dropping the guard
-                        // never stops external scanning.
+                        // External discovery is already running; roll back active_refs to 0 and do
+                        // not register on the guard so dropping the guard never stops external
+                        // scanning.
                         state.active_refs = state.active_refs.saturating_sub(1);
-                        if is_public {
-                            state.public_refs = state.public_refs.saturating_sub(1);
-                        }
                     }
                     started.push(path.clone());
                 }
@@ -860,9 +874,6 @@ impl BluezCoolerClient {
                     // Explicit adapter error: no discovery session was started.
                     in_flight_guard.remaining.clear();
                     state.active_refs = state.active_refs.saturating_sub(1);
-                    if is_public {
-                        state.public_refs = state.public_refs.saturating_sub(1);
-                    }
                 }
                 Err(_) => {
                     // Timeout: StartDiscovery may still have completed in bluetoothd. When we are
@@ -874,9 +885,6 @@ impl BluezCoolerClient {
                             .await;
                     }
                     state.active_refs = state.active_refs.saturating_sub(1);
-                    if is_public {
-                        state.public_refs = state.public_refs.saturating_sub(1);
-                    }
                     in_flight_guard.remaining.clear();
                 }
             }
@@ -910,9 +918,12 @@ impl BluezCoolerClient {
         }
     }
 
-    async fn release_public_discovery_adapter(&self, path: &str) {
+    async fn release_public_discovery_adapter(&self, path: &str, expected_gen: Option<u64>) {
         let lock = self.adapter_lock(path);
         let mut state = lock.lock().await;
+        if expected_gen.is_some_and(|g| g != state.public_gen) {
+            return;
+        }
         if state.public_refs == 0 {
             return;
         }
@@ -925,19 +936,26 @@ impl BluezCoolerClient {
             state.active_refs = state.active_refs.saturating_sub(1);
             return;
         }
-        // Transitioning active_refs 1 -> 0: clear discovering BEFORE awaiting StopDiscovery so
-        // cancellation mid-RPC prevents a concurrent start_discovery_on_adapters from taking the
-        // fast-path, and decrement public_refs/active_refs after StopDiscovery completes so
-        // PendingStopGuard::drop can finish cleanup.
-        state.discovering = false;
-        self.stop_discovery_on_adapters(&[path.to_string()]).await;
+        // Transitioning active_refs 1 -> 0: release public_refs and clear discovering BEFORE
+        // awaiting StopDiscovery, and arm a non-public PendingStopGuard for the active_ref so
+        // cancelling stop_discovery() mid-RPC still cleans up active_refs without holding or
+        // stealing public_refs from a subsequent session.
         state.public_refs = state.public_refs.saturating_sub(1);
+        state.discovering = false;
+        let mut stop_guard = PendingStopGuard {
+            client: self.clone(),
+            remaining: vec![(path.to_string(), None)],
+            public_only: false,
+        };
+        self.stop_discovery_on_adapters(&[path.to_string()]).await;
         state.active_refs = state.active_refs.saturating_sub(1);
+        stop_guard.remaining.clear();
     }
 
-    async fn release_public_discovery_adapters(&self, adapters: Vec<String>) {
-        for path in adapters {
-            self.release_public_discovery_adapter(&path).await;
+    async fn release_public_discovery_adapters(&self, adapters: Vec<(String, Option<u64>)>) {
+        for (path, expected_gen) in adapters {
+            self.release_public_discovery_adapter(&path, expected_gen)
+                .await;
         }
     }
 
@@ -981,17 +999,28 @@ impl BluezCoolerClient {
     /// Best-effort stops BlueZ LE/adapter discovery on all tracked `org.bluez.Adapter1` objects
     /// coordinated through per-adapter locks and `active_refs`.
     pub async fn stop_discovery(&self) {
-        let adapter_paths: Vec<String> = {
+        let adapter_entries: Vec<(String, Arc<tokio::sync::Mutex<AdapterDiscoveryState>>)> = {
             let locks = self.adapter_locks.lock().unwrap_or_else(|e| e.into_inner());
-            locks.keys().cloned().collect()
+            locks
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
+        let mut remaining = Vec::new();
+        for (path, lock) in adapter_entries {
+            let state = lock.lock().await;
+            if state.public_refs > 0 {
+                remaining.push((path, Some(state.public_gen)));
+            }
+        }
         let mut pending_stops = PendingStopGuard {
             client: self.clone(),
-            remaining: adapter_paths,
+            remaining,
             public_only: true,
         };
-        while let Some(path) = pending_stops.remaining.last().cloned() {
-            self.release_public_discovery_adapter(&path).await;
+        while let Some((path, expected_gen)) = pending_stops.remaining.last().cloned() {
+            self.release_public_discovery_adapter(&path, expected_gen)
+                .await;
             pending_stops.remaining.pop();
         }
     }
@@ -1105,10 +1134,14 @@ impl BluezCoolerClient {
 
         let mut pending_stops = PendingStopGuard {
             client: self.clone(),
-            remaining: discovery_guard.take_adapters(),
+            remaining: discovery_guard
+                .take_adapters()
+                .into_iter()
+                .map(|path| (path, None))
+                .collect(),
             public_only: false,
         };
-        while let Some(path) = pending_stops.remaining.last().cloned() {
+        while let Some((path, _)) = pending_stops.remaining.last().cloned() {
             self.release_discovery_adapter(&path).await;
             pending_stops.remaining.pop();
         }
@@ -2956,5 +2989,191 @@ mod tests {
         let state = lock.lock().await;
         assert_eq!(state.active_refs, 0);
         assert_eq!(state.public_refs, 0);
+    }
+
+    #[tokio::test]
+    async fn w6_05_cancelled_public_discovery_does_not_steal_next_session() {
+        struct ControlledDiscoveryAdapter {
+            start_calls: Arc<AtomicU32>,
+            stop_calls: Arc<AtomicU32>,
+            discovering: Arc<AtomicBool>,
+            block_start_once: Arc<AtomicBool>,
+            start_entered: Arc<tokio::sync::Notify>,
+            start_release: Arc<tokio::sync::Notify>,
+            block_stop_once: Arc<AtomicBool>,
+            stop_entered: Arc<tokio::sync::Notify>,
+            stop_release: Arc<tokio::sync::Notify>,
+        }
+
+        #[interface(name = "org.bluez.Adapter1")]
+        impl ControlledDiscoveryAdapter {
+            async fn start_discovery(&self) -> zbus::fdo::Result<()> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                if self.block_start_once.swap(false, Ordering::SeqCst) {
+                    self.discovering.store(true, Ordering::SeqCst);
+                    self.start_entered.notify_one();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), self.start_release.notified())
+                            .await;
+                    return Ok(());
+                }
+                if self.discovering.swap(true, Ordering::SeqCst) {
+                    return Err(zbus::fdo::Error::Failed(
+                        "org.bluez.Error.InProgress".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+
+            async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                self.discovering.store(false, Ordering::SeqCst);
+                if self.block_stop_once.swap(false, Ordering::SeqCst) {
+                    self.stop_entered.notify_one();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), self.stop_release.notified())
+                            .await;
+                }
+                Ok(())
+            }
+        }
+
+        let bus_name = "org.test.bluez.w6_05_cancelled_public_discovery";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+
+        let adapter_path = "/org/bluez/hci0";
+        let start_calls = Arc::new(AtomicU32::new(0));
+        let stop_calls = Arc::new(AtomicU32::new(0));
+        let discovering = Arc::new(AtomicBool::new(false));
+        let block_start_once = Arc::new(AtomicBool::new(true));
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let start_release = Arc::new(tokio::sync::Notify::new());
+        let block_stop_once = Arc::new(AtomicBool::new(false));
+        let stop_entered = Arc::new(tokio::sync::Notify::new());
+        let stop_release = Arc::new(tokio::sync::Notify::new());
+
+        struct SimpleAdapterObjectManager {
+            adapter_path: String,
+        }
+
+        #[interface(name = "org.freedesktop.DBus.ObjectManager")]
+        impl SimpleAdapterObjectManager {
+            async fn get_managed_objects(&self) -> ManagedObjectsMap {
+                let mut root = HashMap::new();
+                let mut ifaces = HashMap::new();
+                ifaces.insert("org.bluez.Adapter1".to_string(), HashMap::new());
+                root.insert(
+                    OwnedObjectPath::try_from(self.adapter_path.as_str()).unwrap(),
+                    ifaces,
+                );
+                root
+            }
+        }
+
+        server_conn
+            .object_server()
+            .at(
+                "/",
+                SimpleAdapterObjectManager {
+                    adapter_path: adapter_path.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                adapter_path,
+                ControlledDiscoveryAdapter {
+                    start_calls: Arc::clone(&start_calls),
+                    stop_calls: Arc::clone(&stop_calls),
+                    discovering: Arc::clone(&discovering),
+                    block_start_once: Arc::clone(&block_start_once),
+                    start_entered: Arc::clone(&start_entered),
+                    start_release: Arc::clone(&start_release),
+                    block_stop_once: Arc::clone(&block_stop_once),
+                    stop_entered: Arc::clone(&stop_entered),
+                    stop_release: Arc::clone(&stop_release),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+
+        // Scenario 1: cancel public start_discovery() mid-RPC, then run stop_discovery() +
+        // start_discovery() for the next session. The cancelled start's background cleanup must
+        // neither steal public_refs nor stop the next session.
+        tokio::select! {
+            res = client.start_discovery() => {
+                panic!("start_discovery unexpectedly completed before cancel: {res:?}");
+            }
+            _ = start_entered.notified() => {}
+        }
+        start_release.notify_one();
+
+        client.stop_discovery().await;
+        client.start_discovery().await.unwrap();
+
+        // Allow any spawned background cleanup task from the cancelled start_discovery to settle.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            discovering.load(Ordering::SeqCst),
+            "cancelled start_discovery cleanup must not stop the next public session"
+        );
+        let gen_after_s1 = {
+            let lock = client.adapter_lock(adapter_path);
+            let state = lock.lock().await;
+            assert_eq!(state.active_refs, 1);
+            assert_eq!(state.public_refs, 1);
+            assert!(state.discovering);
+            assert_eq!(state.public_gen, 1);
+            state.public_gen
+        };
+
+        // Scenario 2: cancel public stop_discovery() mid-StopDiscovery RPC, then run
+        // stop_discovery() + start_discovery() for the next session. Neither the cancelled stop's
+        // public_gen-scoped PendingStopGuard nor its non-public active_ref guard may steal the new
+        // session's public_refs or stop discovery.
+        block_stop_once.store(true, Ordering::SeqCst);
+        tokio::select! {
+            _ = client.stop_discovery() => {
+                panic!("stop_discovery unexpectedly completed before cancel");
+            }
+            _ = stop_entered.notified() => {}
+        }
+        stop_release.notify_one();
+
+        client.stop_discovery().await;
+        client.start_discovery().await.unwrap();
+
+        // Allow any spawned background cleanup tasks from the cancelled stop_discovery to settle.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Also deterministically exercise the stale public_gen guard directly.
+        client
+            .release_public_discovery_adapter(adapter_path, Some(gen_after_s1))
+            .await;
+
+        assert!(
+            discovering.load(Ordering::SeqCst),
+            "cancelled stop_discovery cleanup must not stop the next public session"
+        );
+        {
+            let lock = client.adapter_lock(adapter_path);
+            let state = lock.lock().await;
+            assert_eq!(state.active_refs, 1);
+            assert_eq!(state.public_refs, 1);
+            assert!(state.discovering);
+            assert_eq!(state.public_gen, gen_after_s1 + 1);
+        }
+
+        // Clean shutdown of the active public session.
+        client.stop_discovery().await;
+        assert!(!discovering.load(Ordering::SeqCst));
+        let lock = client.adapter_lock(adapter_path);
+        let state = lock.lock().await;
+        assert_eq!(state.active_refs, 0);
+        assert_eq!(state.public_refs, 0);
+        assert!(!state.discovering);
     }
 }

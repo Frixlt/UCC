@@ -447,6 +447,28 @@ impl HidrawDeviceTransport {
         })?;
         let target = self.dev_root.join(name);
 
+        if let Ok(pre_meta) = fs::symlink_metadata(&target) {
+            if !pre_meta.file_type().is_char_device() {
+                return Err(LightingError::InvalidConfig(format!(
+                    "Refusing ioctl on non-character device: {}",
+                    target.display()
+                )));
+            }
+        }
+
+        let expected_id = self
+            .known_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied();
+        let Some((expected_vid, expected_pid)) = expected_id else {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("HID device path not enumerated: {path}"),
+            )));
+        };
+
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
@@ -487,27 +509,6 @@ impl HidrawDeviceTransport {
         };
         let actual_vid = info.vendor as u16;
         let actual_pid = info.product as u16;
-        let cached_id = self
-            .known_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .copied();
-        let expected_id = cached_id.or_else(|| {
-            let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
-            read_sysfs_attr_string_bounded(
-                &uevent_path,
-                &self.sysfs_hidraw_root,
-                MAX_SYSFS_UEVENT_BYTES,
-            )
-            .and_then(|u| parse_hid_id_from_uevent(&u))
-        });
-        let Some((expected_vid, expected_pid)) = expected_id else {
-            return Err(LightingError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Unable to verify expected HID VID/PID for {path}"),
-            )));
-        };
         if actual_vid != expected_vid || actual_pid != expected_pid {
             return Err(LightingError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -524,10 +525,13 @@ impl HidrawDeviceTransport {
     where
         F: FnMut(&mut fs::File) -> Result<T, LightingError>,
     {
+        let name = self.hidraw_name_from_path(path).ok_or_else(|| {
+            LightingError::InvalidConfig(format!("Invalid hidraw device path: {path}"))
+        })?;
         // Evict stale handle on any I/O failure and let `UniwillHidTransport` perform the single
         // top-level retry (prevents 2x2 double-retry amplification across layers).
         self.open_files
-            .with_handle(path, || self.open_hidraw_file(path), op)
+            .with_handle(name, || self.open_hidraw_file(path), op)
     }
 }
 
@@ -892,5 +896,113 @@ mod tests {
         };
         assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
         assert_eq!(writer.calls, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_hidraw_file_rejects_unenumerated_device_before_open_even_with_sysfs_uevent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let sysfs_root = tmp.path().join("sysfs");
+        let dev_root = tmp.path().join("dev");
+        let uevent_dir = sysfs_root.join("hidraw0").join("device");
+        fs::create_dir_all(&uevent_dir).expect("create sysfs uevent dir");
+        fs::create_dir_all(&dev_root).expect("create dev root");
+        fs::write(uevent_dir.join("uevent"), "HID_ID=0003:0000048D:0000600B\n")
+            .expect("write uevent");
+
+        let transport = HidrawDeviceTransport::with_roots(&sysfs_root, &dev_root);
+        let target_path = dev_root.join("hidraw0").to_string_lossy().into_owned();
+
+        // Without enumerate_devices(), even though sysfs uevent is present, open_hidraw_file
+        // must fail closed on known_ids with Io(NotFound) before attempting open().
+        match transport.open_hidraw_file(&target_path) {
+            Err(LightingError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+                assert!(
+                    err.to_string().contains("not enumerated"),
+                    "expected fail-closed known_ids error, got: {err}"
+                );
+            }
+            other => panic!("expected Io(NotFound) for unenumerated hidraw0, got {other:?}"),
+        }
+
+        // Make dev_root inaccessible (0o000): if open() were reached (non-root), it would fail
+        // with PermissionDenied rather than NotFound.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&dev_root, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 dev_root");
+            let res = transport.open_hidraw_file(&target_path);
+            fs::set_permissions(&dev_root, fs::Permissions::from_mode(0o700))
+                .expect("restore dev_root permissions");
+            match res {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound,
+                        "expected NotFound before open(), not PermissionDenied: {err}"
+                    );
+                }
+                other => panic!("expected Io(NotFound) before open(), got {other:?}"),
+            }
+        }
+
+        // Regular (non-character) file at target still returns InvalidConfig.
+        fs::write(dev_root.join("hidraw0"), b"regular").expect("write regular file");
+        assert!(matches!(
+            transport.open_hidraw_file(&target_path),
+            Err(LightingError::InvalidConfig(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_hidraw_file_validates_and_normalizes_cache_key_before_slot_lookup() {
+        use std::os::unix::io::AsRawFd;
+
+        // 1. Invalid paths must be rejected before touching open_files, preserving all 16 slots.
+        let transport = HidrawDeviceTransport::new();
+        for idx in 0..16 {
+            let dummy = fs::File::open("/dev/null").expect("open /dev/null");
+            transport
+                .open_files
+                .seed_handle(&format!("hidraw{idx}"), dummy);
+        }
+        let expected_keys = transport.open_files.keys();
+        assert_eq!(expected_keys.len(), 16);
+
+        for invalid in ["/dev/../etc/passwd", "/tmp/hidraw99", "/dev/hidrawabc"] {
+            assert!(matches!(
+                transport.with_hidraw_file(invalid, |_file| Ok(())),
+                Err(LightingError::InvalidConfig(_))
+            ));
+        }
+        assert_eq!(
+            transport.open_files.keys(),
+            expected_keys,
+            "invalid paths must not evict or pollute handle cache slots"
+        );
+
+        // 2. Equivalent paths (/dev/hidraw0 and /dev//hidraw0) must share one normalized key.
+        let norm_transport = HidrawDeviceTransport::new();
+        let seeded = fs::File::open("/dev/null").expect("open /dev/null");
+        let expected_fd = seeded.as_raw_fd();
+        norm_transport.open_files.seed_handle("hidraw0", seeded);
+
+        let fd_canonical = norm_transport
+            .with_hidraw_file("/dev/hidraw0", |file| Ok(file.as_raw_fd()))
+            .expect("canonical path must hit normalized slot");
+        let fd_double_slash = norm_transport
+            .with_hidraw_file("/dev//hidraw0", |file| Ok(file.as_raw_fd()))
+            .expect("double-slash path must hit the same normalized slot");
+
+        assert_eq!(fd_canonical, expected_fd);
+        assert_eq!(fd_double_slash, expected_fd);
+        assert_eq!(
+            norm_transport.open_files.keys(),
+            vec!["hidraw0".to_string()],
+            "equivalent paths must share a single normalized cache key"
+        );
     }
 }

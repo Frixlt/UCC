@@ -69,7 +69,7 @@ impl HardwareArbiter {
     /// Signals all worker threads to stop in parallel, cancels in-flight tokens, drains pending
     /// waiters, and joins non-wedged workers within a shared `<= 200 ms` total budget.
     pub fn shutdown_workers(&self) {
-        self.fence.shutting_down.store(true, Ordering::Release);
+        self.fence.shutting_down.store(true, Ordering::SeqCst);
         let current_tid = thread::current().id();
         let (st_lock, st_cv) = &self.shutdown_state;
         let to_cancel_opt = {

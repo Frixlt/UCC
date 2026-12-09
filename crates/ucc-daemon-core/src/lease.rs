@@ -330,6 +330,7 @@ impl LeaseManager {
     /// Atomically revokes all active (non-expired) leases matching `predicate` for which
     /// `caller` is authorized (`owner / privileged admin / Zone1Core`; `Safety` leases require
     /// `TrustZone::Zone1Core`), under a single internal mutex acquisition.
+    /// Prefer [`Self::revoke_matching_dual`] when `BootTimestamp` is available.
     #[must_use]
     pub fn revoke_matching<F>(
         &self,
