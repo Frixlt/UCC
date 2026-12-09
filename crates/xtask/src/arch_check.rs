@@ -7242,6 +7242,36 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
         }
     }
 
+    // Peel matched surrounding parentheses around the place expression
+    // (e.g. `&mut (inv.citation)`, `&raw mut ((inv.citation))`, `addr_of_mut!((inv.citation))`).
+    let mut right = citation_abs + "citation".len();
+    loop {
+        let mut left_ws = pos;
+        while left_ws > 0 && bytes[left_ws - 1].is_ascii_whitespace() {
+            left_ws -= 1;
+        }
+        let mut right_ws = right;
+        while right_ws < bytes.len() && bytes[right_ws].is_ascii_whitespace() {
+            right_ws += 1;
+        }
+        if left_ws > 0
+            && bytes[left_ws - 1] == b'('
+            && right_ws < bytes.len()
+            && bytes[right_ws] == b')'
+        {
+            if prod_masked[..left_ws - 1]
+                .trim_end()
+                .ends_with("addr_of_mut!")
+            {
+                return true;
+            }
+            pos = left_ws - 1;
+            right = right_ws + 1;
+        } else {
+            break;
+        }
+    }
+
     let mut prefix_start = pos;
     let mut scan = pos;
     while scan > 0 {
@@ -7815,7 +7845,7 @@ fn scan_safety_contract_source_preprocessed(
                 let mut p_after = next_pos;
                 let mut depth: isize = 0;
                 let mut min_depth: isize = 0;
-                let mut just_closed = false;
+                let mut just_closed_enclosing = false;
                 let mut aborted_block_or_kw = false;
                 while p_after < mbytes.len() {
                     let b = mbytes[p_after];
@@ -7823,14 +7853,14 @@ fn scan_safety_contract_source_preprocessed(
                         p_after += 1;
                         continue;
                     }
-                    if b == b'{' && just_closed {
-                        // A `{` immediately after `)`/`]`/`}` begins a control-flow block body
+                    if b == b'{' && just_closed_enclosing {
+                        // A `{` immediately after an enclosing `)`/`]`/`}` begins a control-flow block body
                         // (e.g., `if check(inv.citation) { let x = 1; }`), not a destructuring LHS.
                         aborted_block_or_kw = true;
                         break;
                     }
-                    if matches!(b, b'.' | b'[' | b'(') && just_closed {
-                        // Postfix field/method/index/call after closing `)`/`]`/`}` (e.g.,
+                    if matches!(b, b'.' | b'[' | b'(') && just_closed_enclosing {
+                        // Postfix field/method/index/call after an enclosing `)`/`]`/`}` (e.g.,
                         // `cache.get_mut(inv.citation).field = 1`, `foo(inv.citation)[0] = 1`)
                         // mutates the returned place, not `.citation`.
                         aborted_block_or_kw = true;
@@ -7838,15 +7868,15 @@ fn scan_safety_contract_source_preprocessed(
                     }
                     if matches!(b, b'(' | b'[' | b'{') {
                         depth += 1;
-                        just_closed = false;
+                        just_closed_enclosing = false;
                         p_after += 1;
                         continue;
                     }
                     if matches!(b, b')' | b']' | b'}') {
                         depth -= 1;
-                        just_closed = true;
                         if depth < min_depth {
                             min_depth = depth;
+                            just_closed_enclosing = true;
                             if b == b']' {
                                 // Distinguish indexing (`map[inv.citation] = 1`, `map[foo(inv.citation)] = 1`)
                                 // from array destructuring (`[inv.citation] = ["x"]`, `return [inv.citation] = ["x"]`)
@@ -7906,8 +7936,11 @@ fn scan_safety_contract_source_preprocessed(
                                     break;
                                 }
                             } else if b == b')' {
-                                // Distinguish method calls (`*cache.get_mut(inv.citation) = 1`)
-                                // from tuple-struct destructuring (`Wrapper(inv.citation) = w`).
+                                // Distinguish method calls (`*cache.get_mut(inv.citation) = 1`,
+                                // `*cache.get_mut::<str>(inv.citation) = 1`) and dereferenced function
+                                // calls (`*get_mut(cache, inv.citation) = 1`,
+                                // `*Cache::get_mut(cache, inv.citation) = 1`) from tuple-struct
+                                // destructuring (`Wrapper(inv.citation) = w`).
                                 let mut lp = p_after;
                                 let mut paren_depth = 0usize;
                                 while lp > 0 {
@@ -7921,6 +7954,40 @@ fn scan_safety_contract_source_preprocessed(
                                                     && mbytes[pre - 1].is_ascii_whitespace()
                                                 {
                                                     pre -= 1;
+                                                }
+                                                // Skip optional turbofish `::<...>` before `(`.
+                                                if pre > 0 && mbytes[pre - 1] == b'>' {
+                                                    let mut la = pre - 1;
+                                                    let mut angle_depth = 1usize;
+                                                    while la > 0 && angle_depth > 0 {
+                                                        la -= 1;
+                                                        match mbytes[la] {
+                                                            b'>' => angle_depth += 1,
+                                                            b'<' => angle_depth -= 1,
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    if angle_depth == 0 {
+                                                        let mut before_lt = la;
+                                                        while before_lt > 0
+                                                            && mbytes[before_lt - 1]
+                                                                .is_ascii_whitespace()
+                                                        {
+                                                            before_lt -= 1;
+                                                        }
+                                                        if before_lt >= 2
+                                                            && mbytes[before_lt - 1] == b':'
+                                                            && mbytes[before_lt - 2] == b':'
+                                                        {
+                                                            pre = before_lt - 2;
+                                                            while pre > 0
+                                                                && mbytes[pre - 1]
+                                                                    .is_ascii_whitespace()
+                                                            {
+                                                                pre -= 1;
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 if pre > 0 && is_ident_continue(mbytes[pre - 1]) {
                                                     let mut w_start = pre;
@@ -7947,6 +8014,103 @@ fn scan_safety_contract_source_preprocessed(
                                                             || mbytes[dot_pos - 2] != b'.')
                                                     {
                                                         aborted_block_or_kw = true;
+                                                    } else {
+                                                        // Walk backward across `::segment` (and optional `::<...>`)
+                                                        // to see if the call expression is dereferenced (`*fn(...)`
+                                                        // or `*Type::fn(...)`).
+                                                        let mut path_pos = dot_pos;
+                                                        loop {
+                                                            if path_pos >= 2
+                                                                && mbytes[path_pos - 1] == b':'
+                                                                && mbytes[path_pos - 2] == b':'
+                                                            {
+                                                                path_pos -= 2;
+                                                                while path_pos > 0
+                                                                    && mbytes[path_pos - 1]
+                                                                        .is_ascii_whitespace()
+                                                                {
+                                                                    path_pos -= 1;
+                                                                }
+                                                                if path_pos > 0
+                                                                    && mbytes[path_pos - 1] == b'>'
+                                                                {
+                                                                    let mut la = path_pos - 1;
+                                                                    let mut angle_depth = 1usize;
+                                                                    while la > 0 && angle_depth > 0
+                                                                    {
+                                                                        la -= 1;
+                                                                        match mbytes[la] {
+                                                                            b'>' => {
+                                                                                angle_depth += 1
+                                                                            }
+                                                                            b'<' => {
+                                                                                angle_depth -= 1
+                                                                            }
+                                                                            _ => {}
+                                                                        }
+                                                                    }
+                                                                    if angle_depth == 0 {
+                                                                        path_pos = la;
+                                                                        while path_pos > 0
+                                                                            && mbytes[path_pos - 1]
+                                                                                .is_ascii_whitespace(
+                                                                                )
+                                                                        {
+                                                                            path_pos -= 1;
+                                                                        }
+                                                                        if path_pos >= 2
+                                                                            && mbytes[path_pos - 1]
+                                                                                == b':'
+                                                                            && mbytes[path_pos - 2]
+                                                                                == b':'
+                                                                        {
+                                                                            path_pos -= 2;
+                                                                            while path_pos > 0
+                                                                                && mbytes
+                                                                                    [path_pos - 1]
+                                                                                    .is_ascii_whitespace()
+                                                                            {
+                                                                                path_pos -= 1;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if path_pos > 0
+                                                                    && is_ident_continue(
+                                                                        mbytes[path_pos - 1],
+                                                                    )
+                                                                {
+                                                                    while path_pos > 0
+                                                                        && is_ident_continue(
+                                                                            mbytes[path_pos - 1],
+                                                                        )
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    if path_pos >= 2
+                                                                        && mbytes[path_pos - 2]
+                                                                            == b'r'
+                                                                        && mbytes[path_pos - 1]
+                                                                            == b'#'
+                                                                    {
+                                                                        path_pos -= 2;
+                                                                    }
+                                                                    while path_pos > 0
+                                                                        && mbytes[path_pos - 1]
+                                                                            .is_ascii_whitespace()
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            break;
+                                                        }
+                                                        if path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'*'
+                                                        {
+                                                            aborted_block_or_kw = true;
+                                                        }
                                                     }
                                                 }
                                                 break;
@@ -7960,14 +8124,52 @@ fn scan_safety_contract_source_preprocessed(
                                     break;
                                 }
                             }
+                        } else {
+                            just_closed_enclosing = false;
                         }
                         p_after += 1;
                         continue;
                     }
-                    if matches!(b, b',' | b'.' | b':' | b'*') {
-                        if b == b',' {
-                            just_closed = false;
+                    if b == b'<' {
+                        if depth > min_depth {
+                            just_closed_enclosing = false;
+                            p_after += 1;
+                            continue;
                         }
+                        // Allow turbofish generic arguments in sibling patterns, e.g. `S::<u8> { a }`.
+                        let mut prev = p_after;
+                        while prev > 0 && mbytes[prev - 1].is_ascii_whitespace() {
+                            prev -= 1;
+                        }
+                        if prev >= 2 && mbytes[prev - 1] == b':' && mbytes[prev - 2] == b':' {
+                            let mut angle_depth = 1usize;
+                            p_after += 1;
+                            while p_after < mbytes.len() && angle_depth > 0 {
+                                match mbytes[p_after] {
+                                    b'<' => angle_depth += 1,
+                                    b'>' => angle_depth -= 1,
+                                    _ => {}
+                                }
+                                p_after += 1;
+                            }
+                            just_closed_enclosing = false;
+                            continue;
+                        }
+                        break;
+                    }
+                    if matches!(b, b',' | b'.' | b':' | b'*') {
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if depth > min_depth
+                        && matches!(
+                            b,
+                            b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'>'
+                        )
+                    {
+                        // Inside a sibling's nested index/expression (e.g. `arr[i as usize + 1]`).
+                        just_closed_enclosing = false;
                         p_after += 1;
                         continue;
                     }
@@ -7981,7 +8183,7 @@ fn scan_safety_contract_source_preprocessed(
                         while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
                             p_after += 1;
                         }
-                        just_closed = false;
+                        just_closed_enclosing = false;
                         continue;
                     }
                     if is_ident_start(b) {
@@ -8003,16 +8205,16 @@ fn scan_safety_contract_source_preprocessed(
                                 | "break"
                                 | "continue"
                                 | "in"
-                                | "as"
-                        ) {
+                        ) || (tok == "as" && depth <= min_depth)
+                        {
                             aborted_block_or_kw = true;
                             break;
                         }
-                        just_closed = false;
+                        just_closed_enclosing = false;
                         continue;
                     }
                     if is_ident_continue(b) {
-                        just_closed = false;
+                        just_closed_enclosing = false;
                         p_after += 1;
                         continue;
                     }
@@ -14266,6 +14468,55 @@ struct Fields {
         assert!(
             good_violations.is_empty(),
             "nested indexing, postfix indexing, method deref, and as-cast must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_citation_enclosing_just_closed_paren_mut_borrow_turbofish_and_deref_calls() {
+        let bad_src = r#"
+            fn bad(
+                inv: &mut SafetyInvariant,
+                items: &mut [Item],
+                matrix: &mut [[u32; 2]; 2],
+                s: S<u8>,
+                arr: &mut [u32],
+                i: u32,
+            ) {
+                let mut a = 0;
+                (inv.citation, items[0].flag) = ("", true);
+                (inv.citation, matrix[0][1]) = ("", 1);
+                ((inv.citation,), items[0].flag) = (("",), true);
+                let _p = &mut (inv.citation);
+                let _q = &mut ((inv.citation));
+                let _raw = &raw mut (inv.citation);
+                let _ptr = std::ptr::addr_of_mut!((inv.citation));
+                (inv.citation, S::<u8> { a }) = ("", s);
+                (inv.citation, arr[i as usize]) = ("", 1);
+                (inv.citation, arr[i as usize + 1]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 10,
+            "expected all 10 Round 11 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<str>(inv.citation) = 1;
+                *get_mut(cache, inv.citation) = 1;
+                *Cache::get_mut(cache, inv.citation) = 1;
+                *Cache::<str>::get_mut::<u32>(cache, inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced free/associated/turbofish calls must not false-positive: {good_violations:?}"
         );
     }
 }

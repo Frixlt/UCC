@@ -54,15 +54,24 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_all_rs_files(dir, None, out)
 }
 
+const MAX_TOOLS_DIR_DEPTH: usize = 64;
+
 fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_tools_rs_files_inner(dir, dir, out)
+    collect_tools_rs_files_inner(dir, dir, 0, out)
 }
 
 fn collect_tools_rs_files_inner(
     tools_root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        return Err(format!(
+            "directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}): {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -88,7 +97,7 @@ fn collect_tools_rs_files_inner(
             {
                 continue;
             }
-            collect_tools_rs_files_inner(tools_root, &path, out)?;
+            collect_tools_rs_files_inner(tools_root, &path, depth + 1, out)?;
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -101,6 +110,21 @@ fn collect_tools_manifest_dirs(
     dir: &Path,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    collect_tools_manifest_dirs_inner(tools_root, dir, 0, out)
+}
+
+fn collect_tools_manifest_dirs_inner(
+    tools_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        return Err(format!(
+            "directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}): {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -126,7 +150,7 @@ fn collect_tools_manifest_dirs(
             {
                 continue;
             }
-            collect_tools_manifest_dirs(tools_root, &path, out)?;
+            collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
         } else if meta.is_file()
             && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
             && dir != tools_root
@@ -2879,6 +2903,27 @@ fn check_no_shadowing_clippy_configs(
     dir: &Path,
     violations: &mut Vec<String>,
 ) {
+    check_no_shadowing_clippy_configs_inner(repo_root, tools_dir, dir, 0, violations);
+}
+
+fn check_no_shadowing_clippy_configs_inner(
+    repo_root: &Path,
+    tools_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    violations: &mut Vec<String>,
+) {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        let rel = dir
+            .strip_prefix(repo_root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        violations.push(format!(
+            "{rel}: directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}) during clippy config check"
+        ));
+        return;
+    }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
@@ -2942,7 +2987,13 @@ fn check_no_shadowing_clippy_configs(
             {
                 continue;
             }
-            check_no_shadowing_clippy_configs(repo_root, tools_dir, &path, violations);
+            check_no_shadowing_clippy_configs_inner(
+                repo_root,
+                tools_dir,
+                &path,
+                depth + 1,
+                violations,
+            );
         }
     }
 }
@@ -3272,11 +3323,19 @@ fn pattern_matches_crate_under_target(
     passed_target: bool,
     depth: usize,
 ) -> bool {
-    if depth > 64 {
+    if depth > MAX_TOOLS_DIR_DEPTH {
         return passed_target;
     }
     let Some((&seg, rest)) = segments.split_first() else {
-        return passed_target && dir.join("Cargo.toml").is_file();
+        if !passed_target {
+            return false;
+        }
+        let manifest = dir.join("Cargo.toml");
+        return match fs::symlink_metadata(&manifest) {
+            Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
     };
     if seg == "." {
         return pattern_matches_crate_under_target(dir, rest, passed_target, depth);
@@ -3286,15 +3345,27 @@ fn pattern_matches_crate_under_target(
             return true;
         }
         let Ok(entries) = fs::read_dir(dir) else {
-            return false;
+            return passed_target;
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                if passed_target {
+                    return true;
+                }
+                continue;
+            };
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
+                if passed_target {
+                    return true;
+                }
                 continue;
             };
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
+                if passed_target {
+                    return true;
+                }
                 continue;
             };
             if name_str == ".git" {
@@ -3317,15 +3388,27 @@ fn pattern_matches_crate_under_target(
         return false;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+        return passed_target;
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            if passed_target {
+                return true;
+            }
+            continue;
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            if passed_target {
+                return true;
+            }
             continue;
         };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
+            if passed_target {
+                return true;
+            }
             continue;
         };
         if name_str == ".git" || !crate::arch_check::glob_segment_matches(seg, name_str) {
@@ -6768,5 +6851,23 @@ workspace = true
                 "expected symlink under tools/target/ to be rejected fail-closed, got: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn round11_pattern_matches_crate_under_target_depth_limit_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            pattern_matches_crate_under_target(tmp.path(), &["**"], true, MAX_TOOLS_DIR_DEPTH + 1),
+            "depth > MAX_TOOLS_DIR_DEPTH with passed_target=true must fail closed (return true)"
+        );
+        assert!(
+            !pattern_matches_crate_under_target(
+                tmp.path(),
+                &["**"],
+                false,
+                MAX_TOOLS_DIR_DEPTH + 1
+            ),
+            "depth > MAX_TOOLS_DIR_DEPTH with passed_target=false must return false (handled by expand_workspace_member_pattern)"
+        );
     }
 }
