@@ -89,6 +89,10 @@ in
         "dbus.service"
         "systemd-modules-load.service"
         "systemd-udev-trigger.service"
+        "systemd-suspend.service"
+        "systemd-hibernate.service"
+        "systemd-hybrid-sleep.service"
+        "systemd-suspend-then-hibernate.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -156,6 +160,7 @@ in
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/usr/lib/modules"
         ];
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
@@ -227,6 +232,7 @@ in
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/usr/lib/modules"
         ];
         ReadWritePaths = [
           "/run/ucc"

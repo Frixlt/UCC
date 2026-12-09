@@ -182,6 +182,8 @@ fi
 %{_datadir}/dbus-1/system.d/com.uniwill.uccd.conf
 %{_datadir}/polkit-1/actions/com.uniwill.uccd.policy
 %dir %{_sysconfdir}/ucc
+%dir %{_datadir}/ucc
+%{_datadir}/ucc/installed_version
 %{_datadir}/applications/ucc-gui.desktop
 # Icons (scalable SVG and sized PNGs)
 %{_datadir}/icons/hicolor/scalable/apps/ucc-gui.svg

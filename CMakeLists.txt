@@ -45,6 +45,7 @@ configure_file(
   "${CMAKE_BINARY_DIR}/include/version.h"
   @ONLY
 )
+file( WRITE "${CMAKE_BINARY_DIR}/installed_version" "${_ucc_ver_base}\n" )
 
 # C++ Standard
 set( CMAKE_CXX_STANDARD 20 )
@@ -203,6 +204,11 @@ if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/com.uniwill.uccd.policy" )
     DESTINATION share/polkit-1/actions
   )
 endif()
+
+# Installed version marker matching CARGO_PKG_VERSION (for GetDriverHealthJSON #50)
+install( FILES "${CMAKE_BINARY_DIR}/installed_version"
+  DESTINATION share/ucc
+)
 
 # Daemon manpage
 if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.8" )

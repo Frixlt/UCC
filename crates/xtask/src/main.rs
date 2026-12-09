@@ -1695,6 +1695,15 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
         fs::create_dir_all(&out)?;
         let _ = copy_and_hash_file(&bins.join(&filename), &out.join(&filename))?;
     }
+    let ucc_dir = dest.join("share/ucc");
+    fs::create_dir_all(&ucc_dir)?;
+    #[cfg(unix)]
+    let mode = Some(0o644);
+    #[cfg(not(unix))]
+    let mode = None;
+    xtask::atomic_write_with(&ucc_dir.join("installed_version"), mode, |f| {
+        writeln!(f, "{}", env!("CARGO_PKG_VERSION"))
+    })?;
     Ok(())
 }
 
