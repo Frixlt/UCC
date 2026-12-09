@@ -56,6 +56,7 @@ pub enum VirtualPeripheralState {
 
 /// Reproducible peripheral faults (`STAND.PERIPH-AC01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PeripheralFault {
     Unplug,
     BleLinkDrop,
@@ -85,6 +86,7 @@ pub enum PeripheralConfigError {
 
 /// Deterministic virtual peripheral with stuck-key release tracking across OS/transport faults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VirtualPeripheral {
     pub device_id: u32,
     pub name: String,
@@ -537,7 +539,9 @@ impl BoundedInputPipeline {
                 if self.latencies_ns.len() < MAX_LATENCY_WINDOW {
                     self.latencies_ns.push(latency_ns);
                 } else {
-                    if self.latency_cursor == 0 {
+                    // 50%-overlapping half-window snapshots (every MAX_LATENCY_WINDOW / 2)
+                    // eliminate tumbling-window boundary blind spots for contiguous bursts.
+                    if (self.latency_cursor & ((MAX_LATENCY_WINDOW / 2) - 1)) == 0 {
                         let mut scratch = self.latencies_ns.clone();
                         let n = scratch.len();
                         let i99 = percentile_index(n, 990, 1000);

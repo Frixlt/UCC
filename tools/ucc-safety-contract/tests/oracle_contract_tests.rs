@@ -2779,3 +2779,29 @@ fn polish_r3_v2_rmw_force_clear_prior_value_and_partial_thermal_completeness() {
     );
     assert!(IndependentSafetyContract::with_limits(weak_b9).is_err());
 }
+
+#[test]
+fn polish_r3_v3_spoofed_sut_force_clear_mask_cannot_weaken_rmw_preservation() {
+    use ucc_safety_contract::catalog::INV_HW_EC_REGISTER_WRITE_SAFETY;
+    use ucc_safety_contract::trace::EcWriteObservation;
+    // 0x0727 has contract write_mask = 0x7F and contract force_clear_mask = 0x00 (BIT(7) PL4D must be preserved).
+    // A malicious/buggy SUT trace that clears BIT(7) (0x80 -> 0x40) and spoofs w.force_clear_mask = 0x80
+    // MUST still trigger a Violation on SAFE-HW-005 (F-22: SUT fields may only tighten, never weaken).
+    let oracle = FourWayOracle::new(IndependentSafetyContract::default()).expect("default oracle");
+    let mut trace = clean_baseline_trace();
+    trace.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 2_500_000,
+        addr: 0x0727,
+        value: 0x40,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x80,
+        prior_value: Some(0x80),
+    });
+    let report = oracle.evaluate(&trace);
+    assert_eq!(report.verdict, Verdict::Violation);
+    assert_eq!(
+        report.outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)].verdict,
+        Verdict::Violation
+    );
+}

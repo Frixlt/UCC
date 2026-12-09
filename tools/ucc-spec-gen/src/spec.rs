@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Hard upper bound on `HardwareSpec` TOML input size (1 MiB) to prevent OOM.
-const MAX_SPEC_BYTES: u64 = 1024 * 1024;
+pub const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 
 /// Returns OS/architecture-correct `O_NOFOLLOW | O_NONBLOCK` open(2) flags on Unix.
 #[cfg(unix)]
@@ -402,6 +402,12 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
 /// missing required fields, malformed numbers/strings, or semantic violations
 /// all return `Err(SpecError)`.
 pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
+    if (input.len() as u64) > MAX_SPEC_BYTES {
+        return Err(SpecError::Validation(format!(
+            "spec input size {} exceeds MAX_SPEC_BYTES ({MAX_SPEC_BYTES})",
+            input.len()
+        )));
+    }
     let mut meta_map: Option<BTreeMap<&str, (usize, &str)>> = None;
     let mut limits_map: Option<BTreeMap<&str, (usize, &str)>> = None;
     let mut write_maps: Vec<BTreeMap<&str, (usize, &str)>> = Vec::new();

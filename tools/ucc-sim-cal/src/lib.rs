@@ -1347,17 +1347,35 @@ pub fn calibrate_thermal_plant_with_mode(
             ));
         }
         // Reject trimmed / sub-slice holdout leakage (e.g., train[1..] or overlapping windows)
-        // via rolling relative k-sample window digests.
+        // via rolling relative k-sample window digests, skipping trivial constant-sensor plateaus
+        // so independent steady-state idle recordings do not trigger false positives.
+        let is_non_trivial_window = |w: &[ThermalObservation]| -> bool {
+            let first = &w[0];
+            w[1..].iter().any(|s| {
+                s.observed_cpu_temp_c.to_bits() != first.observed_cpu_temp_c.to_bits()
+                    || s.observed_gpu_temp_c.to_bits() != first.observed_gpu_temp_c.to_bits()
+                    || s.ambient_temp_c.to_bits() != first.ambient_temp_c.to_bits()
+                    || s.cpu_power_w.to_bits() != first.cpu_power_w.to_bits()
+                    || s.gpu_power_w.to_bits() != first.gpu_power_w.to_bits()
+                    || s.fan_duty_pct != first.fan_duty_pct
+                    || s.pump_duty_pct != first.pump_duty_pct
+            })
+        };
         let win_k = 4usize.min(dataset.train.len()).min(dataset.holdout.len());
         if win_k >= 2 {
             let mut train_windows = std::collections::BTreeSet::new();
             for w in dataset.train.windows(win_k) {
-                train_windows.insert(compute_relative_trajectory_digest_sha256(
-                    w,
-                    &dataset.train_provenance.raw_units,
-                ));
+                if is_non_trivial_window(w) {
+                    train_windows.insert(compute_relative_trajectory_digest_sha256(
+                        w,
+                        &dataset.train_provenance.raw_units,
+                    ));
+                }
             }
             for w in dataset.holdout.windows(win_k) {
+                if !is_non_trivial_window(w) {
+                    continue;
+                }
                 let hw = compute_relative_trajectory_digest_sha256(
                     w,
                     &dataset.holdout_provenance.raw_units,

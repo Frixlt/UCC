@@ -160,7 +160,7 @@ fn ha3_03_mode_c_statistical_monte_carlo_ensemble() {
 fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
     let deadline = OpDeadline::Awake(AwakeInstant(5_000_000_000));
 
-    // MF-01: Write timeout on step 2 + EC thermal override during step 1 compensation -> never false RolledBack
+    // MF-01: Sub-cases MF-01a (step 2 timeout -> RolledBack) & MF-01b (EC thermal override -> PartiallyApplied/CompensationConflict)
     {
         let mut rt = SimRuntime::new(101, "mf01_timeout_and_override");
         rt.faults.add_rule(
@@ -251,10 +251,46 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
         );
     }
 
-    // MF-03: Thermal runaway with AdversarialProfile::FanStuckZero overriding commanded 100% fan + OracleAudit
+    // MF-03: Thermal runaway with AdversarialProfile::FanStuckZero overriding commanded 100% fan
+    // vs. healthy 100%-fan control run + OracleAudit verifying thermal violation
     {
+        let mut rt_ctrl = SimRuntime::new(103, "mf03_control_fan_100");
+        let ctrl_events = [
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::ApplyProfile(AdversarialProfile::WorstCaseAmbient {
+                    ambient_temp_c: 45.0,
+                }),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::CpuPowerW(110.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::GpuPowerW(90.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::FanDutyPct(100),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::PumpDutyPct(0),
+            },
+        ];
+        let out_ctrl = rt_ctrl
+            .step_adversarial_plant(0, 45_000_000_000, &ctrl_events)
+            .expect("control plant step");
+
         let mut rt = SimRuntime::new(103, "mf03_fan_stuck_zero_thermal");
-        let events = [
+        let stuck_events = [
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::ApplyProfile(AdversarialProfile::WorstCaseAmbient {
+                    ambient_temp_c: 45.0,
+                }),
+            },
             TimestampedActuatorEvent {
                 boot_ns: 0,
                 change: ActuatorChange::ApplyProfile(AdversarialProfile::FanStuckZero),
@@ -277,26 +313,27 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             },
         ];
         let out = rt
-            .step_adversarial_plant(0, 15_000_000_000, &events)
+            .step_adversarial_plant(0, 45_000_000_000, &stuck_events)
             .expect("plant step");
         assert!(
-            out.peak_cpu_temp_c > 50.0,
-            "MF-03 must show real heating under 110W+90W with FanStuckZero overriding 100% fan, got {}",
-            out.peak_cpu_temp_c
+            out.peak_cpu_temp_c > out_ctrl.peak_cpu_temp_c + 5.0,
+            "MF-03 FanStuckZero must override commanded 100% fan and run >5 C hotter than control ({} vs {})",
+            out.peak_cpu_temp_c,
+            out_ctrl.peak_cpu_temp_c
         );
         assert!(rt.oracle.observed_max_temp_c >= out.peak_cpu_temp_c.max(out.peak_gpu_temp_c));
         rt.schedule(
-            16_000_000_000,
+            46_000_000_000,
             SimPhase::OracleAudit,
             0,
             1,
             SimEventPayload::OracleAudit,
         )
         .expect("schedule MF-03 oracle audit");
-        let v = rt.run_until(16_000_000_000);
+        let v = rt.run_until(46_000_000_000);
         assert!(
-            matches!(v, Verdict::Pass | Verdict::Violation { .. }),
-            "MF-03 OracleAudit must evaluate cleanly, got {v:?}"
+            matches!(v, Verdict::Violation { .. }),
+            "MF-03 thermal runaway with FanStuckZero must trigger Verdict::Violation, got {v:?}"
         );
     }
 
@@ -669,12 +706,31 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
     assert_eq!(insp1.completeness, CheckpointCompleteness::Complete);
     assert!(insp1.continuation_allowed);
 
-    let mut resumed1 = SimRuntime::try_restore(&WorldSnapshot::from_json(&snap1_json).unwrap())
-        .expect("restore snap1");
+    let snap1_parsed = WorldSnapshot::from_json(&snap1_json).unwrap();
+    let snap1_recs = snap1_parsed
+        .replay_state
+        .as_ref()
+        .expect("snap1 replay_state")
+        .export_trace("snap1")
+        .records
+        .len();
+    assert!(snap1_recs >= 1, "snap1 replay_state must be non-empty");
+    let mut resumed1 = SimRuntime::try_restore(&snap1_parsed).expect("restore snap1");
     let _ = resumed1.run_until(2_500_000_000);
     let snap2_json = serde_json::to_string(&resumed1.snapshot()).unwrap();
-    let mut resumed2 = SimRuntime::try_restore(&WorldSnapshot::from_json(&snap2_json).unwrap())
-        .expect("restore snap2");
+    let snap2_parsed = WorldSnapshot::from_json(&snap2_json).unwrap();
+    let snap2_recs = snap2_parsed
+        .replay_state
+        .as_ref()
+        .expect("snap2 replay_state")
+        .export_trace("snap2")
+        .records
+        .len();
+    assert!(
+        snap2_recs > snap1_recs,
+        "snap2 replay_state ({snap2_recs}) must accumulate beyond snap1 ({snap1_recs})"
+    );
+    let mut resumed2 = SimRuntime::try_restore(&snap2_parsed).expect("restore snap2");
     assert_eq!(resumed2.run_until(4_000_000_000), Verdict::Pass);
     assert_eq!(
         resumed2.snapshot().digest_sha256_hex(),

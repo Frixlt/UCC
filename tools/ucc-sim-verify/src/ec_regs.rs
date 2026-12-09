@@ -153,7 +153,7 @@ pub const fn validate_oem_byte5_07c5(new_value: u8) -> Result<u8, EcValidationEr
 }
 
 /// Computes `0x0743` RMW value for cTGP-only latch (updates ONLY `BIT(2)` = `0x04`,
-/// preserving existing `BIT(0)` and `BIT(1)` Dynamic Boost state, matching production backends).
+/// preserving existing `BITS(7:3)` and `BIT(0)`/`BIT(1)` Dynamic Boost state, matching production backends).
 #[must_use]
 pub const fn rmw_ctgp_only_0743(current_reg: u8, enable: bool) -> u8 {
     if enable {

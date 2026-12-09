@@ -49,19 +49,21 @@ fn student_t_95(df: usize) -> f64 {
 fn run_with_setup<S, Setup, F>(mut setup: Setup, mut f: F) -> BenchStats
 where
     Setup: FnMut() -> S,
-    F: FnMut(S) -> u64,
+    F: FnMut(&mut S) -> u64,
 {
     for _ in 0..WARMUP_RUNS {
-        let state = setup();
-        let _ = black_box(f(state));
+        let mut state = setup();
+        let _ = black_box(f(&mut state));
+        drop(state);
     }
     let mut samples = [0.0f64; MEASURED_RUNS];
     for slot in &mut samples {
-        let state = setup();
+        let mut state = setup();
         let t0 = Instant::now();
-        let checksum = f(state);
+        let checksum = f(&mut state);
         let _ = black_box(checksum);
         *slot = t0.elapsed().as_secs_f64().max(1e-9);
+        drop(state);
     }
     let n = samples.len() as f64;
     let mean_s = samples.iter().sum::<f64>() / n;
@@ -87,7 +89,7 @@ fn run_with_stats<F>(mut f: F) -> BenchStats
 where
     F: FnMut() -> u64,
 {
-    run_with_setup(|| (), |()| f())
+    run_with_setup(|| (), |&mut ()| f())
 }
 
 fn main() {
@@ -259,7 +261,7 @@ fn main() {
             rt
         };
         let miss_target = "cpu_tdp_0";
-        let miss_stats = run_with_setup(make_rt, |mut rt| {
+        let miss_stats = run_with_setup(make_rt, |rt| {
             let mut hits = 0u64;
             for i in 0..CHECKS {
                 if rt
@@ -282,7 +284,7 @@ fn main() {
 
         let hit_target = ResourceKey::FanDuty(0).canonical_label().into_owned();
         let mut last_hits = 0u64;
-        let hit_stats = run_with_setup(make_rt, |mut rt| {
+        let hit_stats = run_with_setup(make_rt, |rt| {
             let mut hits = 0u64;
             for i in 0..CHECKS {
                 if rt

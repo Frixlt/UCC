@@ -355,9 +355,11 @@ def verify_causal_vm_restore(
             was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
             ec_state[addr] = ival
             now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
-            if now_manual and manual_entered_idx is None:
+            if not was_manual and now_manual:
                 manual_entered_idx = idx
-            if now_manual:
+                manual_c6_val = ec_state.get("07C6", 0)
+                manual_51_val = ec_state.get("0751", 0)
+            elif now_manual:
                 if not (addr == "07C6" and val == "0000"):
                     manual_c6_val |= ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
@@ -682,7 +684,7 @@ def qmp_suspend_wakeup_watcher(
                     except json.JSONDecodeError:
                         continue
                     if "error" in msg:
-                        with lock:
+                        with state_lock:
                             qmp_state["error"] = f"QMP returned error response: {msg['error']}"
                         return
                     ev = msg.get("event")
@@ -705,6 +707,23 @@ def qmp_suspend_wakeup_watcher(
         if not stop_ev.is_set():
             with state_lock:
                 qmp_state["error"] = str(exc)
+
+
+def check_dmesg_and_serial_tail(serial_out: str) -> str:
+    begin_marker = "===UWCC_DRIVER_VM_DMESG_BEGIN==="
+    end_marker = "===UWCC_DRIVER_VM_DMESG_END==="
+    dmesg_text = extract_between(serial_out, begin_marker, end_marker)
+    bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
+    if bad_hits:
+        raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
+    end_pos = serial_out.find(end_marker)
+    tail_text = serial_out[end_pos + len(end_marker) :] if end_pos != -1 else ""
+    tail_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in tail_text]
+    if tail_hits:
+        raise RuntimeError(
+            f"serial tail after {end_marker} reported unsafe diagnostics {tail_hits}:\n{tail_text}"
+        )
+    return dmesg_text
 
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
@@ -990,14 +1009,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         if "===UWCC_DRIVER_VM_INIT_DONE:rc=0===" not in serial_out:
             raise RuntimeError("guest init did not exit cleanly with rc=0")
 
-        dmesg_text = extract_between(
-            serial_out,
-            "===UWCC_DRIVER_VM_DMESG_BEGIN===",
-            "===UWCC_DRIVER_VM_DMESG_END===",
-        )
-        bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
-        if bad_hits:
-            raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
+        dmesg_text = check_dmesg_and_serial_tail(serial_out)
         if "uwcc_rs: dead-man switch restored automatic EC fan control" not in dmesg_text:
             raise RuntimeError("expected dead-man auto-restore log missing from guest dmesg")
         if getattr(args, "require_debug_kernel", False):

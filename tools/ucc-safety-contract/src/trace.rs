@@ -462,7 +462,7 @@ pub struct EcWriteObservation {
     pub forbidden_bits_mask: u8,
     pub force_clear_mask: u8,
     /// Optional pre-write register value for RMW preservation checks.
-    /// When `Some(old)`, bits outside `write_mask` must remain unchanged (`(value ^ old) & !write_mask == 0`).
+    /// When `Some(old)`, bits outside `write_mask | rule.force_clear_mask` must remain unchanged (`(value ^ old) & !(write_mask | rule.force_clear_mask) == 0`).
     /// When `None`, fail-closed legacy check requires `(value & !write_mask) == 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_value: Option<u8>,

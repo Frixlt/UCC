@@ -1892,7 +1892,7 @@ impl FourWayOracle {
                 );
             }
             let contract_forbidden = !rule.write_mask;
-            let preserved_mask = !(rule.write_mask | effective_force_clear);
+            let preserved_mask = !(rule.write_mask | rule.force_clear_mask);
             if let Some(old_val) = w.prior_value {
                 if ((w.value ^ old_val) & preserved_mask) != 0 {
                     return InvariantOutcome::violation(
@@ -2826,22 +2826,27 @@ impl FourWayOracle {
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
             ];
-            let thermal_verdict = aggregate_verdicts(
-                thermal_ids
-                    .iter()
-                    .filter_map(|id| {
-                        report
-                            .outcomes
-                            .get(&InvariantId::from(*id))
-                            .map(|o| o.verdict)
-                    })
-                    .chain(
+            let thermal_outcomes: Vec<Verdict> = thermal_ids
+                .iter()
+                .filter_map(|id| {
+                    report
+                        .outcomes
+                        .get(&InvariantId::from(*id))
+                        .map(|o| o.verdict)
+                })
+                .collect();
+            let thermal_verdict = if thermal_outcomes.is_empty() {
+                Verdict::Inconclusive
+            } else {
+                aggregate_verdicts(
+                    thermal_outcomes.into_iter().chain(
                         report
                             .domain_verdicts
                             .get(&SafetyDomain::TraceCompleteness)
                             .copied(),
                     ),
-            );
+                )
+            };
             let partial = PartialThermalTraceResult {
                 sample_count: trace.samples.len(),
                 thermal_verdict,

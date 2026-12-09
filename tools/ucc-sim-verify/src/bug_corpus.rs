@@ -235,7 +235,9 @@ fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
     use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
 
     let (start_cand, candidate) = if inject_bug {
-        (0u8, 15u8)
+        // Keep start_cand in the valid 20..=95 range so production validators
+        // reject on end_percent = 15 (< 20), not short-circuiting on start_percent.
+        (20u8, 15u8)
     } else {
         (20u8, 80u8)
     };

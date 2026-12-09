@@ -297,5 +297,91 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": false}')
 
 
+
+    def test_qmp_watcher_records_error_response(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+
+            def serve() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.sendall(b'{"QMP":{"version":{}}}\n')
+                    _ = conn.recv(4096)
+                    conn.sendall(b'{"error":{"class":"GenericError","desc":"boom"}}\n')
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            qmp_state: dict = {}
+            lock = threading.Lock()
+            stop_ev = threading.Event()
+            try:
+                RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+            finally:
+                t.join(timeout=2.0)
+                srv.close()
+            self.assertIn("boom", str(qmp_state.get("error")))
+
+    def test_check_dmesg_and_serial_tail_rejects_post_dmesg_panic(self) -> None:
+        serial = (
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "uwcc_rs: dead-man switch restored automatic EC fan control\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "Kernel panic - not syncing: poweroff fault\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "serial tail after"):
+            RUNNER.check_dmesg_and_serial_tail(serial)
+
+    def test_rejects_missing_manual_c6_bit2_after_stale_c6_zero_exit(self) -> None:
+        events = _baseline_events()
+        # Find the first manual 07C6=0004 entry and insert an auto-exit 07C6=0000 before 0751=0040
+        # so the subsequent manual entry via 0751=0040 must NOT inherit stale 0x04 in manual_c6.
+        c6_idx = next(i for i, e in enumerate(events) if e == _ev("W", "07C6", "0004"))
+        events.insert(c6_idx + 1, _ev("W", "07C6", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "0x07C6"):
+            RUNNER.verify_causal_vm_restore(events)
+
+    def test_rejects_restore_pairs_out_of_bounds_and_causal_window_bounds(self) -> None:
+        # Remove the final 4th (rmmod) restore pair so only 3 restore pairs remain (< 4).
+        too_few = _baseline_events()
+        last_c6 = max(i for i, e in enumerate(too_few) if e == _ev("W", "07C6", "0000"))
+        del too_few[last_c6 : last_c6 + 2]
+        with self.assertRaisesRegex(RuntimeError, "4..=6|4\.\.=6|restore"):
+            RUNNER.verify_causal_vm_restore(too_few)
+
+        # Append 3 extra restore pairs so 7 restore pairs exist (> 6).
+        too_many = _baseline_events()
+        for _ in range(3):
+            too_many.extend([_ev("W", "07C6", "0000"), _ev("W", "0751", "0000")])
+        with self.assertRaisesRegex(RuntimeError, "4..=6|4\.\.=6|restore"):
+            RUNNER.verify_causal_vm_restore(too_many)
+
+        base = _baseline_events()
+        rep_oob = _baseline_guest_report()
+        rep_oob["causal_windows"] = {
+            "sigkill_restore": [0, 8],
+            "deadman_timeout_restore": [9, 15],
+            "acpi_s3_suspend_restore": [16, len(base)],
+        }
+        with self.assertRaisesRegex(RuntimeError, "bounds|out-of-bounds|window|range|invalid"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_oob)
+
+        rep_ov = _baseline_guest_report()
+        rep_ov["causal_windows"] = {
+            "sigkill_restore": [0, 10],
+            "deadman_timeout_restore": [10, 15],
+            "acpi_s3_suspend_restore": [16, len(base) - 1],
+        }
+        with self.assertRaisesRegex(RuntimeError, "overlap|monotonic|strictly|window|invalid"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_ov)
+
+
 if __name__ == "__main__":
     unittest.main()

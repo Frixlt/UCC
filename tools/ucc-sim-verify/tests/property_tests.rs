@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use ucc_sim_verify::ec_regs::{
     limits, mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, rmw_dynamic_boost_0743,
-    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_db_0743,
-    validate_ctgp_only_0743, validate_oem_byte5_07c5, validate_pwbt_eighth_watts,
-    validate_pwdb_eighth_watts, validate_pwup, ChargeMode07A6, EcValidationError,
+    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_only_0743,
+    validate_oem_byte5_07c5, validate_pwbt_eighth_watts, validate_pwdb_eighth_watts, validate_pwup,
+    ChargeMode07A6, EcValidationError,
 };
 use ucc_sim_verify::prng::{
     parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
@@ -169,13 +169,11 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
 
             // Dynamic Boost RMW must set BIT(0) apply trigger, toggle BIT(1), and preserve BITS(7:2).
             let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-            if ((db_next ^ raw_reg) & !mask::CTGP_DB_VALID_BITS) != 0 {
+            if ((db_next ^ raw_reg) & !(mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1)) != 0 {
                 return Err(format!(
-                    "DB update clobbered BITS(7:3): old=0x{raw_reg:02X} new=0x{db_next:02X}"
+                    "DB update clobbered BITS(7:2): old=0x{raw_reg:02X} new=0x{db_next:02X}"
                 ));
             }
-            validate_ctgp_db_0743(db_next & mask::CTGP_DB_VALID_BITS)
-                .map_err(|e| format!("db_next 0x{db_next:02X} invalid: {e:?}"))?;
             if (db_next & mask::DB_APPLY_BIT0) == 0 {
                 return Err(format!("DB update missing BIT(0) trigger: 0x{db_next:02X}"));
             }
@@ -400,11 +398,9 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                         return Err(format!("0x0743 BIT(2) mismatch: 0x{ctgp_next:02X}"));
                     }
                     let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-                    if ((db_next ^ raw_reg) & !0x07) != 0 {
-                        return Err(format!("0x0743 DB clobbered BITS(7:3): 0x{db_next:02X}"));
+                    if ((db_next ^ raw_reg) & !0x03) != 0 {
+                        return Err(format!("0x0743 DB clobbered BITS(7:2): 0x{db_next:02X}"));
                     }
-                    validate_ctgp_db_0743(db_next & 0x07)
-                        .map_err(|e| format!("{e:?}"))?;
                     if (db_next & 0x01) == 0 || ((db_next & 0x02) != 0) != enable {
                         return Err(format!("0x0743 DB bits mismatch: 0x{db_next:02X}"));
                     }
