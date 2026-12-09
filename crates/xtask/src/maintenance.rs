@@ -2732,6 +2732,12 @@ impl<'a> DesktopTransition<'a> {
                 state.phase = "activated".to_string();
                 if let Err(err) = self.save(&state) {
                     rollback_started(&started_units, &state);
+                    if !state
+                        .files
+                        .contains_key(".config/autostart/control-center.desktop")
+                    {
+                        let _ = fs::remove_file(&desktop_override);
+                    }
                     return Err(err);
                 }
                 return Ok(state);
@@ -2949,7 +2955,10 @@ pub fn capture_gallery(
             args.build_dir.display()
         )
     })?;
-    if let Ok(meta) = fs::symlink_metadata(&args.output_dir) {
+    // Normalize trailing path separators so POSIX `lstat` never follows a symlinked output_dir
+    // when invoked with a trailing slash (e.g. `.../out/`).
+    let normalized_output_dir: PathBuf = args.output_dir.components().collect();
+    if let Ok(meta) = fs::symlink_metadata(&normalized_output_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
                 "Gallery output dir {} must be a real directory (not a symlink or file)",
@@ -2957,9 +2966,9 @@ pub fn capture_gallery(
             ));
         }
     }
-    fs::create_dir_all(&args.output_dir)
+    fs::create_dir_all(&normalized_output_dir)
         .map_err(|e| format!("Failed creating {}: {e}", args.output_dir.display()))?;
-    let out_meta = fs::symlink_metadata(&args.output_dir).map_err(|e| {
+    let out_meta = fs::symlink_metadata(&normalized_output_dir).map_err(|e| {
         format!(
             "Failed inspecting output dir {}: {e}",
             args.output_dir.display()
@@ -2971,7 +2980,7 @@ pub fn capture_gallery(
             args.output_dir.display()
         ));
     }
-    let output = fs::canonicalize(&args.output_dir)
+    let output = fs::canonicalize(&normalized_output_dir)
         .map_err(|e| format!("Failed resolving output dir: {e}"))?;
 
     let build_version = read_build_version(&build.join("include/version.h"))?;
