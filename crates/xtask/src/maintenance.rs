@@ -186,9 +186,10 @@ fn run_unchecked(
 }
 
 fn read_json_value(path: &Path) -> Result<Value, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    let (file, _) = crate::open_regular_file_nonblock(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
 fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
@@ -307,8 +308,14 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
 fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("Failed to open {} for chmod: {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
     }
     let _ = mode;

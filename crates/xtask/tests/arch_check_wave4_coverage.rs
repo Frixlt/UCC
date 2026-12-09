@@ -64,7 +64,7 @@ impl Drop for ChmodGuard {
 
 #[cfg(unix)]
 fn is_root() -> bool {
-    // Root bypasses DAC 0o000 permission checks on Linux; skip permission-error assertions if root.
+    // Root bypasses DAC 0o000 permission checks on Linux.
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
@@ -74,6 +74,23 @@ fn is_root() -> bool {
                 .map(|euid| euid == "0")
         })
         .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn require_non_root_or_skip(context: &str) -> bool {
+    if is_root() {
+        if std::env::var_os("CI").is_some()
+            || std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_some()
+        {
+            panic!(
+                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!("skipping {context}: running as root (DAC 0o000 bypass)");
+        false
+    } else {
+        true
+    }
 }
 
 fn scaffold_clock_hygiene_dirs(root: &Path) {
@@ -277,7 +294,7 @@ pub fn turbofish_hits() {
 
     // Part D: Unreadable `.rs` file and unreadable intermediate directory (Unix non-root).
     #[cfg(unix)]
-    if !is_root() {
+    if require_non_root_or_skip("arch_check_wave4_coverage chmod 0o000") {
         let perm_tmp = TempDir::new().expect("tempdir");
         scaffold_clock_hygiene_dirs(perm_tmp.path());
         let unreadable_rs = perm_tmp.path().join("crates/ucc-hardware/src/secret.rs");
@@ -384,7 +401,7 @@ fn sim_deps_and_baseline_toml_escapes_globs_and_fs_errors() {
 
     // 4. Unreadable directories for `tools`, `specs`, `debian`, and glob base dirs (Unix non-root).
     #[cfg(unix)]
-    if !is_root() {
+    if require_non_root_or_skip("arch_check_wave4_coverage chmod 0o000") {
         let perm_tmp = TempDir::new().expect("tempdir");
         write_file(
             perm_tmp.path(),
@@ -535,7 +552,7 @@ fn safety_contract_isolation_manifest_and_fs_errors() {
 
     // 5. Unreadable manifest, unreadable `src`, and unreadable `tools/Cargo.toml` (Unix non-root).
     #[cfg(unix)]
-    if !is_root() {
+    if require_non_root_or_skip("arch_check_wave4_coverage chmod 0o000") {
         let perm_tmp = TempDir::new().expect("tempdir");
         write_file(
             perm_tmp.path(),
@@ -768,8 +785,58 @@ fn kernel_validation_bounds_and_source_edge_cases() {
 
     // 3. Unreadable `validation_gen.rs` and unreadable `tools/ucc-safety-contract/src`
     //    in `check_kernel_validation_bounds` (Unix non-root).
+    // Symlinked `validation_gen.rs` and `tools/ucc-safety-contract/src` hit Err branches (runs even as root).
     #[cfg(unix)]
-    if !is_root() {
+    {
+        let sym_tmp = TempDir::new().expect("tempdir");
+        write_file(
+            sym_tmp.path(),
+            KERNEL_VALIDATION_REL_PATH,
+            "pub const X: u64 = 1;\n",
+        );
+        let real_gen = sym_tmp.path().join("real_gen.rs");
+        fs::write(&real_gen, "pub const X: u64 = 1;\n").expect("write real_gen");
+        make_symlink(&real_gen, &sym_tmp.path().join(VALIDATION_GEN_REL_PATH));
+        let r = check_kernel_validation_bounds(sym_tmp.path());
+        assert!(!r.passed);
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
+            "expected symlinked validation_gen.rs error, got: {:?}",
+            r.error
+        );
+
+        let sym_tmp2 = TempDir::new().expect("tempdir");
+        write_file(
+            sym_tmp2.path(),
+            KERNEL_VALIDATION_REL_PATH,
+            "pub const X: u64 = 1;\n",
+        );
+        write_file(
+            sym_tmp2.path(),
+            VALIDATION_GEN_REL_PATH,
+            "pub const X: u64 = 1;\n",
+        );
+        let real_src = sym_tmp2.path().join("real_sc_src");
+        fs::create_dir_all(&real_src).expect("create real_sc_src");
+        make_symlink(
+            &real_src,
+            &sym_tmp2.path().join(SAFETY_CONTRACT_SRC_REL_PATH),
+        );
+        let r2 = check_kernel_validation_bounds(sym_tmp2.path());
+        assert!(!r2.passed);
+        assert!(
+            r2.error
+                .as_deref()
+                .is_some_and(|e| e.contains(SAFETY_CONTRACT_SRC_REL_PATH)),
+            "expected symlinked safety-contract src error, got: {:?}",
+            r2.error
+        );
+    }
+
+    #[cfg(unix)]
+    if require_non_root_or_skip("check_kernel_validation_bounds permission errors") {
         let tmp = TempDir::new().expect("tempdir");
         write_file(
             tmp.path(),
@@ -797,55 +864,6 @@ fn kernel_validation_bounds_and_source_edge_cases() {
                     .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
                 "expected validation_gen.rs error, got: {:?}",
                 r.error
-            );
-        }
-
-        // Symlinked `validation_gen.rs` and `tools/ucc-safety-contract/src` hit Err branches.
-        {
-            let sym_tmp = TempDir::new().expect("tempdir");
-            write_file(
-                sym_tmp.path(),
-                KERNEL_VALIDATION_REL_PATH,
-                "pub const X: u64 = 1;\n",
-            );
-            let real_gen = sym_tmp.path().join("real_gen.rs");
-            fs::write(&real_gen, "pub const X: u64 = 1;\n").expect("write real_gen");
-            make_symlink(&real_gen, &sym_tmp.path().join(VALIDATION_GEN_REL_PATH));
-            let r = check_kernel_validation_bounds(sym_tmp.path());
-            assert!(!r.passed);
-            assert!(
-                r.error
-                    .as_deref()
-                    .is_some_and(|e| e.contains(VALIDATION_GEN_REL_PATH)),
-                "expected symlinked validation_gen.rs error, got: {:?}",
-                r.error
-            );
-
-            let sym_tmp2 = TempDir::new().expect("tempdir");
-            write_file(
-                sym_tmp2.path(),
-                KERNEL_VALIDATION_REL_PATH,
-                "pub const X: u64 = 1;\n",
-            );
-            write_file(
-                sym_tmp2.path(),
-                VALIDATION_GEN_REL_PATH,
-                "pub const X: u64 = 1;\n",
-            );
-            let real_src = sym_tmp2.path().join("real_sc_src");
-            fs::create_dir_all(&real_src).expect("create real_sc_src");
-            make_symlink(
-                &real_src,
-                &sym_tmp2.path().join(SAFETY_CONTRACT_SRC_REL_PATH),
-            );
-            let r2 = check_kernel_validation_bounds(sym_tmp2.path());
-            assert!(!r2.passed);
-            assert!(
-                r2.error
-                    .as_deref()
-                    .is_some_and(|e| e.contains(SAFETY_CONTRACT_SRC_REL_PATH)),
-                "expected symlinked safety-contract src error, got: {:?}",
-                r2.error
             );
         }
 
@@ -921,7 +939,7 @@ fn workspace_inventory_and_semantic_clippy_edge_cases() {
             "unexpected symlink target_dir error: {err}"
         );
 
-        if !is_root() {
+        if require_non_root_or_skip("arch_check_wave4_coverage chmod 0o000") {
             let locked_parent = tmp.path().join("locked_parent");
             fs::create_dir_all(&locked_parent).expect("create locked_parent");
             let _guard = ChmodGuard::set(&locked_parent, 0o000);

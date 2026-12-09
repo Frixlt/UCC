@@ -66,6 +66,36 @@ impl Drop for ChmodGuard {
     }
 }
 
+#[cfg(unix)]
+fn is_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn require_non_root_or_skip(context: &str) -> bool {
+    if is_root() {
+        if std::env::var_os("CI").is_some()
+            || std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_some()
+        {
+            panic!(
+                "{context}: non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!("skipping {context}: running as root (DAC 0o000 bypass)");
+        false
+    } else {
+        true
+    }
+}
+
 fn seed_all_clock_targets_clean(root: &Path) {
     for target in CLOCK_HYGIENE_TARGETS {
         write_file(
@@ -191,15 +221,17 @@ fn semantic_clippy_and_ancestor_validation_edge_cases() {
         );
 
         // Unreadable parent directory triggers `symlink_metadata failed` for target_dir.
-        let locked_dir = root.join("locked_parent");
-        fs::create_dir_all(&locked_dir).expect("mkdir locked_parent");
-        let _guard = ChmodGuard::set(&locked_dir, 0o000);
-        let err =
-            run_semantic_clippy_check(&manifest, &conf, &[], &locked_dir.join("sub")).unwrap_err();
-        assert!(
-            err.contains("symlink_metadata failed"),
-            "unexpected err: {err}"
-        );
+        if require_non_root_or_skip("wave3 semantic_clippy locked_parent") {
+            let locked_dir = root.join("locked_parent");
+            fs::create_dir_all(&locked_dir).expect("mkdir locked_parent");
+            let _guard = ChmodGuard::set(&locked_dir, 0o000);
+            let err = run_semantic_clippy_check(&manifest, &conf, &[], &locked_dir.join("sub"))
+                .unwrap_err();
+            assert!(
+                err.contains("symlink_metadata failed"),
+                "unexpected err: {err}"
+            );
+        }
     }
 }
 
@@ -271,17 +303,19 @@ pub fn safe_octals() -> (u32, u64) {
         fs::remove_dir_all(&non_utf8_path).expect("remove non-utf8");
 
         // Unreadable crates/ directory hits read_dir failure branch.
-        let crates_dir = root.join("crates");
-        let _guard = ChmodGuard::set(&crates_dir, 0o000);
-        let report = check_no_hardcoded_o_nofollow_octal(root);
-        assert!(!report.passed);
-        assert!(
-            report
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("crates: read_dir failed")),
-            "expected read_dir error: {report:?}"
-        );
+        if require_non_root_or_skip("wave3 no_hardcoded_o_nofollow crates read_dir") {
+            let crates_dir = root.join("crates");
+            let _guard = ChmodGuard::set(&crates_dir, 0o000);
+            let report = check_no_hardcoded_o_nofollow_octal(root);
+            assert!(!report.passed);
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("crates: read_dir failed")),
+                "expected read_dir error: {report:?}"
+            );
+        }
     }
 }
 
@@ -324,7 +358,7 @@ fn clock_hygiene_missing_targets_unreadable_dirs_and_adapter_elapsed_marker() {
     {
         // Unreadable target directory triggers collect_prod_rs_files error.
         let target_dir = root.join(CLOCK_HYGIENE_TARGETS[0]);
-        {
+        if require_non_root_or_skip("wave3 clock_hygiene target_dir") {
             let _guard = ChmodGuard::set(&target_dir, 0o000);
             let report = check_clock_hygiene(root);
             assert!(!report.passed);
@@ -339,7 +373,7 @@ fn clock_hygiene_missing_targets_unreadable_dirs_and_adapter_elapsed_marker() {
 
         // Unreadable parent directory triggers segment symlink_metadata error.
         let parent_dir = target_dir.parent().expect("target parent");
-        {
+        if require_non_root_or_skip("wave3 clock_hygiene parent_dir") {
             let _guard = ChmodGuard::set(parent_dir, 0o000);
             let report = check_clock_hygiene(root);
             assert!(!report.passed);
@@ -656,17 +690,21 @@ fn sim_deps_prod_lock_tools_manifest_toml_and_fs_edge_cases() {
             "Cargo.lock",
             "[[package]]\nname = \"ucc-core\"\nversion = \"0.1.0\"\n",
         );
-        let tools_dir = tmp_unreadable.path().join("tools");
-        fs::create_dir_all(&tools_dir).expect("mkdir tools");
-        let _guard = ChmodGuard::set(&tools_dir, 0o000);
-        let report = check_no_sim_deps_in_prod_lock(tmp_unreadable.path());
-        assert!(!report.passed);
-        assert!(
-            report.error.as_deref().is_some_and(
-                |e| e.contains("Permission denied") || e.contains("symlink_metadata failed")
-            ),
-            "expected unreadable tools error: {report:?}"
-        );
+        if require_non_root_or_skip("wave3 no_sim_deps tools_dir") {
+            let tools_dir = tmp_unreadable.path().join("tools");
+            fs::create_dir_all(&tools_dir).expect("mkdir tools");
+            let _guard = ChmodGuard::set(&tools_dir, 0o000);
+            let report = check_no_sim_deps_in_prod_lock(tmp_unreadable.path());
+            assert!(!report.passed);
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Permission denied")
+                        || e.contains("symlink_metadata failed")),
+                "expected unreadable tools error: {report:?}"
+            );
+        }
     }
 }
 
@@ -731,7 +769,7 @@ fn baseline_check_mismatch_and_unreadable_spec_paths() {
     );
 
     #[cfg(unix)]
-    {
+    if require_non_root_or_skip("wave3 baseline_check spec_path") {
         // Unreadable perf baseline spec file hits read_to_string error branch.
         let spec_path = root.join(PERF_BASELINE_SPEC_REL_PATH);
         let _guard = ChmodGuard::set(&spec_path, 0o000);
@@ -831,7 +869,7 @@ fn safety_contract_manifest_and_isolation_edge_cases() {
 
         // Unreadable tools/Cargo.toml hits read error branch.
         write_file(root, "tools/Cargo.toml", "[workspace]\n");
-        {
+        if require_non_root_or_skip("wave3 safety_contract_isolation tools/Cargo.toml") {
             let _guard = ChmodGuard::set(&root.join("tools/Cargo.toml"), 0o000);
             let report = check_safety_contract_isolation(root);
             assert!(!report.passed);
@@ -845,7 +883,7 @@ fn safety_contract_manifest_and_isolation_edge_cases() {
         }
 
         // Unreadable tools/ucc-safety-contract/src hits scan error branch.
-        {
+        if require_non_root_or_skip("wave3 safety_contract_isolation src") {
             let _guard = ChmodGuard::set(&root.join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
             let report = check_safety_contract_isolation(root);
             assert!(!report.passed);
@@ -920,7 +958,7 @@ fn safety_contract_citations_escapes_annotations_borrows_and_shorthand() {
     );
 
     #[cfg(unix)]
-    {
+    if require_non_root_or_skip("wave3 safety_contract_citations src") {
         // Unreadable safety contract src directory triggers scan error.
         let _guard = ChmodGuard::set(&root.join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
         let report = check_safety_contract_citations(root);
@@ -1034,7 +1072,7 @@ fn kernel_validation_content_and_bounds_edge_cases() {
     #[cfg(unix)]
     {
         // Unreadable validation_gen.rs hits error branch.
-        {
+        if require_non_root_or_skip("wave3 kernel_validation_bounds validation_gen") {
             let _guard = ChmodGuard::set(&root.join(VALIDATION_GEN_REL_PATH), 0o000);
             let report = check_kernel_validation_bounds(root);
             assert!(!report.passed);
@@ -1048,7 +1086,7 @@ fn kernel_validation_content_and_bounds_edge_cases() {
         }
 
         // Unreadable safety contract src dir hits scan error branch.
-        {
+        if require_non_root_or_skip("wave3 kernel_validation_bounds safety_contract_src") {
             let _guard = ChmodGuard::set(&root.join(SAFETY_CONTRACT_SRC_REL_PATH), 0o000);
             let report = check_kernel_validation_bounds(root);
             assert!(!report.passed);
@@ -1084,11 +1122,13 @@ fn phase2_check_handles_empty_and_unreadable_safety_contract_preload() {
             &format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs"),
             "pub const X: u8 = 1;\n",
         );
-        let _guard = ChmodGuard::set(
-            &root.join(format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs")),
-            0o000,
-        );
-        let report = run_phase2_check(root);
-        assert!(!report.passed);
+        if require_non_root_or_skip("wave3 run_phase2_check safety_contract lib.rs") {
+            let _guard = ChmodGuard::set(
+                &root.join(format!("{SAFETY_CONTRACT_SRC_REL_PATH}/lib.rs")),
+                0o000,
+            );
+            let report = run_phase2_check(root);
+            assert!(!report.passed);
+        }
     }
 }

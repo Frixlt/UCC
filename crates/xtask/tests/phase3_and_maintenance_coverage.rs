@@ -1002,9 +1002,9 @@ fn phase3_check_tools_workspace_hygiene_and_cargo_toml_variants() {
     // Helper to create a minimal repo with passing non-tools gates so we focus on tools & traceability.
     let init_base = |root: &Path| {
         fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
-        fs::create_dir_all(root.join("crates/ucc-daemon/src")).unwrap();
+        fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
         fs::write(
-            root.join("crates/ucc-daemon/src/lib.rs"),
+            root.join("crates/uccd/src/lib.rs"),
             "pub struct UccdFacade { pub ok: u32 }\n",
         )
         .unwrap();
@@ -1694,13 +1694,9 @@ fn phase3_check_traceability_loc_facade_and_toml_literals() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
-    fs::create_dir_all(root.join("crates/ucc-daemon/src")).unwrap();
+    fs::create_dir_all(root.join("crates/uccd/src")).unwrap();
     // Create a file without UccdFacade to exercise "UccdFacade not found" path.
-    fs::write(
-        root.join("crates/ucc-daemon/src/lib.rs"),
-        "pub fn ok() {}\n",
-    )
-    .unwrap();
+    fs::write(root.join("crates/uccd/src/lib.rs"), "pub fn ok() {}\n").unwrap();
     fs::create_dir_all(root.join("docs/architecture")).unwrap();
     fs::write(
         root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),

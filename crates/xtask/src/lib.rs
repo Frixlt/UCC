@@ -263,7 +263,17 @@ where
         0o644
     };
 
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
+    let mut guard = TempFileGuard(Some(tmp.clone()));
     let result = (|| -> io::Result<T> {
         let out = write_fn(&mut file)?;
         #[cfg(unix)]
@@ -275,17 +285,9 @@ where
         Ok(out)
     })();
     drop(file);
-    let out = match result {
-        Ok(val) => val,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    };
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+    let out = result?;
+    fs::rename(&tmp, path)?;
+    guard.0 = None;
     sync_parent_dir(path)?;
     Ok(out)
 }

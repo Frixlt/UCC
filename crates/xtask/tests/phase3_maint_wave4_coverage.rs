@@ -323,11 +323,12 @@ fn phase3_check_tools_workspace_toml_escapes_lints_targets_and_traceability() {
     // Traceability with unknown key inside `[[requirement]]`
     fs::create_dir_all(root.join("docs/architecture")).unwrap();
     fs::write(
-        root.join("docs/architecture/requirements_traceability.toml"),
+        root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml"),
         r#"
+schema_version = 1
 [[requirement]]
 id = "REQ-1"
-target_release = "v1.2.0"
+release = "1.2.0"
 status = "verified"
 verification_refs = ["test_a"]
 extra_unknown_field = "ignored_gracefully"

@@ -3682,7 +3682,15 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                                 ("tests", &mut sum_tests),
                             ] {
                                 match entry_obj.get(field).and_then(Value::as_u64) {
-                                    Some(v) => *acc = acc.saturating_add(v),
+                                    Some(v) => match acc.checked_add(v) {
+                                        Some(sum) => *acc = sum,
+                                        None => {
+                                            errors.push(format!(
+                                                "Numeric overflow accumulating `workspace_counts.crates.{crate_name}.{field}`"
+                                            ));
+                                            all_entries_valid = false;
+                                        }
+                                    },
                                     None => {
                                         errors.push(format!(
                                             "Missing or invalid numeric field `workspace_counts.crates.{crate_name}.{field}`"
@@ -4499,6 +4507,7 @@ fn preprocess_rust_source_impl(
     let mut pending_in_pipe = false;
     let mut pending_semi_terminated = false;
     let mut pending_item_kw = PendingItemKw::Unknown;
+    let mut in_where_clause = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
     let mut cfg_test_is_inner = false;
@@ -4996,6 +5005,7 @@ fn preprocess_rust_source_impl(
                         pending_cfg_test = false;
                         pending_semi_terminated = false;
                         pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
                         in_cfg_test = true;
                         cfg_test_is_inner = true;
                         if brace_depth == 0 {
@@ -5014,6 +5024,7 @@ fn preprocess_rust_source_impl(
                         pending_in_pipe = in_pipe_params;
                         pending_semi_terminated = false;
                         pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
                     }
                     push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
                 } else if !needs_norm {
@@ -5071,7 +5082,6 @@ fn preprocess_rust_source_impl(
         if strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
-            && pending_item_kw == PendingItemKw::Unknown
             && brace_depth == pending_depth
             && paren_depth == pending_paren
             && bracket_depth_code == pending_bracket
@@ -5082,12 +5092,17 @@ fn preprocess_rust_source_impl(
         {
             if let Some((kw, kw_end)) = read_ident(bytes, i) {
                 let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
-                if !is_raw && matches!(kw, "pub" | "unsafe") {
-                    // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
-                } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
-                    pending_item_kw = PendingItemKw::SemiInit;
-                } else {
-                    pending_item_kw = PendingItemKw::Other;
+                if !is_raw && kw == "where" {
+                    in_where_clause = true;
+                }
+                if pending_item_kw == PendingItemKw::Unknown {
+                    if !is_raw && matches!(kw, "pub" | "unsafe") {
+                        // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
+                    } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
+                        pending_item_kw = PendingItemKw::SemiInit;
+                    } else {
+                        pending_item_kw = PendingItemKw::Other;
+                    }
                 }
             }
         }
@@ -5120,6 +5135,7 @@ fn preprocess_rust_source_impl(
                 cfg_test_depth = brace_depth;
                 pending_cfg_test = false;
                 pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
             }
             scope_stack.push((angle_depth, in_pipe_params));
             angle_depth = 0;
@@ -5145,6 +5161,7 @@ fn preprocess_rust_source_impl(
                 pending_cfg_test = false;
                 pending_semi_terminated = false;
                 pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
             }
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
@@ -5203,6 +5220,7 @@ fn preprocess_rust_source_impl(
                         pending_in_pipe = in_pipe_params;
                         pending_semi_terminated = false;
                         pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
                     }
                 }
             }
@@ -5230,6 +5248,7 @@ fn preprocess_rust_source_impl(
             pending_cfg_test = false;
             pending_semi_terminated = false;
             pending_item_kw = PendingItemKw::Unknown;
+            in_where_clause = false;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -5250,6 +5269,7 @@ fn preprocess_rust_source_impl(
             pending_cfg_test = false;
             pending_semi_terminated = false;
             pending_item_kw = PendingItemKw::Unknown;
+            in_where_clause = false;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -5350,6 +5370,7 @@ fn preprocess_rust_source_impl(
             pending_cfg_test = false;
             pending_semi_terminated = false;
             pending_item_kw = PendingItemKw::Unknown;
+            in_where_clause = false;
             angle_depth = angle_depth.saturating_sub(1);
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -5368,6 +5389,7 @@ fn preprocess_rust_source_impl(
             pending_cfg_test = false;
             pending_semi_terminated = false;
             pending_item_kw = PendingItemKw::Unknown;
+            in_where_clause = false;
             in_pipe_params = false;
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -5471,6 +5493,7 @@ fn preprocess_rust_source_impl(
         }
 
         let comma_can_terminate = b == b','
+            && !in_where_clause
             && angle_depth <= pending_angle
             && (pending_depth > 0
                 || pending_paren > 0
@@ -5488,6 +5511,7 @@ fn preprocess_rust_source_impl(
             pending_cfg_test = false;
             pending_semi_terminated = false;
             pending_item_kw = PendingItemKw::Unknown;
+            in_where_clause = false;
             push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
             i += 1;
             continue;

@@ -5813,20 +5813,33 @@ disallowed_types.priority = 0xZZ
         let report = check_uccd_facade_complexity(tmp.path());
         fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-        if unreadable {
-            assert!(
-                !report.passed,
-                "unreadable crates/ dir must fail UCCD_FACADE_COMPLEXITY closed: {report:#?}"
+        if !unreadable {
+            if std::env::var_os("CI").is_some()
+                || std::env::var_os("UCC_REQUIRE_NON_ROOT_TESTS").is_some()
+            {
+                panic!(
+                    "chmod 0o111 did not prevent read_dir (running as root?); \
+                     non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+                );
+            }
+            eprintln!(
+                "skipping round16_uccd_facade_complexity_fails_closed_on_crates_read_dir_error: \
+                 running with DAC bypass (e.g. root)"
             );
-            assert!(
-                report
-                    .violations
-                    .iter()
-                    .any(|v| v.contains("crates: read_dir failed:")),
-                "expected crates read_dir failure violation, got: {:?}",
-                report.violations
-            );
+            return;
         }
+        assert!(
+            !report.passed,
+            "unreadable crates/ dir must fail UCCD_FACADE_COMPLEXITY closed: {report:#?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("crates: read_dir failed:")),
+            "expected crates read_dir failure violation, got: {:?}",
+            report.violations
+        );
     }
 
     #[cfg(unix)]

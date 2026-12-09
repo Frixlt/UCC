@@ -687,11 +687,9 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         (Shell::Fish, "share/fish/vendor_completions.d/ucc-cli.fish"),
     ] {
         let out_path = dest.join(rel);
-        xtask::atomic_write_with(&out_path, None, |f| {
-            let mut writer = io::BufWriter::new(f);
-            ucc_cli::cli::generate_completions(shell, &mut writer);
-            writer.flush()
-        })?;
+        let mut buf = Vec::new();
+        ucc_cli::cli::generate_completions(shell, &mut buf);
+        xtask::atomic_write_with(&out_path, None, |f| f.write_all(&buf))?;
     }
 
     Ok(())
@@ -1468,24 +1466,32 @@ fn generate_sbom_json_with_contours(
     rendered
 }
 
+fn read_required_sbom_input(root: &Path, rel: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = root.join(rel);
+    fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "Failed to read required SBOM input `{rel}` ({}): {e}",
+            path.display()
+        )
+        .into()
+    })
+}
+
 pub fn generate_sbom_json(
     root: &Path,
     app_version: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
-    let tools_lock_raw = fs::read_to_string(root.join("tools/Cargo.lock")).ok();
-    let root_cmake_raw = fs::read_to_string(root.join("CMakeLists.txt")).ok();
-    let gui_cmake_raw = fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).ok();
-    let cmake_sources: Vec<&str> = [root_cmake_raw.as_deref(), gui_cmake_raw.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
-    let kbuild_raw = fs::read_to_string(root.join("kernel/uwcc-rs/Kbuild")).ok();
+    let lock_raw = read_required_sbom_input(root, "Cargo.lock")?;
+    let tools_lock_raw = read_required_sbom_input(root, "tools/Cargo.lock")?;
+    let root_cmake_raw = read_required_sbom_input(root, "CMakeLists.txt")?;
+    let gui_cmake_raw = read_required_sbom_input(root, "ucc-gui/CMakeLists.txt")?;
+    let cmake_sources: Vec<&str> = vec![root_cmake_raw.as_str(), gui_cmake_raw.as_str()];
+    let kbuild_raw = read_required_sbom_input(root, "kernel/uwcc-rs/Kbuild")?;
     Ok(generate_sbom_json_with_contours(
         &lock_raw,
-        tools_lock_raw.as_deref(),
+        Some(tools_lock_raw.as_str()),
         &cmake_sources,
-        kbuild_raw.as_deref(),
+        Some(kbuild_raw.as_str()),
         app_version,
     ))
 }
@@ -1739,11 +1745,9 @@ fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
 
     for (shell, filename) in shells {
         let path = out_dir.join(filename);
-        xtask::atomic_write_with(&path, None, |f| {
-            let mut writer = io::BufWriter::new(f);
-            ucc_cli::cli::generate_completions(shell, &mut writer);
-            writer.flush()
-        })?;
+        let mut buf = Vec::new();
+        ucc_cli::cli::generate_completions(shell, &mut buf);
+        xtask::atomic_write_with(&path, None, |f| f.write_all(&buf))?;
         println!("Generated completion: {}", path.display());
     }
 
