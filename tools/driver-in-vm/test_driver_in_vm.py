@@ -365,21 +365,13 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         base = _baseline_events()
         rep_oob = _baseline_guest_report()
-        rep_oob["causal_windows"] = {
-            "sigkill_restore": [0, 8],
-            "deadman_timeout_restore": [9, 15],
-            "acpi_s3_suspend_restore": [16, len(base)],
-        }
-        with self.assertRaisesRegex(RuntimeError, "bounds|out-of-bounds|window|range|invalid"):
+        rep_oob["causal_windows"]["pm_suspend_resume_restore"]["end_event_idx"] = len(base)
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
             RUNNER.verify_causal_vm_restore(base, guest_report=rep_oob)
 
         rep_ov = _baseline_guest_report()
-        rep_ov["causal_windows"] = {
-            "sigkill_restore": [0, 10],
-            "deadman_timeout_restore": [10, 15],
-            "acpi_s3_suspend_restore": [16, len(base) - 1],
-        }
-        with self.assertRaisesRegex(RuntimeError, "overlap|monotonic|strictly|window|invalid"):
+        rep_ov["causal_windows"]["deadman_c03_timeout"]["end_event_idx"] = 15
+        with self.assertRaisesRegex(RuntimeError, "overlapping/non-monotonic causal window"):
             RUNNER.verify_causal_vm_restore(base, guest_report=rep_ov)
 
 
