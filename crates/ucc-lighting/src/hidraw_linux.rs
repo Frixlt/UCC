@@ -70,6 +70,20 @@ pub const fn hidiocgfeature_request(len: usize) -> Option<u32> {
     Some((IOC_RDWR << 30) | ((len as u32) << 16) | (HIDRAW_IOC_MAGIC << 8) | HIDRAW_NR_GFEATURE)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_hidiocsfeature_result(ret: i32, payload_len: usize) -> Result<(), LightingError> {
+    if ret < 0 {
+        return Err(LightingError::Io(std::io::Error::last_os_error()));
+    }
+    if (ret as usize) < payload_len {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("HIDIOCSFEATURE short write: wrote {ret} of {payload_len} payload bytes"),
+        )));
+    }
+    Ok(())
+}
+
 /// Parses `(vendor_id, product_id)` from a Linux HID sysfs `device/uevent` file.
 ///
 /// Expects a line of the form `HID_ID=BBBB:VVVVVVVV:PPPPPPPP` (hexadecimal bus, VID, PID).
@@ -584,6 +598,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 // `req` is `HIDIOCSFEATURE(total_len)`, and `ptr` points to `total_len` valid bytes.
                 let ret = unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, ptr) };
                 if ret >= 0 {
+                    validate_hidiocsfeature_result(ret, report.len())?;
                     break;
                 }
                 let err = std::io::Error::last_os_error();
@@ -714,10 +729,29 @@ impl HidDeviceTransport for HidrawDeviceTransport {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn validate_hidiocsfeature_result_checks_short_writes() {
+        let payload_len = 8;
+
+        match validate_hidiocsfeature_result(0, payload_len) {
+            Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
+            other => panic!("expected WriteZero for ret == 0, got {other:?}"),
+        }
+
+        match validate_hidiocsfeature_result(4, payload_len) {
+            Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
+            other => panic!("expected WriteZero for 0 < ret < payload_len, got {other:?}"),
+        }
+
+        assert!(validate_hidiocsfeature_result(payload_len as i32, payload_len).is_ok());
+        assert!(validate_hidiocsfeature_result((payload_len + 1) as i32, payload_len).is_ok());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn read_sysfs_attr_bounded_rejects_symlinks_and_oversized_files() {
         let tmp = tempfile::TempDir::new().unwrap();

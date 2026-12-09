@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Wave RCA Systemic Gates (`A1-RC-003`, `A1-RC-004`, `A1-RC-005`).
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ucc_core::{FanControlLogic, FanLogicType, FanPoint, FanProfile, ThermalSafetyPolicy};
+use ucc_hardware::traits::{read_to_end_bounded_eintr, write_all_bounded_eintr};
 use ucc_hardware::{
     retry_eintr_bounded, FanController, MockPlatformBackend, MockUwccTransport, PlatformBackend,
     PlatformError, ThermalCycleProof, UwccBackend, UwccTransport, DEFAULT_MAX_EINTR_RETRIES,
@@ -203,4 +204,157 @@ fn r2_w3_1_fan_controller_thermal_cycle_seq_tracks_backend_and_owner_gen() {
     controller.tick(&backend, true, 2_000);
     assert_eq!(backend.mock_heartbeat_count(), 3);
     assert_eq!(backend.deadman_last_proof_cycle_seq(), 1);
+}
+
+struct MockEintrReader {
+    payload: Vec<u8>,
+    pos: usize,
+    chunk_size: usize,
+    eintr_per_chunk: usize,
+    eintr_remaining: usize,
+    total_calls: usize,
+}
+
+impl MockEintrReader {
+    fn new(payload: Vec<u8>, chunk_size: usize, eintr_per_chunk: usize) -> Self {
+        Self {
+            payload,
+            pos: 0,
+            chunk_size,
+            eintr_per_chunk,
+            eintr_remaining: eintr_per_chunk,
+            total_calls: 0,
+        }
+    }
+}
+
+impl Read for MockEintrReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.total_calls += 1;
+        if self.eintr_remaining > 0 {
+            self.eintr_remaining -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "mock read EINTR",
+            ));
+        }
+        if self.pos >= self.payload.len() {
+            return Ok(0);
+        }
+        let n = (self.payload.len() - self.pos)
+            .min(self.chunk_size)
+            .min(buf.len());
+        buf[..n].copy_from_slice(&self.payload[self.pos..self.pos + n]);
+        self.pos += n;
+        self.eintr_remaining = self.eintr_per_chunk;
+        Ok(n)
+    }
+}
+
+struct MockEintrWriter {
+    written: Vec<u8>,
+    chunk_size: usize,
+    eintr_per_chunk: usize,
+    eintr_remaining: usize,
+    total_calls: usize,
+    force_zero_write: bool,
+}
+
+impl MockEintrWriter {
+    fn new(chunk_size: usize, eintr_per_chunk: usize) -> Self {
+        Self {
+            written: Vec::new(),
+            chunk_size,
+            eintr_per_chunk,
+            eintr_remaining: eintr_per_chunk,
+            total_calls: 0,
+            force_zero_write: false,
+        }
+    }
+}
+
+impl Write for MockEintrWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.total_calls += 1;
+        if self.eintr_remaining > 0 {
+            self.eintr_remaining -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "mock write EINTR",
+            ));
+        }
+        if self.force_zero_write {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.chunk_size);
+        self.written.extend_from_slice(&buf[..n]);
+        self.eintr_remaining = self.eintr_per_chunk;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// W2-06: `read_to_end_bounded_eintr` and `write_all_bounded_eintr` fail closed with
+/// `ErrorKind::Interrupted` after `DEFAULT_MAX_EINTR_RETRIES` retries and succeed on
+/// transient EINTR bursts with payloads >= 256 bytes.
+#[test]
+fn w2_06_bounded_eintr_read_and_write_helpers_enforce_retry_limit_and_large_payloads() {
+    // 1. Persistent EINTR on Read stops at DEFAULT_MAX_EINTR_RETRIES + 1 attempts.
+    let mut stuck_reader = MockEintrReader::new(vec![b'A'; 512], 64, DEFAULT_MAX_EINTR_RETRIES + 5);
+    let mut out = Vec::new();
+    let err =
+        read_to_end_bounded_eintr(&mut stuck_reader, &mut out, 1024, DEFAULT_MAX_EINTR_RETRIES)
+            .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(stuck_reader.total_calls, DEFAULT_MAX_EINTR_RETRIES + 1);
+
+    // 2. Transient EINTR (< DEFAULT_MAX_EINTR_RETRIES) on Read succeeds for payload >= 256 bytes.
+    let payload: Vec<u8> = (0..512usize).map(|i| (i % 251) as u8).collect();
+    let mut flaky_reader = MockEintrReader::new(payload.clone(), 96, 3);
+    let mut read_buf = Vec::new();
+    let n = read_to_end_bounded_eintr(
+        &mut flaky_reader,
+        &mut read_buf,
+        1024,
+        DEFAULT_MAX_EINTR_RETRIES,
+    )
+    .expect("transient EINTR read must succeed");
+    assert_eq!(n, payload.len());
+    assert_eq!(read_buf, payload);
+
+    // 3. Read exceeding max_bytes stops at max_bytes + 1 bytes to allow overflow detection.
+    let mut oversized_reader = MockEintrReader::new(vec![b'Z'; 600], 128, 1);
+    let mut bounded_buf = Vec::new();
+    let n_over = read_to_end_bounded_eintr(
+        &mut oversized_reader,
+        &mut bounded_buf,
+        300,
+        DEFAULT_MAX_EINTR_RETRIES,
+    )
+    .expect("bounded read should stop cleanly at max_bytes + 1");
+    assert_eq!(n_over, 301);
+    assert_eq!(bounded_buf.len(), 301);
+
+    // 4. Persistent EINTR on Write stops at DEFAULT_MAX_EINTR_RETRIES + 1 attempts.
+    let mut stuck_writer = MockEintrWriter::new(64, DEFAULT_MAX_EINTR_RETRIES + 5);
+    let err = write_all_bounded_eintr(&mut stuck_writer, &payload, DEFAULT_MAX_EINTR_RETRIES)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(stuck_writer.total_calls, DEFAULT_MAX_EINTR_RETRIES + 1);
+
+    // 5. Transient EINTR (< DEFAULT_MAX_EINTR_RETRIES) on Write succeeds for payload >= 256 bytes.
+    let mut flaky_writer = MockEintrWriter::new(80, 3);
+    write_all_bounded_eintr(&mut flaky_writer, &payload, DEFAULT_MAX_EINTR_RETRIES)
+        .expect("transient EINTR write must succeed");
+    assert_eq!(flaky_writer.written, payload);
+
+    // 6. Write returning Ok(0) fails closed with WriteZero.
+    let mut zero_writer = MockEintrWriter::new(64, 0);
+    zero_writer.force_zero_write = true;
+    let err =
+        write_all_bounded_eintr(&mut zero_writer, &payload, DEFAULT_MAX_EINTR_RETRIES).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
 }

@@ -2000,3 +2000,442 @@ fn w1_04_state_store_published_revision_u64_max_saturates_without_panic() {
     ));
     assert_eq!(store.load().published_revision, u64::MAX);
 }
+
+// ---------------------------------------------------------------------------
+// W2-02: Per-thread unknown_outcome_epoch prevents cross-thread false promotion
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_02_concurrent_unknown_outcome_does_not_promote_unrelated_command() {
+    struct CrossThreadUnknownPort {
+        store: Arc<StateStore>,
+        both_in_io: Arc<Barrier>,
+        a_marked_unknown: Arc<Barrier>,
+        use_barriers: AtomicBool,
+        fail_temp: AtomicBool,
+        temp_calls: AtomicUsize,
+    }
+    impl ActionHardwarePort for CrossThreadUnknownPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.both_in_io.wait();
+            self.store.commit_transition(|st| {
+                st.mark_unknown_outcome();
+            });
+            self.a_marked_unknown.wait();
+            Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "command A ambiguous EC timeout",
+            ))
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.temp_calls.fetch_add(1, Ordering::SeqCst);
+            if self.use_barriers.load(Ordering::SeqCst) {
+                self.both_in_io.wait();
+                self.a_marked_unknown.wait();
+            }
+            if self.fail_temp.load(Ordering::SeqCst) {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "command B deterministic pre-write failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x70; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(CrossThreadUnknownPort {
+        store: Arc::clone(&store),
+        both_in_io: Arc::new(Barrier::new(2)),
+        a_marked_unknown: Arc::new(Barrier::new(2)),
+        use_barriers: AtomicBool::new(true),
+        fail_temp: AtomicBool::new(true),
+        temp_calls: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let exec_a = Arc::clone(&exec);
+    let handle_a = std::thread::spawn(move || {
+        exec_a.execute(make_env(
+            9201,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+            None,
+            None,
+        ))
+    });
+
+    let resp_b = exec.execute(make_env(
+        9202,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some("w2-02-cmd-b"),
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    ));
+    let resp_a = handle_a.join().expect("join command A");
+
+    assert!(
+        matches!(
+            resp_a.outcome,
+            ActionOutcome::OutcomeUnknown {
+                correlation_id: 9201
+            }
+        ),
+        "Command A must be OutcomeUnknown, got {:?}",
+        resp_a.outcome
+    );
+    assert!(store.load().unknown_outcome_epoch >= 1);
+
+    assert!(
+        matches!(
+            resp_b.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
+        ),
+        "Command B must be Rejected(HardwareUnavailable), not promoted to OutcomeUnknown: {:?}",
+        resp_b.outcome
+    );
+    assert!(
+        exec.get_active_leases_dto().leases.is_empty(),
+        "Command B's TempProfile lease must be rolled back on Rejected"
+    );
+    assert_eq!(
+        exec.unresolved_idempotency_count(),
+        0,
+        "Command B's idempotency key must NOT be pinned"
+    );
+
+    // Replaying the same idempotency key after recovery must execute normally (not pinned).
+    port.use_barriers.store(false, Ordering::SeqCst);
+    port.fail_temp.store(false, Ordering::SeqCst);
+    let replay_b = exec.execute(make_env(
+        9203,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some("w2-02-cmd-b"),
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    ));
+    assert!(
+        matches!(replay_b.outcome, ActionOutcome::Applied { .. }),
+        "unpinned idempotency key must succeed on retry, got {:?}",
+        replay_b.outcome
+    );
+    assert_eq!(port.temp_calls.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------
+// W2-03: reconcile_expired_leases & set_base_profile_id respect CAS barrier
+//        and CAS SetActiveProfile does not self-deadlock
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_03_reconcile_and_set_base_profile_respect_cas_barrier_and_no_self_deadlock() {
+    struct CasBarrierPort {
+        entered_cas: Arc<Barrier>,
+        release_cas: Arc<Barrier>,
+        hold_brightness: AtomicBool,
+        clear_calls: AtomicUsize,
+    }
+    impl ActionHardwarePort for CasBarrierPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            if self.hold_brightness.swap(false, Ordering::SeqCst) {
+                self.entered_cas.wait();
+                self.release_cas.wait();
+            }
+            Ok(())
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            self.clear_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x71; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    let entered_cas = Arc::new(Barrier::new(2));
+    let release_cas = Arc::new(Barrier::new(2));
+    let port = Arc::new(CasBarrierPort {
+        entered_cas: Arc::clone(&entered_cas),
+        release_cas: Arc::clone(&release_cas),
+        hold_brightness: AtomicBool::new(false),
+        clear_calls: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    // Acquire a short-lived TempProfile lease so reconcile_expired_leases() has real work to do.
+    let temp_resp = exec.execute(make_env(
+        9301,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "boost".to_string(),
+        }),
+        None,
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(5_000),
+        }),
+    ));
+    assert!(matches!(temp_resp.outcome, ActionOutcome::Applied { .. }));
+
+    let cas_expected_rev = store.load().published_revision;
+    port.hold_brightness.store(true, Ordering::SeqCst);
+
+    let mut cas_env = make_env(
+        9302,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 80 }),
+        None,
+        None,
+        None,
+    );
+    cas_env.request.expected_revision = Some(cas_expected_rev);
+    cas_env.request.deadline_ms = None;
+
+    let exec_cas = Arc::clone(&exec);
+    let handle_cas = std::thread::spawn(move || exec_cas.execute(cas_env));
+
+    // Wait until CAS command is executing inside mock ActionHardwarePort.
+    entered_cas.wait();
+
+    // Expire the TempProfile lease while CAS is in flight.
+    clock.advance_awake(Duration::from_secs(10));
+    clock.advance_boot(Duration::from_secs(10));
+
+    let reconcile_done = Arc::new(AtomicBool::new(false));
+    let set_base_done = Arc::new(AtomicBool::new(false));
+
+    let exec_rec = Arc::clone(&exec);
+    let rec_flag = Arc::clone(&reconcile_done);
+    let handle_rec = std::thread::spawn(move || {
+        let res = exec_rec.reconcile_expired_leases();
+        rec_flag.store(true, Ordering::SeqCst);
+        res
+    });
+
+    let exec_base = Arc::clone(&exec);
+    let base_flag = Arc::clone(&set_base_done);
+    let handle_base = std::thread::spawn(move || {
+        exec_base.set_base_profile_id("base-after-cas");
+        base_flag.store(true, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert!(
+        !reconcile_done.load(Ordering::SeqCst),
+        "reconcile_expired_leases() must wait for in-flight CAS"
+    );
+    assert!(
+        !set_base_done.load(Ordering::SeqCst),
+        "set_base_profile_id() must wait for in-flight CAS"
+    );
+    assert_eq!(
+        store.load().published_revision,
+        cas_expected_rev,
+        "published_revision must not advance before in-flight CAS commits"
+    );
+
+    // Release CAS and verify it commits at cas_expected_rev + 1, then waiters complete.
+    release_cas.wait();
+
+    let cas_resp = handle_cas.join().expect("join CAS");
+    assert!(
+        matches!(
+            cas_resp.outcome,
+            ActionOutcome::Applied { generation, .. } if generation == cas_expected_rev + 1
+        ),
+        "CAS command must commit at expected_revision + 1, got {:?}",
+        cas_resp.outcome
+    );
+    handle_rec
+        .join()
+        .expect("join reconcile")
+        .expect("reconcile ok");
+    handle_base.join().expect("join set_base_profile_id");
+
+    assert!(reconcile_done.load(Ordering::SeqCst));
+    assert!(set_base_done.load(Ordering::SeqCst));
+    assert_eq!(store.load().desired.base_profile_id, "base-after-cas");
+    assert_eq!(port.clear_calls.load(Ordering::SeqCst), 1);
+
+    // Separately verify CAS SetActiveProfile does NOT self-deadlock on set_base_profile_id_inner.
+    let rev_before_active = store.load().published_revision;
+    let mut active_env = make_env(
+        9303,
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "cas-profile".to_string(),
+        }),
+        None,
+        None,
+        None,
+    );
+    active_env.request.expected_revision = Some(rev_before_active);
+    active_env.request.deadline_ms = None;
+
+    let active_resp = exec.execute(active_env);
+    assert!(
+        matches!(
+            active_resp.outcome,
+            ActionOutcome::Applied { generation, .. } if generation > rev_before_active
+        ),
+        "CAS SetActiveProfile must complete without self-deadlock, got {:?}",
+        active_resp.outcome
+    );
+    assert_eq!(store.load().desired.base_profile_id, "cas-profile");
+    assert_eq!(store.load().desired.active_profile_id, "cas-profile");
+}
+
+// ---------------------------------------------------------------------------
+// W2-04: Per-domain display_io_lock serializes concurrent SetDisplayBrightness
+//        I/O + StateStore commit so StateStore matches last applied HW value
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_04_concurrent_display_brightness_serialized_with_state_store_commit() {
+    struct RecordingBrightnessPort {
+        applied_order: Mutex<Vec<u8>>,
+        in_flight: AtomicUsize,
+        max_concurrent: AtomicUsize,
+    }
+    impl ActionHardwarePort for RecordingBrightnessPort {
+        fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            if percent == 100 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.applied_order.lock().unwrap().push(percent);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x72; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(RecordingBrightnessPort {
+        applied_order: Mutex::new(Vec::new()),
+        in_flight: AtomicUsize::new(0),
+        max_concurrent: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    for iter in 0..20u64 {
+        let start = Arc::new(Barrier::new(2));
+
+        let exec_a = Arc::clone(&exec);
+        let start_a = Arc::clone(&start);
+        let t_a = std::thread::spawn(move || {
+            start_a.wait();
+            exec_a.execute(make_env(
+                9400 + iter * 2,
+                ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 100 }),
+                None,
+                None,
+                None,
+            ))
+        });
+
+        let exec_b = Arc::clone(&exec);
+        let start_b = Arc::clone(&start);
+        let t_b = std::thread::spawn(move || {
+            start_b.wait();
+            exec_b.execute(make_env(
+                9401 + iter * 2,
+                ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 20 }),
+                None,
+                None,
+                None,
+            ))
+        });
+
+        let r_a = t_a.join().expect("join brightness 100");
+        let r_b = t_b.join().expect("join brightness 20");
+        assert!(matches!(r_a.outcome, ActionOutcome::Applied { .. }));
+        assert!(matches!(r_b.outcome, ActionOutcome::Applied { .. }));
+
+        let last_hw = *port
+            .applied_order
+            .lock()
+            .unwrap()
+            .last()
+            .expect("recorded brightness");
+        let snap = store.load();
+        assert_eq!(
+            snap.desired.display_brightness_overlay,
+            Some(last_hw),
+            "iter {iter}: desired.display_brightness_overlay must match last applied HW value"
+        );
+        assert_eq!(
+            snap.observed.ec_live.display_brightness.value(),
+            Some(&last_hw),
+            "iter {iter}: observed.ec_live.display_brightness must match last applied HW value"
+        );
+    }
+
+    assert_eq!(
+        port.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "display_io_lock must strictly serialize concurrent SetDisplayBrightness I/O"
+    );
+}

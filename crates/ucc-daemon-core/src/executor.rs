@@ -62,6 +62,8 @@ pub struct ActionExecutor {
     pub(crate) dispatch_cv: Condvar,
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
+    pub(crate) display_io_lock: Mutex<()>,
+    pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
     idempotency_cv: Condvar,
 }
@@ -91,6 +93,8 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
+            display_io_lock: Mutex::new(()),
+            misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -123,6 +127,8 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
+            display_io_lock: Mutex::new(()),
+            misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -173,8 +179,15 @@ impl ActionExecutor {
     /// (`M16.LEASES`, issue #55). Checks active `TempProfile` leases atomically inside
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
+        let _in_flight = self.enter_non_cas_in_flight();
+        self.set_base_profile_id_inner(profile_id.into());
+    }
+
+    /// Internal base-profile update for callers that already hold a `DispatchInFlightGuard`
+    /// (such as `dispatch_set_active_profile`), avoiding self-deadlock on CAS (`W2-03`).
+    pub(crate) fn set_base_profile_id_inner(&self, base_id: String) {
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.set_base_profile_id_locked(profile_id.into());
+        self.set_base_profile_id_locked(base_id);
     }
 
     pub(crate) fn set_base_profile_id_locked(&self, base_id: String) {
@@ -311,6 +324,7 @@ impl ActionExecutor {
     /// Expires due leases at the current deterministic dual clock (`Awake` + `Boot`) and
     /// reconciles `TempProfile` and `TempFanCurves` hardware state (`F-05`, `F-11`, `R5-5`).
     pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
         let (now_ns, now_boot, needs_temp, fan_expired) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
@@ -360,6 +374,7 @@ impl ActionExecutor {
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
     /// `TempFanCurves` state (`F-11`, `R5-5`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
         let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
@@ -395,6 +410,7 @@ impl ActionExecutor {
     /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` and reconciles
     /// `TempProfile` and `TempFanCurves` state (`F-05`, `F-11`, `R5-5`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
         let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();

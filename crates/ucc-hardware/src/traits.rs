@@ -834,6 +834,57 @@ where
     ))
 }
 
+/// Reads from `reader` into `buf` up to `max_bytes.saturating_add(1)` bytes so callers can
+/// detect payloads exceeding `max_bytes`, retrying each individual `read()` call on
+/// `ErrorKind::Interrupted` at most `max_eintr_retries` times via [`retry_eintr_bounded`].
+///
+/// Returns the total number of bytes appended to `buf`.
+pub fn read_to_end_bounded_eintr<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    max_eintr_retries: usize,
+) -> std::io::Result<usize> {
+    let limit = max_bytes.saturating_add(1);
+    let mut total_read = 0usize;
+    let mut chunk = [0u8; 4096];
+    while total_read < limit {
+        let to_read = (limit - total_read).min(chunk.len());
+        let n = retry_eintr_bounded(max_eintr_retries, || reader.read(&mut chunk[..to_read]))?;
+        if n == 0 {
+            break;
+        }
+        let n = n.min(to_read);
+        buf.extend_from_slice(&chunk[..n]);
+        total_read += n;
+    }
+    Ok(total_read)
+}
+
+/// Writes the entire `data` slice to `writer`, retrying each individual `write()` call on
+/// `ErrorKind::Interrupted` at most `max_eintr_retries` times via [`retry_eintr_bounded`].
+///
+/// Returns `ErrorKind::WriteZero` if the underlying writer returns `Ok(0)` before all bytes
+/// are written.
+pub fn write_all_bounded_eintr<W: std::io::Write>(
+    writer: &mut W,
+    mut data: &[u8],
+    max_eintr_retries: usize,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let written = retry_eintr_bounded(max_eintr_retries, || writer.write(data))?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        let advance = written.min(data.len());
+        data = &data[advance..];
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
     // SAFETY: `fcntl(F_GETFL)` and `fcntl(F_SETFL)` operate on a valid pipe descriptor owned by

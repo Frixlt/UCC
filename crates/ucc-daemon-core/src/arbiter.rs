@@ -62,6 +62,19 @@ impl FenceState {
             health: std::array::from_fn(|_| AtomicU8::new(HEALTH_HEALTHY)),
         }
     }
+
+    fn new_fenced_fallback() -> Self {
+        Self {
+            ownership_epoch: AtomicU64::new(pack_ownership_epoch(
+                OwnershipState::Fenced(0),
+                true,
+                0,
+            )),
+            shutting_down: AtomicBool::new(true),
+            p0_pending: std::array::from_fn(|_| AtomicUsize::new(0)),
+            health: std::array::from_fn(|_| AtomicU8::new(HEALTH_HEALTHY)),
+        }
+    }
 }
 
 /// Epoch-fenced cancellation token checked before every hardware write (`M16 §1.4`, `C01`).
@@ -133,13 +146,37 @@ pub struct HardwareArbiter {
 impl HardwareArbiter {
     /// Creates a new `HardwareArbiter` and spawns the 6 dedicated Single-Writer OS worker threads.
     ///
+    /// If the OS refuses to spawn any worker thread, returns a fail-closed fenced fallback
+    /// instance (all 6 domains marked exited/stopped, `shutting_down = true`, ownership
+    /// `Fenced(0)` with `p0_latch = true`) so no submission can execute and no thread panics.
     /// Prefer [`Self::try_new`] in production call sites that need fallible startup handling.
-    ///
-    /// # Panics
-    /// Panics if the OS refuses to spawn any of the 6 domain worker threads.
     #[must_use]
     pub fn new(limits: ArbiterLimits) -> Self {
-        Self::try_new(limits).expect("failed to spawn HardwareArbiter worker thread")
+        Self::try_new(limits).unwrap_or_else(|_| Self::new_fenced_fallback(limits))
+    }
+
+    /// Constructs a fail-closed, already-stopped `HardwareArbiter` with no OS worker threads.
+    fn new_fenced_fallback(limits: ArbiterLimits) -> Self {
+        let executors: [DomainExecutor; 6] = std::array::from_fn(|_| {
+            let mut queue = DomainQueue::new();
+            queue.stopped = true;
+            DomainExecutor {
+                queue: Arc::new((Mutex::new(queue), Condvar::new())),
+                exited: Arc::new(AtomicBool::new(true)),
+                in_flight: Arc::new(AtomicBool::new(false)),
+                aborted_hint: AtomicBool::new(false),
+                handle: Mutex::new(None),
+            }
+        });
+        Self {
+            fence: Arc::new(FenceState::new_fenced_fallback()),
+            ownership_tx: Mutex::new(()),
+            limits,
+            conflict_locks: Arc::new(ConflictLocks::new()),
+            executors,
+            exited_workers: Arc::new((Mutex::new(HardwareDomain::ALL.len()), Condvar::new())),
+            shutdown_state: (Mutex::new(ShutdownState::Completed), Condvar::new()),
+        }
     }
 
     /// Fallible constructor spawning the 6 dedicated Single-Writer OS worker threads.
@@ -681,3 +718,50 @@ impl HardwareArbiter {
 #[path = "arbiter_shutdown.rs"]
 mod arbiter_shutdown;
 use arbiter_shutdown::drop_tasks_safely;
+
+#[cfg(test)]
+mod tests {
+    use super::{ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain};
+    use std::time::Duration;
+    use ucc_contracts::OwnershipState;
+
+    #[test]
+    fn w2_01_fenced_fallback_is_fail_closed_and_shutdown_idempotent() {
+        let arbiter = HardwareArbiter::new_fenced_fallback(ArbiterLimits::default());
+        assert_eq!(
+            arbiter.ownership_and_epoch(),
+            (OwnershipState::Fenced(0), 0)
+        );
+        assert!(arbiter.p0_latch_active());
+        assert_eq!(
+            arbiter.claim_ownership(),
+            Err(ArbiterError::WorkerStopped { domain: "ec" })
+        );
+        assert_eq!(
+            arbiter.execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_millis(50),
+                |_| 1u8,
+            ),
+            Err(ArbiterError::Fenced {
+                domain: "ec",
+                ownership: OwnershipState::Fenced(0),
+            })
+        );
+        assert_eq!(
+            arbiter.execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P0Safety,
+                None,
+                Duration::from_millis(50),
+                |_| 1u8,
+            ),
+            Err(ArbiterError::WorkerStopped { domain: "ec" })
+        );
+        arbiter.shutdown_workers();
+        arbiter.shutdown_workers();
+        drop(arbiter);
+    }
+}

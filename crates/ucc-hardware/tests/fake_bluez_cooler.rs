@@ -857,8 +857,9 @@ async fn cancelled_flush_controller_still_enforces_ble_write_gap() {
         _ = write_started.notified() => {}
     }
 
+    let cancelled_at = std::time::Instant::now();
     // Immediate retry within BLE_WRITE_GAP (< 80ms) must be throttled (Ok(0)).
-    let t_too_soon = t0 + std::time::Duration::from_millis(40);
+    let t_too_soon = cancelled_at + std::time::Duration::from_millis(40);
     assert_eq!(
         session
             .flush_controller(&mut controller, t_too_soon)
@@ -868,8 +869,8 @@ async fn cancelled_flush_controller_still_enforces_ble_write_gap() {
     );
     assert!(written_packets.lock().await.is_empty());
 
-    // Once BLE_WRITE_GAP (80ms) has elapsed, the queued command retries and succeeds.
-    let t_ready = t0 + BLE_WRITE_GAP;
+    // Once BLE_WRITE_GAP (80ms) has elapsed after cancellation, the queued command retries and succeeds.
+    let t_ready = cancelled_at + BLE_WRITE_GAP;
     assert_eq!(
         session
             .flush_controller(&mut controller, t_ready)
@@ -877,9 +878,60 @@ async fn cancelled_flush_controller_still_enforces_ble_write_gap() {
             .unwrap(),
         1
     );
+    {
+        let pkts = written_packets.lock().await;
+        assert_eq!(
+            pkts.as_slice(),
+            &[[0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef]]
+        );
+    }
+
+    // W2-14: Cancellation after >= 90ms (exceeding BLE_WRITE_GAP from start) must record the
+    // cancellation timestamp on drop so an immediate retry at cancellation time still returns Ok(0).
+    hang_first_write.store(true, Ordering::SeqCst);
+    let mut delayed_controller = CoolerController::new();
+    delayed_controller.on_connected();
+    delayed_controller.set_fan_speed(85).unwrap();
+
+    let t_start = std::time::Instant::now();
+    tokio::select! {
+        res = session.flush_controller(&mut delayed_controller, t_start) => {
+            panic!("delayed flush_controller unexpectedly completed instead of hanging: {res:?}");
+        }
+        _ = async {
+            write_started.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+        } => {}
+    }
+
+    let t_cancel = std::time::Instant::now();
+    assert!(
+        t_cancel.saturating_duration_since(t_start) >= std::time::Duration::from_millis(90),
+        "expected cancellation delay >= 90ms"
+    );
+    assert_eq!(
+        session
+            .flush_controller(&mut delayed_controller, t_cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(written_packets.lock().await.len(), 1);
+
+    let t_after_gap = t_cancel + BLE_WRITE_GAP;
+    assert_eq!(
+        session
+            .flush_controller(&mut delayed_controller, t_after_gap)
+            .await
+            .unwrap(),
+        1
+    );
     let pkts = written_packets.lock().await;
     assert_eq!(
         pkts.as_slice(),
-        &[[0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef]]
+        &[
+            [0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef],
+            [0xfe, 0x1b, 0x01, 85, 0x00, 0x00, 0x00, 0xef],
+        ]
     );
 }

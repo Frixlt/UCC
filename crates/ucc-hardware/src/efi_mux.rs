@@ -9,10 +9,11 @@
 //!    `Setup`, `SaSetup`, and `PchSetup` together and executes `outb(0x0E, 0xCF9)` (`FULL_RST`)
 //!    without triggering `TpvDxe`.
 
+use crate::sysfs::SysfsRoot;
 use crate::uwcc::MuxBootMode;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -52,63 +53,141 @@ pub fn oem_mux_mode_matches_boot_mode(oem_mode: MuxBootMode, boot_mode: MuxBootM
         )
 }
 
-fn open_read_nofollow(path: &Path) -> io::Result<std::fs::File> {
+fn efivar_sysfs_root(sys_root: &Path) -> SysfsRoot {
+    if sys_root == Path::new("/") {
+        SysfsRoot::production()
+    } else {
+        SysfsRoot::custom(sys_root)
+    }
+}
+
+fn resolve_efivar_path(sys_root: &Path) -> io::Result<(SysfsRoot, PathBuf)> {
+    let root = efivar_sysfs_root(sys_root);
+    let target = Path::new("/").join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
+    let resolved = root.resolve(&target).map_err(io::Error::from)?;
+    Ok((root, resolved))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_efivar_fd_containment(root: &SysfsRoot, file: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let proc_link = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    if root.root_path() == Path::new("/") {
+        let efivars_dir = Path::new("/sys/firmware/efi/efivars");
+        if !proc_link.starts_with(efivars_dir) || proc_link == efivars_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "efivar descriptor escaped /sys/firmware/efi/efivars",
+            ));
+        }
+    } else {
+        if let Ok(meta) = std::fs::symlink_metadata(root.root_path()) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "efivar sys_root is a symlink",
+                ));
+            }
+        }
+        let canon_root = root.canonical_root();
+        if !proc_link.starts_with(canon_root) || proc_link == canon_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "efivar descriptor escaped canonical sys_root",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_efivar_fd_containment(_root: &SysfsRoot, _file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+fn open_read_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    opts.open(path)
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "efivar path is not a regular file",
+        ));
+    }
+    verify_efivar_fd_containment(root, &file)?;
+    Ok(file)
 }
 
-fn open_write_nofollow(path: &Path) -> io::Result<std::fs::File> {
+fn open_write_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::File> {
     let mut opts = OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    opts.open(path)
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "efivar path is not a regular file",
+        ));
+    }
+    verify_efivar_fd_containment(root, &file)?;
+    Ok(file)
 }
 
 fn read_uniwill_oem_magic_bytes(
     sys_root: &Path,
-) -> Option<([u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN], MuxBootMode)> {
-    let path = sys_root.join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
-    let mut file = open_read_nofollow(&path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+) -> io::Result<Option<([u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN], MuxBootMode)>> {
+    let (root, path) = resolve_efivar_path(sys_root)?;
+    let mut file = match open_read_nofollow(&root, &path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
 
     let mut raw = Vec::with_capacity(UNIWILL_OEM_MAGIC_EFIVAR_LEN + 1);
-    let max_read = (UNIWILL_OEM_MAGIC_EFIVAR_LEN + 1) as u64;
-    (&mut file).take(max_read).read_to_end(&mut raw).ok()?;
+    crate::traits::read_to_end_bounded_eintr(
+        &mut file,
+        &mut raw,
+        UNIWILL_OEM_MAGIC_EFIVAR_LEN,
+        crate::traits::DEFAULT_MAX_EINTR_RETRIES,
+    )?;
     if raw.len() != UNIWILL_OEM_MAGIC_EFIVAR_LEN {
-        return None;
+        return Ok(None);
     }
 
     let mut buf = [0u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN];
     buf.copy_from_slice(&raw);
     if buf[..4] != UNIWILL_OEM_MAGIC_EFIVAR_ATTRS {
-        return None;
+        return Ok(None);
     }
 
     let mode = MuxBootMode::from_raw(u32::from(buf[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET]));
     if mode == MuxBootMode::Unknown {
-        return None;
+        return Ok(None);
     }
 
-    Some((buf, mode))
+    Ok(Some((buf, mode)))
 }
 
 /// Reads the staged/current Display MUX mode from `OemMagicVariable` when valid.
 pub fn read_uniwill_oem_mux_mode(sys_root: &Path) -> Option<MuxBootMode> {
-    read_uniwill_oem_magic_bytes(sys_root).map(|(_, mode)| mode)
+    read_uniwill_oem_magic_bytes(sys_root)
+        .ok()
+        .flatten()
+        .map(|(_, mode)| mode)
 }
 
 #[cfg(target_os = "linux")]
 mod immutable_guard {
     use super::open_read_nofollow;
+    use crate::sysfs::SysfsRoot;
     use std::io;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     const FS_IMMUTABLE_FL: libc::c_int = 0x0000_0010;
@@ -130,13 +209,32 @@ mod immutable_guard {
 
     pub(super) struct ImmutableFlagGuard {
         file: Option<std::fs::File>,
+        dev: u64,
+        ino: u64,
         original_flags: libc::c_int,
         need_restore: bool,
     }
 
     impl ImmutableFlagGuard {
-        pub(super) fn clear_if_set(path: &Path) -> io::Result<Self> {
-            let file = open_read_nofollow(path)?;
+        pub(super) fn dev(&self) -> u64 {
+            self.dev
+        }
+
+        pub(super) fn ino(&self) -> u64 {
+            self.ino
+        }
+
+        pub(super) fn clear_if_set(root: &SysfsRoot, path: &Path) -> io::Result<Self> {
+            let file = open_read_nofollow(root, path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "efivar path is not a regular file",
+                ));
+            }
+            let dev = meta.dev();
+            let ino = meta.ino();
             const MAX_EINTR_RETRIES: usize = 16;
             let mut flags: libc::c_int = 0;
             for attempt in 0..=MAX_EINTR_RETRIES {
@@ -152,6 +250,8 @@ mod immutable_guard {
                 if is_unsupported_flag_ioctl(&err) {
                     return Ok(Self {
                         file: None,
+                        dev,
+                        ino,
                         original_flags: 0,
                         need_restore: false,
                     });
@@ -162,6 +262,8 @@ mod immutable_guard {
             if (flags & FS_IMMUTABLE_FL) == 0 {
                 return Ok(Self {
                     file: None,
+                    dev,
+                    ino,
                     original_flags: flags,
                     need_restore: false,
                 });
@@ -183,6 +285,8 @@ mod immutable_guard {
 
             Ok(Self {
                 file: Some(file),
+                dev,
+                ino,
                 original_flags: flags,
                 need_restore: true,
             })
@@ -236,7 +340,7 @@ pub fn try_write_uniwill_oem_mux_mode(
     let Some(target_raw) = target.to_raw() else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
-    let Some((mut buf, current_oem_mode)) = read_uniwill_oem_magic_bytes(sys_root) else {
+    let Some((mut buf, current_oem_mode)) = read_uniwill_oem_magic_bytes(sys_root)? else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
     let Some(boot_mode) = current_boot_mode else {
@@ -255,13 +359,24 @@ pub fn try_write_uniwill_oem_mux_mode(
     }
 
     buf[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = target_raw as u8;
-    let path = sys_root.join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
+    let (root, path) = resolve_efivar_path(sys_root)?;
 
     #[cfg(target_os = "linux")]
-    let mut flag_guard = immutable_guard::ImmutableFlagGuard::clear_if_set(&path)?;
+    let mut flag_guard = immutable_guard::ImmutableFlagGuard::clear_if_set(&root, &path)?;
 
-    {
-        let mut file = open_write_nofollow(&path)?;
+    let write_res: io::Result<()> = (|| {
+        let mut file = open_write_nofollow(&root, &path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let write_meta = file.metadata()?;
+            if (write_meta.dev(), write_meta.ino()) != (flag_guard.dev(), flag_guard.ino()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "efivar inode changed between immutable flag check and write open",
+                ));
+            }
+        }
         let written =
             crate::traits::retry_eintr_bounded(crate::traits::DEFAULT_MAX_EINTR_RETRIES, || {
                 file.write(&buf)
@@ -274,7 +389,15 @@ pub fn try_write_uniwill_oem_mux_mode(
                 ),
             ));
         }
-    }
+        Ok(())
+    })();
+
+    root.journal().record(
+        &path,
+        format!("mux_boot_mode={target_raw}"),
+        write_res.is_ok(),
+    );
+    write_res?;
 
     #[cfg(target_os = "linux")]
     flag_guard.restore()?;
@@ -398,5 +521,39 @@ mod tests {
             std::os::unix::fs::symlink(&target, &var_path).expect("symlink");
             assert_eq!(read_uniwill_oem_mux_mode(tmp.path()), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_intermediate_efivars_symlink_escape() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_root = tmp.path().join("sys_root");
+        let outside_dir = tmp.path().join("outside_efivars");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let efi_dir = sys_root.join("sys/firmware/efi");
+        fs::create_dir_all(&efi_dir).expect("mkdir efi");
+
+        let outside_var = outside_dir.join("OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593");
+        let original = make_valid_efivar_bytes(3);
+        fs::write(&outside_var, original).expect("write outside efivar");
+
+        std::os::unix::fs::symlink(&outside_dir, efi_dir.join("efivars")).expect("symlink efivars");
+
+        assert_eq!(read_uniwill_oem_mux_mode(&sys_root), None);
+        let write_res = try_write_uniwill_oem_mux_mode(
+            &sys_root,
+            MuxBootMode::DgpuOnly,
+            Some(MuxBootMode::MsHybrid),
+            None,
+        );
+        assert!(
+            write_res.is_err(),
+            "try_write_uniwill_oem_mux_mode must return Err on intermediate symlink escape: {write_res:?}"
+        );
+        assert_eq!(
+            fs::read(&outside_var).expect("read outside efivar"),
+            original,
+            "outside efivar file must remain unmodified"
+        );
     }
 }

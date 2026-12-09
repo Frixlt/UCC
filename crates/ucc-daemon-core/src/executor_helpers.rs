@@ -6,6 +6,7 @@ use ucc_contracts::{
     LifecycleState, OwnershipState,
 };
 
+use crate::executor::ActionExecutor;
 use crate::lease::LeaseError;
 use crate::state::HardwareHealth;
 
@@ -131,5 +132,70 @@ pub(crate) fn map_lease_error(err: LeaseError) -> ActionError {
             ActionError::non_retryable(ActionErrorCode::AuthDenied, err.to_string())
         }
         other => ActionError::non_retryable(ActionErrorCode::ValidationError, other.to_string()),
+    }
+}
+
+/// Returns `true` only for error codes that can arise from an ambiguous/partial hardware I/O
+/// failure (`R5-1`). Deterministic pre-execution rejections (`ValidationError`,
+/// `CapabilityUnavailable`, `AuthDenied`, `StaleRevision`, `QueueFull`, `SafetyRejected`,
+/// `UnsupportedInVersion`, etc.) MUST NEVER be promoted to `ActionOutcome::OutcomeUnknown`.
+#[inline]
+pub(crate) fn is_ambiguous_io_error(err: &ActionError) -> bool {
+    matches!(
+        err.code,
+        ActionErrorCode::HardwareUnavailable
+            | ActionErrorCode::DeadlineExceeded
+            | ActionErrorCode::Unknown
+    )
+}
+
+pub(crate) struct DispatchInFlightGuard<'a> {
+    pub(crate) exec: &'a ActionExecutor,
+    pub(crate) reserved_cas: Option<u64>,
+}
+
+impl Drop for DispatchInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut in_flight = self
+                .exec
+                .dispatch_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rev) = self.reserved_cas {
+                if in_flight.active_cas_rev == Some(rev) {
+                    in_flight.active_cas_rev = None;
+                }
+            } else {
+                in_flight.active_non_cas = in_flight.active_non_cas.saturating_sub(1);
+            }
+            in_flight.waiters > 0
+        };
+        if notify {
+            self.exec.dispatch_cv.notify_all();
+        }
+    }
+}
+
+impl ActionExecutor {
+    /// Enters the non-CAS in-flight barrier, waiting while any CAS operation is active (`W2-03`).
+    /// Must NOT be called while already holding a `DispatchInFlightGuard` or `dispatch_lock`.
+    pub(crate) fn enter_non_cas_in_flight(&self) -> DispatchInFlightGuard<'_> {
+        let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while in_flight.active_cas_rev.is_some() {
+            in_flight.waiters = in_flight.waiters.saturating_add(1);
+            let mut next_guard = self
+                .dispatch_cv
+                .wait(in_flight)
+                .unwrap_or_else(|e| e.into_inner());
+            next_guard.waiters = next_guard.waiters.saturating_sub(1);
+            in_flight = next_guard;
+        }
+        in_flight.active_non_cas = in_flight.active_non_cas.saturating_add(1);
+        drop(in_flight);
+        DispatchInFlightGuard {
+            exec: self,
+            reserved_cas: None,
+        }
     }
 }

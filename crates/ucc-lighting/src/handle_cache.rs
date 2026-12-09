@@ -6,11 +6,19 @@
 
 use crate::transport::LightingError;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 const MAX_OPEN_HANDLES: usize = 16;
 
 type HandleSlot<H> = Arc<Mutex<Option<H>>>;
+
+fn is_slot_empty<H>(slot: &HandleSlot<H>) -> bool {
+    match slot.try_lock() {
+        Ok(g) => g.is_none(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().is_none(),
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
 
 /// Bounded 16-slot per-path cache of lazily opened OS device handles.
 ///
@@ -46,9 +54,7 @@ impl<H> HandleSlotCache<H> {
     fn evict_slot(&self, key: &str, slot: &HandleSlot<H>) {
         let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if map.get(key).is_some_and(|cur| {
-            Arc::ptr_eq(cur, slot)
-                && Arc::strong_count(cur) == 2
-                && cur.try_lock().is_ok_and(|g| g.is_none())
+            Arc::ptr_eq(cur, slot) && Arc::strong_count(cur) == 2 && is_slot_empty(cur)
         }) {
             map.remove(key);
         }
@@ -68,9 +74,7 @@ impl<H> HandleSlotCache<H> {
                 if map.len() >= MAX_OPEN_HANDLES {
                     let empty_keys: Vec<String> = map
                         .iter()
-                        .filter(|(_, v)| {
-                            Arc::strong_count(v) == 1 && v.try_lock().is_ok_and(|g| g.is_none())
-                        })
+                        .filter(|(_, v)| Arc::strong_count(v) == 1 && is_slot_empty(v))
                         .map(|(k, _)| k.clone())
                         .collect();
                     for k in empty_keys {
@@ -96,7 +100,10 @@ impl<H> HandleSlotCache<H> {
             }
         };
 
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock().unwrap_or_else(|e| {
+            slot.clear_poison();
+            e.into_inner()
+        });
         if guard.is_none() {
             match open() {
                 Ok(handle) => *guard = Some(handle),
@@ -119,5 +126,57 @@ impl<H> HandleSlotCache<H> {
             self.evict_slot(key, &slot);
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_slot_is_evicted_after_subsequent_error() {
+        let cache: HandleSlotCache<u32> = HandleSlotCache::default();
+        let cache_clone = cache.clone();
+
+        let join = std::thread::spawn(move || {
+            let _ = cache_clone.with_handle(
+                "dev0",
+                || Ok(1u32),
+                |_handle| -> Result<(), LightingError> {
+                    panic!("simulated panic inside handle operation");
+                },
+            );
+        });
+        assert!(join.join().is_err());
+
+        let res: Result<(), LightingError> = cache.with_handle(
+            "dev0",
+            || Ok(2u32),
+            |_handle| Err(LightingError::Unavailable),
+        );
+        assert!(res.is_err());
+
+        let map = cache.slots.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn is_slot_empty_handles_poisoned_and_would_block() {
+        let slot: HandleSlot<u32> = Arc::new(Mutex::new(None));
+        assert!(is_slot_empty(&slot));
+
+        {
+            let _guard = slot.lock().unwrap();
+            assert!(!is_slot_empty(&slot));
+        }
+
+        let slot_clone = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = slot_clone.lock().unwrap();
+            panic!("poison empty slot");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+        assert!(is_slot_empty(&slot));
     }
 }

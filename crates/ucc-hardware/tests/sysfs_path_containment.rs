@@ -120,3 +120,48 @@ fn contained_write_survives_symlink_swap_after_validation() {
         "{result:?}"
     );
 }
+
+#[test]
+fn exists_rejects_symlinks_and_accepts_regular_files_and_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    fs::create_dir(&root_dir).unwrap();
+
+    let regular_file = root_dir.join("regular_node");
+    fs::write(&regular_file, "ok").unwrap();
+    let subdir = root_dir.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+
+    let internal_link = root_dir.join("internal_symlink");
+    std::os::unix::fs::symlink(&regular_file, &internal_link).unwrap();
+
+    let external_link = root_dir.join("external_passwd_symlink");
+    std::os::unix::fs::symlink("/etc/passwd", &external_link).unwrap();
+
+    let dangling_outside_target = dir.path().join("nonexistent_outside_target");
+    let dangling_link = root_dir.join("dangling_outside_symlink");
+    std::os::unix::fs::symlink(&dangling_outside_target, &dangling_link).unwrap();
+
+    let sysfs = SysfsRoot::custom(&root_dir);
+
+    assert!(
+        sysfs.exists("/regular_node"),
+        "exists must return true for a regular file inside root"
+    );
+    assert!(
+        sysfs.exists("/subdir"),
+        "exists must return true for a regular directory inside root"
+    );
+    assert!(
+        !sysfs.exists("/internal_symlink"),
+        "exists must return false for an internal symlink"
+    );
+    assert!(
+        !sysfs.exists("/external_passwd_symlink"),
+        "exists must return false for an external symlink (/etc/passwd)"
+    );
+    assert!(
+        !sysfs.exists("/dangling_outside_symlink"),
+        "exists must return false for a dangling symlink pointing outside root"
+    );
+}

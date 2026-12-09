@@ -471,8 +471,16 @@ impl TuxedoIoDevice {
     }
 
     /// Checks whether the character device file exists on the filesystem.
+    #[cfg(unix)]
     pub fn is_device_available(path: impl AsRef<Path>) -> bool {
-        std::fs::symlink_metadata(path.as_ref()).is_ok()
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path.as_ref()).is_ok_and(|m| m.file_type().is_char_device())
+    }
+
+    /// Non-Unix stub for [`Self::is_device_available`] (always returns `false`).
+    #[cfg(not(unix))]
+    pub fn is_device_available(_path: impl AsRef<Path>) -> bool {
+        false
     }
 
     // ========================================================================

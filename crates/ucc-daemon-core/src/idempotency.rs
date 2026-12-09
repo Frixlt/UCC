@@ -259,6 +259,15 @@ impl IdempotencyCache {
             entries: records,
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if (payload.len() as u64) > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "idempotency sidecar payload {} exceeds limit {MAX_SIDECAR_BYTES}",
+                    payload.len()
+                ),
+            ));
+        }
 
         ensure_parent_dir_durable(target)?;
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -770,7 +779,10 @@ pub(crate) fn canonical_request_digest(
 
 #[cfg(test)]
 mod tests {
-    use super::{IdempotencyCache, IdempotencyEntry, Sha256, MAX_IDEMPOTENCY_PER_PRINCIPAL};
+    use super::{
+        IdempotencyCache, IdempotencyEntry, Sha256, MAX_IDEMPOTENCY_PER_PRINCIPAL,
+        MAX_SIDECAR_BYTES,
+    };
     use ucc_contracts::{ActionErrorCode, ActionOutcome};
 
     #[test]
@@ -915,5 +927,63 @@ mod tests {
             cache.get("uid:1000", "k-0").is_none(),
             "failed attach_sidecar must not leave partially inserted entries"
         );
+    }
+
+    #[test]
+    fn w2_11_oversized_partially_applied_sidecar_rejected_without_corrupting_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sidecar = tmp.path().join("idem_oversized.json");
+
+        let mut cache = IdempotencyCache::default();
+        assert_eq!(cache.attach_sidecar(sidecar.clone()).expect("attach"), 0);
+
+        let (p_valid, k_valid) = cache
+            .reserve_in_flight("uid:1000", "k-valid".to_string(), [0x11; 32])
+            .expect("reserve valid");
+        cache
+            .commit_completed(
+                p_valid,
+                k_valid,
+                ActionOutcome::OutcomeUnknown { correlation_id: 7 },
+            )
+            .expect("commit valid unresolved entry");
+        let valid_bytes = std::fs::read(&sidecar).expect("read valid sidecar");
+
+        let (p_big, k_big) = cache
+            .reserve_in_flight("uid:1000", "k-oversized".to_string(), [0x22; 32])
+            .expect("reserve oversized");
+        let oversized_blob = "x".repeat(MAX_SIDECAR_BYTES as usize + 1024);
+        let err = cache
+            .commit_completed(
+                p_big,
+                k_big,
+                ActionOutcome::PartiallyApplied {
+                    details: serde_json::json!({ "blob": oversized_blob }),
+                },
+            )
+            .expect_err("sidecar payload exceeding MAX_SIDECAR_BYTES must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        let after_bytes = std::fs::read(&sidecar).expect("read sidecar after failed persist");
+        assert_eq!(
+            after_bytes, valid_bytes,
+            "oversized persist must not overwrite previously valid sidecar on disk"
+        );
+
+        let mut restarted = IdempotencyCache::default();
+        assert_eq!(
+            restarted
+                .attach_sidecar(sidecar)
+                .expect("subsequent attach_sidecar must succeed"),
+            1
+        );
+        assert!(matches!(
+            restarted.get("uid:1000", "k-valid"),
+            Some(IdempotencyEntry::Completed {
+                outcome: ActionOutcome::OutcomeUnknown { correlation_id: 7 },
+                ..
+            })
+        ));
+        assert!(restarted.get("uid:1000", "k-oversized").is_none());
     }
 }

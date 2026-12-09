@@ -3,7 +3,8 @@
 //!
 //! `dispatch_lock` is acquired ONLY for short in-memory admission/CAS checks and is released
 //! BEFORE any blocking `ActionHardwarePort` I/O (`F-11`, `C02`). Domain serialization is
-//! provided by `HardwareArbiter` and per-domain I/O locks (`profile_io_lock`, `fan_curves_io_lock`).
+//! provided by `HardwareArbiter` and per-domain I/O locks (`profile_io_lock`,
+//! `fan_curves_io_lock`, `display_io_lock`, `misc_io_lock`).
 
 #[path = "executor_leases.rs"]
 mod executor_leases;
@@ -20,59 +21,19 @@ use ucc_core::clock::BootTimestamp;
 use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
+    effective_temp_or_base, hardware_unavailable_error, is_ambiguous_io_error, is_profile_mutation,
     journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
+    DispatchInFlightGuard,
 };
 use crate::state::{Observation, TransitionStatus};
 
-/// Returns `true` only for error codes that can arise from an ambiguous/partial hardware I/O
-/// failure (`R5-1`). Deterministic pre-execution rejections (`ValidationError`,
-/// `CapabilityUnavailable`, `AuthDenied`, `StaleRevision`, `QueueFull`, `SafetyRejected`,
-/// `UnsupportedInVersion`, etc.) MUST NEVER be promoted to `ActionOutcome::OutcomeUnknown`.
-#[inline]
-pub(crate) fn is_ambiguous_io_error(err: &ActionError) -> bool {
-    matches!(
-        err.code,
-        ActionErrorCode::HardwareUnavailable
-            | ActionErrorCode::DeadlineExceeded
-            | ActionErrorCode::Unknown
-    )
-}
-
-struct DispatchInFlightGuard<'a> {
-    exec: &'a ActionExecutor,
-    reserved_cas: Option<u64>,
-}
-
-impl Drop for DispatchInFlightGuard<'_> {
-    fn drop(&mut self) {
-        let notify = {
-            let mut in_flight = self
-                .exec
-                .dispatch_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(rev) = self.reserved_cas {
-                if in_flight.active_cas_rev == Some(rev) {
-                    in_flight.active_cas_rev = None;
-                }
-            } else {
-                in_flight.active_non_cas = in_flight.active_non_cas.saturating_sub(1);
-            }
-            in_flight.waiters > 0
-        };
-        if notify {
-            self.exec.dispatch_cv.notify_all();
-        }
-    }
-}
-
 impl ActionExecutor {
-    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`).
+    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`, `W2-02`).
     #[inline]
     pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_unknown_epoch: u64) -> bool {
         is_ambiguous_io_error(err)
-            && self.state_store.load().unknown_outcome_epoch > prev_unknown_epoch
+            && (crate::state::thread_unknown_outcome_epoch() != prev_unknown_epoch
+                || self.state_store.load().applied.durability_unknown)
     }
 
     /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
@@ -273,7 +234,7 @@ impl ActionExecutor {
     ) -> ActionOutcome {
         // Short in-memory admission & atomic CAS/non-CAS barrier reservation under dispatch_lock,
         // released BEFORE hardware I/O (F-11, R5-4, R3-02).
-        let (now_ns, prev_unknown_epoch, reserved_cas) = {
+        let (now_ns, reserved_cas) = {
             let wait_deadline_ns = deadline_awake_ns.unwrap_or_else(|| {
                 self.clock
                     .awake_now()
@@ -336,9 +297,8 @@ impl ActionExecutor {
                         return stale_rev_outcome(exp, snap.published_revision);
                     }
                     let now_ns = self.clock.awake_now().as_nanos();
-                    let prev_unknown_epoch = snap.unknown_outcome_epoch;
                     in_flight.active_cas_rev = Some(exp);
-                    break (now_ns, prev_unknown_epoch, Some(exp));
+                    break (now_ns, Some(exp));
                 } else {
                     if in_flight.active_cas_rev.is_some() {
                         drop(snap);
@@ -366,9 +326,8 @@ impl ActionExecutor {
                         continue;
                     }
                     let now_ns = self.clock.awake_now().as_nanos();
-                    let prev_unknown_epoch = snap.unknown_outcome_epoch;
                     in_flight.active_non_cas = in_flight.active_non_cas.saturating_add(1);
-                    break (now_ns, prev_unknown_epoch, None);
+                    break (now_ns, None);
                 }
             }
         };
@@ -376,6 +335,7 @@ impl ActionExecutor {
             exec: self,
             reserved_cas,
         };
+        let prev_unknown_epoch = crate::state::thread_unknown_outcome_epoch();
 
         let ctx = DispatchContext {
             correlation_id: env.correlation_id,
@@ -392,6 +352,7 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -423,6 +384,7 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let cmd = CoreCommand::SetModeButtonAction {
                     action: action.clone(),
                 };
@@ -457,6 +419,10 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _display_io = self
+                    .display_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = port.set_display_brightness(percent) {
                     if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
@@ -488,6 +454,7 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = port.set_webcam(enabled) {
                     if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
@@ -519,6 +486,7 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = port.set_fn_lock_status(enabled) {
                     if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
@@ -794,7 +762,7 @@ impl ActionExecutor {
             now_ns,
         ) {
             Ok(data) => {
-                self.set_base_profile_id(profile_id);
+                self.set_base_profile_id_inner(profile_id);
                 let post_snap = self.state_store.load();
                 if post_snap.applied.mode_reapply_pending {
                     ActionOutcome::PartiallyApplied {

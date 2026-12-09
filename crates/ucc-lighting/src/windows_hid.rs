@@ -521,9 +521,36 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 }
 
+/// Validates that a Windows HID device interface path is non-empty, contains no interior NUL
+/// characters, and begins with the `\\?\hid#` device interface prefix (ASCII case-insensitive).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn validate_windows_hid_device_path(path: &str) -> Result<(), LightingError> {
+    const HID_PREFIX: &str = r"\\?\hid#";
+    if path.is_empty() {
+        return Err(LightingError::InvalidConfig(
+            "Windows HID device path must not be empty".to_string(),
+        ));
+    }
+    if path.contains('\0') {
+        return Err(LightingError::InvalidConfig(
+            "Windows HID device path must not contain NUL characters".to_string(),
+        ));
+    }
+    let prefix_matches = path
+        .as_bytes()
+        .get(..HID_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(HID_PREFIX.as_bytes()));
+    if !prefix_matches {
+        return Err(LightingError::InvalidConfig(format!(
+            "Windows HID device path must start with {HID_PREFIX}: {path}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win_hid_ffi {
-    use super::{WinHidDeviceRecord, WinHidSysApi};
+    use super::{validate_windows_hid_device_path, WinHidDeviceRecord, WinHidSysApi};
     use crate::handle_cache::HandleSlotCache;
     use crate::transport::LightingError;
     use core::ffi::c_void;
@@ -697,6 +724,7 @@ mod win_hid_ffi {
         }
 
         fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
+            validate_windows_hid_device_path(path)?;
             const STACK_WIDE_CAP: usize = 260;
             let mut stack_buf = [0u16; STACK_WIDE_CAP];
             let mut len = 0usize;
@@ -796,6 +824,7 @@ mod win_hid_ffi {
     #[derive(Debug, Default)]
     pub struct LiveWinHidSysApi {
         open_handles: HandleSlotCache<WinHandleGuard>,
+        known_ids: std::sync::Mutex<std::collections::BTreeMap<String, (u16, u16)>>,
     }
 
     impl LiveWinHidSysApi {
@@ -808,6 +837,7 @@ mod win_hid_ffi {
             path: &str,
             mut op: impl FnMut(&WinHandleGuard) -> Result<T, LightingError>,
         ) -> Result<T, LightingError> {
+            validate_windows_hid_device_path(path)?;
             let key: Cow<'_, str> = if path.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(path.to_ascii_lowercase())
             } else {
@@ -815,7 +845,36 @@ mod win_hid_ffi {
             };
             self.open_handles.with_handle(
                 &key,
-                || WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE),
+                || {
+                    let handle = WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE)?;
+                    let mut attrs = HiddAttributes {
+                        size: size_of::<HiddAttributes>() as u32,
+                        vendor_id: 0,
+                        product_id: 0,
+                        version_number: 0,
+                    };
+                    let attr_ok = unsafe { HidD_GetAttributes(handle.as_raw(), &mut attrs) };
+                    if attr_ok == 0 {
+                        return Err(LightingError::InvalidConfig(format!(
+                            "Opened handle is not a valid HID device: {path}"
+                        )));
+                    }
+                    let expected_id = self
+                        .known_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key.as_ref())
+                        .copied();
+                    if let Some((expected_vid, expected_pid)) = expected_id {
+                        if attrs.vendor_id != expected_vid || attrs.product_id != expected_pid {
+                            return Err(LightingError::InvalidConfig(format!(
+                                "Windows HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {:04X}:{:04X}",
+                                attrs.vendor_id, attrs.product_id
+                            )));
+                        }
+                    }
+                    Ok(handle)
+                },
                 |handle| op(handle),
             )
         }
@@ -935,6 +994,7 @@ mod win_hid_ffi {
 
             const MAX_HID_DEVICES: u32 = 512;
             let mut records = Vec::new();
+            let mut discovered_ids = std::collections::BTreeMap::new();
             let mut detail_buf: Vec<u32> = Vec::new();
             let mut wide_buf: Vec<u16> = Vec::new();
             let mut index: u32 = 0;
@@ -966,11 +1026,16 @@ mod win_hid_ffi {
                     &mut wide_buf,
                 ) {
                     if let Some(rec) = Self::query_device_record(&wide_buf) {
+                        discovered_ids.insert(
+                            rec.path.to_ascii_lowercase(),
+                            (rec.vendor_id, rec.product_id),
+                        );
                         records.push(rec);
                     }
                 }
             }
 
+            *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
             Ok(records)
         }
 
@@ -1036,3 +1101,42 @@ mod win_hid_ffi {
 
 #[cfg(windows)]
 pub use win_hid_ffi::LiveWinHidSysApi;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_windows_hid_device_path_rejects_invalid_paths() {
+        for bad in [
+            "",
+            r"C:\Windows\win.ini",
+            r"\\.\PhysicalDrive0",
+            "\\\\?\\hid#vid_048d\0extra",
+            r"\\?\usb#vid_048d&pid_600b",
+            r"\\?\hid",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_hid_device_path(bad),
+                    Err(LightingError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_windows_hid_device_path_accepts_valid_paths_case_insensitively() {
+        for good in [
+            r"\\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}",
+            r"\\?\HID#VID_048D&PID_600B&MI_01#7&1A2B3C4D&0&0000#{4D1E55B2}",
+            r"\\?\HiD#vid_048d&pid_7000&mi_01#7&5e6f7a8b&0&0000#{4d1e55b2}",
+        ] {
+            assert!(
+                validate_windows_hid_device_path(good).is_ok(),
+                "expected Ok for valid HID path {good:?}"
+            );
+        }
+    }
+}

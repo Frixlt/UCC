@@ -11,6 +11,17 @@ use arc_swap::{ArcSwap, Guard};
 use serde::{Deserialize, Serialize};
 use ucc_contracts::{DiagnosticsFreshnessDto, LifecycleState, OwnershipState};
 
+thread_local! {
+    static THREAD_UNKNOWN_OUTCOME_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the calling thread's monotonic counter of `StateStore` transitions that entered
+/// `Unknown` or `durability_unknown` (`W2-02`).
+#[inline]
+pub(crate) fn thread_unknown_outcome_epoch() -> u64 {
+    THREAD_UNKNOWN_OUTCOME_EPOCH.with(std::cell::Cell::get)
+}
+
 /// Explicit observation provenance wrapper (`M16 §1.3`, `C05`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -655,6 +666,7 @@ impl StateStore {
             || (!prev_transition_unknown && transition_status == TransitionStatus::Unknown)
             || (!prev_durability_unknown && applied_arc.durability_unknown);
         let unknown_outcome_epoch = if entered_unknown {
+            THREAD_UNKNOWN_OUTCOME_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
             prev_unknown_epoch.saturating_add(1)
         } else {
             prev_unknown_epoch

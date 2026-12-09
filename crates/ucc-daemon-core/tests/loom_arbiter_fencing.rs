@@ -55,7 +55,7 @@ fn engage_p0_fence(word: &AtomicU64, target_revoking: bool) -> u64 {
 /// real `HardwareArbiter` fencing protocol: `OwnershipState::Claimed(_)`, `!p0_latch`,
 /// `epoch == expected_epoch`, and `p0_pending == 0`.
 fn non_p0_admitted(word: &AtomicU64, p0_pending: &AtomicUsize, expected_epoch: u64) -> bool {
-    let (ownership, p0_latch, epoch) = unpack_ownership_epoch(word.load(Ordering::SeqCst));
+    let (ownership, p0_latch, epoch) = unpack_ownership_epoch(word.load(Ordering::Acquire));
     matches!(ownership, OwnershipState::Claimed(_))
         && !p0_latch
         && epoch == expected_epoch
@@ -151,6 +151,103 @@ fn run_concurrent_p0_fences_monotonic_epoch_scenario() {
     assert_eq!(epoch, 3);
 }
 
+fn run_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
+    let word = Arc::new(AtomicU64::new(pack_ownership_epoch(
+        OwnershipState::Claimed(1),
+        false,
+        1,
+    )));
+    let p0_pending = Arc::new(AtomicUsize::new(0));
+    let w1 = Arc::clone(&word);
+    let w2 = Arc::clone(&word);
+    let p0_pend = Arc::clone(&p0_pending);
+    let p2_pend = Arc::clone(&p0_pending);
+
+    let p0 = thread::spawn(move || {
+        p0_pend.fetch_add(1, Ordering::AcqRel);
+        let fenced_epoch = engage_p0_fence(&w1, target_revoking);
+        p0_pend.fetch_sub(1, Ordering::AcqRel);
+        fenced_epoch
+    });
+    let p2 = thread::spawn(move || {
+        let (_own_before, _latch_before, epoch_before) =
+            unpack_ownership_epoch(w2.load(Ordering::Acquire));
+        let pending_before = p2_pend.load(Ordering::Acquire);
+        let admitted = non_p0_admitted(&w2, &p2_pend, 1);
+        let (own_after, latch_after, epoch_after) =
+            unpack_ownership_epoch(w2.load(Ordering::Acquire));
+        (
+            epoch_before,
+            pending_before,
+            admitted,
+            own_after,
+            latch_after,
+            epoch_after,
+        )
+    });
+
+    let fenced_epoch = p0.join().expect("p0 thread");
+    let (epoch_before, pending_before, admitted, own_after, latch_after, epoch_after) =
+        p2.join().expect("p2 thread");
+
+    let expected_own = if target_revoking {
+        OwnershipState::Revoking(2)
+    } else {
+        OwnershipState::Fenced(2)
+    };
+
+    assert_eq!(fenced_epoch, 2);
+    assert_eq!(p0_pending.load(Ordering::Acquire), 0);
+    let (final_own, final_latch, final_epoch) =
+        unpack_ownership_epoch(word.load(Ordering::Acquire));
+    assert_eq!(final_own, expected_own);
+    assert!(final_latch);
+    assert_eq!(final_epoch, 2);
+
+    // 1. Once P2 observes the fenced epoch=2 state, `non_p0_admitted` must reject and never regress.
+    if epoch_before != 1 {
+        assert!(
+            !admitted,
+            "P2 must never be admitted after observing fenced epoch=2"
+        );
+        assert_eq!(epoch_after, 2);
+        assert_eq!(own_after, expected_own);
+        assert!(latch_after);
+    }
+    // 2. If P2 observed `p0_pending > 0` before checking admission and still got admitted, its
+    //    `p0_pending.load(Acquire)` must have synchronized with `fetch_sub(1, AcqRel)` after
+    //    `engage_p0_fence`, so the follow-up `word.load(Acquire)` MUST observe fenced epoch=2.
+    if pending_before > 0 && admitted {
+        assert_eq!(
+            epoch_after, 2,
+            "admitting after seeing p0_pending > 0 requires synchronizing with post-fence fetch_sub"
+        );
+        assert_eq!(own_after, expected_own);
+        assert!(latch_after);
+    }
+    // 3. Conversely, if the follow-up load still saw epoch=1, no false admission occurred while
+    //    `p0_pending > 0` was visible.
+    if epoch_after == 1 {
+        assert_eq!(epoch_before, 1);
+        assert_eq!(own_after, OwnershipState::Claimed(1));
+        assert!(!latch_after);
+        if pending_before > 0 {
+            assert!(
+                !admitted,
+                "P2 must not be admitted while p0_pending > 0 and fence is not yet visible"
+            );
+        }
+    } else {
+        assert_eq!(epoch_after, 2);
+        assert_eq!(own_after, expected_own);
+        assert!(latch_after);
+    }
+
+    // After P0 completes (`p0_pending == 0`), both stale epoch=1 and fenced epoch=2 are rejected.
+    assert!(!non_p0_admitted(&word, &p0_pending, 1));
+    assert!(!non_p0_admitted(&word, &p0_pending, 2));
+}
+
 #[test]
 fn loom_p0_vs_p2_fencing_no_split_brain() {
     #[cfg(loom)]
@@ -181,5 +278,20 @@ fn loom_concurrent_p0_fences_strictly_monotonic_epochs() {
     #[cfg(not(loom))]
     for _ in 0..64 {
         run_concurrent_p0_fences_monotonic_epoch_scenario();
+    }
+}
+
+#[test]
+fn loom_p0_pending_and_fence_vs_p2_no_false_admission() {
+    #[cfg(loom)]
+    {
+        loom::model(|| run_p0_pending_and_fence_vs_p2_scenario(false));
+        loom::model(|| run_p0_pending_and_fence_vs_p2_scenario(true));
+    }
+
+    #[cfg(not(loom))]
+    for _ in 0..64 {
+        run_p0_pending_and_fence_vs_p2_scenario(false);
+        run_p0_pending_and_fence_vs_p2_scenario(true);
     }
 }

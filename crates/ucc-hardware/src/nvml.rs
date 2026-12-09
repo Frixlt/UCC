@@ -1939,12 +1939,13 @@ impl NvmlWrapper {
 
     /// Clears cached static NVML metadata for a single PCI BDF (e.g. `"0000:01:00.0"`).
     pub fn invalidate_static_metadata_for_bdf(&self, bdf: &str) {
+        let bdf_key = bdf.to_ascii_lowercase();
         let mut cache = self
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
-        cache.remove(bdf);
+        cache.remove(&bdf_key);
     }
 
     unsafe fn resolve_static_metadata(
@@ -1953,13 +1954,14 @@ impl NvmlWrapper {
         target_bdf: &str,
         last_err: &mut Option<c_uint>,
     ) -> Result<StaticDeviceMetadata, c_uint> {
+        let bdf_key = target_bdf.to_ascii_lowercase();
         let (existing, epoch) = {
             let cache = self
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
-                cache.get(target_bdf).cloned(),
+                cache.get(&bdf_key).cloned(),
                 self.static_metadata_epoch.load(Ordering::Acquire),
             )
         };
@@ -2083,9 +2085,9 @@ impl NvmlWrapper {
                 || meta.default_power_limit_mw.is_some()
                 || meta.max_core_clock_mhz.is_some()
             {
-                cache.insert(target_bdf.to_string(), meta.clone());
+                cache.insert(bdf_key, meta.clone());
             } else {
-                cache.remove(target_bdf);
+                cache.remove(&bdf_key);
             }
         }
         Ok(meta)
@@ -2374,12 +2376,13 @@ impl NvmlWrapper {
                 && current_pstate.is_none()
                 && core_voltage_mv.is_none()
             {
+                let bdf_key = target_bdf.to_ascii_lowercase();
                 let mut cache = self
                     .static_metadata
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
-                cache.remove(target_bdf);
+                cache.remove(&bdf_key);
                 return Err(NvmlError::NvmlCall(
                     last_err.unwrap_or(NVML_ERROR_NOT_SUPPORTED),
                 ));
@@ -2416,13 +2419,14 @@ impl NvmlWrapper {
         target_bdf: &str,
     ) -> Result<NvmlTelemetry, NvmlError> {
         unsafe {
+            let bdf_key = target_bdf.to_ascii_lowercase();
             let (cached_name, epoch) = {
                 let cache = self
                     .static_metadata
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 (
-                    cache.get(target_bdf).and_then(|meta| meta.name.clone()),
+                    cache.get(&bdf_key).and_then(|meta| meta.name.clone()),
                     self.static_metadata_epoch.load(Ordering::Acquire),
                 )
             };
@@ -2444,8 +2448,7 @@ impl NvmlWrapper {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if self.static_metadata_epoch.load(Ordering::Acquire) == epoch {
-                            cache.entry(target_bdf.to_string()).or_default().name =
-                                Some(parsed.clone());
+                            cache.entry(bdf_key).or_default().name = Some(parsed.clone());
                         }
                     }
                     parsed.unwrap_or_else(|| "NVIDIA GPU".to_string())
@@ -2459,7 +2462,7 @@ impl NvmlWrapper {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if self.static_metadata_epoch.load(Ordering::Acquire) == epoch {
-                            cache.entry(target_bdf.to_string()).or_default().name = Some(None);
+                            cache.entry(bdf_key).or_default().name = Some(None);
                         }
                     }
                     "NVIDIA GPU".to_string()
@@ -3236,6 +3239,170 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 .unwrap();
             assert_eq!(snap3.temperature_c, Some(48));
             assert_eq!(wrapper.device_count(), 1);
+        }
+
+        #[test]
+        fn static_metadata_cache_normalizes_bdf_case_for_lookup_and_invalidation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let log_path = tmp.path().join("events.log");
+            let log_str = log_path.to_str().unwrap();
+
+            let c_src = format!(
+                r#"
+#include <stdio.h>
+
+static void log_event(const char *ev) {{
+    FILE *f = fopen("{log_str}", "a");
+    if (f) {{
+        fprintf(f, "%s\n", ev);
+        fclose(f);
+    }}
+}}
+
+typedef struct {{ unsigned int gpu; unsigned int memory; }} nvmlUtilization_t;
+typedef struct {{ unsigned long long total; unsigned long long free; unsigned long long used; }} nvmlMemory_t;
+
+unsigned int nvmlInit_v2(void) {{ return 0; }}
+unsigned int nvmlShutdown(void) {{ return 0; }}
+unsigned int nvmlDeviceGetCount_v2(unsigned int *count) {{ *count = 1; return 0; }}
+unsigned int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) {{
+    *dev = (void *)(unsigned long)(idx + 1);
+    return 0;
+}}
+unsigned int nvmlDeviceGetHandleByPciBusId_v2(const char *bdf, void **dev) {{
+    (void)bdf;
+    *dev = (void *)0x1;
+    return 0;
+}}
+unsigned int nvmlDeviceGetName(void *dev, char *name, unsigned int len) {{
+    (void)dev;
+    log_event("get_name");
+    snprintf(name, len, "Mock Hex BDF GPU");
+    return 0;
+}}
+unsigned int nvmlDeviceGetTemperature(void *dev, unsigned int sensor, unsigned int *temp) {{
+    (void)dev; (void)sensor;
+    *temp = 50;
+    return 0;
+}}
+unsigned int nvmlDeviceGetPowerUsage(void *dev, unsigned int *power) {{
+    (void)dev;
+    *power = 20000;
+    return 0;
+}}
+unsigned int nvmlDeviceGetEnforcedPowerLimit(void *dev, unsigned int *limit) {{
+    (void)dev;
+    *limit = 115000;
+    return 0;
+}}
+unsigned int nvmlDeviceGetPowerManagementLimitConstraints(void *dev, unsigned int *min, unsigned int *max) {{
+    (void)dev;
+    *min = 15000;
+    *max = 150000;
+    return 0;
+}}
+unsigned int nvmlDeviceSetPowerManagementLimit(void *dev, unsigned int limit) {{
+    (void)dev; (void)limit;
+    return 0;
+}}
+unsigned int nvmlDeviceGetUtilizationRates(void *dev, nvmlUtilization_t *util) {{
+    (void)dev;
+    util->gpu = 10;
+    util->memory = 5;
+    return 0;
+}}
+unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
+    (void)dev;
+    mem->total = 8ULL * 1024 * 1024 * 1024;
+    mem->used = 1ULL * 1024 * 1024 * 1024;
+    mem->free = mem->total - mem->used;
+    return 0;
+}}
+"#
+            );
+
+            struct StaticBdfProbe;
+            impl WindowsD3ColdProbe for StaticBdfProbe {
+                fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+                    Ok(vec![WindowsGpuPowerEntry {
+                        bdf: "0000:0a:00.0".to_string(),
+                        status: GpuRuntimeStatus::Active,
+                    }])
+                }
+            }
+
+            let so_path = compile_mock_so(tmp.path(), "nvml_bdf_case", &c_src);
+            let guard = NvidiaPowerGuard::with_windows_probe(Arc::new(StaticBdfProbe));
+
+            let wrapper = unsafe { NvmlWrapper::with_library_path(guard, &so_path) }.unwrap();
+
+            // Populate cache using uppercase hex BDF; stored under normalized lowercase key.
+            let snap1 = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:0A:00.0")
+                .unwrap();
+            assert_eq!(snap1.name.as_deref(), Some("Mock Hex BDF GPU"));
+            assert_eq!(
+                read_log_lines(&log_path)
+                    .iter()
+                    .filter(|e| *e == "get_name")
+                    .count(),
+                1
+            );
+            assert!(wrapper
+                .static_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("0000:0a:00.0"));
+
+            // Lowercase lookup hits the same cache entry without re-querying NVML.
+            let snap2 = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:0a:00.0")
+                .unwrap();
+            assert_eq!(snap2.name.as_deref(), Some("Mock Hex BDF GPU"));
+            assert_eq!(
+                read_log_lines(&log_path)
+                    .iter()
+                    .filter(|e| *e == "get_name")
+                    .count(),
+                1
+            );
+
+            // Invalidate using lowercase BDF clears the entry cached under uppercase BDF.
+            wrapper.invalidate_static_metadata_for_bdf("0000:0a:00.0");
+            assert!(wrapper
+                .static_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty());
+
+            // Repopulate under lowercase BDF, then invalidate with uppercase BDF.
+            let _ = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:0a:00.0")
+                .unwrap();
+            assert_eq!(
+                read_log_lines(&log_path)
+                    .iter()
+                    .filter(|e| *e == "get_name")
+                    .count(),
+                2
+            );
+            wrapper.invalidate_static_metadata_for_bdf("0000:0A:00.0");
+            assert!(wrapper
+                .static_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty());
+
+            let _ = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:0A:00.0")
+                .unwrap();
+            assert_eq!(
+                read_log_lines(&log_path)
+                    .iter()
+                    .filter(|e| *e == "get_name")
+                    .count(),
+                3
+            );
         }
     }
 }
