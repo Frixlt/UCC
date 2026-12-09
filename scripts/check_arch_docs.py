@@ -1124,11 +1124,11 @@ def _get_git_head_revision(repo_root: Path) -> str | None:
     return None
 
 
-_GIT_HEAD_CACHE_KEY = "__head_sha__"
+_GIT_HEAD_CACHE_KEY: object = object()
 
 
 def _get_git_head_revision_cached(
-    repo_root: Path, cache: dict[str, object]
+    repo_root: Path, cache: dict[object, object]
 ) -> str | None:
     if _GIT_HEAD_CACHE_KEY not in cache:
         cache[_GIT_HEAD_CACHE_KEY] = _get_git_head_revision(repo_root)
@@ -1136,7 +1136,7 @@ def _get_git_head_revision_cached(
     return val if isinstance(val, str) else None
 
 
-def _verify_git_head_revision(repo_root: Path, revision: str, cache: dict[str, object]) -> bool:
+def _verify_git_head_revision(repo_root: Path, revision: str, cache: dict[object, object]) -> bool:
     """Verify exact equality with `git rev-parse HEAD` (fail-closed; no silent ancestor fallback)."""
     if revision in cache:
         return bool(cache[revision])
