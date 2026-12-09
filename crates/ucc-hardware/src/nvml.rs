@@ -1184,20 +1184,46 @@ pub struct NvmlWrapper {
 /// `<ProgramFiles>\NVIDIA Corporation\NVSMI\nvml.dll`) without falling back to bare
 /// `"nvml.dll"` to prevent DLL search-order hijacking when `uccd` runs as `LocalSystem`,
 /// deduplicating entries case-insensitively while preserving order.
+fn sanitize_windows_trusted_root<'a>(raw: Option<&'a str>, default: &'a str) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default.to_string();
+    };
+    if trimmed.contains('\0') || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return default.to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return default.to_string();
+    }
+    let rest = trimmed[3..].trim_end_matches(['\\', '/']);
+    let mut segments = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.contains(':') {
+            return default.to_string();
+        }
+        segments.push(seg);
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    if segments.is_empty() {
+        format!("{drive}:")
+    } else {
+        format!("{drive}:\\{}", segments.join("\\"))
+    }
+}
+
 pub fn windows_nvml_candidate_paths(
     system_root: Option<&str>,
     program_files: Option<&str>,
 ) -> Vec<String> {
-    let sys_root = system_root
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(r"C:\Windows")
-        .trim_end_matches(['\\', '/']);
-    let prog_files = program_files
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(r"C:\Program Files")
-        .trim_end_matches(['\\', '/']);
+    let sys_root = sanitize_windows_trusted_root(system_root, r"C:\Windows");
+    let prog_files = sanitize_windows_trusted_root(program_files, r"C:\Program Files");
 
     let raw = [
         format!(r"{sys_root}\System32\nvml.dll"),
@@ -1217,11 +1243,7 @@ pub fn windows_nvml_candidate_paths(
 /// Builds the trusted absolute Windows path to `nvapi64.dll` under `<SystemRoot>\System32`
 /// to avoid bare relative DLL search-order hijacking when running as `LocalSystem`.
 pub fn windows_nvapi_candidate_path(system_root: Option<&str>) -> String {
-    let sys_root = system_root
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(r"C:\Windows")
-        .trim_end_matches(['\\', '/']);
+    let sys_root = sanitize_windows_trusted_root(system_root, r"C:\Windows");
     format!(r"{sys_root}\System32\nvapi64.dll")
 }
 
@@ -3425,5 +3447,40 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 3
             );
         }
+    }
+
+    #[test]
+    fn w7_05_windows_dll_candidate_paths_reject_untrusted_roots() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "Windows",
+            r"\\attacker\share",
+            "//attacker/share",
+            r"C:\Windows\..\Temp",
+            r"C:\Windows\.\System32",
+            "C:\\Windows\0evil",
+            "1:\\Windows",
+            "C:Windows",
+        ] {
+            assert_eq!(
+                windows_nvapi_candidate_path(Some(bad)),
+                r"C:\Windows\System32\nvapi64.dll",
+                "nvapi must fall back on untrusted root {bad:?}"
+            );
+            assert_eq!(
+                windows_nvml_candidate_paths(Some(bad), Some(bad)),
+                vec![
+                    r"C:\Windows\System32\nvml.dll".to_string(),
+                    r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
+                ],
+                "nvml must fall back on untrusted roots {bad:?}"
+            );
+        }
+        assert_eq!(
+            windows_nvapi_candidate_path(Some(r"D:\WinSys\")),
+            r"D:\WinSys\System32\nvapi64.dll"
+        );
     }
 }

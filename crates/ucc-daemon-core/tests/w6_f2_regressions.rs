@@ -476,3 +476,257 @@ fn w6_11_renew_dual_awake_lease_does_not_overflow_on_large_boot_ns() {
         "failed Boot renewal must leave deadline unchanged"
     );
 }
+
+// ===========================================================================
+// W7-01: StaleRev reconcile_with_winner failure persists CompensationUnknown
+// (not premature Compensated), keeping resource in unresolved_resources until
+// a subsequent durable Committed tx covers it.
+// ===========================================================================
+#[test]
+fn w7_01_stale_rev_reconcile_failure_keeps_resource_unresolved_until_reapplied() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome, WriteState};
+    use ucc_daemon_core::{
+        HardwareDomain, PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal,
+        TxRequest, TxStep,
+    };
+
+    struct StaleReconcileFailStep {
+        key: &'static str,
+    }
+    impl TxStep for StaleReconcileFailStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.key)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(1))
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(2)
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(2),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::StaleRev { actual_rev: 3 }
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Err(StepError::ApplyError("ec reconcile failed".to_string()))
+        }
+    }
+    struct FailSecondStep;
+    impl TxStep for FailSecondStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("cpu:governor")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::SysfsCpu
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(1)
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Err(StepError::ApplyError("apply fail".to_string()))
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+    struct OkStep {
+        key: &'static str,
+    }
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.key)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(1))
+        }
+        fn planned_target(&self) -> ResourceValue {
+            ResourceValue::U64(3)
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(3),
+            })
+        }
+        fn verify_readback(&self, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(&self, _: &ResourceValue, _: &ResourceValue, _: u64) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(&self, _: u64, _: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ucc_w7_01_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let journal_path = tmp_dir.join("tx.journal");
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::new(TxJournal::new(&journal_path)));
+
+    let report = engine.execute(
+        TxRequest {
+            generation: 1,
+            target_profile_id: "perf".to_string(),
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            software_only: false,
+            read_only_preview: false,
+            steps: vec![
+                Box::new(StaleReconcileFailStep { key: "ec:tdp" }),
+                Box::new(FailSecondStep),
+            ],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert_eq!(report.outcome, TxOutcome::Unknown);
+    assert_eq!(report.entries[0].state, WriteState::CompensationUnknown);
+
+    // Replay from disk: tx must be unresolved on disk.
+    let replayed_journal = TxJournal::new(&journal_path);
+    let replay_rep = replayed_journal.replay_and_recover().expect("replay");
+    assert_eq!(replay_rep.unresolved_tx_ids.len(), 1);
+
+    // Restart engine on the same journal: applying an UNRELATED resource must NOT clear flags.
+    let store2 = running_store();
+    let engine2 =
+        ProfileTxEngine::new(Arc::clone(&store2), Arc::new(TxJournal::new(&journal_path)));
+    assert!(store2.load().applied.mode_reapply_pending);
+    let _ = engine2.execute(
+        TxRequest {
+            generation: 2,
+            target_profile_id: "quiet".to_string(),
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            software_only: false,
+            read_only_preview: false,
+            steps: vec![Box::new(OkStep { key: "ec:other" })],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(
+        store2.load().applied.mode_reapply_pending,
+        "unrelated resource must not clear mode_reapply_pending"
+    );
+
+    // Applying the unresolved resource ("ec:tdp") durably clears both in-memory and on-disk state.
+    let _ = engine2.execute(
+        TxRequest {
+            generation: 3,
+            target_profile_id: "balanced".to_string(),
+            expected_resource_rev: 0,
+            now_awake_ns: 3_000,
+            software_only: false,
+            read_only_preview: false,
+            steps: vec![Box::new(OkStep { key: "ec:tdp" })],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(!store2.load().applied.mode_reapply_pending);
+    let final_journal = TxJournal::new(&journal_path);
+    let final_rep = final_journal.replay_and_recover().expect("final replay");
+    assert!(
+        final_rep.unresolved_tx_ids.is_empty(),
+        "expected resolved tx, got {:?}",
+        final_rep.unresolved_tx_ids
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+// ===========================================================================
+// W7-04: finish_temp_profile_acquire returns post-reconciliation generation
+// and effective_profile_id when lease expires mid-I/O.
+// ===========================================================================
+#[test]
+fn w7_04_finish_temp_profile_acquire_reports_post_reconcile_generation_and_profile() {
+    struct AdvanceClockOnApplyPort {
+        clock: Arc<MockDeterministicClock>,
+    }
+    impl ActionHardwarePort for AdvanceClockOnApplyPort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            // Expire the 500ms lease while hardware I/O is in flight.
+            self.clock.advance_awake(std::time::Duration::from_secs(1));
+            self.clock.advance_boot(std::time::Duration::from_secs(1));
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let lease_mgr = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x74; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    let port = Arc::new(AdvanceClockOnApplyPort {
+        clock: Arc::clone(&clock),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&lease_mgr),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        port,
+    );
+
+    let resp = exec.execute(make_env(
+        704,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+        }),
+    ));
+
+    let post_snap = store.load();
+    assert_eq!(post_snap.desired.active_profile_id, "default");
+    match resp.outcome {
+        ActionOutcome::Applied { generation, data } => {
+            assert_eq!(generation, post_snap.published_revision);
+            assert_eq!(data["effective_profile_id"], "default");
+        }
+        other => panic!("expected Applied with post-reconcile state, got {other:?}"),
+    }
+}

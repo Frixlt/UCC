@@ -265,10 +265,17 @@ impl ThermalSafetyPolicy {
     /// Returns `Some(floor_speed)` when `temp_c` breaches `critical_temp_c` or `emergency_temp_c`.
     #[must_use]
     pub const fn evaluate_raw_emergency_floor(&self, temp_c: i32) -> Option<u8> {
-        if temp_c >= self.emergency_temp_c {
-            Some(self.emergency_min_speed_percent)
-        } else if temp_c >= self.critical_temp_c {
-            Some(self.critical_min_speed_percent)
+        let p = Self::new(
+            self.critical_temp_c,
+            self.emergency_temp_c,
+            self.critical_min_speed_percent,
+            self.emergency_min_speed_percent,
+            self.hysteresis_deg,
+        );
+        if temp_c >= p.emergency_temp_c {
+            Some(p.emergency_min_speed_percent)
+        } else if temp_c >= p.critical_temp_c {
+            Some(p.critical_min_speed_percent)
         } else {
             None
         }

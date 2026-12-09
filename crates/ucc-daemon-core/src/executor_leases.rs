@@ -147,19 +147,27 @@ impl ActionExecutor {
         {
             self.mark_reconcile_partial_degraded();
         }
+        let post_snap = self.state_store.load();
+        let (final_rev, final_effective_id) = if !committed_profile && profile_changed {
+            (
+                post_snap.published_revision,
+                post_snap.desired.active_profile_id.clone(),
+            )
+        } else {
+            (rev, effective_id)
+        };
         let data = if include_effective_in_data {
             json!({
                 "lease_id": handle.lease_id,
-                "effective_profile_id": effective_id,
+                "effective_profile_id": final_effective_id,
             })
         } else {
             json!({ "lease_id": handle.lease_id })
         };
-        let post_snap = self.state_store.load();
         if profile_changed && post_snap.applied.mode_reapply_pending {
             ActionOutcome::PartiallyApplied {
                 details: json!({
-                    "generation": rev,
+                    "generation": final_rev,
                     "mode_reapply_pending": true,
                     "transition_status": post_snap.transition_status.as_str(),
                     "data": data,
@@ -167,7 +175,7 @@ impl ActionExecutor {
             }
         } else {
             ActionOutcome::Applied {
-                generation: rev,
+                generation: final_rev,
                 data,
             }
         }

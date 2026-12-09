@@ -653,26 +653,28 @@ impl ProfileTxEngine {
                 CasOutcome::StaleRev { actual_rev } => {
                     // F-09 / C04: StaleRev -> reconcile_with_winner + Superseded outcome
                     // WITHOUT falsely degrading HardwareHealth::Degraded.
-                    // Persist DAG-legal `CompensationPending -> Compensated` for this op_id
-                    // (strict 11-state C05 DAG) while recording `WriteState::Superseded` in
-                    // the report and in the tx-level barrier (`OpId(0)`).
-                    let mut journal_entry = entries[idx].clone();
-                    journal_entry.state = WriteState::Compensated;
-                    entries[idx].state = WriteState::Superseded;
+                    // Reconcile BEFORE persisting the terminal op state so a crash leaves
+                    // `CompensationPending` and a reconcile failure records `CompensationUnknown`.
                     any_superseded = true;
-                    if self.journal.append_durable(tx_id, &journal_entry).is_err() {
-                        journal_write_degraded = true;
-                    }
                     let winner_gen = self
                         .latest_profile_gen
                         .load(Ordering::Acquire)
                         .max(actual_rev);
+                    let mut journal_entry = entries[idx].clone();
                     if steps[idx]
                         .reconcile_with_winner(winner_gen, &entries[idx].baseline_value)
-                        .is_err()
+                        .is_ok()
                     {
+                        journal_entry.state = WriteState::Compensated;
+                        entries[idx].state = WriteState::Superseded;
+                    } else {
+                        journal_entry.state = WriteState::CompensationUnknown;
+                        entries[idx].state = WriteState::CompensationUnknown;
                         any_compensation_failure = true;
                         unknown_domains.push(steps[idx].domain());
+                    }
+                    if self.journal.append_durable(tx_id, &journal_entry).is_err() {
+                        journal_write_degraded = true;
                     }
                     continue;
                 }
