@@ -387,6 +387,12 @@ stderr: {}",
     })?;
 
     let inventory = parse_workspace_inventory_json(&json)?;
+    validate_workspace_inventory(&inventory)?;
+
+    Ok(inventory)
+}
+
+pub(crate) fn validate_workspace_inventory(inventory: &WorkspaceInventory) -> Result<(), String> {
     check_existing_ancestors_no_symlinks(&inventory.workspace_root, "workspace_root")?;
     if !check_dir_not_symlink(&inventory.workspace_root)? {
         return Err(format!(
@@ -435,8 +441,7 @@ stderr: {}",
             }
         }
     }
-
-    Ok(inventory)
+    Ok(())
 }
 
 fn validate_workspace_member_path(
@@ -533,22 +538,23 @@ pub fn run_semantic_clippy_check(
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
-    run_semantic_clippy_check_impl(
-        manifest_path,
-        clippy_conf_dir,
-        extra_args,
-        target_dir,
-        false,
-    )
+    run_semantic_clippy_check_impl(manifest_path, clippy_conf_dir, extra_args, target_dir, None)
 }
 
 pub(crate) fn run_semantic_clippy_check_with_preloaded_inventory(
     manifest_path: &Path,
     clippy_conf_dir: &Path,
+    inventory: &WorkspaceInventory,
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
-    run_semantic_clippy_check_impl(manifest_path, clippy_conf_dir, extra_args, target_dir, true)
+    run_semantic_clippy_check_impl(
+        manifest_path,
+        clippy_conf_dir,
+        extra_args,
+        target_dir,
+        Some(inventory),
+    )
 }
 
 fn run_semantic_clippy_check_impl(
@@ -556,7 +562,7 @@ fn run_semantic_clippy_check_impl(
     clippy_conf_dir: &Path,
     extra_args: &[&str],
     target_dir: &Path,
-    inventory_already_validated: bool,
+    preloaded_inventory: Option<&WorkspaceInventory>,
 ) -> Result<(), String> {
     if !check_file_not_symlink(manifest_path)? {
         return Err(format!(
@@ -609,7 +615,40 @@ fn run_semantic_clippy_check_impl(
             ));
         }
     }
-    if !inventory_already_validated {
+    if let Some(inventory) = preloaded_inventory {
+        validate_workspace_inventory(inventory)?;
+        if inventory.packages.is_empty() {
+            return Err(format!(
+                "preloaded workspace inventory for {} has no packages",
+                manifest_path.display()
+            ));
+        }
+        let manifest_dir = manifest_path.parent().ok_or_else(|| {
+            format!(
+                "manifest path has no parent directory: {}",
+                manifest_path.display()
+            )
+        })?;
+        let expected_root = fs::canonicalize(manifest_dir).map_err(|err| {
+            format!(
+                "failed to canonicalize manifest directory {}: {err}",
+                manifest_dir.display()
+            )
+        })?;
+        let actual_root = fs::canonicalize(&inventory.workspace_root).map_err(|err| {
+            format!(
+                "failed to canonicalize preloaded workspace_root {}: {err}",
+                inventory.workspace_root.display()
+            )
+        })?;
+        if actual_root != expected_root {
+            return Err(format!(
+                "preloaded workspace inventory root {} does not match manifest directory {}",
+                actual_root.display(),
+                expected_root.display()
+            ));
+        }
+    } else {
         let _inventory = load_workspace_inventory(manifest_path)?;
     }
 

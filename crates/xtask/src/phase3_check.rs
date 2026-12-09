@@ -3775,7 +3775,7 @@ pub fn run_tools_semantic_clippy_check(
 /// `tools/Cargo.toml` workspace inventory to avoid invoking `cargo metadata` twice.
 pub fn run_tools_semantic_clippy_check_with_inventory(
     repo_root: &Path,
-    _tools_inventory: &WorkspaceInventory,
+    tools_inventory: &WorkspaceInventory,
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
@@ -3796,6 +3796,7 @@ pub fn run_tools_semantic_clippy_check_with_inventory(
     run_semantic_clippy_check_with_preloaded_inventory(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),
+        tools_inventory,
         extra_args,
         target_dir,
     )
@@ -6352,6 +6353,96 @@ status = "verified"
         assert_eq!(
             rep.targets[2].production_callers, 0,
             "custom_dir/sub.rs must be excluded"
+        );
+    }
+
+    #[test]
+    fn tools_semantic_clippy_with_inventory_rejects_empty_mismatched_and_escaped_inventories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let crate_dir = tools_dir.join("dummy");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"dummy\"]\n",
+        )
+        .unwrap();
+        fs::write(tools_dir.join("clippy.toml"), "disallowed-types = []\n").unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let target_dir = tmp.path().join("target-check");
+
+        // 1. Empty packages list must fail closed.
+        let empty_inv = WorkspaceInventory {
+            workspace_root: tools_dir.clone(),
+            packages: Vec::new(),
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &empty_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("has no packages"),
+            "expected empty inventory rejection, got: {err}"
+        );
+
+        // 2. Mismatched workspace_root (repo root instead of tools/) must fail closed.
+        let mismatched_inv = WorkspaceInventory {
+            workspace_root: tmp.path().to_path_buf(),
+            packages: vec![crate::arch_check::PackageInventory {
+                name: "dummy".to_string(),
+                manifest_path: crate_dir.join("Cargo.toml"),
+                crate_root: crate_dir.clone(),
+                features: Vec::new(),
+                targets: vec![crate::arch_check::TargetInventory {
+                    name: "dummy".to_string(),
+                    kinds: vec!["lib".to_string()],
+                    src_path: crate_dir.join("src/lib.rs"),
+                }],
+            }],
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &mismatched_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("does not match manifest directory"),
+            "expected mismatched workspace_root rejection, got: {err}"
+        );
+
+        // 3. Member manifest outside tools/ workspace_root must fail closed.
+        let outside_manifest = tmp.path().join("Cargo.toml");
+        fs::write(&outside_manifest, "[workspace]\n").unwrap();
+        let escaped_inv = WorkspaceInventory {
+            workspace_root: tools_dir.clone(),
+            packages: vec![crate::arch_check::PackageInventory {
+                name: "escaped".to_string(),
+                manifest_path: outside_manifest,
+                crate_root: tmp.path().to_path_buf(),
+                features: Vec::new(),
+                targets: Vec::new(),
+            }],
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &escaped_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside workspace root"),
+            "expected escaped manifest rejection, got: {err}"
         );
     }
 }
