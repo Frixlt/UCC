@@ -7184,6 +7184,9 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
 fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -> bool {
     let bytes = prod_masked.as_bytes();
     let mut pos = citation_abs;
+    if pos >= 2 && bytes[pos - 2] == b'r' && bytes[pos - 1] == b'#' {
+        pos -= 2;
+    }
     while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
         pos -= 1;
     }
@@ -7254,34 +7257,35 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
         while right_ws < bytes.len() && bytes[right_ws].is_ascii_whitespace() {
             right_ws += 1;
         }
-        if left_ws > 0
-            && bytes[left_ws - 1] == b'('
-            && right_ws < bytes.len()
-            && bytes[right_ws] == b')'
-        {
-            if prod_masked[..left_ws - 1]
-                .trim_end()
-                .ends_with("addr_of_mut!")
-            {
-                return true;
+        if left_ws > 0 && right_ws < bytes.len() {
+            let pair = (bytes[left_ws - 1], bytes[right_ws]);
+            if matches!(pair, (b'(', b')') | (b'[', b']') | (b'{', b'}')) {
+                if prod_masked[..left_ws - 1]
+                    .trim_end()
+                    .ends_with("addr_of_mut!")
+                {
+                    return true;
+                }
+                if pair == (b'(', b')') {
+                    pos = left_ws - 1;
+                    right = right_ws + 1;
+                    continue;
+                }
             }
-            pos = left_ws - 1;
-            right = right_ws + 1;
-        } else {
-            break;
         }
+        break;
     }
 
     let mut prefix_start = pos;
     let mut scan = pos;
     while scan > 0 {
         let b = bytes[scan - 1];
-        if matches!(b, b';' | b',' | b'=' | b'{' | b'}') {
+        if matches!(b, b';' | b',' | b'=' | b'}') {
             break;
         }
-        if b == b'(' {
-            let before_paren = prod_masked[..scan - 1].trim_end();
-            if before_paren.ends_with("addr_of_mut!") {
+        if matches!(b, b'(' | b'[' | b'{') {
+            let before_delim = prod_masked[..scan - 1].trim_end();
+            if before_delim.ends_with("addr_of_mut!") {
                 return true;
             }
             break;
@@ -7962,7 +7966,11 @@ fn scan_safety_contract_source_preprocessed(
                                                     while la > 0 && angle_depth > 0 {
                                                         la -= 1;
                                                         match mbytes[la] {
-                                                            b'>' => angle_depth += 1,
+                                                            b'>' if la == 0
+                                                                || mbytes[la - 1] != b'-' =>
+                                                            {
+                                                                angle_depth += 1
+                                                            }
                                                             b'<' => angle_depth -= 1,
                                                             _ => {}
                                                         }
@@ -7989,7 +7997,11 @@ fn scan_safety_contract_source_preprocessed(
                                                         }
                                                     }
                                                 }
-                                                if pre > 0 && is_ident_continue(mbytes[pre - 1]) {
+                                                if pre > 0 && mbytes[pre - 1] == b'*' {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
                                                     let mut w_start = pre;
                                                     while w_start > 0
                                                         && is_ident_continue(mbytes[w_start - 1])
@@ -8040,7 +8052,11 @@ fn scan_safety_contract_source_preprocessed(
                                                                     {
                                                                         la -= 1;
                                                                         match mbytes[la] {
-                                                                            b'>' => {
+                                                                            b'>' if la == 0
+                                                                                || mbytes
+                                                                                    [la - 1]
+                                                                                    != b'-' =>
+                                                                            {
                                                                                 angle_depth += 1
                                                                             }
                                                                             b'<' => {
@@ -8131,12 +8147,8 @@ fn scan_safety_contract_source_preprocessed(
                         continue;
                     }
                     if b == b'<' {
-                        if depth > min_depth {
-                            just_closed_enclosing = false;
-                            p_after += 1;
-                            continue;
-                        }
-                        // Allow turbofish generic arguments in sibling patterns, e.g. `S::<u8> { a }`.
+                        // Allow turbofish generic arguments in sibling patterns (both top-level and
+                        // nested, e.g. `S::<u8> { a }`, `(S::<'_> { a }, b)`, `S::<fn() -> u8> { a }`).
                         let mut prev = p_after;
                         while prev > 0 && mbytes[prev - 1].is_ascii_whitespace() {
                             prev -= 1;
@@ -8147,12 +8159,19 @@ fn scan_safety_contract_source_preprocessed(
                             while p_after < mbytes.len() && angle_depth > 0 {
                                 match mbytes[p_after] {
                                     b'<' => angle_depth += 1,
-                                    b'>' => angle_depth -= 1,
+                                    b'>' if p_after == 0 || mbytes[p_after - 1] != b'-' => {
+                                        angle_depth -= 1
+                                    }
                                     _ => {}
                                 }
                                 p_after += 1;
                             }
                             just_closed_enclosing = false;
+                            continue;
+                        }
+                        if depth > min_depth {
+                            just_closed_enclosing = false;
+                            p_after += 1;
                             continue;
                         }
                         break;
@@ -8165,7 +8184,7 @@ fn scan_safety_contract_source_preprocessed(
                     if depth > min_depth
                         && matches!(
                             b,
-                            b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'>'
+                            b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'>' | b'='
                         )
                     {
                         // Inside a sibling's nested index/expression (e.g. `arr[i as usize + 1]`).
@@ -14517,6 +14536,49 @@ struct Fields {
         assert!(
             good_violations.is_empty(),
             "dereferenced free/associated/turbofish calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_citation_turbofish_arrow_nested_raw_addr_of_mut_and_paren_deref() {
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S<u8>, arr: &mut [u32], a: u32, b: u32) {
+                let mut x = 0;
+                (inv.citation, S::<fn() -> u8> { a: x }) = ("", s);
+                (inv.citation, (S::<'_> { a: x }, x)) = ("", (s, 1));
+                (inv.citation, (S::<[u8; 4]> { a: x }, x)) = ("", (s, 1));
+                let _p1 = &mut inv.r#citation;
+                let _p2 = &mut (inv.r#citation);
+                let _p3 = &raw mut (inv.r#citation);
+                let _p4 = std::ptr::addr_of_mut!((inv.r#citation));
+                let _p5 = std::ptr::addr_of_mut![inv.citation];
+                let _p6 = std::ptr::addr_of_mut![(inv.citation)];
+                let _p7 = std::ptr::addr_of_mut!{inv.citation};
+                (inv.citation, arr[(a == b) as usize]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 11,
+            "expected all 11 Round 12 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<fn() -> u32>(inv.citation) = 1;
+                *Cache::<fn() -> u32>::get_mut(cache, inv.citation) = 1;
+                *(get_mut(cache, inv.citation)) = 1;
+                *(Cache::get_mut(cache, inv.citation)) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "arrow turbofish and parenthesized deref calls must not false-positive: {good_violations:?}"
         );
     }
 }
