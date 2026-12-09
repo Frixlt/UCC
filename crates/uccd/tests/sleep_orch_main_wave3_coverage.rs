@@ -1516,34 +1516,9 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // 1. Emit malformed PropertiesChanged on /org/freedesktop/UPower (wrong signature)
-    // so `has_invalidated_property` hits its deserialize error fallback.
-    holder1
-        .emit_signal(
-            None::<&str>,
-            "/org/freedesktop/UPower",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            &("malformed-payload-only",),
-        )
-        .await
-        .unwrap();
-
-    // 2. Emit valid PropertiesChanged with unrelated property to cover non-matching path.
-    let changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    let invalidated: Vec<&str> = vec!["DaemonVersion"];
-    holder1
-        .emit_signal(
-            None::<&str>,
-            "/org/freedesktop/UPower",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            &("org.freedesktop.UPower", changed, invalidated),
-        )
-        .await
-        .unwrap();
-
-    // 3. Emit PrepareForSleep(true) -> suspend, then PrepareForSleep(false) -> resume.
+    // 1. Emit PrepareForSleep(true) -> suspend, then PrepareForSleep(false) -> resume.
+    // Completing this round-trip also guarantees that `upower_props_stream` and `login_noc_stream`
+    // are subscribed and active inside the orchestrator main select! loop.
     assert!(
         h.backend.set_webcam(true),
         "webcam write should succeed before PrepareForSleep(true)"
@@ -1575,6 +1550,33 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         h.backend.set_webcam(true),
         "PrepareForSleep(false) must clear P0 suspend fence and re-allow hardware writes"
     );
+
+    // 2. Emit malformed PropertiesChanged on /org/freedesktop/UPower (wrong signature)
+    // so `has_invalidated_property` hits its deserialize error fallback.
+    holder1
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/UPower",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("malformed-payload-only",),
+        )
+        .await
+        .unwrap();
+
+    // 3. Emit valid PropertiesChanged with unrelated property to cover non-matching path.
+    let changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    let invalidated: Vec<&str> = vec!["DaemonVersion"];
+    holder1
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/UPower",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.freedesktop.UPower", changed, invalidated),
+        )
+        .await
+        .unwrap();
 
     // 4. Simulate systemd-logind restart: holder1 releases `org.freedesktop.login1` and
     // holder2 acquires it -> triggers `login_noc_stream` NameOwnerChanged re-seed & re-inhibit.

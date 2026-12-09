@@ -451,6 +451,7 @@ struct TestHarness {
     platform: Arc<Wave4Platform>,
     sysfs: Arc<Wave4Sysfs>,
     clock: Arc<Wave4Clock>,
+    #[cfg(unix)]
     lighting: Arc<Wave4Lighting>,
 }
 
@@ -535,6 +536,7 @@ fn build_harness(
         platform,
         sysfs,
         clock,
+        #[cfg(unix)]
         lighting,
     }
 }
@@ -1137,8 +1139,37 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         .await
         .expect("start daemon");
 
-        // Wait deterministically for initial login1 startup to acquire its inhibitor.
+        // Wait deterministically for initial login1 startup to acquire its inhibitor, then
+        // synchronize on a PrepareForSleep round-trip so the orchestrator is guaranteed to have
+        // subscribed to `login_noc_stream` (NameOwnerChanged) and entered its main select! loop.
         wait_for_counter_gt_zero(&case_c_inhibit_calls, "case C initial login1 Inhibit").await;
+        let iface_ref1 = login_conn1
+            .object_server()
+            .interface::<_, Wave4MockLogin1>("/org/freedesktop/login1")
+            .await
+            .expect("login1 #1 iface ref");
+        Wave4MockLogin1::prepare_for_sleep(iface_ref1.signal_emitter(), true)
+            .await
+            .expect("emit Case C barrier PrepareForSleep(true)");
+        let fence_deadline = Instant::now() + Duration::from_secs(2);
+        while h.backend.set_webcam(false) && Instant::now() < fence_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !h.backend.set_webcam(false),
+            "Case C barrier PrepareForSleep(true) must engage P0 suspend fence"
+        );
+        Wave4MockLogin1::prepare_for_sleep(iface_ref1.signal_emitter(), false)
+            .await
+            .expect("emit Case C barrier PrepareForSleep(false)");
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while !h.backend.set_webcam(true) && Instant::now() < resume_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            h.backend.set_webcam(true),
+            "Case C barrier PrepareForSleep(false) must clear P0 suspend fence"
+        );
 
         let lid_seed_started = Arc::new(Notify::new());
         *h.lighting.on_lid_seed_notify.lock().unwrap() = Some(lid_seed_started.clone());
