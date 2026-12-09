@@ -1024,6 +1024,7 @@ jobs:
             echo "SHA256SUMS mismatch (${ACTUAL_PACKAGES_SHA256} != ${EXPECTED_PACKAGES_SHA256})" >&2
             exit 1
           fi
+          (cd arch-pages-site/arch/x86_64 && sha256sum -c SHA256SUMS && sha256sum -c arch-packages-manifest.sha256)
 
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           ARTIFACT_VERSION="$(tr -d '[:space:]' < arch-pages-site/arch/x86_64/VERSION.txt)"

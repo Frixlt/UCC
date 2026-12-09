@@ -288,14 +288,30 @@ def parse_dbus_interface(text: str) -> DbusApiStats:
     return DbusApiStats(methods=len(method_names), signals=signals)
 
 
+GIT_SUBPROCESS_TIMEOUT_SECS = 30
+SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:\s*\S+")
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return a copy of os.environ stripped of GIT_* overrides with isolated config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
 def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxStats:
     """Scan Git-tracked source files for `SPDX-License-Identifier:` headers."""
     try:
         tracked_raw = subprocess.check_output(
             ["git", "-C", str(repo_root), "ls-files", "-z"],
             text=True,
+            env=_clean_git_env(),
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
         )
-    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
         raise ValueError(
             f"Failed to list git-tracked files in {repo_root}: {exc}"
         ) from exc
@@ -308,13 +324,13 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
         if rel.startswith(SPDX_EXCLUDED_PREFIXES):
             continue
         path = repo_root / rel
-        if path.suffix not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
+        if path.suffix.lower() not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
             continue
         if path.is_symlink() or not path.is_file():
             continue
         checked += 1
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            if not any("SPDX-License-Identifier:" in line for line in islice(fh, 10)):
+            if not any(SPDX_HEADER_RE.search(line) for line in islice(fh, 10)):
                 missing.append(rel)
 
     if checked == 0:
@@ -556,8 +572,10 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            env=_clean_git_env(),
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
         )
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise ValueError(
             f"git executable not found while resolving commit {sha}: {exc}"
         ) from exc
@@ -613,8 +631,10 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=_clean_git_env(),
+                timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             raise ValueError(
                 f"git executable not found while checking repository {repo_dir}: {exc}"
             ) from exc
@@ -657,8 +677,10 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
+                    env=_clean_git_env(),
+                    timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
                 )
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 raise ValueError(
                     f"git executable not found while checking ancestry in {repo_dir}: {exc}"
                 ) from exc
@@ -690,8 +712,10 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE,
                         text=True,
+                        env=_clean_git_env(),
+                        timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
                     )
-                except FileNotFoundError as exc:
+                except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                     raise ValueError(
                         f"git executable not found while checking ancestry in {repo_dir}: {exc}"
                     ) from exc

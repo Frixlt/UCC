@@ -81,6 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           dbus-run-session -- cargo mutants \
+            --cargo-arg=--locked \
             --package ucc-core \
             --package ucc-daemon-core \
             --timeout 120 \
@@ -90,6 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo mutants \
+            --cargo-arg=--locked \
             --manifest-path tools/Cargo.toml \
             --package ucc-safety-contract \
             --package ucc-sim-verify \
