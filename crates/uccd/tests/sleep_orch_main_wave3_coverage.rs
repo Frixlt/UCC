@@ -9,10 +9,13 @@
 //! `MockClock`, `MockLightingTransport`, mock `PlatformBackend`, `UCC_READ_ONLY_PREVIEW=1`, and
 //! isolated private session D-Bus (`dbus-run-session`).
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,9 +31,11 @@ use ucc_hardware::{
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 use uccd::backend::{LiveUccdBackend, UccdDependencies};
+#[cfg(unix)]
+use uccd::PidLock;
 use uccd::{
     prepare_sleep, prepare_sleep_with_ec_handoff, resume_sleep, DaemonRuntime, LidPolicyConfig,
-    PidLock, SleepOperations, SleepState, SleepStateStore,
+    SleepOperations, SleepState, SleepStateStore,
 };
 
 /// Serialize tests that acquire shared well-known names on the test session bus
@@ -335,6 +340,7 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
+#[cfg(unix)]
 fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -575,7 +581,10 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let state_path = state_dir.join("sleep-state.json");
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0u32;
 
     // Run blocking D-Bus capture + SleepStateStore transitions on a blocking thread so the
     // tokio server serving `bus_name` stays responsive.
@@ -1403,12 +1412,14 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     assert!(h.backend.is_shutting_down());
 }
 
+#[cfg(unix)]
 struct Wave3MockLogin1 {
     lid_closed: AtomicBool,
     lid_closed_reads: Arc<AtomicUsize>,
     inhibit_calls: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Wave3MockLogin1 {
     #[zbus(signal)]
@@ -1436,8 +1447,10 @@ impl Wave3MockLogin1 {
     }
 }
 
+#[cfg(unix)]
 struct Wave3MockUPower;
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl Wave3MockUPower {
     #[zbus(property)]
@@ -1446,6 +1459,7 @@ impl Wave3MockUPower {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume() {
     let _guard = dbus_name_lock().lock().await;
@@ -1493,7 +1507,14 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
     .await
     .expect("start runtime with mock login1/UPower");
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while holder1_inhibit_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for logind monitor to acquire initial inhibitor on holder1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // 1. Emit malformed PropertiesChanged on /org/freedesktop/UPower (wrong signature)
     // so `has_invalidated_property` hits its deserialize error fallback.

@@ -30,7 +30,9 @@ use ucc_config::migration::{
     downgrade_settings_v1_2_to_v1_0, MigrationGuardState, CONFIG_V1_2_META_KEY,
     REVOCATION_FLOOR_KEY,
 };
-use ucc_config::persistence::{cleanup_temp_files, write_atomic};
+use ucc_config::persistence::cleanup_temp_files;
+#[cfg(unix)]
+use ucc_config::persistence::write_atomic;
 use ucc_config::platform_paths::{resolve_platform_paths, PathPlatform};
 
 #[cfg(unix)]

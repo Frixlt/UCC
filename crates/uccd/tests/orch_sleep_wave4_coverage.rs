@@ -10,8 +10,10 @@
 //! (`dbus-run-session`) with zero host filesystem or hardware I/O.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -558,6 +560,7 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
+#[cfg(unix)]
 fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -924,10 +927,13 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
 // SECTION 4: `orchestrator.rs` login1 PrepareForSleep timeout & lid-seed cancel
 // ===========================================================================
 
+#[cfg(unix)]
 struct Wave4MockLogin1 {
     lid_closed: AtomicBool,
+    inhibit_calls: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Wave4MockLogin1 {
     #[zbus(signal)]
@@ -943,6 +949,7 @@ impl Wave4MockLogin1 {
         _why: &str,
         _mode: &str,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
         let (r, _w) = nix::unistd::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         Ok(zbus::zvariant::OwnedFd::from(r))
     }
@@ -953,6 +960,19 @@ impl Wave4MockLogin1 {
     }
 }
 
+#[cfg(unix)]
+async fn wait_for_counter_gt_zero(counter: &AtomicUsize, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while counter.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} to become > 0"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation() {
     init_tracing();
@@ -962,6 +982,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
     // Case A: PrepareForSleep(true) hardware teardown exceeds 4s timeout -> logs timeout warning
     // while keeping P0 fence active.
     {
+        let case_a_inhibit_calls = Arc::new(AtomicUsize::new(0));
         let login_conn = zbus::Connection::session().await.expect("session bus");
         login_conn
             .object_server()
@@ -969,6 +990,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 "/org/freedesktop/login1",
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(false),
+                    inhibit_calls: case_a_inhibit_calls.clone(),
                 },
             )
             .await
@@ -990,8 +1012,8 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         .await
         .expect("start daemon");
 
-        // Let logind monitor subscribe to PrepareForSleep.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait deterministically for logind monitor to acquire its inhibitor (after subscribing to PrepareForSleep).
+        wait_for_counter_gt_zero(&case_a_inhibit_calls, "case A login1 Inhibit").await;
         assert!(
             h.backend.set_webcam(true),
             "webcam write should succeed before PrepareForSleep(true)"
@@ -1036,6 +1058,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 "/org/freedesktop/login1",
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(true),
+                    inhibit_calls: Arc::new(AtomicUsize::new(0)),
                 },
             )
             .await
@@ -1077,6 +1100,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
 
     // Case C: shutdown while `seed_lid_state_blocking` runs after login1 owner restart.
     {
+        let case_c_inhibit_calls = Arc::new(AtomicUsize::new(0));
         let login_conn1 = zbus::Connection::session().await.expect("session bus");
         login_conn1
             .object_server()
@@ -1084,6 +1108,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 "/org/freedesktop/login1",
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(false),
+                    inhibit_calls: case_c_inhibit_calls.clone(),
                 },
             )
             .await
@@ -1112,8 +1137,8 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         .await
         .expect("start daemon");
 
-        // Let initial login1 startup settle.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait deterministically for initial login1 startup to acquire its inhibitor.
+        wait_for_counter_gt_zero(&case_c_inhibit_calls, "case C initial login1 Inhibit").await;
 
         let lid_seed_started = Arc::new(Notify::new());
         *h.lighting.on_lid_seed_notify.lock().unwrap() = Some(lid_seed_started.clone());
@@ -1130,6 +1155,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
                 "/org/freedesktop/login1",
                 Wave4MockLogin1 {
                     lid_closed: AtomicBool::new(true),
+                    inhibit_calls: Arc::new(AtomicUsize::new(0)),
                 },
             )
             .await
