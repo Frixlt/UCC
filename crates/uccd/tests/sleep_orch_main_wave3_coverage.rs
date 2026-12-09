@@ -645,6 +645,7 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 // SECTION 2: `uccd` CLI flags, PID lock, `--stop`, signals & bus-loss
 // ===========================================================================
 
+#[cfg(unix)]
 #[test]
 fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let bin = env!("CARGO_BIN_EXE_uccd");
