@@ -289,7 +289,7 @@ def parse_dbus_interface(text: str) -> DbusApiStats:
 
 
 GIT_SUBPROCESS_TIMEOUT_SECS = 30
-SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:\s*\S+")
+SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:\s*[A-Za-z0-9]")
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -304,9 +304,18 @@ def _clean_git_env() -> dict[str, str]:
 
 def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxStats:
     """Scan Git-tracked source files for `SPDX-License-Identifier:` headers."""
+    resolved_repo_dir = str(repo_root.resolve())
     try:
         tracked_raw = subprocess.check_output(
-            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            [
+                "git",
+                "-c",
+                f"safe.directory={resolved_repo_dir}",
+                "-C",
+                resolved_repo_dir,
+                "ls-files",
+                "-z",
+            ],
             text=True,
             env=_clean_git_env(),
             timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
@@ -567,7 +576,16 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
         return sha.lower()
     try:
         proc = subprocess.run(
-            ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            [
+                "git",
+                "-c",
+                f"safe.directory={repo_dir}",
+                "-C",
+                repo_dir,
+                "rev-parse",
+                "--verify",
+                f"{sha}^{{commit}}",
+            ],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -575,9 +593,13 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
             env=_clean_git_env(),
             timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except FileNotFoundError as exc:
         raise ValueError(
             f"git executable not found while resolving commit {sha}: {exc}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            f"git timed out after {GIT_SUBPROCESS_TIMEOUT_SECS}s while resolving commit {sha}: {exc}"
         ) from exc
     if proc.returncode == 0:
         resolved = proc.stdout.strip().lower()
@@ -626,7 +648,15 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
         repo_dir = str(Path(args.repo_root).resolve())
         try:
             shallow_proc = subprocess.run(
-                ["git", "-C", repo_dir, "rev-parse", "--is-shallow-repository"],
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={repo_dir}",
+                    "-C",
+                    repo_dir,
+                    "rev-parse",
+                    "--is-shallow-repository",
+                ],
                 check=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -634,9 +664,13 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                 env=_clean_git_env(),
                 timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        except FileNotFoundError as exc:
             raise ValueError(
                 f"git executable not found while checking repository {repo_dir}: {exc}"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"git timed out after {GIT_SUBPROCESS_TIMEOUT_SECS}s while checking repository {repo_dir}: {exc}"
             ) from exc
 
         if shallow_proc.returncode != 0:
@@ -666,6 +700,8 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                 proc = subprocess.run(
                     [
                         "git",
+                        "-c",
+                        f"safe.directory={repo_dir}",
                         "-C",
                         repo_dir,
                         "merge-base",
@@ -680,9 +716,13 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                     env=_clean_git_env(),
                     timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
                 )
-            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            except FileNotFoundError as exc:
                 raise ValueError(
                     f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(
+                    f"git timed out after {GIT_SUBPROCESS_TIMEOUT_SECS}s while checking ancestry in {repo_dir}: {exc}"
                 ) from exc
 
             if proc.returncode == 0:
@@ -701,6 +741,8 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                     proc_cand = subprocess.run(
                         [
                             "git",
+                            "-c",
+                            f"safe.directory={repo_dir}",
                             "-C",
                             repo_dir,
                             "merge-base",
@@ -715,9 +757,13 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                         env=_clean_git_env(),
                         timeout=GIT_SUBPROCESS_TIMEOUT_SECS,
                     )
-                except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+                except FileNotFoundError as exc:
                     raise ValueError(
                         f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                    ) from exc
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(
+                        f"git timed out after {GIT_SUBPROCESS_TIMEOUT_SECS}s while checking ancestry in {repo_dir}: {exc}"
                     ) from exc
 
                 if proc_cand.returncode == 0:
