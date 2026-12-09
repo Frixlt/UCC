@@ -651,6 +651,7 @@ impl TxJournal {
             let mut writer = BufWriter::new(tmp);
             let mut entry_buf = Vec::with_capacity(256);
             let mut line_buf = Vec::with_capacity(320);
+            let mut written_bytes: usize = 0;
             for (tx_id, entry) in &report.valid_entries {
                 let keep = retain.contains(tx_id)
                     || (retain_applied_only_tx == Some(*tx_id)
@@ -666,6 +667,15 @@ impl TxJournal {
                         &mut entry_buf,
                         &mut line_buf,
                     )?;
+                    written_bytes = written_bytes.saturating_add(line_buf.len());
+                    if written_bytes > MAX_JOURNAL_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "TxJournal compact output ({written_bytes} bytes) exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"
+                            ),
+                        ));
+                    }
                     writer.write_all(&line_buf)?;
                 }
             }
@@ -679,6 +689,15 @@ impl TxJournal {
                     &mut entry_buf,
                     &mut line_buf,
                 )?;
+                written_bytes = written_bytes.saturating_add(line_buf.len());
+                if written_bytes > MAX_JOURNAL_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "TxJournal compact output ({written_bytes} bytes) exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"
+                        ),
+                    ));
+                }
                 writer.write_all(&line_buf)?;
             }
             let tmp = writer

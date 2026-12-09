@@ -180,17 +180,19 @@ impl ActionExecutor {
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
         let _in_flight = self.enter_non_cas_in_flight();
-        self.set_base_profile_id_inner(profile_id.into());
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_base_profile_id_locked(profile_id.into(), false);
     }
 
     /// Internal base-profile update for callers that already hold a `DispatchInFlightGuard`
-    /// (such as `dispatch_set_active_profile`), avoiding self-deadlock on CAS (`W2-03`).
+    /// and have just applied `base_id` to hardware (such as `dispatch_set_active_profile`),
+    /// avoiding self-deadlock on CAS (`W2-03`).
     pub(crate) fn set_base_profile_id_inner(&self, base_id: String) {
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.set_base_profile_id_locked(base_id);
+        self.set_base_profile_id_locked(base_id, true);
     }
 
-    pub(crate) fn set_base_profile_id_locked(&self, base_id: String) {
+    pub(crate) fn set_base_profile_id_locked(&self, base_id: String, hw_applied: bool) {
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();
         let mut active_changed = false;
@@ -201,8 +203,12 @@ impl ActionExecutor {
                 now_boot,
             );
             let has_temp_lease = lease_temp_profile_id(effective_temp.as_ref()).is_some();
+            let was_following_base = st.desired.active_profile_id == st.desired.base_profile_id;
             st.desired.base_profile_id = base_id.clone();
-            if !has_temp_lease && st.desired.active_profile_id != base_id {
+            if !has_temp_lease
+                && (hw_applied || was_following_base)
+                && st.desired.active_profile_id != base_id
+            {
                 st.desired.active_profile_id = base_id.clone();
                 st.desired.revisions.profile_gen =
                     st.desired.revisions.profile_gen.saturating_add(1);

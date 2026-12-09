@@ -178,6 +178,23 @@ impl Drop for DispatchInFlightGuard<'_> {
 }
 
 impl ActionExecutor {
+    /// Captures thread-local and cross-thread unknown-outcome epochs right before hardware I/O (`W3-01`).
+    #[inline]
+    pub(crate) fn snapshot_unknown_cursor(&self) -> (u64, u64) {
+        (
+            crate::state::thread_unknown_outcome_epoch(),
+            self.state_store.external_unknown_outcome_epoch(),
+        )
+    }
+
+    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`, `W2-02`, `W3-01`).
+    #[inline]
+    pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_cursor: (u64, u64)) -> bool {
+        is_ambiguous_io_error(err)
+            && (crate::state::thread_unknown_outcome_epoch() != prev_cursor.0
+                || self.state_store.external_unknown_outcome_epoch() != prev_cursor.1)
+    }
+
     /// Enters the non-CAS in-flight barrier, waiting while any CAS operation is active (`W2-03`).
     /// Must NOT be called while already holding a `DispatchInFlightGuard` or `dispatch_lock`.
     pub(crate) fn enter_non_cas_in_flight(&self) -> DispatchInFlightGuard<'_> {
@@ -197,5 +214,22 @@ impl ActionExecutor {
             exec: self,
             reserved_cas: None,
         }
+    }
+}
+
+pub(crate) struct ActionDispatchScope;
+
+impl ActionDispatchScope {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        crate::state::set_thread_action_dispatch(true);
+        Self
+    }
+}
+
+impl Drop for ActionDispatchScope {
+    #[inline]
+    fn drop(&mut self) {
+        crate::state::set_thread_action_dispatch(false);
     }
 }

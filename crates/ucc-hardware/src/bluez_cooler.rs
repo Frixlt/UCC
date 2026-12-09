@@ -704,9 +704,23 @@ impl BluezCoolerClient {
     async fn start_discovery_on_adapters(
         &self,
         adapter_paths: &[String],
+        guard: Option<&mut DiscoveryGuard>,
+    ) -> Vec<String> {
+        self.start_discovery_on_adapters_with_timeout(adapter_paths, guard, BLUEZ_GATT_TIMEOUT)
+            .await
+    }
+
+    async fn start_discovery_on_adapters_with_timeout(
+        &self,
+        adapter_paths: &[String],
         mut guard: Option<&mut DiscoveryGuard>,
+        start_timeout: Duration,
     ) -> Vec<String> {
         let mut started = Vec::new();
+        let mut unowned_guard = PendingStopGuard {
+            client: self.clone(),
+            remaining: Vec::new(),
+        };
         for path in adapter_paths {
             if let Some(g) = guard.as_deref() {
                 if g.contains(path) {
@@ -717,15 +731,25 @@ impl BluezCoolerClient {
             let lock = self.adapter_lock(path);
             let mut state = lock.lock().await;
             if state.active_refs > 0 {
+                state.active_refs = state.active_refs.saturating_add(1);
                 if let Some(g) = guard.as_deref_mut() {
-                    state.active_refs = state.active_refs.saturating_add(1);
                     g.push_adapter(path.clone());
+                } else {
+                    unowned_guard.remaining.push(path.clone());
                 }
                 started.push(path.clone());
                 continue;
             }
+            // Pre-register active_refs and arm a cancellation-safe guard before awaiting
+            // StartDiscovery so dropping the future mid-RPC (or timing out after bluetoothd
+            // already started discovery) always triggers best-effort StopDiscovery cleanup.
+            state.active_refs = 1;
+            let mut in_flight_guard = PendingStopGuard {
+                client: self.clone(),
+                remaining: vec![path.clone()],
+            };
             match tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
+                start_timeout,
                 self.conn.call_method(
                     Some(self.bus_name.as_str()),
                     path.as_str(),
@@ -737,22 +761,38 @@ impl BluezCoolerClient {
             .await
             {
                 Ok(Ok(_)) => {
+                    in_flight_guard.remaining.clear();
                     if let Some(g) = guard.as_deref_mut() {
-                        state.active_refs = 1;
                         g.push_adapter(path.clone());
+                    } else {
+                        unowned_guard.remaining.push(path.clone());
                     }
                     started.push(path.clone());
                 }
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
-                    // External discovery is already running; leave active_refs == 0 and do not
+                    // External discovery is already running; roll back active_refs to 0 and do not
                     // register on the guard so dropping the guard never stops external scanning.
+                    in_flight_guard.remaining.clear();
+                    state.active_refs = state.active_refs.saturating_sub(1);
                     started.push(path.clone());
                 }
-                Ok(Err(_)) | Err(_) => {
-                    // Adapter error or timeout: active_refs stays 0.
+                Ok(Err(_)) => {
+                    // Explicit adapter error: no discovery session was started.
+                    in_flight_guard.remaining.clear();
+                    state.active_refs = state.active_refs.saturating_sub(1);
+                }
+                Err(_) => {
+                    // Timeout: StartDiscovery may still have completed in bluetoothd. Run bounded
+                    // best-effort StopDiscovery while holding the adapter lock (keeping
+                    // in_flight_guard armed if cancelled mid-StopDiscovery) before releasing ref.
+                    self.stop_discovery_on_adapters(std::slice::from_ref(path))
+                        .await;
+                    state.active_refs = state.active_refs.saturating_sub(1);
+                    in_flight_guard.remaining.clear();
                 }
             }
         }
+        unowned_guard.remaining.clear();
         started
     }
 
@@ -816,13 +856,14 @@ impl BluezCoolerClient {
         }
     }
 
-    /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects.
+    /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects
+    /// coordinated through per-adapter locks and `active_refs`.
     pub async fn stop_discovery(&self) {
         let Ok(objects) = self.get_managed_objects().await else {
             return;
         };
         let adapter_paths = Self::extract_adapter_paths(&objects);
-        self.stop_discovery_on_adapters(&adapter_paths).await;
+        self.release_discovery_adapters(adapter_paths).await;
     }
 
     async fn purge_device_cache(
@@ -1666,5 +1707,234 @@ mod tests {
         }
         assert!(!discovering.load(Ordering::SeqCst));
         assert!(stop_discovery_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    struct SlowStartAdapter {
+        start_discovery_calls: Arc<AtomicU32>,
+        stop_discovery_calls: Arc<AtomicU32>,
+        discovering: Arc<AtomicBool>,
+        start_entered: Arc<tokio::sync::Notify>,
+        delay: Duration,
+    }
+
+    #[interface(name = "org.bluez.Adapter1")]
+    impl SlowStartAdapter {
+        async fn start_discovery(&self) -> zbus::fdo::Result<()> {
+            self.start_discovery_calls.fetch_add(1, Ordering::SeqCst);
+            // Simulate bluetoothd starting discovery immediately while the D-Bus reply is delayed.
+            self.discovering.store(true, Ordering::SeqCst);
+            self.start_entered.notify_one();
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+
+        async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+            self.stop_discovery_calls.fetch_add(1, Ordering::SeqCst);
+            self.discovering.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_timed_out_in_flight_start_discovery_cleans_up_adapter() {
+        let bus_name = "org.test.bluez.inflight_start_cleanup";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let start_discovery_calls = Arc::new(AtomicU32::new(0));
+        let stop_discovery_calls = Arc::new(AtomicU32::new(0));
+        let discovering = Arc::new(AtomicBool::new(false));
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let adapter_path = "/org/bluez/hci0";
+
+        server_conn
+            .object_server()
+            .at(
+                adapter_path,
+                SlowStartAdapter {
+                    start_discovery_calls: Arc::clone(&start_discovery_calls),
+                    stop_discovery_calls: Arc::clone(&stop_discovery_calls),
+                    discovering: Arc::clone(&discovering),
+                    start_entered: Arc::clone(&start_entered),
+                    delay: Duration::from_millis(120),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        let adapters = vec![adapter_path.to_string()];
+
+        // 1. Cancel start_discovery_on_adapters while StartDiscovery is in-flight after bluetoothd
+        //    has already enabled discovery: cancellation must spawn StopDiscovery cleanup and
+        //    return active_refs to 0 without leaking discovery.
+        let mut guard1 = DiscoveryGuard::new(client.clone());
+        tokio::select! {
+            _ = client.start_discovery_on_adapters(&adapters, Some(&mut guard1)) => {
+                panic!("start_discovery_on_adapters unexpectedly completed before cancel");
+            }
+            _ = start_entered.notified() => {}
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while (stop_discovery_calls.load(Ordering::SeqCst) < 1
+            || discovering.load(Ordering::SeqCst))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(!discovering.load(Ordering::SeqCst));
+        assert!(!guard1.is_active());
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            0
+        );
+
+        // 2. Timeout during in-flight StartDiscovery: must issue best-effort StopDiscovery and
+        //    leave active_refs == 0 so discovery does not leak in bluetoothd.
+        let mut guard2 = DiscoveryGuard::new(client.clone());
+        let started = client
+            .start_discovery_on_adapters_with_timeout(
+                &adapters,
+                Some(&mut guard2),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(started.is_empty());
+        assert!(!guard2.is_active());
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 2);
+        assert!(!discovering.load(Ordering::SeqCst));
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            0
+        );
+    }
+
+    struct StaticAdapterObjectManager {
+        adapter_path: String,
+    }
+
+    #[interface(name = "org.freedesktop.DBus.ObjectManager")]
+    impl StaticAdapterObjectManager {
+        async fn get_managed_objects(&self) -> ManagedObjectsMap {
+            let mut root = HashMap::new();
+            let mut ifaces = HashMap::new();
+            ifaces.insert("org.bluez.Adapter1".to_string(), HashMap::new());
+            root.insert(
+                OwnedObjectPath::try_from(self.adapter_path.as_str()).unwrap(),
+                ifaces,
+            );
+            root
+        }
+    }
+
+    #[tokio::test]
+    async fn public_start_and_stop_discovery_coordinate_with_active_refs() {
+        let bus_name = "org.test.bluez.public_start_stop_refs";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let start_discovery_calls = Arc::new(AtomicU32::new(0));
+        let stop_discovery_calls = Arc::new(AtomicU32::new(0));
+        let discovering = Arc::new(AtomicBool::new(false));
+        let adapter_path = "/org/bluez/hci0";
+
+        server_conn
+            .object_server()
+            .at(
+                "/",
+                StaticAdapterObjectManager {
+                    adapter_path: adapter_path.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                adapter_path,
+                TestAdapter {
+                    start_discovery_calls: Arc::clone(&start_discovery_calls),
+                    stop_discovery_calls: Arc::clone(&stop_discovery_calls),
+                    discovering: Arc::clone(&discovering),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        let adapters = vec![adapter_path.to_string()];
+
+        // Public start_discovery must acquire active_refs = 1 under adapter_locks.
+        client.start_discovery().await.unwrap();
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(discovering.load(Ordering::SeqCst));
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            1
+        );
+
+        // A concurrent DiscoveryGuard must see active_refs == 1, increment to 2, and skip
+        // duplicate StartDiscovery.
+        let mut guard = DiscoveryGuard::new(client.clone());
+        assert_eq!(
+            client
+                .start_discovery_on_adapters(&adapters, Some(&mut guard))
+                .await,
+            adapters
+        );
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(guard.is_active());
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            2
+        );
+
+        // Public stop_discovery must decrement active_refs 2 -> 1 without stopping discovery
+        // while the DiscoveryGuard is still active.
+        client.stop_discovery().await;
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
+        assert!(discovering.load(Ordering::SeqCst));
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            1
+        );
+
+        // Calling public start_discovery again while active_refs == 1 increments to 2.
+        client.start_discovery().await.unwrap();
+        assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            2
+        );
+
+        // Dropping the guard transitions 2 -> 1 and keeps discovery active for the public caller.
+        drop(guard);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while client.adapter_lock(adapter_path).lock().await.active_refs > 1
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            1
+        );
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
+        assert!(discovering.load(Ordering::SeqCst));
+
+        // Final public stop_discovery transitions 1 -> 0 and calls StopDiscovery once.
+        client.stop_discovery().await;
+        assert_eq!(
+            client.adapter_lock(adapter_path).lock().await.active_refs,
+            0
+        );
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(!discovering.load(Ordering::SeqCst));
+
+        // Extra stop_discovery when active_refs == 0 must be a no-op and never stop external scans.
+        discovering.store(true, Ordering::SeqCst);
+        client.stop_discovery().await;
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(discovering.load(Ordering::SeqCst));
     }
 }

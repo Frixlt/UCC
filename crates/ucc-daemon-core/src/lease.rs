@@ -539,198 +539,44 @@ impl LeaseManager {
 
     /// Prunes TTL-expired leases at `now_awake_ns` and revokes non-`Safety` profile-bound leases
     /// authorized for `caller`, returning rollback snapshots.
+    /// Prefer [`Self::revoke_profile_bound_authorized_with_snapshots_at_dual`] when `BootTimestamp`
+    /// is available so `OpDeadline::Boot` leases expired across S3/S4 sleep are pruned first.
     pub fn revoke_profile_bound_authorized_with_snapshots_at(
         &self,
         resource: &LeaseResource,
         caller: &AuthContext,
         now_awake_ns: Option<u64>,
     ) -> Vec<LeaseSnapshot> {
-        let is_admin =
-            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(now) = now_awake_ns {
-            Self::prune_expired_locked(&mut st, now);
-        }
-        let ids: Vec<u64> = st
-            .leases
-            .iter()
-            .filter(|(_, h)| {
-                h.scope == LeaseScope::ExplicitOrProfileBound
-                    && &h.resource == resource
-                    && h.priority <= LeasePriority::HardwareKey
-                    && (is_admin || h.principal == caller.principal.quota_key)
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        let mut removed = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(handle) = st.leases.remove(&id) {
-                let is_core = st.core_lease_ids.remove(&id);
-                let deadline = st.lease_deadlines.remove(&id);
-                removed.push(LeaseSnapshot {
-                    kind: SnapshotKind::Removed,
-                    handle,
-                    is_core,
-                    deadline,
-                });
-            }
-        }
-        Self::finish_removal(&mut st, !removed.is_empty());
-        removed
+        self.revoke_profile_bound_authorized_with_snapshots_at_dual(
+            resource,
+            caller,
+            now_awake_ns,
+            None,
+        )
     }
 
     /// Time-aware restoration of removed lease snapshots when downstream hardware
-    /// reconciliation fails.
+    /// reconciliation fails. Prefer [`Self::restore_removed_snapshots_at_dual`] when
+    /// `BootTimestamp` is available so expired `OpDeadline::Boot` leases are never resurrected.
     pub fn restore_removed_snapshots_at(
         &self,
         snapshots: Vec<LeaseSnapshot>,
         now_awake_ns: Option<u64>,
     ) {
-        if snapshots.is_empty() {
-            return;
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(now) = now_awake_ns {
-            Self::prune_expired_locked(&mut st, now);
-        }
-        let mut restored_any = false;
-        for snap in snapshots {
-            if !matches!(snap.kind, SnapshotKind::Removed) {
-                continue;
-            }
-            if let (Some(now), Some(exp)) = (now_awake_ns, snap.handle.expires_at_awake_ns) {
-                if now >= exp {
-                    continue;
-                }
-            }
-            let lease_id = snap.handle.lease_id;
-            if st.leases.contains_key(&lease_id) {
-                continue;
-            }
-            if snap.handle.scope == LeaseScope::SessionBound {
-                if let Some(ref sess) = snap.handle.session {
-                    if let Some(&(revoked_gen, _)) =
-                        st.revoked_sessions.get(sess.connection_id.as_str())
-                    {
-                        if sess.generation <= revoked_gen {
-                            continue;
-                        }
-                    }
-                }
-            }
-            if matches!(
-                snap.handle.resource,
-                LeaseResource::TempProfile | LeaseResource::TempFanCurves
-            ) && st.leases.values().any(|h| {
-                st.core_lease_ids.contains(&h.lease_id) == snap.is_core
-                    && h.scope == snap.handle.scope
-                    && h.principal == snap.handle.principal
-                    && h.resource == snap.handle.resource
-                    && h.priority == snap.handle.priority
-                    && match snap.handle.scope {
-                        LeaseScope::SessionBound => h.session == snap.handle.session,
-                        LeaseScope::ExplicitOrProfileBound => true,
-                    }
-            }) {
-                continue;
-            }
-            if snap.is_core {
-                if st.core_lease_ids.len() >= self.quotas.core_reserved_slots {
-                    continue;
-                }
-            } else {
-                let (non_core_total, p_count) = Self::non_core_pool_counts(
-                    &st,
-                    snap.handle.resource == LeaseResource::PowerInhibit,
-                    &snap.handle.principal,
-                );
-                if non_core_total >= self.quotas.max_total_leases
-                    || p_count >= self.quotas.max_leases_per_principal
-                {
-                    continue;
-                }
-            }
-            if let Some(exp) = snap.handle.expires_at_awake_ns {
-                st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
-            }
-            if let Some(dl) = snap.deadline {
-                if matches!(dl, OpDeadline::Boot(_)) {
-                    st.has_boot_deadlines = true;
-                }
-                st.lease_deadlines.insert(lease_id, dl);
-            }
-            if snap.is_core {
-                st.core_lease_ids.insert(lease_id);
-            } else {
-                st.core_lease_ids.remove(&lease_id);
-            }
-            st.leases.insert(lease_id, snap.handle);
-            restored_any = true;
-        }
-        if restored_any {
-            st.generation = st.generation.saturating_add(1);
-        }
+        self.restore_removed_snapshots_at_dual(snapshots, now_awake_ns, None);
     }
 
     /// Restores a previously snapshotted lease returned by [`Self::acquire_with_previous`]
     /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
     pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
-        self.restore_snapshot_impl(snapshot, None);
+        self.restore_snapshot_impl(snapshot, None, None);
     }
 
     /// Time-aware variant of [`Self::restore_snapshot`] that skips restoring a lease whose TTL
-    /// already elapsed by `now_awake_ns`.
+    /// already elapsed by `now_awake_ns`. Prefer [`Self::restore_snapshot_at_dual`] when
+    /// `BootTimestamp` is available.
     pub fn restore_snapshot_at(&self, snapshot: LeaseSnapshot, now_awake_ns: u64) {
-        self.restore_snapshot_impl(snapshot, Some(now_awake_ns));
-    }
-
-    fn restore_snapshot_impl(&self, snapshot: LeaseSnapshot, now_awake_ns: Option<u64>) {
-        let SnapshotKind::Overwritten { replaced_by_seq } = snapshot.kind else {
-            return;
-        };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(now) = now_awake_ns {
-            Self::prune_expired_locked(&mut st, now);
-        }
-        let lease_id = snapshot.handle.lease_id;
-        if !st
-            .leases
-            .get(&lease_id)
-            .is_some_and(|cur| cur.acquired_seq == replaced_by_seq)
-        {
-            return;
-        }
-        if let Some(now) = now_awake_ns {
-            if snapshot
-                .handle
-                .expires_at_awake_ns
-                .is_some_and(|exp| now >= exp)
-            {
-                st.leases.remove(&lease_id);
-                st.core_lease_ids.remove(&lease_id);
-                st.lease_deadlines.remove(&lease_id);
-                Self::finish_removal(&mut st, true);
-                return;
-            }
-        }
-        if let Some(exp) = snapshot.handle.expires_at_awake_ns {
-            st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
-        }
-        if let Some(dl) = snapshot.deadline {
-            if matches!(dl, OpDeadline::Boot(_)) {
-                st.has_boot_deadlines = true;
-            }
-            st.lease_deadlines.insert(lease_id, dl);
-        } else {
-            st.lease_deadlines.remove(&lease_id);
-        }
-        if snapshot.is_core {
-            st.core_lease_ids.insert(lease_id);
-        } else {
-            st.core_lease_ids.remove(&lease_id);
-        }
-        st.leases.insert(lease_id, snapshot.handle);
-        st.generation = st.generation.saturating_add(1);
+        self.restore_snapshot_impl(snapshot, Some(now_awake_ns), None);
     }
 
     /// Expires all leases whose TTL elapsed at or before `now_awake_ns`.

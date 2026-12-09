@@ -34,7 +34,6 @@ pub(super) struct DispatchContext {
     pub(super) auth: AuthContext,
     pub(super) session: Option<SessionIdentity>,
     pub(super) lease: Option<LeaseSpec>,
-    pub(super) prev_unknown_epoch: u64,
 }
 
 pub(super) fn fan_profiles_json_from_lease(lease: &LeaseHandle) -> String {
@@ -56,12 +55,17 @@ impl ActionExecutor {
         auth: &AuthContext,
     ) {
         let post_io_now_ns = self.clock.awake_now().as_nanos();
+        let post_io_now_boot = self.clock.boot_now();
         if let Some(prev) = prev_snapshot {
-            self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
+            self.lease_manager
+                .restore_snapshot_at_dual(prev, post_io_now_ns, post_io_now_boot);
         } else {
-            let _ = self
-                .lease_manager
-                .release_authorized(lease_id, auth, post_io_now_ns);
+            let _ = self.lease_manager.release_authorized_with_snapshot_dual(
+                lease_id,
+                auth,
+                post_io_now_ns,
+                post_io_now_boot,
+            );
         }
     }
 
@@ -80,6 +84,7 @@ impl ActionExecutor {
         include_effective_in_data: bool,
     ) -> ActionOutcome {
         if profile_changed {
+            let prev_unknown = self.snapshot_unknown_cursor();
             let io_res = if let Some(port) = self.hardware_port.as_ref() {
                 if let Some(temp_id) = lease_temp_profile_id(effective) {
                     port.apply_temp_profile(temp_id)
@@ -93,7 +98,7 @@ impl ActionExecutor {
                 ))
             };
             if let Err(err) = io_res {
-                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                if self.is_outcome_unknown(&err, prev_unknown) {
                     if let Some(base) = base_to_preserve {
                         let _ = self.state_store.commit_transition(|st| {
                             if st.desired.base_profile_id.is_empty() {
@@ -288,13 +293,15 @@ impl ActionExecutor {
             let now_boot = self.clock.boot_now();
             let revoked = self
                 .lease_manager
-                .revoke_profile_bound_authorized_with_snapshots_at(
+                .revoke_profile_bound_authorized_with_snapshots_at_dual(
                     &LeaseResource::TempProfile,
                     &ctx.auth,
                     Some(now_ns),
+                    Some(now_boot),
                 );
             (now_ns, now_boot, revoked)
         };
+        let prev_unknown = self.snapshot_unknown_cursor();
         match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
             Ok(changed) => {
                 let rev = if changed.is_some() {
@@ -329,14 +336,18 @@ impl ActionExecutor {
                 }
             }
             Err(err) => {
-                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                if self.is_outcome_unknown(&err, prev_unknown) {
                     ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     }
                 } else {
                     let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked, Some(post_io_now_ns));
+                    let post_io_now_boot = self.clock.boot_now();
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked,
+                        Some(post_io_now_ns),
+                        Some(post_io_now_boot),
+                    );
                     ActionOutcome::Rejected(err)
                 }
             }
@@ -492,6 +503,7 @@ impl ActionExecutor {
                 let cmd = CoreCommand::ApplyFanProfiles {
                     fan_profiles_json: fan_profiles_json_from_lease(eff_fan),
                 };
+                let prev_unknown = self.snapshot_unknown_cursor();
                 let io_res = if let Some(port) = self.hardware_port.as_ref() {
                     port.execute_domain_command(
                         &cmd,
@@ -504,7 +516,7 @@ impl ActionExecutor {
                     Err(unbound_hw_error(&ctx.action_id))
                 };
                 if let Err(err) = io_res {
-                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -620,6 +632,7 @@ impl ActionExecutor {
         let resource = lease_snap.handle().resource.clone();
 
         if resource == LeaseResource::TempProfile {
+            let prev_unknown = self.snapshot_unknown_cursor();
             let rec = if _profile_io.is_some() {
                 self.reconcile_temp_profile_io_locked(now_ns, now_boot, false)
             } else {
@@ -659,14 +672,18 @@ impl ActionExecutor {
                     }
                 }
                 Err(err) => {
-                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         }
                     } else {
                         let post_io_now_ns = self.clock.awake_now().as_nanos();
-                        self.lease_manager
-                            .restore_removed_snapshots_at(vec![lease_snap], Some(post_io_now_ns));
+                        let post_io_now_boot = self.clock.boot_now();
+                        self.lease_manager.restore_removed_snapshots_at_dual(
+                            vec![lease_snap],
+                            Some(post_io_now_ns),
+                            Some(post_io_now_boot),
+                        );
                         ActionOutcome::Rejected(err)
                     }
                 }
@@ -696,6 +713,7 @@ impl ActionExecutor {
             } else {
                 CoreCommand::RevertFanProfiles
             };
+            let prev_unknown = self.snapshot_unknown_cursor();
             let io_res = if let Some(port) = self.hardware_port.as_ref() {
                 port.execute_domain_command(
                     &cmd,
@@ -708,14 +726,18 @@ impl ActionExecutor {
                 Err(unbound_hw_error(&ctx.action_id))
             };
             if let Err(err) = io_res {
-                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                if self.is_outcome_unknown(&err, prev_unknown) {
                     return ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     };
                 }
                 let post_io_now_ns = self.clock.awake_now().as_nanos();
-                self.lease_manager
-                    .restore_removed_snapshots_at(vec![lease_snap], Some(post_io_now_ns));
+                let post_io_now_boot = self.clock.boot_now();
+                self.lease_manager.restore_removed_snapshots_at_dual(
+                    vec![lease_snap],
+                    Some(post_io_now_ns),
+                    Some(post_io_now_boot),
+                );
                 return ActionOutcome::Rejected(err);
             }
         }

@@ -61,11 +61,9 @@ fn efivar_sysfs_root(sys_root: &Path) -> SysfsRoot {
     }
 }
 
-fn resolve_efivar_path(sys_root: &Path) -> io::Result<(SysfsRoot, PathBuf)> {
-    let root = efivar_sysfs_root(sys_root);
+fn resolve_efivar_path_in_root(root: &SysfsRoot) -> io::Result<PathBuf> {
     let target = Path::new("/").join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
-    let resolved = root.resolve(&target).map_err(io::Error::from)?;
-    Ok((root, resolved))
+    root.resolve(&target).map_err(io::Error::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -138,11 +136,11 @@ fn open_write_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::Fil
     Ok(file)
 }
 
-fn read_uniwill_oem_magic_bytes(
-    sys_root: &Path,
+fn read_uniwill_oem_magic_bytes_with_root(
+    root: &SysfsRoot,
 ) -> io::Result<Option<([u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN], MuxBootMode)>> {
-    let (root, path) = resolve_efivar_path(sys_root)?;
-    let mut file = match open_read_nofollow(&root, &path) {
+    let path = resolve_efivar_path_in_root(root)?;
+    let mut file = match open_read_nofollow(root, &path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -173,12 +171,18 @@ fn read_uniwill_oem_magic_bytes(
     Ok(Some((buf, mode)))
 }
 
-/// Reads the staged/current Display MUX mode from `OemMagicVariable` when valid.
-pub fn read_uniwill_oem_mux_mode(sys_root: &Path) -> Option<MuxBootMode> {
-    read_uniwill_oem_magic_bytes(sys_root)
+/// Reads the staged/current Display MUX mode from `OemMagicVariable` using a caller-owned [`SysfsRoot`].
+pub fn read_uniwill_oem_mux_mode_with_root(root: &SysfsRoot) -> Option<MuxBootMode> {
+    read_uniwill_oem_magic_bytes_with_root(root)
         .ok()
         .flatten()
         .map(|(_, mode)| mode)
+}
+
+/// Reads the staged/current Display MUX mode from `OemMagicVariable` when valid.
+pub fn read_uniwill_oem_mux_mode(sys_root: &Path) -> Option<MuxBootMode> {
+    let root = efivar_sysfs_root(sys_root);
+    read_uniwill_oem_mux_mode_with_root(&root)
 }
 
 #[cfg(target_os = "linux")]
@@ -330,9 +334,10 @@ mod immutable_guard {
     }
 }
 
-/// Attempts to write `target` into `OemMagicVariable` offset `0x62` after fail-closed cross-checks.
-pub fn try_write_uniwill_oem_mux_mode(
-    sys_root: &Path,
+/// Attempts to write `target` into `OemMagicVariable` offset `0x62` after fail-closed cross-checks,
+/// recording the write audit entry in `root.journal()`.
+pub fn try_write_uniwill_oem_mux_mode_with_root(
+    root: &SysfsRoot,
     target: MuxBootMode,
     current_boot_mode: Option<MuxBootMode>,
     pending_boot_mode: Option<MuxBootMode>,
@@ -340,7 +345,7 @@ pub fn try_write_uniwill_oem_mux_mode(
     let Some(target_raw) = target.to_raw() else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
-    let Some((mut buf, current_oem_mode)) = read_uniwill_oem_magic_bytes(sys_root)? else {
+    let Some((mut buf, current_oem_mode)) = read_uniwill_oem_magic_bytes_with_root(root)? else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
     let Some(boot_mode) = current_boot_mode else {
@@ -359,13 +364,13 @@ pub fn try_write_uniwill_oem_mux_mode(
     }
 
     buf[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = target_raw as u8;
-    let (root, path) = resolve_efivar_path(sys_root)?;
+    let path = resolve_efivar_path_in_root(root)?;
 
     #[cfg(target_os = "linux")]
-    let mut flag_guard = immutable_guard::ImmutableFlagGuard::clear_if_set(&root, &path)?;
+    let mut flag_guard = immutable_guard::ImmutableFlagGuard::clear_if_set(root, &path)?;
 
     let write_res: io::Result<()> = (|| {
-        let mut file = open_write_nofollow(&root, &path)?;
+        let mut file = open_write_nofollow(root, &path)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
@@ -402,11 +407,26 @@ pub fn try_write_uniwill_oem_mux_mode(
     #[cfg(target_os = "linux")]
     flag_guard.restore()?;
 
-    if read_uniwill_oem_mux_mode(sys_root) != Some(target) {
+    if read_uniwill_oem_mux_mode_with_root(root) != Some(target) {
         return Err(io::Error::other("OemMagicVariable readback mismatch"));
     }
 
     Ok(UniwillOemMuxWriteOutcome::Written)
+}
+
+/// Attempts to write `target` into `OemMagicVariable` offset `0x62` after fail-closed cross-checks.
+///
+/// Note: This convenience wrapper constructs a temporary [`SysfsRoot`], so its `SysfsWriteJournal`
+/// is dropped on return. Call [`try_write_uniwill_oem_mux_mode_with_root`] with a shared
+/// [`SysfsRoot`] to retain the write audit record in its journal.
+pub fn try_write_uniwill_oem_mux_mode(
+    sys_root: &Path,
+    target: MuxBootMode,
+    current_boot_mode: Option<MuxBootMode>,
+    pending_boot_mode: Option<MuxBootMode>,
+) -> io::Result<UniwillOemMuxWriteOutcome> {
+    let root = efivar_sysfs_root(sys_root);
+    try_write_uniwill_oem_mux_mode_with_root(&root, target, current_boot_mode, pending_boot_mode)
 }
 
 #[cfg(test)]
@@ -554,6 +574,36 @@ mod tests {
             fs::read(&outside_var).expect("read outside efivar"),
             original,
             "outside efivar file must remain unmodified"
+        );
+    }
+
+    #[test]
+    fn write_with_root_persists_entry_in_sysfs_write_journal() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = write_mock_efivar(tmp.path(), &make_valid_efivar_bytes(3));
+        let root = SysfsRoot::custom(tmp.path());
+        assert_eq!(root.journal().count(), 0);
+
+        let outcome = try_write_uniwill_oem_mux_mode_with_root(
+            &root,
+            MuxBootMode::DgpuOnly,
+            Some(MuxBootMode::MsHybrid),
+            None,
+        )
+        .expect("write with caller-owned SysfsRoot");
+        assert_eq!(outcome, UniwillOemMuxWriteOutcome::Written);
+
+        let entries = root.journal().entries();
+        assert_eq!(
+            entries.len(),
+            1,
+            "journal must retain the efivar write entry"
+        );
+        assert!(entries[0].success);
+        assert_eq!(entries[0].payload, "mux_boot_mode=2");
+        assert_eq!(
+            entries[0].path,
+            path.canonicalize().expect("canonicalize mock efivar path")
         );
     }
 }

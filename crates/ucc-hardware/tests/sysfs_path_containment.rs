@@ -123,6 +123,7 @@ fn contained_write_survives_symlink_swap_after_validation() {
 
 #[test]
 fn exists_rejects_symlinks_and_accepts_regular_files_and_dirs() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root_dir = dir.path().join("root");
     fs::create_dir(&root_dir).unwrap();

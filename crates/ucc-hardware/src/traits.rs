@@ -794,19 +794,54 @@ fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
+fn kill_child_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as libc::pid_t),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
 fn terminate_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid as libc::pid_t),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-    }
+    kill_child_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn cleanup_child_tree_for_status(child: &mut std::process::Child, status_reaped: bool) {
+    if status_reaped {
+        kill_child_process_group(child.id());
+    } else {
+        terminate_child_tree(child);
+    }
+}
+
+#[cfg(unix)]
+fn handle_poll_result<F>(
+    poll_rc: libc::c_int,
+    last_os_error: F,
+    eintr_retries: &mut usize,
+    max_eintr_retries: usize,
+) -> std::io::Result<()>
+where
+    F: FnOnce() -> std::io::Error,
+{
+    if poll_rc >= 0 {
+        *eintr_retries = 0;
+        return Ok(());
+    }
+    let err = last_os_error();
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        *eintr_retries += 1;
+        if *eintr_retries <= max_eintr_retries {
+            return Ok(());
+        }
+    }
+    Err(err)
 }
 
 /// Default maximum consecutive `EINTR` retries across native OS I/O seams (`A1-RC-005`).
@@ -974,6 +1009,7 @@ impl ProcessRunner for RealProcessRunner {
         let mut stderr_bytes = Vec::new();
         let mut status = None;
         let mut wait_eintr_retries = 0usize;
+        let mut poll_eintr_retries = 0usize;
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
 
         loop {
@@ -1025,17 +1061,7 @@ impl ProcessRunner for RealProcessRunner {
             if now >= deadline {
                 drop(stdout_pipe);
                 drop(stderr_pipe);
-                if status.is_none() {
-                    terminate_child_tree(&mut child);
-                } else {
-                    let pid = child.id();
-                    if pid > 0 && pid <= i32::MAX as u32 {
-                        let _ = nix::sys::signal::killpg(
-                            nix::unistd::Pid::from_raw(pid as libc::pid_t),
-                            nix::sys::signal::Signal::SIGKILL,
-                        );
-                    }
-                }
+                cleanup_child_tree_for_status(&mut child, status.is_some());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -1064,16 +1090,16 @@ impl ProcessRunner for RealProcessRunner {
             ];
             let poll_rc =
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, remaining_ms) };
-            if poll_rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    if status.is_none() {
-                        terminate_child_tree(&mut child);
-                    }
-                    return Err(err);
-                }
+            if let Err(err) = handle_poll_result(
+                poll_rc,
+                std::io::Error::last_os_error,
+                &mut poll_eintr_retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(err);
             }
         }
 
@@ -1733,5 +1759,130 @@ mod tests {
         assert_eq!(clock.awake_now(), u64::MAX);
         assert_eq!(clock.boot_time_ns(), u64::MAX);
         assert_ne!(fallback_incarnation_id(), [0u8; 16]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_poll_result_bounds_eintr_and_fails_fast_on_non_eintr() {
+        let mut retries = 0usize;
+
+        for _ in 0..DEFAULT_MAX_EINTR_RETRIES {
+            handle_poll_result(
+                -1,
+                || std::io::Error::from(std::io::ErrorKind::Interrupted),
+                &mut retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            )
+            .expect("EINTR within retry budget should retry");
+        }
+        assert_eq!(retries, DEFAULT_MAX_EINTR_RETRIES);
+
+        // A successful poll resets the consecutive EINTR counter.
+        handle_poll_result(
+            0,
+            || std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect("non-negative poll rc resets retries");
+        assert_eq!(retries, 0);
+
+        for _ in 0..DEFAULT_MAX_EINTR_RETRIES {
+            handle_poll_result(
+                -1,
+                || std::io::Error::from(std::io::ErrorKind::Interrupted),
+                &mut retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            )
+            .expect("EINTR within retry budget should retry");
+        }
+        let err = handle_poll_result(
+            -1,
+            || std::io::Error::from(std::io::ErrorKind::Interrupted),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect_err("exceeding EINTR budget must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+        // Non-EINTR errors fail immediately without consuming retry budget.
+        retries = 0;
+        let err = handle_poll_result(
+            -1,
+            || std::io::Error::from_raw_os_error(libc::EBADF),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect_err("non-EINTR error must fail immediately");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(retries, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_child_tree_for_status_kills_process_group_even_after_leader_reaped() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn process group leader");
+
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut pid_buf = String::new();
+        // Wait for the leader to exit while grandchild stays alive in the same process group.
+        let status = child.wait().expect("reap leader");
+        assert!(status.success());
+
+        stdout
+            .read_to_string(&mut pid_buf)
+            .expect("read grandchild pid from leader stdout");
+        let grandchild_pid: libc::pid_t = pid_buf
+            .trim()
+            .parse()
+            .expect("shell must print grandchild pid");
+        let gc = nix::unistd::Pid::from_raw(grandchild_pid);
+
+        // Verify grandchild is alive before cleanup.
+        assert!(
+            nix::sys::signal::kill(gc, None).is_ok(),
+            "grandchild should still be alive after leader exited"
+        );
+
+        cleanup_child_tree_for_status(&mut child, true);
+
+        let deadline = RealClock::monotonic_now() + Duration::from_secs(2);
+        let terminated = loop {
+            match nix::sys::signal::kill(gc, None) {
+                Err(nix::errno::Errno::ESRCH) => break true,
+                _ => {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(stat) =
+                        std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"))
+                    {
+                        if stat
+                            .rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            == Some("Z")
+                        {
+                            break true;
+                        }
+                    }
+                }
+            }
+            if RealClock::monotonic_now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            terminated,
+            "cleanup_child_tree_for_status must kill process group even when leader was already reaped"
+        );
     }
 }

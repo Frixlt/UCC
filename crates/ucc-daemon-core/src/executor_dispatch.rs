@@ -21,21 +21,13 @@ use ucc_core::clock::BootTimestamp;
 use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    effective_temp_or_base, hardware_unavailable_error, is_ambiguous_io_error, is_profile_mutation,
+    effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
     journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
-    DispatchInFlightGuard,
+    ActionDispatchScope, DispatchInFlightGuard,
 };
 use crate::state::{Observation, TransitionStatus};
 
 impl ActionExecutor {
-    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`, `W2-02`).
-    #[inline]
-    pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_unknown_epoch: u64) -> bool {
-        is_ambiguous_io_error(err)
-            && (crate::state::thread_unknown_outcome_epoch() != prev_unknown_epoch
-                || self.state_store.load().applied.durability_unknown)
-    }
-
     /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
     /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
@@ -335,8 +327,7 @@ impl ActionExecutor {
             exec: self,
             reserved_cas,
         };
-        let prev_unknown_epoch = crate::state::thread_unknown_outcome_epoch();
-
+        let _dispatch_scope = ActionDispatchScope::enter();
         let ctx = DispatchContext {
             correlation_id: env.correlation_id,
             action_id: env.request.id.as_str().to_owned(),
@@ -344,7 +335,6 @@ impl ActionExecutor {
             auth: env.auth,
             session: env.session,
             lease: env.request.lease,
-            prev_unknown_epoch,
         };
 
         match env.request.payload {
@@ -353,6 +343,7 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -360,7 +351,7 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -388,6 +379,7 @@ impl ActionExecutor {
                 let cmd = CoreCommand::SetModeButtonAction {
                     action: action.clone(),
                 };
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -395,7 +387,7 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -423,8 +415,9 @@ impl ActionExecutor {
                     .display_io_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_display_brightness(percent) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -455,8 +448,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_webcam(enabled) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -487,8 +481,9 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_fn_lock_status(enabled) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -587,6 +582,7 @@ impl ActionExecutor {
                 } else {
                     None
                 };
+                let prev_unknown = self.snapshot_unknown_cursor();
                 match port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -615,7 +611,7 @@ impl ActionExecutor {
                         }
                     }
                     Err(err) => {
-                        if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                        if self.is_outcome_unknown(&err, prev_unknown) {
                             ActionOutcome::OutcomeUnknown {
                                 correlation_id: ctx.correlation_id,
                             }
@@ -676,15 +672,20 @@ impl ActionExecutor {
         if let Some(temp_id) = overriding_temp_id {
             let needs_hw_apply = cur_active != temp_id;
             if needs_hw_apply {
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.apply_temp_profile(&temp_id) {
-                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
                     }
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
                     return ActionOutcome::Rejected(err);
                 }
             }
@@ -754,6 +755,7 @@ impl ActionExecutor {
         let cmd = CoreCommand::SetActiveProfile {
             profile_id: profile_id.clone(),
         };
+        let prev_unknown = self.snapshot_unknown_cursor();
         match port.execute_domain_command(
             &cmd,
             &ctx.auth,
@@ -781,14 +783,18 @@ impl ActionExecutor {
                 }
             }
             Err(err) => {
-                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                if self.is_outcome_unknown(&err, prev_unknown) {
                     ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     }
                 } else {
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
                     ActionOutcome::Rejected(err)
                 }
             }

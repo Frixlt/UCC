@@ -1233,20 +1233,20 @@ impl UwccBackend {
                             self.deadman_claimed.store(false, Ordering::Release);
                         }
                     }
-                    let issued_gen = match self.transport.claim_fan_owner(0) {
-                        Ok(new_gen) => new_gen,
-                        Err(claim_err) => {
-                            lease.claimed = false;
-                            self.deadman_claimed.store(false, Ordering::Release);
-                            return Err(claim_err);
-                        }
-                    };
-                    lease.claimed = true;
-                    lease.owner_generation = issued_gen;
-                    lease.next_seq = 1;
-                    lease.last_proof_cycle_seq = 0;
-                    self.deadman_claimed.store(true, Ordering::Release);
-                    issued_gen
+                    if lease.claimed {
+                        // A concurrent thread already re-claimed a fresh generation while our
+                        // first ec_write was in-flight; reuse it instead of issuing a duplicate
+                        // claim_fan_owner(0) that the kernel would reject with -EBUSY.
+                        lease.owner_generation
+                    } else {
+                        let issued_gen = self.transport.claim_fan_owner(0)?;
+                        lease.claimed = true;
+                        lease.owner_generation = issued_gen;
+                        lease.next_seq = 1;
+                        lease.last_proof_cycle_seq = 0;
+                        self.deadman_claimed.store(true, Ordering::Release);
+                        issued_gen
+                    }
                 };
                 let retry_res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
                 if let Err(ref retry_err) = retry_res {
@@ -3503,5 +3503,148 @@ mod tests {
         assert!(fail_backend.apply_ramfan_curve(&curve).is_err());
         assert!(!fail_backend.explicit_fan_boost.load(Ordering::Acquire));
         assert!(!fail_backend.ramfan.is_fan_boost_enabled());
+    }
+
+    struct ConcurrentLeaseRefreshTransport {
+        inner: MockUwccTransport,
+        backend: std::sync::Mutex<Option<std::sync::Weak<UwccBackend>>>,
+        inject_refresh_gen: std::sync::atomic::AtomicU64,
+        claim_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ConcurrentLeaseRefreshTransport {
+        fn new(inner: MockUwccTransport) -> Self {
+            Self {
+                inner,
+                backend: std::sync::Mutex::new(None),
+                inject_refresh_gen: std::sync::atomic::AtomicU64::new(0),
+                claim_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl UwccTransport for ConcurrentLeaseRefreshTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::TCC_OFFSET_C {
+                let next_gen = self.inject_refresh_gen.swap(0, AtomicOrdering::SeqCst);
+                if next_gen != 0 {
+                    // Simulate another thread concurrently acquiring a fresh dead-man lease
+                    // generation between our first ec_write and acquiring self.deadman_lease.
+                    if let Some(backend) = self
+                        .backend
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                    {
+                        let mut lease = backend.deadman_lease.lock().unwrap();
+                        lease.claimed = true;
+                        lease.owner_generation = next_gen;
+                        lease.next_seq = 1;
+                        lease.last_proof_cycle_seq = 0;
+                        backend.deadman_claimed.store(true, Ordering::Release);
+                    }
+                    return Err(PlatformError::Io {
+                        context: "ec_write",
+                        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                    });
+                }
+            }
+            self.inner.ec_write(addr, val)
+        }
+
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+
+        fn set_gpu_power(&self, op: u32, watts: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, watts)
+        }
+
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 {
+                self.claim_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                return Err(PlatformError::Io {
+                    context: "heartbeat_claim",
+                    source: std::io::Error::other("EBUSY"),
+                });
+            }
+            self.inner.heartbeat(req)
+        }
+
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+
+        fn mux_get(&self) -> Result<UwccMuxState, PlatformError> {
+            self.inner.mux_get()
+        }
+
+        fn mux_set(&self, mode: u32) -> Result<(), PlatformError> {
+            self.inner.mux_set(mode)
+        }
+    }
+
+    #[test]
+    fn write_tcc_reg_compat_reuses_concurrently_refreshed_deadman_lease() {
+        let transport = Arc::new(ConcurrentLeaseRefreshTransport::new(
+            MockUwccTransport::chassis_0x1a_default(),
+        ));
+        let backend = Arc::new(UwccBackend::new(Arc::clone(&transport) as _, None, None));
+        *transport.backend.lock().unwrap() = Some(Arc::downgrade(&backend));
+
+        // Case 1: Caller observes gen=1 before first ec_write; a concurrent thread refreshes the
+        // lease to gen=2 before caller acquires deadman_lease.
+        {
+            let mut lease = backend.deadman_lease.lock().unwrap();
+            lease.claimed = true;
+            lease.owner_generation = 1;
+            backend.deadman_claimed.store(true, Ordering::Release);
+        }
+        transport
+            .inject_refresh_gen
+            .store(2, AtomicOrdering::SeqCst);
+
+        backend.write_tcc_reg_compat(10).unwrap();
+        assert_eq!(
+            transport.claim_calls.load(AtomicOrdering::SeqCst),
+            0,
+            "write_tcc_reg_compat must not re-call claim_fan_owner(0) when another thread already refreshed the lease"
+        );
+        assert!(
+            backend.deadman_claimed.load(Ordering::Acquire),
+            "deadman_claimed must remain true after reusing refreshed generation"
+        );
+        assert_eq!(backend.current_deadman_gen(), Some(2));
+        assert_eq!(transport.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(10));
+
+        // Case 2: Caller observes unclaimed lease (prev_gen = None); a concurrent thread claims
+        // gen=3 before caller acquires deadman_lease.
+        backend.invalidate_deadman_lease();
+        transport
+            .inject_refresh_gen
+            .store(3, AtomicOrdering::SeqCst);
+
+        backend.write_tcc_reg_compat(12).unwrap();
+        assert_eq!(transport.claim_calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(backend.deadman_claimed.load(Ordering::Acquire));
+        assert_eq!(backend.current_deadman_gen(), Some(3));
+        assert_eq!(transport.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(12));
     }
 }

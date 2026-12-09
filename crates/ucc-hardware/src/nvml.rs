@@ -598,7 +598,8 @@ impl NvidiaPowerGuard {
         if !is_valid_bdf_component(bdf) {
             return None;
         }
-        let mut dev_path = self.sysfs_pci_root.join(bdf);
+        let normalized_bdf = bdf.to_ascii_lowercase();
+        let mut dev_path = self.sysfs_pci_root.join(normalized_bdf);
         if Self::is_nvidia_display_device(&mut dev_path) {
             Some(dev_path)
         } else {
@@ -2626,6 +2627,26 @@ mod tests {
         assert!(!is_fatal_nvml_error(NVML_SUCCESS));
         assert!(!is_fatal_nvml_error(NVML_ERROR_NOT_SUPPORTED));
         assert!(!is_fatal_nvml_error(99));
+    }
+
+    #[test]
+    fn resolve_nvidia_device_by_bdf_normalizes_uppercase_hex_bdf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("0000:0a:00.0");
+        fs::create_dir_all(dev.join("power")).unwrap();
+        fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        fs::write(dev.join("class"), "0x030000\n").unwrap();
+        fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+
+        let guard = NvidiaPowerGuard::new(tmp.path());
+        let resolved_upper = guard.resolve_nvidia_device_by_bdf("0000:0A:00.0");
+        assert_eq!(resolved_upper.as_deref(), Some(dev.as_path()));
+        let resolved_lower = guard.resolve_nvidia_device_by_bdf("0000:0a:00.0");
+        assert_eq!(resolved_lower.as_deref(), Some(dev.as_path()));
+        assert_eq!(
+            guard.get_runtime_status(resolved_upper.as_deref().unwrap()),
+            GpuRuntimeStatus::Active
+        );
     }
 
     #[cfg(unix)]

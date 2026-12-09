@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -13,6 +14,7 @@ use ucc_contracts::{DiagnosticsFreshnessDto, LifecycleState, OwnershipState};
 
 thread_local! {
     static THREAD_UNKNOWN_OUTCOME_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_ACTION_DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns the calling thread's monotonic counter of `StateStore` transitions that entered
@@ -20,6 +22,17 @@ thread_local! {
 #[inline]
 pub(crate) fn thread_unknown_outcome_epoch() -> u64 {
     THREAD_UNKNOWN_OUTCOME_EPOCH.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn set_thread_action_dispatch(enter: bool) {
+    THREAD_ACTION_DISPATCH_DEPTH.with(|c| {
+        c.set(if enter {
+            c.get().saturating_add(1)
+        } else {
+            c.get().saturating_sub(1)
+        });
+    });
 }
 
 /// Explicit observation provenance wrapper (`M16 §1.3`, `C05`).
@@ -486,13 +499,10 @@ impl<T: Clone> LazyArcMut<T> {
             owned: None,
         }
     }
-
     #[inline]
     fn into_arc_if_mutated(self) -> (Arc<T>, bool) {
-        match self.owned {
-            Some(v) => (Arc::new(v), true),
-            None => (self.shared, false),
-        }
+        self.owned
+            .map_or((self.shared, false), |v| (Arc::new(v), true))
     }
 }
 
@@ -546,6 +556,7 @@ pub enum TelemetryPatchOutcome {
 pub struct StateStore {
     inner: ArcSwap<StateSnapshot>,
     writer_lock: Mutex<()>,
+    external_unknown_outcome_epoch: AtomicU64,
 }
 
 impl Default for StateStore {
@@ -561,7 +572,13 @@ impl StateStore {
         Self {
             inner: ArcSwap::from_pointee(initial),
             writer_lock: Mutex::new(()),
+            external_unknown_outcome_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn external_unknown_outcome_epoch(&self) -> u64 {
+        self.external_unknown_outcome_epoch.load(Ordering::Acquire)
     }
 
     /// Lock-free zero-refcount guard to the latest `StateSnapshot` (0 I/O, 0 mutexes).
@@ -667,6 +684,10 @@ impl StateStore {
             || (!prev_durability_unknown && applied_arc.durability_unknown);
         let unknown_outcome_epoch = if entered_unknown {
             THREAD_UNKNOWN_OUTCOME_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
+            if THREAD_ACTION_DISPATCH_DEPTH.with(std::cell::Cell::get) == 0 {
+                self.external_unknown_outcome_epoch
+                    .fetch_add(1, Ordering::Release);
+            }
             prev_unknown_epoch.saturating_add(1)
         } else {
             prev_unknown_epoch
