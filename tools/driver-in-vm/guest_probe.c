@@ -1032,6 +1032,78 @@ fail:
 	record_result("f14_non_boost_and_tcc_no_deadman", 0, detail);
 }
 
+static void test_deadman_foreign_tgid_rejected(void)
+{
+	int fd = -1;
+	uint64_t tok = 0;
+	pid_t pid;
+	int status = 0;
+	char detail[256] = {0};
+
+	fd = open(UWCC_DEVICE_PATH, O_RDWR);
+	if (fd < 0) {
+		record_result("deadman_foreign_tgid_rejected", 0, "open failed");
+		return;
+	}
+	if (deadman_claim_with_retry(fd, 1, 15000, &tok) != 0) {
+		close(fd);
+		record_result("deadman_foreign_tgid_rejected", 0, "parent CLAIM failed");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		close(fd);
+		record_result("deadman_foreign_tgid_rejected", 0, "fork failed");
+		return;
+	}
+	if (pid == 0) {
+		struct uwcc_heartbeat hb;
+		struct uwcc_ec_reg reg;
+		int hb_err = 0;
+		int wr_err = 0;
+
+		memset(&hb, 0, sizeof(hb));
+		hb.seq = 2;
+		hb.timeout_ms = 15000;
+		hb.flags = 0;
+		hb.owner_generation = tok;
+		if (ioctl(fd, UWCC_IOC_HEARTBEAT, &hb) == 0)
+			_exit(21);
+		hb_err = errno;
+		if (hb_err != ESTALE)
+			_exit(22);
+
+		memset(&reg, 0, sizeof(reg));
+		reg.addr = 0x07C6;
+		reg.val = 0x04;
+		if (ioctl(fd, UWCC_IOC_EC_WRITE, &reg) == 0)
+			_exit(23);
+		wr_err = errno;
+		if (wr_err != EBUSY)
+			_exit(24);
+
+		_exit(0);
+	}
+
+	waitpid_retry(pid, &status);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		close(fd);
+		snprintf(detail, sizeof(detail),
+			 "child foreign-TGID negative check failed (status=0x%x exit=%d)",
+			 status, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+		record_result("deadman_foreign_tgid_rejected", 0, detail);
+		return;
+	}
+
+	close(fd);
+	msleep(200);
+	snprintf(detail, sizeof(detail),
+		 "tok=%llu child_heartbeat=ESTALE child_manual_fan=EBUSY",
+		 (unsigned long long)tok);
+	record_result("deadman_foreign_tgid_rejected", 1, detail);
+}
+
 int main(void)
 {
 	int i;
@@ -1042,6 +1114,7 @@ int main(void)
 	test_ioctl_ec_smrw_pwup_wmi_gpu_mux();
 	test_deadman_c03_timeout();
 	test_deadman_sigkill_restore();
+	test_deadman_foreign_tgid_rejected();
 	test_pm_suspend_resume_restore();
 	test_f14_non_boost_and_tcc_no_deadman();
 

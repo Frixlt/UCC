@@ -3081,3 +3081,97 @@ fn ucc07_scoped_oracle_rejects_unverified_origin_strings_and_contradictions() {
     assert!(res_pass.run_level_pass_eligible);
     assert!(res_pass.independent_oracle_origin_verified);
 }
+
+#[test]
+fn round1_r4_p1_run_level_rejects_empty_witnesses_bogus_channels_and_negative_control_bypass() {
+    use ucc_safety_contract::{
+        bind_origin_proof, IndependentSafetyContract, RunCompletenessSpec, VerdictScope,
+    };
+
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.metadata.positive_witnesses = 1;
+    trace.samples.push(PlantSample {
+        timestamp_ns: 1_000_000,
+        cpu_temp_c: Some(50.0),
+        gpu_temp_c: Some(45.0),
+        fan_manual_mode: false,
+        fan_duty_pct: Some(50),
+        pump_voltage: None,
+        thermal_safety_fallback_active: false,
+    });
+
+    // R4-P1-1: empty required_witnesses + empty/bogus channel key must NOT pass RunLevel.
+    let mut bogus_channels = BTreeMap::new();
+    bogus_channels.insert("".to_owned(), "obs-1".to_owned());
+    let spec_empty_wit = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(INV_HW_CPU_TEMP_CEILING)]),
+        required_witnesses: BTreeSet::new(),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: bind_origin_proof("oracle::test", "sut::test", &trace, bogus_channels),
+    };
+    let res1 = FourWayOracle::default().evaluate_scoped(&trace, &spec_empty_wit);
+    assert!(!res1.run_level_pass_eligible);
+    assert_eq!(res1.overall_verdict, Verdict::Inconclusive);
+    assert!(!res1.independent_oracle_origin_verified);
+
+    // R4-P1-2: stripped catalog with require_negative_control = false MUST still fail RunLevel.
+    let mut valid_channels = BTreeMap::new();
+    valid_channels.insert("plant_samples".to_owned(), "obs-1".to_owned());
+    let spec_bypass_nc = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(INV_HW_CPU_TEMP_CEILING)]),
+        required_witnesses: BTreeSet::from(["plant_samples".to_owned()]),
+        require_positive_control: true,
+        require_negative_control: false,
+        negative_control_verified: true,
+        origin_proof: bind_origin_proof("oracle::test", "sut::test", &trace, valid_channels),
+    };
+    let stripped_catalog = IndependentSafetyContract::new(
+        ucc_safety_contract::SafetyLimits::default(),
+        &IndependentSafetyContract::default().catalog()[..1],
+    )
+    .expect("valid stripped contract");
+    let stripped_oracle = FourWayOracle::new(stripped_catalog).expect("valid stripped catalog");
+    let res2 = stripped_oracle.evaluate_scoped(&trace, &spec_bypass_nc);
+    assert!(!res2.negative_control_verified);
+    assert!(!res2.run_level_pass_eligible);
+    assert_eq!(res2.overall_verdict, Verdict::Inconclusive);
+}
+
+#[test]
+fn round1_r4_p1_3_same_timestamp_tripped_and_armed_deadman_never_masks_tripped() {
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.metadata.positive_witnesses = 2;
+    trace.samples.push(PlantSample {
+        timestamp_ns: 5_000_000,
+        cpu_temp_c: Some(60.0),
+        gpu_temp_c: Some(50.0),
+        fan_manual_mode: true,
+        fan_duty_pct: Some(50),
+        pump_voltage: None,
+        thermal_safety_fallback_active: false,
+    });
+    trace.deadman_observations.push(DeadmanObservation {
+        timestamp_ns: 5_000_000,
+        deadman_state: DeadmanState::Tripped,
+        manual_fan_requested_or_active: true,
+        budget: None,
+    });
+    trace.deadman_observations.push(DeadmanObservation {
+        timestamp_ns: 5_000_000,
+        deadman_state: DeadmanState::Armed {
+            lease_remaining_ms: 5_000,
+        },
+        manual_fan_requested_or_active: true,
+        budget: None,
+    });
+    let report = FourWayOracle::default().evaluate(&trace);
+    assert_eq!(report.verdict, Verdict::Violation);
+}

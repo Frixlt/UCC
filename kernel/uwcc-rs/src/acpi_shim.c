@@ -343,9 +343,13 @@ static int uwcc_ec_write_dispatch_frontier_locked(const struct uwcc_ec_write_fen
 					      addr, val);
 	if (ret) {
 		if (dispatched_any) {
+			u64 unknown_count;
+
 			spin_lock(&uwcc_deadman_lock);
-			uwcc_deadman.unknown_outcome_writes++;
+			unknown_count = ++uwcc_deadman.unknown_outcome_writes;
 			spin_unlock(&uwcc_deadman_lock);
+			pr_warn_ratelimited("uwcc_rs: unknown-outcome EC write at reg 0x%04x during fence retry (pending_unknown=%llu)\n",
+					    addr, (unsigned long long)unknown_count);
 			if (uwcc_ec_reg_affects_fan_cache(addr))
 				uwcc_invalidate_fan_cache_locked();
 		}
@@ -396,9 +400,13 @@ static int uwcc_ec_write_locked(const struct uwcc_ec_write_fence *fence,
 	}
 
 	if (dispatched_any) {
+		u64 unknown_count;
+
 		spin_lock(&uwcc_deadman_lock);
-		uwcc_deadman.unknown_outcome_writes++;
+		unknown_count = ++uwcc_deadman.unknown_outcome_writes;
 		spin_unlock(&uwcc_deadman_lock);
+		pr_warn_ratelimited("uwcc_rs: unknown-outcome EC write at reg 0x%04x after retry exhaustion (pending_unknown=%llu)\n",
+				    addr, (unsigned long long)unknown_count);
 		if (uwcc_ec_reg_affects_fan_cache(addr))
 			uwcc_invalidate_fan_cache_locked();
 	}
@@ -624,6 +632,18 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 
 	uwcc_invalidate_fan_cache_locked();
 
+	if (!ret1 && !ret2) {
+		u64 cleared;
+
+		spin_lock(&uwcc_deadman_lock);
+		cleared = uwcc_deadman.unknown_outcome_writes;
+		uwcc_deadman.unknown_outcome_writes = 0;
+		spin_unlock(&uwcc_deadman_lock);
+		if (cleared > 0)
+			pr_info_ratelimited("uwcc_rs: retired %llu unknown-outcome EC write(s) after fan auto restore\n",
+					    (unsigned long long)cleared);
+	}
+
 	return ret1 ? ret1 : ret2;
 }
 
@@ -733,10 +753,9 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.restore_pending &&
 	    uwcc_deadman.restore_epoch == epoch &&
-	    !uwcc_deadman.shutting_down)
-		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq
-							 : UWCC_SYSTEM_WQ,
-				 &uwcc_deadman_work, 0);
+	    !uwcc_deadman.shutting_down &&
+	    !uwcc_deadman.suspending)
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 
@@ -892,9 +911,10 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 	}
 
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
-		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
-				 &uwcc_deadman_work, 0);
+	if (uwcc_deadman.restore_pending &&
+	    !uwcc_deadman.shutting_down &&
+	    !uwcc_deadman.suspending)
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 
@@ -959,7 +979,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 	(void)work;
 
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.shutting_down) {
+	if (uwcc_deadman.shutting_down || uwcc_deadman.suspending) {
 		spin_unlock(&uwcc_deadman_lock);
 		return;
 	}
@@ -1001,12 +1021,14 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		bool rescheduled = false;
 
 		spin_lock(&uwcc_deadman_lock);
-		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
+		if (uwcc_deadman.restore_pending &&
+		    !uwcc_deadman.shutting_down &&
+		    !uwcc_deadman.suspending) {
 			delay_ms = uwcc_deadman_backoff_ms(uwcc_deadman.backoff_step);
 			if (uwcc_deadman.backoff_step < 3)
 				uwcc_deadman.backoff_step++;
-			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
-					 &uwcc_deadman_work, msecs_to_jiffies(delay_ms));
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
+					 msecs_to_jiffies(delay_ms));
 			rescheduled = true;
 		} else {
 			old_pid = uwcc_deadman_rearm_if_armed_locked();
@@ -1070,10 +1092,12 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		bool rescheduled = false;
 
 		spin_lock(&uwcc_deadman_lock);
-		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
+		if (uwcc_deadman.restore_pending &&
+		    !uwcc_deadman.shutting_down &&
+		    !uwcc_deadman.suspending) {
 			uwcc_deadman.backoff_step = 3;
-			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
-					 &uwcc_deadman_work, msecs_to_jiffies(1000U));
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
+					 msecs_to_jiffies(1000U));
 			rescheduled = true;
 		} else {
 			old_pid = uwcc_deadman_rearm_if_armed_locked();
@@ -2469,6 +2493,8 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		/* Re-open CLAIM admission after resume while keeping tripped=true until explicit CLAIM. */
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = false;
+		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 		spin_unlock(&uwcc_deadman_lock);
 
 		spin_lock(&uwcc_cache_lock);
