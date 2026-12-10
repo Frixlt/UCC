@@ -6000,6 +6000,18 @@ fn r6_try_mark_running_rejects_resuming_to_running_transition() {
         backend.facade().state_store().load().observed.lifecycle,
         LifecycleState::Suspended
     );
+    assert!(
+        !backend.facade().try_mark_running(false),
+        "try_mark_running(false) must reject Suspended -> Running"
+    );
+    assert!(
+        !backend.facade().try_mark_running(true),
+        "try_mark_running(true) must reject Suspended -> Running"
+    );
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Suspended
+    );
 
     backend.facade().mark_resuming();
     assert_eq!(
@@ -6032,6 +6044,24 @@ fn r6_try_mark_running_rejects_resuming_to_running_transition() {
         backend.facade().state_store().load().observed.lifecycle,
         LifecycleState::Running
     );
+
+    backend.shutdown();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Stopped
+    );
+    assert!(
+        !backend.facade().try_mark_running(false),
+        "try_mark_running(false) must reject Stopped -> Running"
+    );
+    assert!(
+        !backend.facade().try_mark_running(true),
+        "try_mark_running(true) must reject Stopped -> Running"
+    );
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Stopped
+    );
 }
 
 #[test]
@@ -6042,10 +6072,27 @@ fn r7_dbus_watcher_epoch_aba_protection_and_power_request_degraded_gate() {
     let backend = build_backend(tmp.path());
     backend.activate_hardware();
 
+    // Same-state Unattached -> Unattached must NOT advance epoch.
+    let (st_u0, ep_u0) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st_u0, DbusWatcherState::Unattached);
+    backend.set_dbus_watcher_state(DbusWatcherState::Unattached);
+    let (st_u1, ep_u1) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st_u1, DbusWatcherState::Unattached);
+    assert_eq!(
+        ep_u1, ep_u0,
+        "Unattached -> Unattached must not advance epoch"
+    );
+
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+    let (st1_init, ep1_init) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st1_init, DbusWatcherState::Healthy);
+    assert!(ep1_init > ep_u1);
+
+    // Same-state Healthy -> Healthy MUST advance epoch.
     backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
     let (st1, ep1) = backend.facade().dbus_watcher_state_and_epoch();
     assert_eq!(st1, DbusWatcherState::Healthy);
-    assert!(ep1 > 0);
+    assert!(ep1 > ep1_init, "Healthy -> Healthy must advance epoch");
     assert_eq!(
         backend.is_dbus_session_lease_admitted_with_epoch(),
         Some(ep1)
@@ -6053,9 +6100,18 @@ fn r7_dbus_watcher_epoch_aba_protection_and_power_request_degraded_gate() {
 
     // Transition Healthy -> Degraded: epoch advances and admission fails closed.
     backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+    let (st_deg_init, ep_deg_init) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st_deg_init, DbusWatcherState::Degraded);
+    assert!(ep_deg_init > ep1);
+
+    // Same-state Degraded -> Degraded MUST advance epoch.
+    backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
     let (st_deg, ep_deg) = backend.facade().dbus_watcher_state_and_epoch();
     assert_eq!(st_deg, DbusWatcherState::Degraded);
-    assert!(ep_deg > ep1);
+    assert!(
+        ep_deg > ep_deg_init,
+        "Degraded -> Degraded must advance epoch"
+    );
     assert_eq!(backend.is_dbus_session_lease_admitted_with_epoch(), None);
 
     // While Degraded, D-Bus power request registration must fail closed while local succeeds.
@@ -6298,6 +6354,108 @@ fn r9_ucc02_warning_policy_blocks_deadman_renewal_and_normal_allows() {
             1,
             "Re-entering Warning must NOT emit another deadman heartbeat (fan_control_enabled={fan_control_enabled})"
         );
+
+        // 4. Multi-channel sensor failure (fan 0 valid, fan 1 invalid/0°C) in Normal state
+        //    must block deadman lease renewal on both active and passive paths.
+        let _ = backend.facade().state_store().commit_transition(|st| {
+            st.observed.thermal_safety = ThermalSafetyState::Normal;
+        });
+        platform.set_fan_temp(0, 55);
+        platform.set_fan_temp(1, 0);
+        clock.advance(Duration::from_millis(200));
+        let _ = backend.tick_fans_once();
+        assert_eq!(
+            platform.deadman_last_proof_cycle_seq(),
+            seq_after_normal,
+            "Fan 1 invalid/0°C must block deadman proof cycle seq (fan_control_enabled={fan_control_enabled})"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            1,
+            "Fan 1 invalid/0°C must NOT renew deadman lease (fan_control_enabled={fan_control_enabled})"
+        );
+        platform.set_fan_temp(1, 50);
+    }
+
+    // 5. Passive path (`fan_control_enabled == false`) missing `speeds_percent[1]` must block
+    //    deadman lease renewal, and restoring fan 1 speed readback must allow renewal.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+        let mut settings = cfg.load().expect("load default settings");
+        settings.fan_control_enabled = Some(false);
+        cfg.save(&settings).expect("save settings");
+
+        let clock = Arc::new(MockClock::new());
+        clock.set_boot_id([0x92; 16]);
+        let caps = MockPlatformBackend::uniwill_default().capabilities();
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        platform.set_mock_deadman_lease_claimed(true);
+        platform.set_fan_temp(0, 55);
+        platform.set_fan_temp(1, 50);
+        platform.set_fan_speed(0, 40);
+        // Intentionally omit `platform.set_fan_speed(1, ...)` so `speeds_percent[1]` is `None`.
+
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "r9-ucc02-passive-missing-speed1".into(),
+            platform: platform.clone(),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: cfg,
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ucc_hardware::Clock>);
+        backend.facade().mark_running(false);
+
+        clock.advance(Duration::from_millis(200));
+        let snap_missing = backend.tick_fans_once();
+        assert_eq!(
+            snap_missing.speeds_percent.first().copied().flatten(),
+            Some(40)
+        );
+        assert!(
+            snap_missing
+                .speeds_percent
+                .get(1)
+                .copied()
+                .flatten()
+                .is_none(),
+            "fan 1 speed readback should be missing before set_fan_speed(1, ..)"
+        );
+        assert_eq!(
+            platform.deadman_last_proof_cycle_seq(),
+            0,
+            "passive path missing speeds_percent[1] must NOT advance deadman proof cycle seq"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            0,
+            "passive path missing speeds_percent[1] must NOT renew deadman lease"
+        );
+
+        platform.set_fan_speed(1, 40);
+        clock.advance(Duration::from_millis(200));
+        let _ = backend.tick_fans_once();
+        assert!(
+            platform.deadman_last_proof_cycle_seq() > 0,
+            "passive path with restored speeds_percent[1] must advance deadman proof cycle seq"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            1,
+            "passive path with restored speeds_percent[1] must renew deadman lease once"
+        );
     }
 }
 
@@ -6396,4 +6554,837 @@ fn r9_r5_p1_activate_hardware_does_not_clear_active_suspend_fence() {
     );
     assert!(backend.facade().arbiter().p0_latch_active());
     assert!(!backend.facade().allows_mutation());
+
+    // Part 2: `thermal_watchdog_fenced` engaged during `Starting` must likewise be preserved by
+    // `mark_startup_degraded`, `mark_startup_degraded_if_pending`, and `activate_hardware`.
+    {
+        use std::time::Duration;
+        let tmp_wd = tempfile::tempdir().expect("tempdir");
+        let cfg_wd = ConfigManager::with_custom_path(tmp_wd.path().join("settings.json"));
+        let clock_wd = Arc::new(MockClock::new());
+        let platform_wd = Arc::new(MockPlatformBackend::uniwill_default());
+        platform_wd.set_fan_temp_error(0);
+        platform_wd.set_fan_temp_error(1);
+        let backend_wd = Arc::new(
+            LiveUccdBackend::new(UccdDependencies {
+                device_name: "r9-r5-p1-thermal-watchdog-fence".into(),
+                platform: platform_wd,
+                sysfs: Arc::new(MockSysfs::new()),
+                lighting_transport: Arc::new(MockLightingTransport::new()),
+                config_manager: cfg_wd,
+                sys_root: tmp_wd.path().to_path_buf(),
+                telemetry_config: TelemetryConfig {
+                    sys_root: tmp_wd.path().to_path_buf(),
+                    ..Default::default()
+                },
+                power_devices: PowerDeviceController::new(
+                    tmp_wd.path().join("sys"),
+                    tmp_wd.path().join("proc"),
+                    default_process_runner(),
+                    tmp_wd.path().join("bin"),
+                ),
+                lid_policy: Default::default(),
+            })
+            .with_clock(Arc::clone(&clock_wd) as Arc<dyn ucc_hardware::Clock>),
+        );
+        assert_eq!(
+            backend_wd.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Starting
+        );
+        // Seed a valid thermal sample, advance past the 3s watchdog boundary, and tick with sensor errors
+        // so `tick_fans_once()` sets `thermal_watchdog_fenced = true` and engages `Fenced(0)`.
+        backend_wd
+            .facade()
+            .record_thermal_sample(Some(50.0), Some(50.0));
+        clock_wd.advance(Duration::from_secs(4));
+        let _ = backend_wd.tick_fans_once();
+        assert!(
+            matches!(
+                backend_wd.facade().arbiter().ownership_and_epoch().0,
+                OwnershipState::Fenced(_)
+            ),
+            "thermal watchdog escalation must engage P0 Fenced during Starting, got {:?}",
+            backend_wd.facade().arbiter().ownership_and_epoch().0
+        );
+        assert!(backend_wd.facade().arbiter().p0_latch_active());
+
+        backend_wd.mark_startup_degraded(true);
+        assert_eq!(
+            backend_wd.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Starting,
+            "mark_startup_degraded(true) under thermal_watchdog_fenced must stay Starting"
+        );
+        assert!(matches!(
+            backend_wd.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Fenced(_)
+        ));
+        assert!(backend_wd.facade().arbiter().p0_latch_active());
+
+        let _ = backend_wd.mark_startup_degraded_if_pending();
+        assert_eq!(
+            backend_wd.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Starting,
+            "mark_startup_degraded_if_pending() under thermal_watchdog_fenced must stay Starting"
+        );
+        assert!(matches!(
+            backend_wd.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Fenced(_)
+        ));
+        assert!(backend_wd.facade().arbiter().p0_latch_active());
+
+        backend_wd.activate_hardware();
+        assert_eq!(
+            backend_wd.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Starting,
+            "activate_hardware() under thermal_watchdog_fenced must not transition Starting -> Running"
+        );
+        assert!(
+            matches!(
+                backend_wd.facade().arbiter().ownership_and_epoch().0,
+                OwnershipState::Fenced(_)
+            ),
+            "activate_hardware() under thermal_watchdog_fenced must preserve P0 Fenced"
+        );
+        assert!(backend_wd.facade().arbiter().p0_latch_active());
+    }
+
+    // Part 3: Vendor-unsupported path in `activate_hardware()` must also respect active suspend
+    // fence under `fence_transition_lock`.
+    {
+        let tmp_unsup = tempfile::tempdir().expect("tempdir");
+        let backend_unsup = build_backend(tmp_unsup.path());
+        assert_eq!(
+            backend_unsup
+                .facade()
+                .state_store()
+                .load()
+                .observed
+                .lifecycle,
+            LifecycleState::Starting
+        );
+        backend_unsup.mark_suspending_immediate();
+        assert!(matches!(
+            backend_unsup.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Revoking(_)
+        ));
+        assert!(backend_unsup.facade().arbiter().p0_latch_active());
+
+        backend_unsup.activate_hardware();
+        assert_eq!(
+            backend_unsup.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Starting,
+            "vendor-unsupported activate_hardware() during suspend must not transition Starting -> Running"
+        );
+        assert!(
+            matches!(
+                backend_unsup.facade().arbiter().ownership_and_epoch().0,
+                OwnershipState::Revoking(_)
+            ),
+            "vendor-unsupported activate_hardware() during suspend must preserve P0 Revoking fence"
+        );
+        assert!(backend_unsup.facade().arbiter().p0_latch_active());
+        assert!(!backend_unsup.facade().allows_mutation());
+    }
+}
+
+#[test]
+fn r10_r6_p1_concurrent_watcher_change_during_m16_session_bound_action() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use ucc_config::{PROFILE_ID_HIGH_PERFORMANCE, PROFILE_ID_OFFICE, PROFILE_ID_QUIET};
+    use ucc_contracts::ActionErrorCode;
+    use ucc_hardware::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
+    use uccd::backend::DbusWatcherState;
+
+    type OneShotHook = Box<dyn FnOnce() + Send>;
+
+    struct WatcherHookPlatform {
+        inner: Arc<MockPlatformBackend>,
+        on_hw_write: Mutex<Option<OneShotHook>>,
+        hook_fired: AtomicBool,
+    }
+
+    impl WatcherHookPlatform {
+        fn new(inner: Arc<MockPlatformBackend>) -> Self {
+            Self {
+                inner,
+                on_hw_write: Mutex::new(None),
+                hook_fired: AtomicBool::new(false),
+            }
+        }
+
+        fn fire_once(&self) {
+            let hook = self
+                .on_hw_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = hook {
+                self.hook_fired.store(true, Ordering::SeqCst);
+                f();
+            }
+        }
+    }
+
+    impl PlatformBackend for WatcherHookPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn read_webcam(&self) -> Result<bool, PlatformError> {
+            self.inner.read_webcam()
+        }
+        fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_webcam(enabled)
+        }
+        fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+            self.inner.read_tcc_offset()
+        }
+        fn set_tcc_offset(&self, offset: u8) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_tcc_offset(offset)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.fire_once();
+            self.inner.set_mode(mode)
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let inner = Arc::new(MockPlatformBackend::uniwill_default());
+    let platform = Arc::new(WatcherHookPlatform::new(Arc::clone(&inner)));
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "r10-r6-p1-watcher-aba".into(),
+            platform: platform.clone(),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.activate_hardware();
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+
+    let base_profile_id = backend
+        .facade()
+        .state_store()
+        .load()
+        .desired
+        .active_profile_id
+        .clone();
+    let target_a = if base_profile_id == PROFILE_ID_OFFICE {
+        PROFILE_ID_HIGH_PERFORMANCE
+    } else {
+        PROFILE_ID_OFFICE
+    };
+    assert_ne!(base_profile_id, target_a);
+    assert_ne!(base_profile_id, PROFILE_ID_QUIET);
+
+    // Subcase A: Healthy -> Degraded -> Healthy ABA mid-flight during SessionBound SetTempProfile.
+    let aba_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("r10-aba-idem-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: target_a.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    })
+    .unwrap();
+    {
+        let backend_hook = Arc::clone(&backend);
+        *platform.on_hw_write.lock().unwrap() = Some(Box::new(move || {
+            backend_hook.set_dbus_watcher_state(DbusWatcherState::Degraded);
+            backend_hook.set_dbus_watcher_state(DbusWatcherState::Healthy);
+        }));
+    }
+    let aba_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &aba_req,
+        ":1.610",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        platform.hook_fired.load(Ordering::SeqCst),
+        "watcher ABA hook must fire mid-flight during hardware apply"
+    );
+    assert!(
+        matches!(
+            aba_resp.outcome,
+            ActionOutcome::Rejected(ref e)
+                if e.code == ActionErrorCode::HardwareUnavailable && e.retryable
+        ),
+        "mid-flight watcher ABA must reject with HardwareUnavailable, got: {aba_resp:?}"
+    );
+    let leases_after_aba: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.610", Some(1000))).unwrap();
+    assert!(
+        leases_after_aba.leases.is_empty(),
+        "mid-flight watcher ABA must leave no active lease: {:?}",
+        leases_after_aba.leases
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        base_profile_id,
+        "temp profile must be reconciled back to base profile after mid-flight watcher ABA"
+    );
+
+    // Retry with the EXACT SAME idempotency_key after recovery must succeed cleanly
+    // (proving ActionExecutor did NOT cache Applied under the caller's idempotency_key).
+    let retry_aba_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &aba_req,
+            ":1.610",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(retry_aba_resp.outcome, ActionOutcome::Applied { .. }),
+        "retry with same idempotency_key after ABA recovery must succeed: {retry_aba_resp:?}"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        target_a
+    );
+    backend.on_dbus_client_disconnected(":1.610");
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        base_profile_id
+    );
+
+    // Subcase B: Healthy -> Degraded mid-flight during SessionBound SetTempProfile, then recovery.
+    platform.hook_fired.store(false, Ordering::SeqCst);
+    let deg_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("r10-deg-idem-2".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    })
+    .unwrap();
+    {
+        let backend_hook = Arc::clone(&backend);
+        *platform.on_hw_write.lock().unwrap() = Some(Box::new(move || {
+            backend_hook.set_dbus_watcher_state(DbusWatcherState::Degraded);
+        }));
+    }
+    let deg_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &deg_req,
+        ":1.611",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        platform.hook_fired.load(Ordering::SeqCst),
+        "watcher Degraded hook must fire mid-flight during hardware apply"
+    );
+    assert!(
+        matches!(
+            deg_resp.outcome,
+            ActionOutcome::Rejected(ref e)
+                if e.code == ActionErrorCode::HardwareUnavailable && e.retryable
+        ),
+        "mid-flight watcher Degraded must reject with HardwareUnavailable, got: {deg_resp:?}"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        base_profile_id,
+        "temp profile must be reconciled back to base profile after mid-flight Degraded"
+    );
+
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+    let retry_deg_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &deg_req,
+            ":1.611",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(retry_deg_resp.outcome, ActionOutcome::Applied { .. }),
+        "retry with same idempotency_key after Degraded -> Healthy recovery must succeed: {retry_deg_resp:?}"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        PROFILE_ID_QUIET
+    );
+}
+
+#[test]
+fn r10_r6_p2_concurrent_power_request_disconnect_and_watcher_aba() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
+    use uccd::backend::DbusWatcherState;
+
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        cvar: Condvar,
+    }
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((false, false)),
+                cvar: Condvar::new(),
+            })
+        }
+        fn arrive_and_wait(&self) {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = true;
+            self.cvar.notify_all();
+            while !g.1 {
+                g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        fn wait_until_entered(&self) {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !g.0 {
+                g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "r10-r6-p2-power-req".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.activate_hardware();
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+
+    // Subcase A: Mid-flight `on_dbus_client_disconnected` during `register_power_request_with_sender`.
+    {
+        let gate = Gate::new();
+        let arbiter_h = Arc::clone(backend.facade().arbiter());
+        let gate_h = Arc::clone(&gate);
+        let holder = std::thread::spawn(move || {
+            let _ = arbiter_h.execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(5),
+                move |_token| {
+                    gate_h.arrive_and_wait();
+                },
+            );
+        });
+        gate.wait_until_entered();
+
+        let backend_c = Arc::clone(&backend);
+        let caller = std::thread::spawn(move || {
+            backend_c.register_power_request_with_sender(":1.901", "disc-app", "render", "ac")
+        });
+
+        let mut queued = false;
+        for _ in 0..500 {
+            if backend.facade().arbiter().queued_count(HardwareDomain::Ec) >= 1 {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !queued {
+            gate.release();
+            let _ = holder.join();
+            let _ = caller.join();
+            panic!(
+                "register_power_request_with_sender must enqueue on EC arbiter after pinning in-flight tracker"
+            );
+        }
+
+        backend.on_dbus_client_disconnected(":1.901");
+        gate.release();
+        holder.join().unwrap();
+        assert!(
+            !caller.join().unwrap(),
+            "mid-flight disconnect must reject register_power_request_with_sender"
+        );
+        let policy: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert!(
+            policy["registered_apps"].as_array().unwrap().is_empty(),
+            "mid-flight disconnect must leave no orphaned power request: {policy}"
+        );
+        assert!(!backend
+            .active_dbus_session_owners()
+            .contains(&":1.901".to_string()));
+    }
+
+    // Subcase B: Mid-flight `Healthy -> Degraded -> Healthy` ABA during `register_power_request_with_sender`.
+    {
+        let gate = Gate::new();
+        let arbiter_h = Arc::clone(backend.facade().arbiter());
+        let gate_h = Arc::clone(&gate);
+        let holder = std::thread::spawn(move || {
+            let _ = arbiter_h.execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(5),
+                move |_token| {
+                    gate_h.arrive_and_wait();
+                },
+            );
+        });
+        gate.wait_until_entered();
+
+        let backend_c = Arc::clone(&backend);
+        let caller = std::thread::spawn(move || {
+            backend_c.register_power_request_with_sender(":1.902", "aba-app", "render", "ac")
+        });
+
+        let mut queued = false;
+        for _ in 0..500 {
+            if backend.facade().arbiter().queued_count(HardwareDomain::Ec) >= 1 {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !queued {
+            gate.release();
+            let _ = holder.join();
+            let _ = caller.join();
+            panic!(
+                "register_power_request_with_sender must enqueue on EC arbiter after pinning watcher epoch"
+            );
+        }
+
+        backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+        backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+        gate.release();
+        holder.join().unwrap();
+        assert!(
+            !caller.join().unwrap(),
+            "mid-flight watcher ABA must reject register_power_request_with_sender"
+        );
+        let policy: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert!(
+            policy["registered_apps"].as_array().unwrap().is_empty(),
+            "mid-flight watcher ABA must leave no orphaned power request: {policy}"
+        );
+        assert!(!backend
+            .active_dbus_session_owners()
+            .contains(&":1.902".to_string()));
+
+        // Fresh registration after ABA recovery succeeds and cleans up on disconnect.
+        assert!(backend.register_power_request_with_sender(":1.902", "aba-app", "render", "ac"));
+        backend.on_dbus_client_disconnected(":1.902");
+        let policy_clean: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert!(policy_clean["registered_apps"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    // Subcase C: Named Pipe `pipe:...` power request registration and disconnect cleanup.
+    assert!(backend.register_power_request_with_sender("pipe:r10-903", "pipe-app", "render", "ac"));
+    let policy_before: serde_json::Value =
+        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_before["registered_apps"].as_array().unwrap().len(),
+        1
+    );
+    backend.on_client_disconnected("pipe:r10-903");
+    let policy_after: serde_json::Value =
+        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert!(
+        policy_after["registered_apps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Named Pipe disconnect must remove power request without leaving orphans: {policy_after}"
+    );
+}
+
+#[test]
+fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_port() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ucc_hardware::{
+        DeviceCapabilities, DeviceVendor, PlatformBackend, PlatformBackendKind,
+        PlatformCapabilities, PlatformError, PlatformWrite,
+    };
+
+    struct NoFanControlPlatform {
+        inner: Arc<MockPlatformBackend>,
+        fans_auto_calls: AtomicUsize,
+    }
+
+    impl PlatformBackend for NoFanControlPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(
+            &self,
+            _fan_idx: usize,
+            _percent: u8,
+        ) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("fan control unsupported"))
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.fans_auto_calls.fetch_add(1, Ordering::SeqCst);
+            Err(PlatformError::Unsupported("fan control unsupported"))
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.set_pwup(enable, level)
+        }
+    }
+
+    let build_no_fan_backend = |dir: &Path, name: &str| {
+        let caps = PlatformCapabilities {
+            backend: PlatformBackendKind::Mock,
+            device: DeviceCapabilities {
+                vendor: DeviceVendor::Uniwill,
+                number_of_fans: 0,
+                fan_control: false,
+                tdp_control: true,
+                ..DeviceCapabilities::default()
+            },
+            tdp_channels: 1,
+            perf_profiles_available: 3,
+        };
+        let inner = Arc::new(MockPlatformBackend::new(caps));
+        inner.set_tdp_limits(0, (15, 65));
+        inner.set_tdp_value(0, 35);
+        let platform = Arc::new(NoFanControlPlatform {
+            inner: Arc::clone(&inner),
+            fans_auto_calls: AtomicUsize::new(0),
+        });
+        let backend = Arc::new(
+            LiveUccdBackend::new(UccdDependencies {
+                device_name: name.into(),
+                platform: platform.clone(),
+                sysfs: Arc::new(MockSysfs::new()),
+                lighting_transport: Arc::new(MockLightingTransport::new()),
+                config_manager: ConfigManager::with_custom_path(dir.join("settings.json")),
+                sys_root: dir.to_path_buf(),
+                telemetry_config: TelemetryConfig {
+                    sys_root: dir.to_path_buf(),
+                    ..Default::default()
+                },
+                power_devices: PowerDeviceController::new(
+                    dir.join("sys"),
+                    dir.join("proc"),
+                    default_process_runner(),
+                    dir.join("bin"),
+                ),
+                lid_policy: Default::default(),
+            })
+            .with_clock(Arc::new(MockClock::new())),
+        );
+        backend.activate_hardware();
+        (backend, inner, platform)
+    };
+
+    // 1. `shutdown_checked()` with `capabilities.device.fan_control == false`:
+    //    `PlatformP0SafetyPort` runs `set_pwup` + `set_mode_enable(false)` (setting `ran_p0_port = true`)
+    //    while `set_fans_auto()` returns `Unsupported` (`ran_fans_auto = false`).
+    //    `ran_p0_port` prevents a duplicate `run_direct_p0_triad_guarded()` fallback.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (backend, inner, platform) = build_no_fan_backend(tmp.path(), "r10-no-fan-shutdown");
+        inner.clear_journal();
+        platform.fans_auto_calls.store(0, Ordering::SeqCst);
+
+        assert!(backend.shutdown_checked().is_ok());
+        assert_eq!(
+            backend.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Stopped
+        );
+        let journal = inner.journal();
+        let mode_disable_count = journal
+            .iter()
+            .filter(|w| matches!(w, PlatformWrite::SetModeEnable(false)))
+            .count();
+        assert_eq!(
+            mode_disable_count, 1,
+            "shutdown_checked() with fan_control==false must execute P0 mode_enable(false) exactly once via ran_p0_port (no duplicate direct triad): {journal:?}"
+        );
+        assert_eq!(
+            platform.fans_auto_calls.load(Ordering::SeqCst),
+            1,
+            "shutdown_checked() must not re-run direct P0 triad when ran_p0_port already succeeded"
+        );
+    }
+
+    // 2. `emergency_ec_handoff_checked()` with `capabilities.device.fan_control == false`:
+    //    likewise honors `ran_p0_port` and avoids running a duplicate direct P0 triad.
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (backend, inner, platform) = build_no_fan_backend(tmp.path(), "r10-no-fan-emergency");
+        inner.clear_journal();
+        platform.fans_auto_calls.store(0, Ordering::SeqCst);
+
+        assert!(backend.emergency_ec_handoff_checked().is_ok());
+        assert_eq!(
+            backend.facade().state_store().load().observed.lifecycle,
+            LifecycleState::Stopped
+        );
+        let journal = inner.journal();
+        let mode_disable_count = journal
+            .iter()
+            .filter(|w| matches!(w, PlatformWrite::SetModeEnable(false)))
+            .count();
+        assert_eq!(
+            mode_disable_count, 1,
+            "emergency_ec_handoff_checked() with fan_control==false must execute P0 mode_enable(false) exactly once via ran_p0_port (no duplicate direct triad): {journal:?}"
+        );
+        assert_eq!(
+            platform.fans_auto_calls.load(Ordering::SeqCst),
+            1,
+            "emergency_ec_handoff_checked() must not re-run direct P0 triad when ran_p0_port already succeeded"
+        );
+    }
 }

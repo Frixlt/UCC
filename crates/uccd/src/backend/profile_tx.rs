@@ -137,7 +137,10 @@ impl LiveUccdBackend {
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {
-                if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                if self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
+                {
                     device_ok = false;
                     self.set_mode_reapply_pending(true);
                 } else if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
@@ -175,7 +178,9 @@ impl LiveUccdBackend {
             } else {
                 ucc_hardware::CoolerMode::Manual
             });
-            if self.cooler_suspending.load(Ordering::SeqCst) {
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
+            {
                 device_ok = false;
                 self.set_mode_reapply_pending(true);
             } else {
@@ -2563,6 +2568,12 @@ impl LiveUccdBackend {
                 ) {
                     return outcome;
                 }
+                // R3-P2: Transient abort cleared in the TOCTOU window; roll back hardware
+                // before returning `Failed` so the journal never records a false `Compensated`.
+                if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                    *rollback_failed = true;
+                    self.mark_rollback_dirty_if_live_abort();
+                }
                 return ApplyOutcome::Failed;
             }
 
@@ -2901,7 +2912,11 @@ impl LiveUccdBackend {
                 (cur.id == del_id && !cur.odm_power_limits.is_empty()).then(|| cur.clone())
             });
             *self.write_rw(&self.active_profile) = committed_profile.clone();
-            let fan_device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
+            let fan_device_ok = if txn_lifecycle_ok() {
+                self.apply_fan_and_device_state_locked(committed_profile, false)
+            } else {
+                false
+            };
 
             // UCC-05: Restore default TDPs inside the same transaction boundary (before terminal
             // journal commit and commit publication) when deleting an active profile with custom
@@ -2913,6 +2928,7 @@ impl LiveUccdBackend {
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
+                        || !txn_lifecycle_ok()
                     {
                         tdp_restore_ok = false;
                     } else {
@@ -2925,6 +2941,7 @@ impl LiveUccdBackend {
                             if self.write_aborted_by_shutdown()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || self.is_ec_poisoned()
+                                || !txn_lifecycle_ok()
                             {
                                 tdp_restore_ok = false;
                                 break;
@@ -2973,7 +2990,8 @@ impl LiveUccdBackend {
             let device_ok = fan_device_ok && tdp_restore_ok;
             let fan_device_clean = device_ok
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned();
+                && !self.is_ec_poisoned()
+                && txn_lifecycle_ok();
 
             // UCC-05: Persist terminal TxJournal state strictly AFTER `apply_fan_and_device_state_locked`
             // (and any in-tx TDP restore) and BEFORE publishing the committed profile.
@@ -3166,7 +3184,10 @@ impl LiveUccdBackend {
                         Some(decision.profile_state.as_str().to_string());
                 }
             }
-            if device_ok && !self.cooler_suspending.load(Ordering::SeqCst) && !self.is_ec_poisoned()
+            if device_ok
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && txn_lifecycle_ok()
             {
                 self.set_mode_reapply_pending(false);
             } else {
@@ -3553,11 +3574,13 @@ impl LiveUccdBackend {
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !lifecycle_allows()
+                || self.facade.is_profile_journal_blocked()
             {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
-            } else {
-                lb.set_power_mode(lb_mode);
+                drop(lb);
+                return applied_profile_now;
             }
+            lb.set_power_mode(lb_mode);
         }
         if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
@@ -3577,7 +3600,10 @@ impl LiveUccdBackend {
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
             if (force_apply || effective_changed_for_side_effects || pd_changed)
                 && !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
                 && lifecycle_allows()
+                && !self.facade.is_profile_journal_blocked()
             {
                 self.power_devices.apply(side_effect_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);

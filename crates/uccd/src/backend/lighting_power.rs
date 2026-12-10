@@ -687,6 +687,7 @@ impl LiveUccdBackend {
             if shutdown_aborted
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
             {
                 return if allow_during_shutdown_rollback {
                     Err((false, None))
@@ -756,6 +757,7 @@ impl LiveUccdBackend {
             if !shutdown_aborted
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
+                && (allow_during_shutdown_rollback || self.allows_runtime_resume_reconcile())
             {
                 lb.keyboard_changed();
             }
@@ -969,7 +971,12 @@ impl LiveUccdBackend {
                     let needs_lid_open = lid_res.is_err();
                     let needs_resume = matches!(resume_res, Some(Err(_)));
                     if needs_lid_open || needs_resume {
-                        self.schedule_lightbar_recovery(epoch, needs_resume, needs_lid_open);
+                        self.replace_lightbar_recovery(
+                            epoch,
+                            current_commit_seq,
+                            needs_resume,
+                            needs_lid_open,
+                        );
                     } else {
                         self.clear_lightbar_recovery_if_matches(epoch, current_commit_seq);
                     }
@@ -1412,7 +1419,8 @@ impl LiveUccdBackend {
                         self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 } else {
-                    if self.is_ec_poisoned()
+                    if !self.is_vendor_unsupported()
+                        && !ucc_config::is_read_only_preview()
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                     {
@@ -1652,6 +1660,9 @@ impl LiveUccdBackend {
             }
         };
         self.update_settings(|s| {
+            if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation() {
+                return None;
+            }
             let map = s
                 .custom_keyboard_profiles
                 .get_or_insert_with(std::collections::HashMap::new);
@@ -2042,6 +2053,8 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || ucc_config::is_read_only_preview()
             || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.allows_runtime_resume_reconcile()
         {
             return;
         }
@@ -2085,6 +2098,11 @@ impl LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     s.power_devices = Some(val.clone());
                     Some(())
                 },
@@ -2169,6 +2187,11 @@ impl LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     let candidate = match s.power_devices.as_ref() {
                         Some(existing) if existing.is_object() => {
                             let mut merged = existing.clone();
