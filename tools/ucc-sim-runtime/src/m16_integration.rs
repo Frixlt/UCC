@@ -1524,6 +1524,10 @@ mod tests {
             "SetActiveProfile under active TempProfile lease must persist deferred base profile: {:?}",
             resp_base.outcome
         );
+        // Verify intermediate deferred state: base updated to QuietBase while active stays GameBoost.
+        let snap_deferred = harness.state_store.snapshot();
+        assert_eq!(snap_deferred.desired.base_profile_id, "QuietBase");
+        assert_eq!(snap_deferred.desired.active_profile_id, "GameBoost");
 
         // 3. Disconnect via ActionExecutor::on_session_disconnected reconciles active -> base.
         let revoked_count = harness
@@ -1535,12 +1539,56 @@ mod tests {
         assert_eq!(snap.desired.base_profile_id, "QuietBase");
         assert_eq!(snap.desired.active_profile_id, "QuietBase");
 
-        // 4. Power-state change reconciliation works cleanly.
+        // 4. Acquire a fresh power-state-bound TempProfile lease on a new session and verify
+        //    on_power_state_changed() actively revokes it and reconciles back to QuietBase.
+        let auth2 = AuthContext {
+            principal: CallerPrincipal::unix_uid(1000, Some("conn-post-merge-2".to_owned())),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone3UserSession,
+        };
+        let session2 = SessionIdentity::new(
+            "conn-post-merge-2".to_owned(),
+            2,
+            auth2.principal.quota_key.clone(),
+        );
+        let pm_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "TurboPowerBound".to_owned(),
+        });
+        let resp_pm_temp = harness.executor.execute(ActionEnvelope {
+            correlation_id: 3,
+            request: ActionRequest {
+                id: pm_payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: Some("pm-temp-2".to_owned()),
+                expected_revision: None,
+                deadline_ms: Some(5_000),
+                payload: pm_payload,
+                lease: Some(LeaseSpec {
+                    scope: LeaseScope::SessionBound,
+                    ttl_ms: Some(15_000),
+                }),
+            },
+            origin: origin.clone(),
+            auth: auth2,
+            session: Some(session2),
+        });
+        assert!(
+            matches!(resp_pm_temp.outcome, ActionOutcome::Applied { .. }),
+            "second SetTempProfile must apply: {:?}",
+            resp_pm_temp.outcome
+        );
+        assert_eq!(
+            harness.state_store.snapshot().desired.active_profile_id,
+            "TurboPowerBound"
+        );
         let pm_revoked = harness
             .executor
             .on_power_state_changed()
             .expect("on_power_state_changed must succeed");
-        assert_eq!(pm_revoked, 0);
+        assert_eq!(pm_revoked, 1);
+        let snap_after_pm = harness.state_store.snapshot();
+        assert_eq!(snap_after_pm.desired.base_profile_id, "QuietBase");
+        assert_eq!(snap_after_pm.desired.active_profile_id, "QuietBase");
 
         // 5. normalize_m16_outcome maps DeadlineExceeded & Unknown to InfrastructureError.
         assert_eq!(
