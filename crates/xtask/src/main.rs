@@ -1955,6 +1955,10 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
             .collect()
     });
     results.into_iter().collect::<io::Result<()>>()?;
+    write_installed_version_marker(dest)
+}
+
+fn write_installed_version_marker(dest: &Path) -> io::Result<()> {
     let ucc_dir = dest.join("share/ucc");
     fs::create_dir_all(&ucc_dir)?;
     #[cfg(unix)]
@@ -1963,8 +1967,7 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
     let mode = None;
     xtask::atomic_write_with(&ucc_dir.join("installed_version"), mode, |f| {
         writeln!(f, "{}", env!("CARGO_PKG_VERSION"))
-    })?;
-    Ok(())
+    })
 }
 
 fn install_runtime_and_hash(dest: &Path, bins: &Path) -> io::Result<Vec<BinaryDigest>> {
@@ -1994,7 +1997,9 @@ fn install_runtime_and_hash(dest: &Path, bins: &Path) -> io::Result<Vec<BinaryDi
             })
             .collect()
     });
-    results.into_iter().collect()
+    let digests: Vec<BinaryDigest> = results.into_iter().collect::<io::Result<_>>()?;
+    write_installed_version_marker(dest)?;
+    Ok(digests)
 }
 
 fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -3219,6 +3224,15 @@ mod tests {
             fs::read_to_string(dest_single_pass.join("share/doc/ucc/RELEASE_MANIFEST.json"))
                 .unwrap();
         assert_eq!(manifest, manifest_single_pass);
+        let expected_ver = format!("{}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            fs::read_to_string(dest.join("share/ucc/installed_version")).unwrap(),
+            expected_ver
+        );
+        assert_eq!(
+            fs::read_to_string(dest_single_pass.join("share/ucc/installed_version")).unwrap(),
+            expected_ver
+        );
     }
 
     #[test]
