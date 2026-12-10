@@ -358,7 +358,7 @@ impl ConfigManager {
     }
 
     /// Loads settings from disk or returns defaults if no configuration file exists.
-    /// If the configuration file is corrupted, attempts to recover from the `.bak` backup file.
+    /// If the configuration file is corrupted, attempts to recover from the `.bak` or `.backup` backup file.
     pub fn load(&self) -> Result<UccSettings, ConfigError> {
         match self.resolve_read_path() {
             Some(path) => {
@@ -797,10 +797,6 @@ impl ConfigManager {
         Ok(())
     }
 
-    /// Loads settings directly from an explicit file path.
-    ///
-    /// Quarantine invalid non-referenced legacy profiles rather than discarding an entire valid
-    /// settings file when a single unreferenced user profile has legacy field quirks (`ISSUE-26`).
     fn load_from_path_with_mode(path: &Path) -> Result<(UccSettings, Option<u32>), ConfigError> {
         let (buf, mode) = crate::persistence::read_bounded_nofollow(path)?;
         let content = String::from_utf8(buf).map_err(|e| {
@@ -811,6 +807,10 @@ impl ConfigManager {
         Ok((settings, mode))
     }
 
+    /// Loads settings directly from an explicit file path.
+    ///
+    /// Quarantine invalid non-referenced legacy profiles rather than discarding an entire valid
+    /// settings file when a single unreferenced user profile has legacy field quirks (`ISSUE-26`).
     pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
         Self::load_from_path_with_mode(path).map(|(settings, _)| settings)
     }

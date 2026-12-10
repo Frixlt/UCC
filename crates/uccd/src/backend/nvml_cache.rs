@@ -21,6 +21,7 @@ pub(super) struct NvmlPowerCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NvmlApplyOutcome {
     Applied(i32),
+    AppliedStaleEpoch(i32),
     DeferredGpuSuspended,
     Failed,
 }
@@ -102,6 +103,7 @@ impl LiveUccdBackend {
                     );
                     tel.set_dgpu_d0_metrics(d0);
                     drop(tel);
+                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
                     self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
                     true
                 } else {
@@ -304,6 +306,13 @@ impl LiveUccdBackend {
                             .store(false, Ordering::SeqCst);
                         self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
                     }
+                    NvmlApplyOutcome::AppliedStaleEpoch(_) => {
+                        self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                        tracing::debug!(
+                            offset,
+                            "Deferred NVML cTGP offset reapply verified against stale cache epoch; keeping reapply pending"
+                        );
+                    }
                     NvmlApplyOutcome::DeferredGpuSuspended => {
                         tracing::debug!(
                             offset,
@@ -318,6 +327,7 @@ impl LiveUccdBackend {
                         if failures >= 5 {
                             self.nvml_ctgp_reapply_pending
                                 .store(false, Ordering::SeqCst);
+                            self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
                             tracing::warn!(
                                 offset,
                                 attempts = failures,
@@ -510,7 +520,9 @@ impl LiveUccdBackend {
     ) -> Option<i32> {
         match self.set_nvidia_power_offset_internal_outcome(offset, allow_during_shutdown_rollback)
         {
-            NvmlApplyOutcome::Applied(applied) => Some(applied),
+            NvmlApplyOutcome::Applied(applied) | NvmlApplyOutcome::AppliedStaleEpoch(applied) => {
+                Some(applied)
+            }
             NvmlApplyOutcome::DeferredGpuSuspended | NvmlApplyOutcome::Failed => None,
         }
     }
@@ -712,11 +724,11 @@ impl LiveUccdBackend {
                                     let mut cache = self.lock_mutex(&self.nvml_power_cache);
                                     if cache.cache_epoch == epoch_before {
                                         cache.power_offset = Some(offset);
-                                    } else {
-                                        self.nvml_ctgp_reapply_pending
-                                            .store(true, Ordering::SeqCst);
+                                        return NvmlApplyOutcome::Applied(offset);
                                     }
-                                    return NvmlApplyOutcome::Applied(offset);
+                                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                                    self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
+                                    return NvmlApplyOutcome::AppliedStaleEpoch(offset);
                                 }
                                 if let Some(pmw) = prev_mw {
                                     if !self.shutdown_wait_expired.load(Ordering::SeqCst)

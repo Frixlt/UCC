@@ -1767,7 +1767,10 @@ impl UccdFacade {
             has_fan_control,
         ));
         let res = self.lifecycle.suspend(Arc::clone(&port));
-        let ran_p0_triad = port.ran_fans_auto() || (!has_fan_control && port.ran_p0_port());
+        let ran_p0_triad = port.ran_fans_auto()
+            || (!has_fan_control
+                && port.ran_p0_port()
+                && matches!(&res, Ok(report) if report.all_ok()));
         match &res {
             Ok(report) if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) => {
                 tracing::warn!(

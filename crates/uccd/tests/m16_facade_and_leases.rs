@@ -7030,13 +7030,23 @@ fn r10_r6_p2_concurrent_power_request_disconnect_and_watcher_aba() {
             g.0 = true;
             self.cvar.notify_all();
             while !g.1 {
-                g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                let (guard, timeout) = self
+                    .cvar
+                    .wait_timeout(g, Duration::from_secs(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = guard;
+                assert!(!timeout.timed_out(), "Gate::arrive_and_wait timed out");
             }
         }
         fn wait_until_entered(&self) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while !g.0 {
-                g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                let (guard, timeout) = self
+                    .cvar
+                    .wait_timeout(g, Duration::from_secs(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = guard;
+                assert!(!timeout.timed_out(), "Gate::wait_until_entered timed out");
             }
         }
         fn release(&self) {
@@ -7078,14 +7088,19 @@ fn r10_r6_p2_concurrent_power_request_disconnect_and_watcher_aba() {
         let arbiter_h = Arc::clone(backend.facade().arbiter());
         let gate_h = Arc::clone(&gate);
         let holder = std::thread::spawn(move || {
-            let _ = arbiter_h.execute_sync(
-                HardwareDomain::Ec,
-                ArbiterPriority::P2Interactive,
-                None,
-                Duration::from_secs(5),
-                move |_token| {
-                    gate_h.arrive_and_wait();
-                },
+            assert!(
+                arbiter_h
+                    .execute_sync(
+                        HardwareDomain::Ec,
+                        ArbiterPriority::P2Interactive,
+                        None,
+                        Duration::from_secs(5),
+                        move |_token| {
+                            gate_h.arrive_and_wait();
+                        },
+                    )
+                    .is_ok(),
+                "holder must acquire EC arbiter"
             );
         });
         gate.wait_until_entered();
@@ -7136,14 +7151,19 @@ fn r10_r6_p2_concurrent_power_request_disconnect_and_watcher_aba() {
         let arbiter_h = Arc::clone(backend.facade().arbiter());
         let gate_h = Arc::clone(&gate);
         let holder = std::thread::spawn(move || {
-            let _ = arbiter_h.execute_sync(
-                HardwareDomain::Ec,
-                ArbiterPriority::P2Interactive,
-                None,
-                Duration::from_secs(5),
-                move |_token| {
-                    gate_h.arrive_and_wait();
-                },
+            assert!(
+                arbiter_h
+                    .execute_sync(
+                        HardwareDomain::Ec,
+                        ArbiterPriority::P2Interactive,
+                        None,
+                        Duration::from_secs(5),
+                        move |_token| {
+                            gate_h.arrive_and_wait();
+                        },
+                    )
+                    .is_ok(),
+                "holder must acquire EC arbiter"
             );
         });
         gate.wait_until_entered();
@@ -7199,29 +7219,99 @@ fn r10_r6_p2_concurrent_power_request_disconnect_and_watcher_aba() {
             .is_empty());
     }
 
-    // Subcase C: Named Pipe `pipe:...` power request registration and disconnect cleanup.
-    assert!(backend.register_power_request_with_sender("pipe:r10-903", "pipe-app", "render", "ac"));
-    let policy_before: serde_json::Value =
-        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
-    assert_eq!(
-        policy_before["registered_apps"].as_array().unwrap().len(),
-        1
-    );
-    backend.on_client_disconnected("pipe:r10-903");
-    let policy_after: serde_json::Value =
-        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
-    assert!(
-        policy_after["registered_apps"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "Named Pipe disconnect must remove power request without leaving orphans: {policy_after}"
-    );
+    // Subcase C: Concurrent mid-flight `on_client_disconnected` for Named Pipe `pipe:...`
+    // while `register_power_request_with_sender` is blocked inside `run_arbited_write`,
+    // plus post-disconnect fresh registration and cleanup.
+    {
+        let gate = Gate::new();
+        let arbiter_h = Arc::clone(backend.facade().arbiter());
+        let gate_h = Arc::clone(&gate);
+        let holder = std::thread::spawn(move || {
+            assert!(
+                arbiter_h
+                    .execute_sync(
+                        HardwareDomain::Ec,
+                        ArbiterPriority::P2Interactive,
+                        None,
+                        Duration::from_secs(5),
+                        move |_token| {
+                            gate_h.arrive_and_wait();
+                        },
+                    )
+                    .is_ok(),
+                "holder must acquire EC arbiter"
+            );
+        });
+        gate.wait_until_entered();
+
+        let backend_c = Arc::clone(&backend);
+        let caller = std::thread::spawn(move || {
+            backend_c.register_power_request_with_sender("pipe:r10-903", "pipe-app", "render", "ac")
+        });
+
+        let mut queued = false;
+        for _ in 0..500 {
+            if backend.facade().arbiter().queued_count(HardwareDomain::Ec) >= 1 {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !queued {
+            gate.release();
+            let _ = holder.join();
+            let _ = caller.join();
+            panic!(
+                "register_power_request_with_sender(pipe:r10-903) must enqueue on EC arbiter after pinning in-flight tracker"
+            );
+        }
+
+        backend.on_client_disconnected("pipe:r10-903");
+        gate.release();
+        holder.join().unwrap();
+        assert!(
+            !caller.join().unwrap(),
+            "mid-flight Named Pipe disconnect must signal in_flight_tracker and reject register_power_request_with_sender"
+        );
+        let policy_midflight: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert!(
+            policy_midflight["registered_apps"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "mid-flight Named Pipe disconnect must leave zero registered apps: {policy_midflight}"
+        );
+
+        // Fresh Named Pipe registration after mid-flight disconnect succeeds and cleans up cleanly.
+        assert!(backend.register_power_request_with_sender(
+            "pipe:r10-903",
+            "pipe-app",
+            "render",
+            "ac"
+        ));
+        let policy_before: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert_eq!(
+            policy_before["registered_apps"].as_array().unwrap().len(),
+            1
+        );
+        backend.on_client_disconnected("pipe:r10-903");
+        let policy_after: serde_json::Value =
+            serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+        assert!(
+            policy_after["registered_apps"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Named Pipe disconnect must remove power request without leaving orphans: {policy_after}"
+        );
+    }
 }
 
 #[test]
 fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_port() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use ucc_hardware::{
         DeviceCapabilities, DeviceVendor, PlatformBackend, PlatformBackendKind,
         PlatformCapabilities, PlatformError, PlatformWrite,
@@ -7230,6 +7320,7 @@ fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_por
     struct NoFanControlPlatform {
         inner: Arc<MockPlatformBackend>,
         fans_auto_calls: AtomicUsize,
+        fail_mode_enable: AtomicBool,
     }
 
     impl PlatformBackend for NoFanControlPlatform {
@@ -7272,6 +7363,12 @@ fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_por
             self.inner.set_perf_profile(profile_code)
         }
         fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            if self.fail_mode_enable.load(Ordering::SeqCst) {
+                return Err(PlatformError::Io {
+                    context: "injected set_mode_enable failure",
+                    source: std::io::Error::other("injected set_mode_enable failure"),
+                });
+            }
             self.inner.set_mode_enable(enable)
         }
         fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
@@ -7301,6 +7398,7 @@ fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_por
         let platform = Arc::new(NoFanControlPlatform {
             inner: Arc::clone(&inner),
             fans_auto_calls: AtomicUsize::new(0),
+            fail_mode_enable: AtomicBool::new(false),
         });
         let backend = Arc::new(
             LiveUccdBackend::new(UccdDependencies {
@@ -7385,6 +7483,59 @@ fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_por
             platform.fans_auto_calls.load(Ordering::SeqCst),
             1,
             "emergency_ec_handoff_checked() must not re-run direct P0 triad when ran_p0_port already succeeded"
+        );
+    }
+
+    // 3. `UccdFacade::suspend_with_platform()` with `capabilities.device.fan_control == false`:
+    //    - Clean suspend (`set_fans_auto` returns `Unsupported`, `set_pwup` & `set_mode_enable`
+    //      succeed) -> `ran_p0_triad == true`.
+    //    - Failing suspend (`set_mode_enable` returns an I/O error) -> `ran_p0_triad == false`
+    //      (verifying the `R4-P2` fix).
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (backend, inner, platform) = build_no_fan_backend(tmp.path(), "r10-no-fan-suspend-ok");
+        inner.clear_journal();
+        platform.fans_auto_calls.store(0, Ordering::SeqCst);
+
+        let (res, ran_p0_triad) = backend
+            .facade()
+            .suspend_with_platform(platform.clone(), false);
+        let report = res.expect("clean !has_fan_control suspend_with_platform must succeed");
+        assert!(
+            report.all_ok(),
+            "clean !has_fan_control suspend must report all_ok: {report:?}"
+        );
+        assert!(
+            ran_p0_triad,
+            "clean !has_fan_control suspend must return ran_p0_triad == true"
+        );
+        assert_eq!(
+            platform.fans_auto_calls.load(Ordering::SeqCst),
+            1,
+            "clean !has_fan_control suspend must invoke set_fans_auto once"
+        );
+    }
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (backend, inner, platform) =
+            build_no_fan_backend(tmp.path(), "r10-no-fan-suspend-fail");
+        inner.clear_journal();
+        platform.fans_auto_calls.store(0, Ordering::SeqCst);
+        platform.fail_mode_enable.store(true, Ordering::SeqCst);
+
+        let (res, ran_p0_triad) = backend
+            .facade()
+            .suspend_with_platform(platform.clone(), false);
+        let report = res.expect(
+            "failing !has_fan_control suspend_with_platform must return degraded P0TriadReport",
+        );
+        assert!(
+            !report.mode_enable_ok && !report.all_ok(),
+            "failing !has_fan_control suspend must report mode_enable failure: {report:?}"
+        );
+        assert!(
+            !ran_p0_triad,
+            "failing !has_fan_control suspend must return ran_p0_triad == false (R4-P2)"
         );
     }
 }

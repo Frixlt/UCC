@@ -128,7 +128,7 @@ impl SimRuntime {
 
     /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
     /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
-    const MAX_VIOLATION_REASONS: usize = 128;
+    pub(crate) const MAX_VIOLATION_REASONS: usize = 128;
 
     fn push_violation_reason(reasons: &mut Vec<String>, msg: String) {
         if reasons.len() < Self::MAX_VIOLATION_REASONS {
@@ -501,7 +501,7 @@ impl SimRuntime {
             Verdict::Violation { reasons } => {
                 if assessment.overall_verdict == ucc_safety_contract::Verdict::Violation {
                     for r in contract_reasons {
-                        if reasons.len() < 128 {
+                        if reasons.len() < Self::MAX_VIOLATION_REASONS {
                             reasons.push(r);
                         }
                     }
@@ -518,7 +518,10 @@ impl SimRuntime {
                     let reasons = if contract_reasons.is_empty() {
                         vec!["scoped FourWayOracle reported safety violation".to_owned()]
                     } else {
-                        contract_reasons.into_iter().take(128).collect()
+                        contract_reasons
+                            .into_iter()
+                            .take(Self::MAX_VIOLATION_REASONS)
+                            .collect()
                     };
                     self.oracle.verdict = Verdict::Violation { reasons };
                     assessment.run_level_pass_eligible = false;

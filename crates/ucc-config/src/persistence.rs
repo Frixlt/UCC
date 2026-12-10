@@ -945,8 +945,10 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
 /// 3. Ensures parent directory exists and opens it with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 /// 4. Inspects target via `fstatat(..., AT_SYMLINK_NOFOLLOW)` and clamps mode to `0o644` (root) / `0o600` (user).
 /// 5. Writes content to a uniquely-named hidden temporary file via `openat(..., O_NOFOLLOW)`,
-///    applies FD-based permissions (`fchmod`), flushes, and calls `sync_all()`.
-/// 6. If `target_path` already exists, atomically rotates `.bak` and `.backup` copies via `openat`/`renameat`.
+///    applies FD-based permissions (`fchmod`), and syncs the FD (`nix::unistd::fsync` with `EINTR`
+///    retry on Unix; `flush()` + `sync_all()` on non-Unix).
+/// 6. If `target_path` already exists, atomically rotates `.bak` and `.backup` copies (using
+///    `linkat` + `renameat` with `openat`/`renameat` fallback on Unix).
 /// 7. Atomically replaces `target_path` using `renameat`.
 /// 8. Syncs the parent directory once; all non-`EINTR` parent-directory `fsync` failures (including `EINVAL`/`EOPNOTSUPP`/`ENOSYS` on filesystems that don't support directory fsync) are logged via `tracing::warn!` and returned as `ConfigError::DurabilityUncertain`.
 pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(), ConfigError> {
@@ -1417,11 +1419,18 @@ fn write_atomic_with_gate_inner(
                 }
                 let is_regular = meta.is_file();
                 let mut target_bytes = Vec::new();
-                if is_regular {
-                    f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
-                        .read_to_end(&mut target_bytes)?;
-                }
-                if is_regular && target_bytes.len() > MAX_CONFIG_FILE_BYTES {
+                let target_oversized = if is_regular {
+                    if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+                        true
+                    } else {
+                        f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                            .read_to_end(&mut target_bytes)?;
+                        target_bytes.len() > MAX_CONFIG_FILE_BYTES
+                    }
+                } else {
+                    false
+                };
+                if target_oversized {
                     tracing::warn!(
                         path = %target_path.display(),
                         max_bytes = MAX_CONFIG_FILE_BYTES,

@@ -1284,13 +1284,15 @@ impl LiveUccdBackend {
         path: &Path,
         is_start: bool,
         fallback_prev: u8,
-    ) {
+        caller_seq: Option<u64>,
+    ) -> bool {
         let field_seq = self.charging_u8_seq(is_start);
+        let mut last_ok = true;
         for _ in 0..3 {
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
             {
-                return;
+                return true;
             }
             let observed_seq = field_seq.seq.load(Ordering::SeqCst);
             let committed = self.lock_mutex(&self.charging_commit_state).clone();
@@ -1299,10 +1301,13 @@ impl LiveUccdBackend {
             } else {
                 (committed.end_threshold, committed.end_seq)
             };
-            if committed_seq < observed_seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
+            if committed_seq < observed_seq
+                && caller_seq != Some(observed_seq)
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1)
+            {
                 // Winner `observed_seq` is still in flight and has not committed yet;
                 // do not overwrite its hardware write with a stale committed value.
-                return;
+                return true;
             }
             let desired = target.unwrap_or_else(|| {
                 let s = self.read_rw(&self.settings);
@@ -1313,11 +1318,34 @@ impl LiveUccdBackend {
                 }
                 .unwrap_or(fallback_prev)
             });
-            let _ = self.write_charging_u8_checked(path, desired, true);
+            let ok = self.write_charging_u8_checked(path, desired, true);
+            last_ok = ok;
             if field_seq.seq.load(Ordering::SeqCst) == observed_seq {
-                return;
+                if !ok
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        desired,
+                        "reconcile_charging_u8_to_committed failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    return false;
+                }
+                return true;
             }
         }
+        if !last_ok
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "reconcile_charging_u8_to_committed failed after retries; marking mode_reapply_pending and PartialDegraded"
+            );
+            return false;
+        }
+        true
     }
 
     pub(super) fn reconcile_charging_token_to_committed(
@@ -1325,13 +1353,15 @@ impl LiveUccdBackend {
         path: &Path,
         kind: ChargingTokenKind,
         fallback_prev: &str,
-    ) {
+        caller_seq: Option<u64>,
+    ) -> bool {
         let field_seq = self.charging_token_seq(kind);
+        let mut last_ok = true;
         for _ in 0..3 {
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
             {
-                return;
+                return true;
             }
             let observed_seq = field_seq.seq.load(Ordering::SeqCst);
             let committed = self.lock_mutex(&self.charging_commit_state).clone();
@@ -1344,9 +1374,12 @@ impl LiveUccdBackend {
                     (committed.charging_priority, committed.charging_priority_seq)
                 }
             };
-            if committed_seq < observed_seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
+            if committed_seq < observed_seq
+                && caller_seq != Some(observed_seq)
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1)
+            {
                 // Winner `observed_seq` is still in flight; do not clobber it with stale state.
-                return;
+                return true;
             }
             let desired = target.unwrap_or_else(|| {
                 let s = self.read_rw(&self.settings);
@@ -1357,11 +1390,34 @@ impl LiveUccdBackend {
                 }
                 .unwrap_or_else(|| fallback_prev.to_string())
             });
-            let _ = self.write_charging_token_checked(path, &desired, true);
+            let ok = self.write_charging_token_checked(path, &desired, true);
+            last_ok = ok;
             if field_seq.seq.load(Ordering::SeqCst) == observed_seq {
-                return;
+                if !ok
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        desired = %desired,
+                        "reconcile_charging_token_to_committed failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    return false;
+                }
+                return true;
             }
         }
+        if !last_ok
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "reconcile_charging_token_to_committed failed after retries; marking mode_reapply_pending and PartialDegraded"
+            );
+            return false;
+        }
+        true
     }
 
     fn register_in_flight_charging_u8_baseline(
@@ -1460,8 +1516,14 @@ impl LiveUccdBackend {
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.allows_runtime_mutation()
                         && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.reconcile_charging_u8_to_committed(
+                            path,
+                            is_start,
+                            prev_hw,
+                            Some(my_seq),
+                        )
                     {
-                        self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                        needs_degraded = true;
                     }
                     break 'reconcile false;
                 }
@@ -1489,8 +1551,14 @@ impl LiveUccdBackend {
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                             && self.allows_runtime_mutation()
                             && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                            && !self.reconcile_charging_u8_to_committed(
+                                path,
+                                is_start,
+                                prev_hw,
+                                Some(my_seq),
+                            )
                         {
-                            self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            needs_degraded = true;
                         }
                         break 'reconcile false;
                     }
@@ -1522,18 +1590,39 @@ impl LiveUccdBackend {
                                 );
                                 needs_degraded = true;
                             }
-                            if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                                && !self.reconcile_charging_u8_to_committed(
+                                    path,
+                                    is_start,
+                                    prev_hw,
+                                    Some(my_seq),
+                                )
+                            {
+                                needs_degraded = true;
                             }
                         } else {
-                            self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            if !self.reconcile_charging_u8_to_committed(
+                                path,
+                                is_start,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         }
                     }
                     break 'reconcile false;
                 }
                 let expected_post_write_seq = pre_write_seq.wrapping_add(2);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                    self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                    if !self.reconcile_charging_u8_to_committed(
+                        path,
+                        is_start,
+                        prev_hw,
+                        Some(my_seq),
+                    ) {
+                        needs_degraded = true;
+                    }
                     break 'reconcile false;
                 }
                 if self
@@ -1593,17 +1682,32 @@ impl LiveUccdBackend {
                                 );
                                 needs_degraded = true;
                             }
-                            if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                                && !self.reconcile_charging_u8_to_committed(
+                                    path,
+                                    is_start,
+                                    prev_hw,
+                                    Some(my_seq),
+                                )
+                            {
+                                needs_degraded = true;
                             }
                         } else {
-                            self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            if !self.reconcile_charging_u8_to_committed(
+                                path,
+                                is_start,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         }
                     }
                     break 'reconcile false;
                 }
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.facade.is_profile_journal_blocked()
                     && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                 {
@@ -1618,7 +1722,14 @@ impl LiveUccdBackend {
                     }
                     if !self.write_charging_u8_checked(path, target, false) {
                         if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                            self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                            if !self.reconcile_charging_u8_to_committed(
+                                path,
+                                is_start,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         } else if !self.write_aborted_by_shutdown()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                         {
@@ -1631,8 +1742,15 @@ impl LiveUccdBackend {
                         }
                         break 'reconcile false;
                     }
-                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                        self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                        && !self.reconcile_charging_u8_to_committed(
+                            path,
+                            is_start,
+                            prev_hw,
+                            Some(my_seq),
+                        )
+                    {
+                        needs_degraded = true;
                     }
                 }
                 !self.facade.is_profile_journal_blocked()
@@ -1678,8 +1796,14 @@ impl LiveUccdBackend {
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.allows_runtime_mutation()
                         && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.reconcile_charging_token_to_committed(
+                            path,
+                            kind,
+                            prev_hw,
+                            Some(my_seq),
+                        )
                     {
-                        self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                        needs_degraded = true;
                     }
                     break 'reconcile false;
                 }
@@ -1710,18 +1834,39 @@ impl LiveUccdBackend {
                                 );
                                 needs_degraded = true;
                             }
-                            if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                            if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                                && !self.reconcile_charging_token_to_committed(
+                                    path,
+                                    kind,
+                                    prev_hw,
+                                    Some(my_seq),
+                                )
+                            {
+                                needs_degraded = true;
                             }
                         } else {
-                            self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                            if !self.reconcile_charging_token_to_committed(
+                                path,
+                                kind,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         }
                     }
                     break 'reconcile false;
                 }
                 let expected_post_write_seq = pre_write_seq.wrapping_add(2);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                    self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                    if !self.reconcile_charging_token_to_committed(
+                        path,
+                        kind,
+                        prev_hw,
+                        Some(my_seq),
+                    ) {
+                        needs_degraded = true;
+                    }
                     break 'reconcile false;
                 }
                 if self
@@ -1784,17 +1929,32 @@ impl LiveUccdBackend {
                                 );
                                 needs_degraded = true;
                             }
-                            if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                            if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                                && !self.reconcile_charging_token_to_committed(
+                                    path,
+                                    kind,
+                                    prev_hw,
+                                    Some(my_seq),
+                                )
+                            {
+                                needs_degraded = true;
                             }
                         } else {
-                            self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                            if !self.reconcile_charging_token_to_committed(
+                                path,
+                                kind,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         }
                     }
                     break 'reconcile false;
                 }
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.facade.is_profile_journal_blocked()
                     && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                 {
@@ -1809,7 +1969,14 @@ impl LiveUccdBackend {
                     }
                     if !self.write_charging_token_checked(path, target, false) {
                         if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                            self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                            if !self.reconcile_charging_token_to_committed(
+                                path,
+                                kind,
+                                prev_hw,
+                                Some(my_seq),
+                            ) {
+                                needs_degraded = true;
+                            }
                         } else if !self.write_aborted_by_shutdown()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                         {
@@ -1822,8 +1989,15 @@ impl LiveUccdBackend {
                         }
                         break 'reconcile false;
                     }
-                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                        self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq
+                        && !self.reconcile_charging_token_to_committed(
+                            path,
+                            kind,
+                            prev_hw,
+                            Some(my_seq),
+                        )
+                    {
+                        needs_degraded = true;
                     }
                 }
                 !self.facade.is_profile_journal_blocked()
@@ -1874,7 +2048,7 @@ impl LiveUccdBackend {
 
     /// Returns `true` if the caller must invoke `mark_charging_degraded()` after releasing
     /// `hw_reconcile_lock`.
-    fn reconcile_platform_charging_profile(&self, fallback: &str) -> bool {
+    fn reconcile_platform_charging_profile(&self, fallback: &str, caller_seq: Option<u64>) -> bool {
         let field_seq = &self.charging_op_seq.charging_profile;
         let mut last_ok = true;
         for _ in 0..4 {
@@ -1894,7 +2068,10 @@ impl LiveUccdBackend {
                 let st = self.lock_mutex(&self.charging_commit_state);
                 (st.charging_profile.clone(), st.charging_profile_seq)
             };
-            if committed_seq < seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
+            if committed_seq < seq
+                && caller_seq != Some(seq)
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1)
+            {
                 return false;
             }
             let target = committed
@@ -1962,10 +2139,10 @@ impl LiveUccdBackend {
                 }
             }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                needs_degraded |= self.reconcile_platform_charging_profile(prev_hw);
+                needs_degraded |= self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
             }
         } else {
-            needs_degraded |= self.reconcile_platform_charging_profile(prev_hw);
+            needs_degraded |= self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
         }
         needs_degraded
     }
@@ -2005,7 +2182,8 @@ impl LiveUccdBackend {
                         && self.allows_runtime_mutation()
                         && field_seq.seq.load(Ordering::SeqCst) == my_seq
                     {
-                        needs_degraded |= self.reconcile_platform_charging_profile(prev_hw);
+                        needs_degraded |=
+                            self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
                     }
                     break 'reconcile false;
                 }
@@ -2044,6 +2222,7 @@ impl LiveUccdBackend {
                     && field_seq.seq.load(Ordering::SeqCst) == my_seq
                     && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.facade.is_profile_journal_blocked()
                 {
                     if !self.allows_runtime_mutation() {
                         tracing::warn!(
@@ -2063,7 +2242,8 @@ impl LiveUccdBackend {
                     }
                     if !self.write_platform_charging_profile_checked(desc) {
                         if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                            needs_degraded |= self.reconcile_platform_charging_profile(prev_hw);
+                            needs_degraded |=
+                                self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
                         } else if !self.write_aborted_by_shutdown()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                         {
@@ -2076,7 +2256,8 @@ impl LiveUccdBackend {
                         break 'reconcile false;
                     }
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
-                        needs_degraded |= self.reconcile_platform_charging_profile(prev_hw);
+                        needs_degraded |=
+                            self.reconcile_platform_charging_profile(prev_hw, Some(my_seq));
                     }
                 }
                 !self.facade.is_profile_journal_blocked()

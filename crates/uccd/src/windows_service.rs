@@ -285,14 +285,11 @@ impl PowerEventDispatcher {
                                         worker_backend.on_system_suspend_epoch(epoch);
                                     }
                                 }
-                                PendingSleepTask::Resume { epoch }
-                                    if worker_backend.was_hardware_activated() =>
-                                {
+                                PendingSleepTask::Resume { epoch } => {
                                     if let Some(_g) = worker_backend.enter_worker_hw_op() {
                                         worker_backend.on_system_resume_epoch(epoch);
                                     }
                                 }
-                                PendingSleepTask::Resume { .. } => {}
                             }
                         }
                         if power_changed && worker_backend.was_hardware_activated() {
@@ -1468,5 +1465,88 @@ mod r3_w3_1_tests {
             journal.contains(&ucc_hardware::PlatformWrite::SetFansAuto),
             "emergency_ec_handoff must still release fans to EC auto: {journal:?}"
         );
+    }
+
+    #[test]
+    fn r2_p1_startup_suspend_then_resume_clears_suspending_and_activates_hardware() {
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(MockPlatformBackend::uniwill_default());
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestWinSvcEarlyResume".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        }));
+        assert!(
+            !backend.was_hardware_activated(),
+            "precondition: backend starts unactivated before startup finishes"
+        );
+
+        let dispatcher = PowerEventDispatcher::new(Arc::clone(&backend));
+        dispatcher.dispatch(PowerEventKind::Suspend);
+        assert!(
+            backend.cooler_suspending.load(Ordering::SeqCst),
+            "Suspend must fence cooler_suspending immediately"
+        );
+        let suspend_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < suspend_deadline {
+            if platform
+                .journal()
+                .contains(&ucc_hardware::PlatformWrite::SetFansAuto)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            platform
+                .journal()
+                .contains(&ucc_hardware::PlatformWrite::SetFansAuto),
+            "startup-phase Suspend must run P0 safety handoff"
+        );
+
+        dispatcher.dispatch(PowerEventKind::ResumeAutomatic);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if backend.was_hardware_activated()
+                && !backend.cooler_suspending.load(Ordering::SeqCst)
+                && matches!(
+                    backend.facade.arbiter().ownership(),
+                    ucc_contracts::OwnershipState::Claimed(_)
+                )
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            !backend.cooler_suspending.load(Ordering::SeqCst),
+            "early Resume must clear cooler_suspending even before activate_hardware()"
+        );
+        assert!(
+            backend.was_hardware_activated(),
+            "early Resume must complete hardware activation"
+        );
+        assert!(
+            matches!(
+                backend.facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Claimed(_)
+            ),
+            "early Resume must reclaim arbiter ownership, got {:?}",
+            backend.facade.arbiter().ownership()
+        );
+
+        backend.begin_shutdown();
+        drop(dispatcher);
+        backend.shutdown();
     }
 }

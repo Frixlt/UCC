@@ -689,11 +689,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
             {
-                return if allow_during_shutdown_rollback {
-                    Err((false, None))
-                } else {
-                    Ok((false, None))
-                };
+                return Err((false, None));
             }
             if !ctrl.is_available() {
                 if let Err(err) = ctrl.init() {
@@ -970,15 +966,17 @@ impl LiveUccdBackend {
                     }
                     let needs_lid_open = lid_res.is_err();
                     let needs_resume = matches!(resume_res, Some(Err(_)));
-                    if needs_lid_open || needs_resume {
-                        self.replace_lightbar_recovery(
-                            epoch,
-                            current_commit_seq,
-                            needs_resume,
-                            needs_lid_open,
-                        );
-                    } else {
-                        self.clear_lightbar_recovery_if_matches(epoch, current_commit_seq);
+                    if self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+                        if needs_lid_open || needs_resume {
+                            self.replace_lightbar_recovery(
+                                epoch,
+                                current_commit_seq,
+                                needs_resume,
+                                needs_lid_open,
+                            );
+                        } else {
+                            self.clear_lightbar_recovery_if_matches(epoch, current_commit_seq);
+                        }
                     }
                     self.set_lightbar_animating(lb.is_animating());
                 }
@@ -1419,7 +1417,7 @@ impl LiveUccdBackend {
                         self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 } else {
-                    if !self.is_vendor_unsupported()
+                    if prev_kb.is_some()
                         && !ucc_config::is_read_only_preview()
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
