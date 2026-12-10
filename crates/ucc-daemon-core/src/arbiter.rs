@@ -371,6 +371,61 @@ impl HardwareArbiter {
         self.ownership_and_epoch().0
     }
 
+    /// Waits up to `timeout` until all domains in `HardwareDomain::ALL` have no live queued
+    /// work and no in-flight task (`W9-R3`), returning `true` once quiescent or `false` if
+    /// `timeout` elapses, any worker stopped, `shutting_down` is set, `HardwareDomain::Ec` is
+    /// `Poisoned`, or `cancelled()` returns `true`.
+    pub fn wait_quiescent_until(
+        &self,
+        timeout: Duration,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if cancelled()
+                || self.fence.shutting_down.load(Ordering::SeqCst)
+                || self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned
+            {
+                return false;
+            }
+            let mut aborted_to_drop = Vec::new();
+            let mut all_idle = true;
+            let mut any_stopped = false;
+            for domain in HardwareDomain::ALL {
+                let dom_idx = domain as usize;
+                let exec = &self.executors[dom_idx];
+                let (lock, _) = &*exec.queue;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (pruned_p0, aborted) = q.prune_aborted();
+                if pruned_p0 > 0 {
+                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                }
+                aborted_to_drop.extend(aborted);
+                if q.stopped {
+                    any_stopped = true;
+                    break;
+                }
+                if q.total_len() > 0 || exec.in_flight.load(Ordering::SeqCst) {
+                    all_idle = false;
+                    break;
+                }
+            }
+            drop_tasks_safely(aborted_to_drop);
+            if any_stopped {
+                return false;
+            }
+            if all_idle {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
     /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.
     /// Refuses to claim if `HardwareDomain::Ec` is `Poisoned`, if shutting down, or if any
     /// domain in `HardwareDomain::ALL` has an in-flight task or live queued work (`F-02`, `C01`).
@@ -954,5 +1009,58 @@ mod tests {
             );
             assert_eq!(arbiter.ownership_and_epoch(), state_after_shutdown);
         }
+    }
+
+    #[test]
+    fn w9_r3_wait_quiescent_until_drains_in_flight_non_ec_before_claim() {
+        let arbiter = std::sync::Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let _epoch = arbiter.claim_ownership().expect("initial claim");
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let arb_worker = std::sync::Arc::clone(&arbiter);
+        let worker_handle = std::thread::spawn(move || {
+            arb_worker.execute_sync(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                move |_token| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                },
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sysfs task must enter worker");
+
+        let _ = arbiter.engage_p0_fence(OwnershipState::Revoking(0));
+        let _ = arbiter.release_ownership(OwnershipState::Fenced(0));
+
+        // Immediate non-blocking claim_ownership() fails closed while SysfsDevice is in flight.
+        assert!(matches!(
+            arbiter.claim_ownership(),
+            Err(ArbiterError::Fenced {
+                domain: "sysfs_device",
+                ..
+            })
+        ));
+        // Cancelled predicate short-circuits immediately.
+        assert!(!arbiter.wait_quiescent_until(Duration::from_millis(200), || true));
+
+        let release_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = release_tx.send(());
+        });
+        assert!(
+            arbiter.wait_quiescent_until(Duration::from_millis(500), || false),
+            "wait_quiescent_until must observe SysfsDevice drain"
+        );
+        release_handle.join().expect("release thread");
+        let _ = worker_handle.join().expect("worker thread");
+
+        // Once quiescent, claim_ownership() succeeds cleanly.
+        assert!(arbiter.claim_ownership().is_ok());
+        arbiter.shutdown_workers();
     }
 }

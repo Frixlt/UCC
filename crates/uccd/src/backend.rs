@@ -3030,6 +3030,13 @@ impl LiveUccdBackend {
         // `claim_ownership()` and drop the new epoch's fence. `on_system_suspend_epoch` handles
         // the `Resuming` lifecycle via its fallback P0 triad while keeping the fence intact.
         let release_resuming_if_superseded = || {
+            let _ = self.facade.arbiter().wait_quiescent_until(
+                std::time::Duration::from_millis(250),
+                || {
+                    self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                },
+            );
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -3225,6 +3232,17 @@ impl LiveUccdBackend {
             false
         };
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            // W9-R3: Drain any pre-fence in-flight non-EC domain work before acquiring
+            // `fence_transition_lock` so `claim_ownership()` does not fail spuriously with
+            // `ArbiterError::Fenced` and strand lifecycle in `Resuming`.
+            let _ = self.facade.arbiter().wait_quiescent_until(
+                std::time::Duration::from_millis(250),
+                || {
+                    self.write_aborted_by_shutdown()
+                        || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                },
+            );
             let entered_running = {
                 let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
                 if self.write_aborted_by_shutdown()
