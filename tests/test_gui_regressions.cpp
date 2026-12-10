@@ -1751,7 +1751,7 @@ private slots:
     ucc::detail::AsyncReadScheduler::instance().cancelQueued();
     control(QStringLiteral("TestReadDelayMs"), {0});
     QTRY_VERIFY_WITH_TIMEOUT(overflowCompleted == kTotalOverflowCalls, 5000);
-    QVERIFY(overflowNullopt >= kOverflowExtra);
+    QCOMPARE(overflowNullopt, static_cast<int>(ucc::detail::kMaxQueuedAsyncReads) + kOverflowExtra);
   }
 
   void testEmptyGovernorAndEppCombosRecoverOnProfileLoad() {
