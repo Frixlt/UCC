@@ -595,41 +595,55 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
     // 4. Stale HID phase inside HidLighting worker (lines 152-156):
     // Queue call 2 on Ec while call 1 is in Ec; call 2 bumps ec_phase_seq and returns Err
     // without touching HidLighting, so call 1's HidLighting task observes the newer ec_phase_seq.
+    // Bounded retry ensures the assertion is never vacuous even if OS scheduling lets call 1's
+    // HidLighting task acquire the shared EC/HID conflict lock ahead of call 2 on a busy host.
     {
-        let ec1_entered = Arc::new(Barrier::new(2));
-        let ec1_release = Arc::new(Barrier::new(2));
-        let ec1_e = Arc::clone(&ec1_entered);
-        let ec1_r = Arc::clone(&ec1_release);
-        let ctrl1 = Arc::clone(&ctrl);
-        let t1 = std::thread::spawn(move || {
-            ctrl1.apply_lightbar(
-                400,
-                move || {
-                    ec1_e.wait();
-                    ec1_r.wait();
-                    Ok(())
-                },
-                || Ok(()),
-            )
-        });
-        ec1_entered.wait();
-        let ctrl2 = Arc::clone(&ctrl);
-        let t2 = std::thread::spawn(move || {
-            ctrl2.apply_lightbar(500, || Err("bump-only".into()), || Ok(()))
-        });
-        for _ in 0..2000 {
-            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) >= 1 {
+        let mut superseded_observed = false;
+        for attempt in 0..20u64 {
+            let ec1_entered = Arc::new(Barrier::new(2));
+            let ec1_release = Arc::new(Barrier::new(2));
+            let ec1_e = Arc::clone(&ec1_entered);
+            let ec1_r = Arc::clone(&ec1_release);
+            let ctrl1 = Arc::clone(&ctrl);
+            let t1 = std::thread::spawn(move || {
+                ctrl1.apply_lightbar(
+                    400 + attempt * 2,
+                    move || {
+                        ec1_e.wait();
+                        ec1_r.wait();
+                        Ok(())
+                    },
+                    || Ok(()),
+                )
+            });
+            ec1_entered.wait();
+            let ctrl2 = Arc::clone(&ctrl);
+            let t2 = std::thread::spawn(move || {
+                ctrl2.apply_lightbar(401 + attempt * 2, || Err("bump-only".into()), || Ok(()))
+            });
+            let mut ec2_queued = false;
+            for _ in 0..2000 {
+                if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) >= 1 {
+                    ec2_queued = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(ec2_queued, "t2 must be queued on Ec before releasing t1");
+            ec1_release.wait();
+            let r1 = t1.join().expect("t1");
+            let r2 = t2.join().expect("t2");
+            assert_eq!(r2.unwrap_err(), "bump-only");
+            if let Err(e) = r1 {
+                assert!(e.contains("superseded"), "unexpected err: {e}");
+                superseded_observed = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
-        ec1_release.wait();
-        let r1 = t1.join().expect("t1");
-        let r2 = t2.join().expect("t2");
-        assert_eq!(r2.unwrap_err(), "bump-only");
-        if let Err(e) = r1 {
-            assert!(e.contains("superseded"), "unexpected err: {e}");
-        }
+        assert!(
+            superseded_observed,
+            "expected t1 HidLighting phase to observe superseding by queued t2"
+        );
     }
 
     // 6. HidLighting already Poisoned -> early fail-closed (lines 102-108)
@@ -2493,12 +2507,51 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
     );
     exec.set_read_only_preview(false);
 
-    // durability_unknown blocks reconcile
-    ss.commit_transition(|st| st.applied.durability_unknown = true);
+    // durability_unknown blocks reconcile (and if TempFanCurves still performs I/O
+    // while TempProfile fails pre-I/O, StateStore must degrade to PartialDegraded).
+    let fan_lease = lm
+        .acquire(
+            LeaseRequest {
+                resource: LeaseResource::TempFanCurves,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(100),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({"curves": [{"fan_index": 0, "points": [[40, 30], [80, 100]]}]}),
+            },
+            clock.awake_now().as_nanos(),
+        )
+        .expect("temp fan lease");
+    ss.commit_transition(|st| {
+        st.applied.durability_unknown = true;
+        *st.transition_status = TransitionStatus::Converged;
+    });
     let dur_err = exec.reconcile_expired_leases().unwrap_err();
     assert_eq!(dur_err.code, ActionErrorCode::HardwareUnavailable);
     assert!(dur_err.message.contains("TxJournal"));
-    ss.commit_transition(|st| st.applied.durability_unknown = false);
+    assert_eq!(
+        ss.load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "fan I/O succeeding after pre-I/O TempProfile failure must mark PartialDegraded"
+    );
+    // If already PartialDegraded, a subsequent fan I/O after TempProfile failure must NOT
+    // commit a redundant mark_reconcile_partial_degraded() (only the fan cooling_gen commit).
+    let rev_before_second_fan_io = ss.load().published_revision;
+    let _ = lm.release_authorized(fan_lease.lease_id, &auth, clock.awake_now().as_nanos());
+    let dur_err2 = exec.reconcile_expired_leases().unwrap_err();
+    assert_eq!(dur_err2.code, ActionErrorCode::HardwareUnavailable);
+    assert_eq!(
+        ss.load().published_revision,
+        rev_before_second_fan_io + 1,
+        "fan I/O while already PartialDegraded must not emit a redundant PartialDegraded commit"
+    );
+    ss.commit_transition(|st| {
+        st.applied.durability_unknown = false;
+        *st.transition_status = TransitionStatus::Converged;
+    });
 
     // is_exec_blocked blocks reconcile
     ss.commit_transition(|st| st.observed.lifecycle = LifecycleState::Suspending);
