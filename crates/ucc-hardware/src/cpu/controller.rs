@@ -818,15 +818,16 @@ impl CpuController {
         set_min_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
         let mut snapshots = HashMap::with_capacity(self.cores.len());
-        self.set_governor_scaling_min_frequency_cached(set_min_frequency, &mut snapshots)
+        self.set_governor_scaling_min_frequency_cached(set_min_frequency, false, &mut snapshots)
     }
 
     pub(crate) fn set_governor_scaling_min_frequency_cached(
         &self,
         set_min_frequency: Option<i64>,
+        force_no_turbo: bool,
         snapshots: &mut HashMap<(u32, bool), CoreFreqSnapshot>,
     ) -> Result<(), std::io::Error> {
-        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let no_turbo = force_no_turbo || self.read_intel_pstate_no_turbo().unwrap_or(false);
         let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
         for core in &self.cores {

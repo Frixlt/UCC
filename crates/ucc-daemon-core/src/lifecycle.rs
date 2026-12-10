@@ -784,8 +784,14 @@ impl LifecycleCoordinator {
             st.observed.ownership = ownership;
             st.observed.arbiter_epoch = arbiter_epoch;
             if let Some(h) = ec_health {
-                st.observed.set_domain_health_preserving_poison("ec", h);
-                if h == HardwareHealth::Poisoned {
+                let effective_h = if h == HardwareHealth::Healthy {
+                    self.arbiter.domain_health(HardwareDomain::Ec)
+                } else {
+                    h
+                };
+                st.observed
+                    .set_domain_health_preserving_poison("ec", effective_h);
+                if effective_h == HardwareHealth::Poisoned {
                     for peer in HardwareDomain::ALL {
                         if peer != HardwareDomain::Ec
                             && crate::arbiter::PhysicalConflictSet::conflicts_with(

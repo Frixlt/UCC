@@ -189,9 +189,11 @@ impl CpuWorker {
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
         if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
-            let _ = self
-                .cpu_ctrl
-                .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
+            let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+                None,
+                false,
+                &mut freq_snapshots,
+            );
             let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
                 None,
                 false,
@@ -307,6 +309,7 @@ impl CpuWorker {
         // 6. Write requested scaling frequencies
         if let Err(e) = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
             cpu.min_freq_khz.map(|f| f as i64),
+            cpu.no_turbo,
             &mut freq_snapshots,
         ) {
             rollback_pstate(&self.cpu_ctrl);
@@ -370,9 +373,11 @@ impl CpuWorker {
         // Reset frequency limits to full hardware boundaries
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
-        let _ = self
-            .cpu_ctrl
-            .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
+        let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+            None,
+            false,
+            &mut freq_snapshots,
+        );
         let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
             None,
             false,
@@ -440,7 +445,7 @@ impl CpuWorker {
                 return false;
             }
         }
-        let no_turbo = cur_no_turbo.unwrap_or(false);
+        let no_turbo = cur_no_turbo.unwrap_or(cpu.no_turbo);
 
         let enabled_set: Option<HashSet<u32>> = cpu
             .enabled_cores

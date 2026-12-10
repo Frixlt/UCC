@@ -2208,3 +2208,79 @@ fn w13_04_deferred_set_active_profile_applies_temp_profile_before_persist() {
     assert_eq!(store.load().desired.base_profile_id, "default");
     assert_eq!(store.load().desired.active_profile_id, "session_p");
 }
+
+#[test]
+fn w14_01_lighting_and_lifecycle_preserve_degraded_ec_health_under_writer_lock() {
+    use ucc_daemon_core::{
+        ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain, HardwareHealth,
+        LifecycleCoordinator, LightingController, StateSnapshot, StateStore,
+    };
+
+    // Part A: LightingController::apply_lightbar must not overwrite Degraded EC health back to Healthy
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let state = Arc::new(StateStore::new(StateSnapshot::default()));
+    let lc = LifecycleCoordinator::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&state),
+        Duration::from_secs(2),
+    );
+    lc.mark_running(false).expect("mark_running");
+
+    // Trigger real EC degradation via an EC task panic.
+    let panic_res = arbiter.execute_sync(
+        HardwareDomain::Ec,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| -> () { panic!("simulated ec panic") },
+    );
+    assert!(panic_res.is_err());
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Degraded
+    );
+    state.commit_transition(|st| {
+        st.observed
+            .set_domain_health_preserving_poison("ec", HardwareHealth::Degraded);
+    });
+
+    let lighting = LightingController::new(Arc::clone(&arbiter), Arc::clone(&state));
+    lighting
+        .apply_lightbar(10_000, || Ok(()), || Ok(()))
+        .expect("lightbar apply succeeds while EC is degraded");
+
+    assert_eq!(
+        state.load().observed.domain_health.get("ec").copied(),
+        Some(HardwareHealth::Degraded),
+        "LightingController must not overwrite Degraded EC health back to Healthy"
+    );
+
+    // Part B: LifecycleCoordinator::mark_running preserves Degraded EC health in StateStore
+    let arbiter2 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let state2 = Arc::new(StateStore::new(StateSnapshot::default()));
+    arbiter2.claim_ownership().expect("claim");
+    let _ = arbiter2.execute_sync(
+        HardwareDomain::Ec,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| -> () { panic!("simulated ec panic before restart") },
+    );
+    assert_eq!(
+        arbiter2.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Degraded
+    );
+    let _ = arbiter2.release_ownership(ucc_contracts::OwnershipState::Free);
+    let lc2 = LifecycleCoordinator::new(
+        Arc::clone(&arbiter2),
+        Arc::clone(&state2),
+        Duration::from_secs(2),
+    );
+    lc2.mark_running(false)
+        .expect("mark_running with degraded EC");
+    assert_eq!(
+        state2.load().observed.domain_health.get("ec").copied(),
+        Some(HardwareHealth::Degraded),
+        "LifecycleCoordinator::mark_running must publish Degraded EC health from arbiter"
+    );
+}

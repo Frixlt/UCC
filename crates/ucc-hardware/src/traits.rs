@@ -274,6 +274,20 @@ pub trait Sysfs: Send + Sync {
         Ok(())
     }
 
+    /// Reads up to `max_bytes` from `path` without failing when the file is larger than
+    /// `max_bytes` (or larger than the default full-read cap).
+    fn read_prefix(&self, path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+        let mut s = self.read(path)?;
+        if s.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+        Ok(s)
+    }
+
     /// Write string content into a file.
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error>;
 
@@ -348,6 +362,12 @@ impl Sysfs for ScopedSysfs {
     fn read_with_str(&self, path: &Path, f: &mut dyn FnMut(&str)) -> Result<(), std::io::Error> {
         self.root
             .read_with(self.normalize(path), |s| f(s))
+            .map_err(std::io::Error::from)
+    }
+
+    fn read_prefix(&self, path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+        self.root
+            .read_prefix(self.normalize(path), max_bytes)
             .map_err(std::io::Error::from)
     }
 
@@ -448,6 +468,13 @@ impl Sysfs for RealSysfs {
     fn read_with_str(&self, path: &Path, f: &mut dyn FnMut(&str)) -> Result<(), std::io::Error> {
         with_sysfs_root(path, |root, target| {
             root.read_with(target, |s| f(s))
+                .map_err(std::io::Error::from)
+        })
+    }
+
+    fn read_prefix(&self, path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+        with_sysfs_root(path, |root, target| {
+            root.read_prefix(target, max_bytes)
                 .map_err(std::io::Error::from)
         })
     }
@@ -811,6 +838,138 @@ fn terminate_child_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+#[cfg(windows)]
+struct WinJobGuard {
+    handle: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl WinJobGuard {
+    fn create_and_assign(child: &mut std::process::Child) -> Result<Option<Self>, std::io::Error> {
+        use std::os::windows::io::AsRawHandle;
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *const core::ffi::c_void,
+                lp_name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn SetInformationJobObject(
+                h_job: *mut core::ffi::c_void,
+                job_object_information_class: u32,
+                lp_job_object_information: *const core::ffi::c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                h_job: *mut core::ffi::c_void,
+                h_process: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        // SAFETY: Passing null pointers creates an anonymous Win32 Job Object.
+        let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            terminate_child_tree(child);
+            return Err(err);
+        }
+        let guard = Self { handle };
+        let mut info: JobObjectExtendedLimitInformation = unsafe { core::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` has exact Win32 ABI layout and size for JobObjectExtendedLimitInformation.
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                guard.handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast::<core::ffi::c_void>(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            terminate_child_tree(child);
+            return Err(err);
+        }
+        let proc_handle = child.as_raw_handle().cast::<core::ffi::c_void>();
+        // SAFETY: `guard.handle` is a valid Job Object and `proc_handle` is the live child handle.
+        let assign_ok = unsafe { AssignProcessToJobObject(guard.handle, proc_handle) };
+        if assign_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // If the child already exited before assignment, allow normal try_wait/drain to proceed.
+            if child.try_wait().ok().flatten().is_some() {
+                drop(guard);
+                return Ok(None);
+            }
+            terminate_child_tree(child);
+            return Err(err);
+        }
+        Ok(Some(guard))
+    }
+
+    fn terminate_and_close(mut self) {
+        self.terminate_inner();
+    }
+
+    fn terminate_inner(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn TerminateJobObject(h_job: *mut core::ffi::c_void, u_exit_code: u32) -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is a valid owned Job Object handle; nulling prevents double close.
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = core::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        self.terminate_inner();
+    }
+}
+
 #[cfg(unix)]
 fn cleanup_child_tree_for_status(child: &mut std::process::Child, status_reaped: bool) {
     if status_reaped {
@@ -1142,26 +1301,55 @@ impl ProcessRunner for RealProcessRunner {
     #[cfg(not(unix))]
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
         self.validate_program(program)?;
-        let mut child = std::process::Command::new(program)
-            .env_clear()
+        let mut cmd = std::process::Command::new(program);
+        cmd.env_clear();
+        // Preserve minimal Win32 system roots so CRT/DLL/Winsock initialization works
+        // without inheriting untrusted PATH or user environment variables.
+        for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = cmd
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;
 
+        #[cfg(windows)]
+        let mut win_job = WinJobGuard::create_and_assign(&mut child)?;
+
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-        if let Some(r) = child.stdout.take() {
+        let mut stdout_handle = child.stdout.take().map(|r| {
             std::thread::spawn(move || {
                 let _ = stdout_tx.send(read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES));
-            });
-        }
+            })
+        });
         let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-        if let Some(r) = child.stderr.take() {
+        let mut stderr_handle = child.stderr.take().map(|r| {
             std::thread::spawn(move || {
                 let _ = stderr_tx.send(read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES));
-            });
-        }
+            })
+        });
+
+        let cleanup_all =
+            |child: &mut std::process::Child,
+             #[cfg(windows)] win_job: &mut Option<WinJobGuard>,
+             stdout_handle: &mut Option<std::thread::JoinHandle<()>>,
+             stderr_handle: &mut Option<std::thread::JoinHandle<()>>| {
+                #[cfg(windows)]
+                if let Some(job) = win_job.take() {
+                    job.terminate_and_close();
+                }
+                terminate_child_tree(child);
+                if let Some(h) = stdout_handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle.take() {
+                    let _ = h.join();
+                }
+            };
 
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
         let mut wait_eintr_retries = 0usize;
@@ -1171,7 +1359,13 @@ impl ProcessRunner for RealProcessRunner {
                 Ok(None) => {
                     wait_eintr_retries = 0;
                     if RealClock::monotonic_now() >= deadline {
-                        terminate_child_tree(&mut child);
+                        cleanup_all(
+                            &mut child,
+                            #[cfg(windows)]
+                            &mut win_job,
+                            &mut stdout_handle,
+                            &mut stderr_handle,
+                        );
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             format!(
@@ -1185,11 +1379,23 @@ impl ProcessRunner for RealProcessRunner {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     wait_eintr_retries += 1;
                     if wait_eintr_retries > DEFAULT_MAX_EINTR_RETRIES {
-                        terminate_child_tree(&mut child);
+                        cleanup_all(
+                            &mut child,
+                            #[cfg(windows)]
+                            &mut win_job,
+                            &mut stdout_handle,
+                            &mut stderr_handle,
+                        );
                         return Err(e);
                     }
                     if RealClock::monotonic_now() >= deadline {
-                        terminate_child_tree(&mut child);
+                        cleanup_all(
+                            &mut child,
+                            #[cfg(windows)]
+                            &mut win_job,
+                            &mut stdout_handle,
+                            &mut stderr_handle,
+                        );
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             format!(
@@ -1200,32 +1406,73 @@ impl ProcessRunner for RealProcessRunner {
                     }
                 }
                 Err(e) => {
-                    terminate_child_tree(&mut child);
+                    cleanup_all(
+                        &mut child,
+                        #[cfg(windows)]
+                        &mut win_job,
+                        &mut stdout_handle,
+                        &mut stderr_handle,
+                    );
                     return Err(e);
                 }
             }
         };
 
         let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
-        let stdout_bytes = stdout_rx.recv_timeout(rem).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "stdout drain timed out after {}s: {program}",
-                    REAL_PROCESS_TIMEOUT.as_secs()
-                ),
-            )
-        })??;
+        let stdout_bytes = match stdout_rx.recv_timeout(rem) {
+            Ok(res) => res,
+            Err(_) => {
+                cleanup_all(
+                    &mut child,
+                    #[cfg(windows)]
+                    &mut win_job,
+                    &mut stdout_handle,
+                    &mut stderr_handle,
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "stdout drain timed out after {}s: {program}",
+                        REAL_PROCESS_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+        };
         let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
-        let stderr_bytes = stderr_rx.recv_timeout(rem).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "stderr drain timed out after {}s: {program}",
-                    REAL_PROCESS_TIMEOUT.as_secs()
-                ),
-            )
-        })??;
+        let stderr_bytes = match stderr_rx.recv_timeout(rem) {
+            Ok(res) => res,
+            Err(_) => {
+                cleanup_all(
+                    &mut child,
+                    #[cfg(windows)]
+                    &mut win_job,
+                    &mut stdout_handle,
+                    &mut stderr_handle,
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "stderr drain timed out after {}s: {program}",
+                        REAL_PROCESS_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+        };
+
+        // Ensure any remaining grandchildren are terminated and reader threads are joined cleanly.
+        #[cfg(windows)]
+        if let Some(job) = win_job.take() {
+            job.terminate_and_close();
+        }
+        if let Some(h) = stdout_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle.take() {
+            let _ = h.join();
+        }
+
+        let stdout_bytes = stdout_bytes?;
+        let stderr_bytes = stderr_bytes?;
 
         Ok(ProcessOutput {
             status_code: status.code().unwrap_or(-1),

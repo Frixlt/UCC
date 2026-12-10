@@ -409,6 +409,57 @@ impl SysfsRoot {
         self.read_with(path, str::to_string)
     }
 
+    /// Reads up to `max_bytes` (capped at 64 KiB) from a sysfs/procfs node without
+    /// failing when the underlying file is larger than `max_bytes` (e.g. `/proc/cpuinfo`
+    /// on 32+ logical CPU systems).
+    pub fn read_prefix(
+        &self,
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+    ) -> Result<String, SysfsError> {
+        const MAX_PREFIX_BYTES: usize = 64 * 1024;
+        let cap = max_bytes.min(MAX_PREFIX_BYTES);
+        let full_path = self.resolve_cow(path.as_ref())?;
+        let res = (|| -> io::Result<String> {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let mut file = opts.open(full_path.as_ref())?;
+
+            #[cfg(target_os = "linux")]
+            self.verify_fd_within_root(file.as_raw_fd())?;
+            let mut bytes = Vec::with_capacity(cap.min(4096));
+            let mut chunk = [0u8; 4096];
+            let mut eintr_retries = 0usize;
+            while bytes.len() < cap {
+                let want = (cap - bytes.len()).min(chunk.len());
+                match file.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        eintr_retries = 0;
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                    {
+                        eintr_retries += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(s) => s,
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+            };
+            Ok(text.trim_end_matches(['\r', '\n']).to_string())
+        })();
+        res.map_err(|e| SysfsError::from_io(e, full_path.into_owned()))
+    }
+
     /// Writes raw string content to a sysfs node, logging to the journal.
     pub fn write_string(&self, path: impl AsRef<Path>, data: &str) -> Result<(), SysfsError> {
         let full_path = self.resolve_cow(path.as_ref())?;

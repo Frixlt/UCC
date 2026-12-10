@@ -520,3 +520,156 @@ fn w13_09_validate_cpu_freq_detects_hwp_dynamic_boost_drift() {
         "validate_cpu_freq must detect intel_pstate/hwp_dynamic_boost drift"
     );
 }
+
+#[test]
+fn w14_02_cpu_vendor_read_from_sysfs_handles_proc_cpuinfo_over_64kib() {
+    use std::path::{Path, PathBuf};
+    use ucc_hardware::detection::CpuVendor;
+    use ucc_hardware::traits::{ScopedSysfs, Sysfs};
+
+    struct RemapProcCpuinfo(ScopedSysfs);
+    impl Sysfs for RemapProcCpuinfo {
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.0.read(rel)
+        }
+        fn read_prefix(&self, path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.0.read_prefix(rel, max_bytes)
+        }
+        fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.0.write(rel, content)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.0.exists(rel)
+        }
+        fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.0.read_dir(rel)
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proc_dir = tmp.path().join("proc");
+    std::fs::create_dir_all(&proc_dir).expect("mkdir proc");
+    let mut cpuinfo = String::new();
+    let long_flags = "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good amd_lbr_v2 nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse3 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand avx2 bmi1 bmi2 avx512f avx512dq avx512_ifma avx512cd avx512bw avx512vl avx512_vbmi avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq";
+    for cpu_id in 0..128u32 {
+        cpuinfo.push_str(&format!(
+            "processor\t: {cpu_id}\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 9955HX\nflags\t\t: {long_flags}\n\n"
+        ));
+    }
+    assert!(
+        cpuinfo.len() > 64 * 1024,
+        "test /proc/cpuinfo must exceed 64 KiB SysfsRoot full-read cap (len={})",
+        cpuinfo.len()
+    );
+    std::fs::write(proc_dir.join("cpuinfo"), &cpuinfo).expect("write cpuinfo");
+
+    let scoped = ScopedSysfs::with_root(tmp.path());
+    // Confirm full read hits the 64 KiB cap (would have caused CpuVendor::Unknown before W14-02).
+    assert!(
+        scoped.read(Path::new("proc/cpuinfo")).is_err(),
+        "full read of >64 KiB /proc/cpuinfo must fail with InvalidData"
+    );
+
+    let remapped = RemapProcCpuinfo(scoped);
+    assert_eq!(
+        CpuVendor::read_from_sysfs(&remapped),
+        CpuVendor::Amd,
+        "CpuVendor::read_from_sysfs must resolve AuthenticAMD via bounded prefix read"
+    );
+}
+
+#[test]
+fn w14_03_no_turbo_without_intel_pstate_clamps_min_max_and_validates_with_base_frequency() {
+    use ucc_core::profile::UccProfile;
+    use ucc_hardware::cpu::CpuWorker;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::write(root.join("online"), "0-1").unwrap();
+    std::fs::write(root.join("possible"), "0-1").unwrap();
+    std::fs::write(root.join("present"), "0-1").unwrap();
+    // No intel_pstate/no_turbo node: simulates amd-pstate-epp / cppc_cpufreq with base_frequency.
+    for cpu in 0..=1 {
+        let base = root.join(format!("cpu{cpu}"));
+        std::fs::create_dir_all(base.join("topology")).unwrap();
+        std::fs::create_dir_all(base.join("cpufreq")).unwrap();
+        if cpu > 0 {
+            std::fs::write(base.join("online"), "1").unwrap();
+        }
+        std::fs::write(base.join("topology/core_id"), cpu.to_string()).unwrap();
+        std::fs::write(base.join("topology/thread_siblings_list"), cpu.to_string()).unwrap();
+        std::fs::write(base.join("cpufreq/scaling_driver"), "amd-pstate-epp").unwrap();
+        std::fs::write(
+            base.join("cpufreq/scaling_available_governors"),
+            "powersave performance",
+        )
+        .unwrap();
+        std::fs::write(base.join("cpufreq/scaling_governor"), "powersave").unwrap();
+        std::fs::write(base.join("cpufreq/cpuinfo_min_freq"), "400000").unwrap();
+        std::fs::write(base.join("cpufreq/base_frequency"), "2400000").unwrap();
+        std::fs::write(base.join("cpufreq/cpuinfo_max_freq"), "5100000").unwrap();
+        std::fs::write(base.join("cpufreq/scaling_min_freq"), "400000").unwrap();
+        std::fs::write(base.join("cpufreq/scaling_max_freq"), "5100000").unwrap();
+    }
+
+    let mut worker = CpuWorker::new(root);
+
+    // Scenario A: min_freq_khz > base_frequency with no_turbo = true
+    let mut profile_a = UccProfile::new("w14_03_a", "W14-03 A");
+    profile_a.cpu.no_turbo = true;
+    profile_a.cpu.governor = "powersave".to_string();
+    profile_a.cpu.min_freq_khz = Some(3_000_000);
+    profile_a.cpu.max_freq_khz = Some(4_000_000);
+
+    worker
+        .apply_cpu_profile(&profile_a)
+        .expect("apply_cpu_profile must clamp min_freq to base_frequency when no_turbo=true");
+    assert_eq!(
+        std::fs::read_to_string(root.join("cpu0/cpufreq/scaling_min_freq"))
+            .unwrap()
+            .trim(),
+        "2400000"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("cpu0/cpufreq/scaling_max_freq"))
+            .unwrap()
+            .trim(),
+        "2400000"
+    );
+    assert!(
+        worker.validate_cpu_freq(&profile_a),
+        "validate_cpu_freq must agree with base_frequency cap when intel_pstate/no_turbo is absent"
+    );
+
+    // Scenario B: min_freq_khz <= base_frequency, max_freq_khz > base_frequency with no_turbo = true
+    let mut profile_b = UccProfile::new("w14_03_b", "W14-03 B");
+    profile_b.cpu.no_turbo = true;
+    profile_b.cpu.governor = "powersave".to_string();
+    profile_b.cpu.min_freq_khz = Some(800_000);
+    profile_b.cpu.max_freq_khz = Some(4_000_000);
+
+    worker
+        .apply_cpu_profile(&profile_b)
+        .expect("apply_cpu_profile scenario B");
+    assert_eq!(
+        std::fs::read_to_string(root.join("cpu0/cpufreq/scaling_min_freq"))
+            .unwrap()
+            .trim(),
+        "800000"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("cpu0/cpufreq/scaling_max_freq"))
+            .unwrap()
+            .trim(),
+        "2400000"
+    );
+    assert!(
+        worker.validate_cpu_freq(&profile_b),
+        "validate_cpu_freq must not false-fail drift check on scenario B"
+    );
+}
