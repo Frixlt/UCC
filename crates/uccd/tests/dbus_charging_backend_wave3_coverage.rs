@@ -618,8 +618,8 @@ impl PlatformBackend for HookPlatformBackend {
 // ===========================================================================
 
 #[test]
-fn backend_prior_boot_tx_journal_replay_clears_and_compacts() {
-    let tmp = tempfile::tempdir().unwrap();
+fn backend_prior_boot_tx_journal_replay_remains_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
     let journal_path = tmp.path().join("var/lib/ucc/tx_journal.json");
     let prior_journal = TxJournal::new_with_boot_id(&journal_path, [0xAA; 16]);
     prior_journal
@@ -634,13 +634,29 @@ fn backend_prior_boot_tx_journal_replay_clears_and_compacts() {
                 state: WriteState::OutcomeUnknown,
             },
         )
-        .unwrap();
+        .expect("append prior-boot unresolved entry");
 
     let (backend, _, _, _) = build_standard_backend(tmp.path());
     backend.activate_hardware();
     assert!(
-        !backend.facade().is_profile_journal_blocked(),
-        "confirmed prior-boot unresolved tx should be cleared and compacted on fresh boot"
+        backend.facade().is_profile_journal_blocked(),
+        "UCC-04: host boot_id change must NOT clear unresolved prior-boot journal records"
+    );
+    let snap = backend.facade().state_store().snapshot();
+    assert!(
+        snap.applied.durability_unknown,
+        "UCC-04: unresolved prior-boot tx must latch durability_unknown=true"
+    );
+    assert!(
+        snap.applied.mode_reapply_pending,
+        "UCC-04: unresolved prior-boot tx must latch mode_reapply_pending=true"
+    );
+    let replayed = TxJournal::new_with_boot_id(&journal_path, [0xBB; 16])
+        .replay_and_recover()
+        .expect("replay preserved prior-boot journal");
+    assert!(
+        replayed.unresolved_tx_ids.contains(&7),
+        "UCC-04: prior-boot unresolved tx 7 must remain on disk without startup compaction"
     );
 }
 

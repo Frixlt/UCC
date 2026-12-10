@@ -445,6 +445,12 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
         self.power_dispatcher.take()
     }
 
+    fn begin_bound_backend_shutdown(&self) {
+        if let Some(dispatcher) = self.power_dispatcher.as_ref() {
+            dispatcher.backend.begin_shutdown();
+        }
+    }
+
     /// Detaches any bound [`LiveUccdBackend`] and joins the bounded power-event worker.
     pub fn detach_backend(&mut self) {
         drop(self.take_power_dispatcher());
@@ -578,6 +584,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             accepted_controls: 0,
         };
         self.stop_requested.store(true, Ordering::SeqCst);
+        self.begin_bound_backend_shutdown();
         self.reporter.report_status(&report)?;
         self.state = ServiceState::StopPending;
         self.checkpoint = 1;
@@ -640,6 +647,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                     }
                     ServiceState::StopPending | ServiceState::Stopped => {
                         self.stop_requested.store(true, Ordering::SeqCst);
+                        self.begin_bound_backend_shutdown();
                     }
                 }
                 Ok(self.state)
@@ -1161,6 +1169,9 @@ mod win32_scm {
                 return ERROR_CALL_NOT_IMPLEMENTED;
             };
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(parsed, ServiceControl::Stop | ServiceControl::Shutdown) {
+                guard.begin_bound_backend_shutdown();
+            }
             match guard.handle_control(parsed) {
                 Ok(_) => NO_ERROR,
                 Err(ServiceError::ControlRejected { .. }) => ERROR_CALL_NOT_IMPLEMENTED,

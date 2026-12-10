@@ -30,6 +30,21 @@ const QStringList &animationNames() {
 }
 class Selector:public QComboBox {public:using QComboBox::QComboBox;protected:void wheelEvent(QWheelEvent *e) override {e->ignore();}};
 class Brightness:public QSpinBox {public:using QSpinBox::QSpinBox;protected:void wheelEvent(QWheelEvent *e) override {e->ignore();}};
+QString saveFeedbackMessage(const QJsonObject &status,
+                            const QString &hardwareKey,
+                            const QString &subject) {
+  if (status.isEmpty())
+    return QStringLiteral("%1 settings saved (hardware status unavailable)").arg(subject);
+  if (!status[hardwareKey].toBool(false))
+    return QStringLiteral("%1 settings saved (hardware not detected)").arg(subject);
+  if (!status[QStringLiteral("ok")].toBool(false)) {
+    const QString err = status[QStringLiteral("error")].toString().trimmed();
+    return err.isEmpty()
+      ? QStringLiteral("%1 settings saved, but hardware apply failed").arg(subject)
+      : QStringLiteral("%1 settings saved, but hardware apply failed: %2").arg(subject, err);
+  }
+  return QStringLiteral("%1 settings saved and applied").arg(subject);
+}
 }
 LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(client) {
   auto *outer=new QVBoxLayout(this);outer->setContentsMargins(0,0,0,0);
@@ -294,12 +309,7 @@ void LightbarTab::save() {
       if(ok) {
         m_dirty=false;
         applyStatusObject(status);
-        if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("available")].toBool(true)) {
-          const QString err=status[QStringLiteral("error")].toString();
-          emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
-        } else {
-          emit message(QStringLiteral("Lightbar settings saved and applied"));
-        }
+        emit message(saveFeedbackMessage(status, QStringLiteral("available"), QStringLiteral("Lightbar")));
       } else {
         setControlsEnabled(m_available);
         const QString statusErr=status[QStringLiteral("error")].toString();
@@ -491,12 +501,7 @@ void LogoTab::save() {
         m_logoSettings[QStringLiteral("brightness")]=logo[QStringLiteral("brightness")];
         m_logoSettings[QStringLiteral("color")]=logo[QStringLiteral("color")];
         applyStatusObject(status);
-        if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
-          const QString err=status[QStringLiteral("error")].toString();
-          emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
-        } else {
-          emit message(QStringLiteral("Lid logo settings saved and applied"));
-        }
+        emit message(saveFeedbackMessage(status, QStringLiteral("hasLidLogo"), QStringLiteral("Lid logo")));
       } else {
         setControlsEnabled(true);
         const QString statusErr=status[QStringLiteral("error")].toString();

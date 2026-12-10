@@ -117,6 +117,15 @@ impl From<PrivilegeLevel> for IpcAccessLevel {
     }
 }
 
+/// Windows Named Pipe transport-bound security authority attributes captured from the
+/// impersonated client token (`UCC-08`, `C06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowsTransportAuthority {
+    pub session_id: u32,
+    pub integrity_rid: u32,
+    pub logon_id: u64,
+}
+
 /// Identity and privilege context of an IPC caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
@@ -126,6 +135,8 @@ pub struct CallerIdentity {
     pub is_privileged: bool,
     /// Whether the caller connected from a local interactive/service session (never remote).
     pub is_local: bool,
+    /// Optional Windows Named Pipe transport security authority bound to the client token (`UCC-08`).
+    pub windows_authority: Option<WindowsTransportAuthority>,
 }
 
 impl CallerIdentity {
@@ -135,6 +146,7 @@ impl CallerIdentity {
             principal: principal.into(),
             is_privileged: true,
             is_local: true,
+            windows_authority: None,
         }
     }
 
@@ -144,6 +156,7 @@ impl CallerIdentity {
             principal: principal.into(),
             is_privileged: false,
             is_local: true,
+            windows_authority: None,
         }
     }
 
@@ -153,7 +166,15 @@ impl CallerIdentity {
             principal: principal.into(),
             is_privileged: false,
             is_local: false,
+            windows_authority: None,
         }
+    }
+
+    /// Attaches Windows Named Pipe transport security authority metadata to this caller identity.
+    #[must_use]
+    pub fn with_windows_authority(mut self, authority: WindowsTransportAuthority) -> Self {
+        self.windows_authority = Some(authority);
+        self
     }
 
     /// Returns `true` if this caller is permitted to perform an operation at `level`.

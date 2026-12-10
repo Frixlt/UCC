@@ -2599,7 +2599,7 @@ impl LiveUccdBackend {
                 {
                     let mut gate_committed = false;
                     let save_res = mgr.save_with_gate(&candidate, || {
-                        let ok = match journal_tx_guard.as_deref_mut() {
+                        let ok = match journal_tx_guard.as_mut() {
                             Some(jg) => jg.record_in_flight(),
                             None => true,
                         };
@@ -2611,10 +2611,14 @@ impl LiveUccdBackend {
                     match save_res {
                         Ok(Some(_)) => {
                             self.has_persisted_config.store(true, Ordering::Release);
-                            if let Some(jg) = journal_tx_guard.as_deref_mut() {
-                                if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                            // UCC-05: Record only the `profile:settings` stage here; defer
+                            // terminal `ConfirmedApplied` for the transaction until
+                            // `apply_fan_and_device_state_locked` (and any in-tx TDP restore)
+                            // completes.
+                            if let Some(jg) = journal_tx_guard.as_mut() {
+                                if !jg.record_stage_applied(JOURNAL_RES_SETTINGS) {
                                     return ucc_daemon_core::PersistOutcome::RecoveryRequired {
-                                        reason: "TxJournal terminal ConfirmedApplied write failed"
+                                        reason: "TxJournal profile:settings stage write failed"
                                             .to_string(),
                                     };
                                 }
@@ -2625,6 +2629,23 @@ impl LiveUccdBackend {
                         Ok(None) => ucc_daemon_core::PersistOutcome::RecoveryRequired {
                             reason: "TxJournal Dispatched commit fence failed".to_string(),
                         },
+                        Err(err) if err.is_durability_uncertain() => {
+                            // UCC-23: Atomic replace succeeded, but parent-directory durability
+                            // could not be proven. Never publish ConfirmedApplied or Durable,
+                            // and do not roll back already-applied hardware.
+                            warn!(
+                                profile_id = %committed_profile.id,
+                                error = %err,
+                                "Phase 3 settings atomic replace durability uncertain; recording OutcomeUnknown"
+                            );
+                            if let Some(jg) = journal_tx_guard.as_mut() {
+                                let _ = jg.finish(ucc_contracts::WriteState::OutcomeUnknown);
+                            }
+                            self.facade.mark_journal_durability_unknown();
+                            ucc_daemon_core::PersistOutcome::AppliedButDurabilityUnknown {
+                                reason: err.to_string(),
+                            }
+                        }
                         Err(err) if !gate_committed => {
                             warn!(
                                 profile_id = %committed_profile.id,
@@ -2641,7 +2662,7 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 settings rename/sync failed after durable journal fence; recording OutcomeUnknown"
                             );
-                            if let Some(jg) = journal_tx_guard.as_deref_mut() {
+                            if let Some(jg) = journal_tx_guard.as_mut() {
                                 let _ = jg.finish(ucc_contracts::WriteState::OutcomeUnknown);
                             }
                             self.facade.mark_journal_durability_unknown();
@@ -2650,10 +2671,12 @@ impl LiveUccdBackend {
                             }
                         }
                     }
-                } else if let Some(jg) = journal_tx_guard {
-                    if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                } else if let Some(jg) = journal_tx_guard.as_mut() {
+                    // UCC-05: Persist the durable `Dispatched` fence here without writing
+                    // terminal `ConfirmedApplied` before `apply_fan_and_device_state_locked`.
+                    if !jg.record_in_flight() {
                         ucc_daemon_core::PersistOutcome::RecoveryRequired {
-                            reason: "TxJournal terminal ConfirmedApplied write failed".to_string(),
+                            reason: "TxJournal Dispatched commit fence failed".to_string(),
                         }
                     } else {
                         ucc_daemon_core::PersistOutcome::Durable
@@ -2784,8 +2807,115 @@ impl LiveUccdBackend {
                 };
             }
 
+            let prev_active_for_delete = delete_profile_id.and_then(|del_id| {
+                let cur = self.read_rw(&self.active_profile);
+                (cur.id == del_id && !cur.odm_power_limits.is_empty()).then(|| cur.clone())
+            });
             *self.write_rw(&self.active_profile) = committed_profile.clone();
-            let device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
+            let fan_device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
+
+            // UCC-05: Restore default TDPs inside the same transaction boundary (before terminal
+            // journal commit and commit publication) when deleting an active profile with custom
+            // TDP limits in favor of a fallback profile without explicit TDP limits.
+            let mut tdp_restore_ok = true;
+            let mut tdp_restored_any = false;
+            if let Some(prev_active) = prev_active_for_delete {
+                if committed_profile.odm_power_limits.is_empty() && self.platform.is_available() {
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                    {
+                        if !self.write_aborted_by_shutdown() {
+                            tdp_restore_ok = false;
+                        }
+                    } else {
+                        let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
+                        let channels = prev_active
+                            .odm_power_limits
+                            .len()
+                            .min(self.capabilities.tdp_channels);
+                        for idx in 0..channels {
+                            if self.write_aborted_by_shutdown()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.is_ec_poisoned()
+                            {
+                                if !self.write_aborted_by_shutdown() {
+                                    tdp_restore_ok = false;
+                                }
+                                break;
+                            }
+                            // If fallback applied an ODM profile and the EC already reset
+                            // this channel away from the deleted profile's custom wattage,
+                            // preserve the ODM firmware default instead of clobbering it.
+                            if committed_profile.odm_profile_name.is_some() {
+                                let prev_w = i32::try_from(prev_active.odm_power_limits[idx]).ok();
+                                if matches!(
+                                    (self.platform.read_tdp(idx).ok(), prev_w),
+                                    (Some(actual), Some(old_w)) if actual != old_w
+                                ) {
+                                    continue;
+                                }
+                            }
+                            let fallback_w = init_tdps
+                                .as_ref()
+                                .and_then(|v| v.get(idx).copied().flatten())
+                                .or_else(|| {
+                                    self.platform.read_tdp_limits(idx).ok().map(|(_, max)| max)
+                                });
+                            if let Some(default_w) = fallback_w {
+                                if self.write_tdp_verified(idx, default_w) {
+                                    tdp_restored_any = true;
+                                } else {
+                                    warn!(
+                                        channel = idx,
+                                        default_w,
+                                        "apply_profile_txn_inner: failed restoring default TDP during active profile delete"
+                                    );
+                                    tdp_restore_ok = false;
+                                }
+                            } else {
+                                warn!(
+                                    channel = idx,
+                                    "apply_profile_txn_inner: unable to determine default TDP fallback during active profile delete"
+                                );
+                                tdp_restore_ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let device_ok = fan_device_ok && tdp_restore_ok;
+            let fan_device_clean = device_ok
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned();
+
+            // UCC-05: Persist terminal TxJournal state strictly AFTER `apply_fan_and_device_state_locked`
+            // (and any in-tx TDP restore) and BEFORE publishing the committed profile.
+            if let Some(jg) = journal_tx_guard.as_mut() {
+                let journal_ok = if fan_device_clean {
+                    jg.finish_with_states(
+                        ucc_contracts::WriteState::ConfirmedApplied,
+                        ucc_contracts::WriteState::ConfirmedApplied,
+                        ucc_contracts::WriteState::ConfirmedApplied,
+                    )
+                } else {
+                    let settings_state = if jg.is_stage_applied(JOURNAL_RES_SETTINGS) {
+                        ucc_contracts::WriteState::ConfirmedApplied
+                    } else {
+                        ucc_contracts::WriteState::OutcomeUnknown
+                    };
+                    jg.finish_with_states(
+                        ucc_contracts::WriteState::OutcomeUnknown,
+                        settings_state,
+                        ucc_contracts::WriteState::OutcomeUnknown,
+                    )
+                };
+                if !journal_ok {
+                    drop(_tx_guard);
+                    return ApplyOutcome::OutcomeUnknown;
+                }
+            }
 
             // Atomically update `temp_profile_name` under `hw_reconcile_lock`.
             match &temp_profile_op {
@@ -2798,34 +2928,42 @@ impl LiveUccdBackend {
                 }
             }
 
-            let hw_tdps = (0..self.capabilities.tdp_channels)
-                .map(|idx| {
-                    if idx < target_tdps.len() {
-                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                        drop(inflight);
-                        Some(target_tdps[idx])
-                    } else if target_odm_code.is_some() {
-                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
-                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
-                        drop(inflight);
-                        if self.tdp_write_seq.load(Ordering::SeqCst) == expected_post_odm_tdp_seq {
-                            let val = self.platform.read_tdp(idx).ok();
+            let hw_tdps = if tdp_restored_any {
+                (0..self.capabilities.tdp_channels)
+                    .map(|idx| self.platform.read_tdp(idx).ok())
+                    .collect()
+            } else {
+                (0..self.capabilities.tdp_channels)
+                    .map(|idx| {
+                        if idx < target_tdps.len() {
+                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                            drop(inflight);
+                            Some(target_tdps[idx])
+                        } else if target_odm_code.is_some() {
+                            let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                            inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                            drop(inflight);
                             if self.tdp_write_seq.load(Ordering::SeqCst)
                                 == expected_post_odm_tdp_seq
                             {
-                                val
+                                let val = self.platform.read_tdp(idx).ok();
+                                if self.tdp_write_seq.load(Ordering::SeqCst)
+                                    == expected_post_odm_tdp_seq
+                                {
+                                    val
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         } else {
-                            None
+                            self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
                         }
-                    } else {
-                        self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
-                    }
-                })
-                .collect();
+                    })
+                    .collect()
+            };
             let hw_odm = if let Some(code) = target_odm_code {
                 let mut inflight = self.lock_mutex(&self.in_flight_odm_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
@@ -3678,133 +3816,6 @@ impl LiveUccdBackend {
                                 Some(prev_active.name.as_str()),
                             );
                         }
-                        'tdp_restore: {
-                            if !prev_active.odm_power_limits.is_empty()
-                                && fallback_profile.odm_power_limits.is_empty()
-                                && self.platform.is_available()
-                            {
-                                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                                if self.write_aborted_by_shutdown()
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                    || self.is_ec_poisoned()
-                                {
-                                    if !self.write_aborted_by_shutdown() {
-                                        self.set_mode_reapply_pending(true);
-                                        self.facade.state_store().commit_transition(|st| {
-                                            st.applied.mode_reapply_pending = true;
-                                            if *st.transition_status
-                                                != ucc_daemon_core::TransitionStatus::Unknown
-                                            {
-                                                *st.transition_status =
-                                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
-                                            }
-                                        });
-                                    }
-                                    break 'tdp_restore;
-                                }
-                                let active_now = self.read_rw(&self.active_profile).clone();
-                                if active_now.id == fallback_profile.id
-                                    && active_now.odm_power_limits.is_empty()
-                                {
-                                    let init_tdps =
-                                        self.lock_mutex(&self.initial_tdp_defaults).clone();
-                                    let channels = prev_active
-                                        .odm_power_limits
-                                        .len()
-                                        .min(self.capabilities.tdp_channels);
-                                    let mut updated_any = false;
-                                    let mut tdp_restore_failed = false;
-                                    for idx in 0..channels {
-                                        if self.write_aborted_by_shutdown()
-                                            || self.cooler_suspending.load(Ordering::SeqCst)
-                                            || self.is_ec_poisoned()
-                                        {
-                                            if !self.write_aborted_by_shutdown() {
-                                                self.set_mode_reapply_pending(true);
-                                                self.facade.state_store().commit_transition(|st| {
-                                                    st.applied.mode_reapply_pending = true;
-                                                    if *st.transition_status
-                                                        != ucc_daemon_core::TransitionStatus::Unknown
-                                                    {
-                                                        *st.transition_status =
-                                                            ucc_daemon_core::TransitionStatus::PartialDegraded;
-                                                    }
-                                                });
-                                            }
-                                            break 'tdp_restore;
-                                        }
-                                        // If fallback applied an ODM profile and the EC already reset
-                                        // this channel away from the deleted profile's custom wattage,
-                                        // preserve the ODM firmware default instead of clobbering it.
-                                        if fallback_profile.odm_profile_name.is_some() {
-                                            let prev_w =
-                                                i32::try_from(prev_active.odm_power_limits[idx])
-                                                    .ok();
-                                            if matches!(
-                                                (self.platform.read_tdp(idx).ok(), prev_w),
-                                                (Some(actual), Some(old_w)) if actual != old_w
-                                            ) {
-                                                continue;
-                                            }
-                                        }
-                                        let fallback_w = init_tdps
-                                            .as_ref()
-                                            .and_then(|v| v.get(idx).copied().flatten())
-                                            .or_else(|| {
-                                                self.platform
-                                                    .read_tdp_limits(idx)
-                                                    .ok()
-                                                    .map(|(_, max)| max)
-                                            });
-                                        if let Some(default_w) = fallback_w {
-                                            if self.write_tdp_verified(idx, default_w) {
-                                                updated_any = true;
-                                            } else {
-                                                warn!(
-                                                    channel = idx,
-                                                    default_w,
-                                                    "delete_custom_profile_impl: failed restoring default TDP"
-                                                );
-                                                tdp_restore_failed = true;
-                                            }
-                                        } else {
-                                            warn!(
-                                                channel = idx,
-                                                "delete_custom_profile_impl: unable to determine default TDP fallback"
-                                            );
-                                            tdp_restore_failed = true;
-                                        }
-                                    }
-                                    if tdp_restore_failed && !self.write_aborted_by_shutdown() {
-                                        self.set_mode_reapply_pending(true);
-                                        self.facade.state_store().commit_transition(|st| {
-                                            st.applied.mode_reapply_pending = true;
-                                            if *st.transition_status
-                                                != ucc_daemon_core::TransitionStatus::Unknown
-                                            {
-                                                *st.transition_status =
-                                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
-                                            }
-                                        });
-                                    }
-                                    if updated_any {
-                                        let refreshed_tdps: Vec<Option<i32>> =
-                                            (0..self.capabilities.tdp_channels)
-                                                .map(|idx| self.platform.read_tdp(idx).ok())
-                                                .collect();
-                                        let mut latest =
-                                            self.lock_mutex(&self.latest_committed_profile);
-                                        if let Some(ref mut rec) = *latest {
-                                            if rec.profile.id == fallback_profile.id
-                                                && rec.profile.odm_power_limits.is_empty()
-                                            {
-                                                rec.hw_tdps = refreshed_tdps;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         return (true, revoked_leases > 0);
                     }
                     ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => continue,
@@ -3865,12 +3876,16 @@ impl LiveUccdBackend {
     }
 }
 
+const JOURNAL_RES_ACTIVE: &str = "profile:active";
+const JOURNAL_RES_SETTINGS: &str = "profile:settings";
+const JOURNAL_RES_FAN_DEVICE: &str = "profile:fan_device";
+
 struct DurableProfileJournalGuard<'a> {
     journal: &'a ucc_daemon_core::TxJournal,
     io_lock: &'a std::sync::Mutex<(usize, bool)>,
     facade: &'a crate::facade::UccdFacade,
     tx_id: u64,
-    entry: ucc_contracts::JournalEntry,
+    entries: Vec<ucc_contracts::JournalEntry>,
     inner: Option<ucc_daemon_core::JournalTransactionGuard<'a>>,
 }
 
@@ -3901,25 +3916,73 @@ impl DurableProfileJournalGuard<'_> {
             self.facade.mark_journal_durability_unknown();
             false
         } else {
-            self.entry.state = ucc_contracts::WriteState::Dispatched;
+            for entry in &mut self.entries {
+                entry.state = ucc_contracts::WriteState::Dispatched;
+            }
             true
         }
     }
 
-    fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
+    /// Marks a single per-resource stage (e.g. `profile:settings`) as `ConfirmedApplied`
+    /// while leaving remaining stages unresolved until the transaction completes (`UCC-05`).
+    fn record_stage_applied(&mut self, resource: &str) -> bool {
+        if self.inner.is_none() {
+            return true;
+        }
+        if !self.record_in_flight() {
+            return false;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.resource.0 == resource) else {
+            return true;
+        };
+        if entry.state == ucc_contracts::WriteState::ConfirmedApplied {
+            return true;
+        }
+        let mut updated = entry.clone();
+        updated.state = ucc_contracts::WriteState::ConfirmedApplied;
+        let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = self.journal.append_durable_batch(self.tx_id, &[updated]) {
+            io_state.1 = false;
+            drop(io_state);
+            warn!(
+                tx_id = self.tx_id,
+                resource,
+                error = %err,
+                "Failed to persist per-resource TxJournal stage completion; latching durability_unknown"
+            );
+            self.facade.mark_journal_durability_unknown();
+            false
+        } else {
+            entry.state = ucc_contracts::WriteState::ConfirmedApplied;
+            true
+        }
+    }
+
+    fn is_stage_applied(&self, resource: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.resource.0 == resource && e.state == ucc_contracts::WriteState::ConfirmedApplied
+        })
+    }
+
+    fn finish_with_states(
+        &mut self,
+        active_state: ucc_contracts::WriteState,
+        settings_state: ucc_contracts::WriteState,
+        fan_device_state: ucc_contracts::WriteState,
+    ) -> bool {
         use ucc_contracts::WriteState;
         let Some(mut guard) = self.inner.take() else {
             return true;
         };
         let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let requested_states = [active_state, settings_state, fan_device_state];
 
         // Enforce 1-hop `WriteState::can_transition_to` DAG transitions before calling
-        // `JournalTransactionGuard::finish_all_with_state` (`A1-RC-002` / `C05`).
+        // `JournalTransactionGuard::finish` (`A1-RC-002` / `C05` / `UCC-05`).
         let needs_dispatch = !guard.is_dispatched()
-            && !matches!(
-                final_state,
-                WriteState::ConfirmedNotApplied | WriteState::Superseded
-            );
+            && requested_states
+                .iter()
+                .any(|s| !matches!(s, WriteState::ConfirmedNotApplied | WriteState::Superseded));
         if needs_dispatch {
             if let Err(err) = guard.mark_dispatched() {
                 io_state.1 = false;
@@ -3932,28 +3995,47 @@ impl DurableProfileJournalGuard<'_> {
                 self.facade.mark_journal_durability_unknown();
                 return false;
             }
+            for entry in &mut self.entries {
+                entry.state = WriteState::Dispatched;
+            }
         }
 
-        let intermediate_states: &[WriteState] = match (guard.is_dispatched(), final_state) {
-            (true, WriteState::Superseded) => &[WriteState::OutcomeUnknown],
-            (
-                true,
-                WriteState::Compensated
-                | WriteState::CompensationFailed
-                | WriteState::CompensationUnknown
-                | WriteState::CompensationConflict,
-            ) => &[WriteState::OutcomeUnknown, WriteState::CompensationPending],
-            _ => &[],
-        };
-        if !intermediate_states.is_empty() {
-            let inter_batch: Vec<ucc_contracts::JournalEntry> = intermediate_states
-                .iter()
-                .map(|&st| {
-                    let mut e = self.entry.clone();
-                    e.state = st;
-                    e
-                })
-                .collect();
+        let mut inter_batch: Vec<ucc_contracts::JournalEntry> = Vec::new();
+        let mut final_states: Vec<WriteState> = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut target = requested_states.get(idx).copied().unwrap_or(active_state);
+            // Never emit an illegal ConfirmedApplied -> OutcomeUnknown transition for a stage
+            // that was already durably recorded as ConfirmedApplied.
+            if entry.state == WriteState::ConfirmedApplied && target == WriteState::OutcomeUnknown {
+                target = WriteState::ConfirmedApplied;
+            }
+            let hops: &[WriteState] = match (entry.state, target) {
+                (WriteState::Dispatched, WriteState::Superseded) => &[WriteState::OutcomeUnknown],
+                (
+                    WriteState::Dispatched,
+                    WriteState::Compensated
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationUnknown
+                    | WriteState::CompensationConflict,
+                ) => &[WriteState::OutcomeUnknown, WriteState::CompensationPending],
+                (
+                    WriteState::ConfirmedApplied,
+                    WriteState::Compensated
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationUnknown
+                    | WriteState::CompensationConflict,
+                ) => &[WriteState::CompensationPending],
+                _ => &[],
+            };
+            for &hop in hops {
+                let mut e = entry.clone();
+                e.state = hop;
+                inter_batch.push(e);
+            }
+            final_states.push(target);
+        }
+
+        if !inter_batch.is_empty() {
             if let Err(err) = self.journal.append_durable_batch(self.tx_id, &inter_batch) {
                 io_state.1 = false;
                 drop(io_state);
@@ -3967,8 +4049,10 @@ impl DurableProfileJournalGuard<'_> {
             }
         }
 
-        self.entry.state = final_state;
-        if let Err(err) = guard.finish_all_with_state(final_state) {
+        for (entry, target) in self.entries.iter_mut().zip(final_states) {
+            entry.state = target;
+        }
+        if let Err(err) = guard.finish(&self.entries) {
             io_state.1 = false;
             drop(io_state);
             warn!(
@@ -3999,6 +4083,10 @@ impl DurableProfileJournalGuard<'_> {
             true
         }
     }
+
+    fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
+        self.finish_with_states(final_state, final_state, final_state)
+    }
 }
 
 impl Drop for DurableProfileJournalGuard<'_> {
@@ -4023,14 +4111,33 @@ impl LiveUccdBackend {
     ) -> Option<DurableProfileJournalGuard<'_>> {
         let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
-        let entry = ucc_contracts::JournalEntry {
-            op_id: ucc_contracts::OpId(1),
-            resource: ucc_contracts::ResourceKey::new("profile:active"),
-            expected_resource_rev: self.facade.state_store().load().published_revision,
-            baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
-            target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
-            state: ucc_contracts::WriteState::NotStarted,
-        };
+        let expected_rev = self.facade.state_store().load().published_revision;
+        let entries = vec![
+            ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(1),
+                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_ACTIVE),
+                expected_resource_rev: expected_rev,
+                baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
+                target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                state: ucc_contracts::WriteState::NotStarted,
+            },
+            ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(2),
+                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_SETTINGS),
+                expected_resource_rev: expected_rev,
+                baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
+                target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                state: ucc_contracts::WriteState::NotStarted,
+            },
+            ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(3),
+                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_FAN_DEVICE),
+                expected_resource_rev: expected_rev,
+                baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
+                target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                state: ucc_contracts::WriteState::NotStarted,
+            },
+        ];
         let guard = {
             let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
             if !io_state.1 {
@@ -4049,7 +4156,7 @@ impl LiveUccdBackend {
             let guard = match ucc_daemon_core::JournalTransactionGuard::begin(
                 self.tx_journal.as_ref(),
                 tx_id,
-                vec![entry.clone()],
+                entries.clone(),
             ) {
                 Ok(g) => g,
                 Err(err) => {
@@ -4066,7 +4173,7 @@ impl LiveUccdBackend {
             io_lock: &self.tx_journal_io_lock,
             facade: self.facade.as_ref(),
             tx_id,
-            entry,
+            entries,
             inner: Some(guard),
         })
     }

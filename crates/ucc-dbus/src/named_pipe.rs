@@ -15,7 +15,8 @@ use crate::backend::UccdBackend;
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
     decode_frame_bounded, dispatch_json_rpc_with_identity_and_clock, encode_frame, CallerIdentity,
-    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, MAX_IPC_RESPONSE_BYTES, WINDOWS_NAMED_PIPE_PATH,
+    IpcRequest, IpcResponse, WindowsTransportAuthority, MAX_IPC_FRAME_BYTES,
+    MAX_IPC_RESPONSE_BYTES, WINDOWS_NAMED_PIPE_PATH,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -384,8 +385,43 @@ pub fn validate_windows_client_security_context(
     ))
 }
 
+/// Validates Windows token security context and builds a transport-bound [`CallerIdentity`]
+/// populated with [`WindowsTransportAuthority`] (`session_id`, `integrity_rid`, `logon_id`) (`UCC-08`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_windows_caller_identity(
+    principal_builder: impl FnOnce(&'static str) -> String,
+    is_system: bool,
+    is_admin: bool,
+    is_interactive: bool,
+    integrity_rid: u32,
+    session_id: u32,
+    active_console_session_id: u32,
+    logon_id: u64,
+) -> Result<CallerIdentity, NamedPipeError> {
+    let (role, is_privileged) = validate_windows_client_security_context(
+        is_system,
+        is_admin,
+        is_interactive,
+        integrity_rid,
+        session_id,
+        active_console_session_id,
+    )?;
+    let principal = principal_builder(role);
+    let authority = WindowsTransportAuthority {
+        session_id,
+        integrity_rid,
+        logon_id,
+    };
+    let identity = if is_privileged {
+        CallerIdentity::privileged(principal)
+    } else {
+        CallerIdentity::interactive(principal)
+    };
+    Ok(identity.with_windows_authority(authority))
+}
+
 /// A single connected client session over a Named Pipe transport.
-pub trait NamedPipeConnection: Send {
+pub trait NamedPipeConnection: Send + 'static {
     /// Returns the verified caller identity for this client connection.
     ///
     /// Strictly fail-closed: implementations must return `Err` if identity verification fails.
@@ -570,6 +606,7 @@ pub struct ServerStats {
     pub connections_served: usize,
     pub requests_served: usize,
     pub rejected_frames: usize,
+    pub unjoined_workers: usize,
 }
 
 /// Default maximum concurrent Named Pipe client worker threads.
@@ -588,6 +625,8 @@ pub const DEFAULT_WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Default per-connection idle timeout (refreshed on each valid request frame).
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default bounded deadline for joining active IPC worker threads after shutdown (`UCC-18`).
+pub const DEFAULT_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_privileged_reserved(max_workers: usize) -> usize {
     if max_workers <= 1 {
@@ -653,12 +692,12 @@ enum PermitKind {
     Unprivileged(String),
 }
 
-struct WorkerPermit<'a> {
-    pool: &'a BoundedWorkerPool,
+struct WorkerPermit {
+    pool: Arc<BoundedWorkerPool>,
     kind: PermitKind,
 }
 
-impl WorkerPermit<'_> {
+impl WorkerPermit {
     fn classify(&mut self, caller: &CallerIdentity) -> Result<(), String> {
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         match &self.kind {
@@ -764,7 +803,7 @@ impl WorkerPermit<'_> {
     }
 }
 
-impl Drop for WorkerPermit<'_> {
+impl Drop for WorkerPermit {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_total = state.active_total.saturating_sub(1);
@@ -851,13 +890,13 @@ impl BoundedWorkerPool {
     }
 
     fn acquire_timeout(
-        &self,
+        self: &Arc<Self>,
         caller: Option<&CallerIdentity>,
         pre_read_key: Option<&str>,
         timeout: Duration,
         clock: &dyn MonotonicClock,
         shutdown: &AtomicBool,
-    ) -> Option<WorkerPermit<'_>> {
+    ) -> Option<WorkerPermit> {
         const SHUTDOWN_SLICE: Duration = Duration::from_millis(25);
         let unpriv_key = caller.and_then(|id| {
             if id.is_privileged {
@@ -913,7 +952,10 @@ impl BoundedWorkerPool {
                 PermitKind::Unidentified(owned_key)
             }
         };
-        Some(WorkerPermit { pool: self, kind })
+        Some(WorkerPermit {
+            pool: Arc::clone(self),
+            kind,
+        })
     }
 }
 
@@ -930,134 +972,25 @@ impl Drop for ClientDisconnectGuard<'_> {
     }
 }
 
-/// Framed JSON-RPC server running over any [`NamedPipeTransport`].
-pub struct NamedPipeServer<T: NamedPipeTransport> {
-    transport: T,
+struct ConnectionServeContext {
     backend: Arc<dyn UccdBackend>,
     shutdown: Arc<AtomicBool>,
     max_frame_bytes: usize,
     max_response_bytes: usize,
-    max_workers: usize,
-    privileged_reserved_workers: usize,
-    max_connections_per_unprivileged_client: usize,
-    worker_acquire_timeout: Duration,
     first_frame_timeout: Duration,
     connection_timeout: Duration,
     clock: Arc<dyn MonotonicClock>,
 }
 
-impl<T: NamedPipeTransport> NamedPipeServer<T> {
-    /// Creates a new server bound to `transport` and `backend` using [`MAX_IPC_FRAME_BYTES`].
-    pub fn new(transport: T, backend: Arc<dyn UccdBackend>) -> Self {
-        Self::with_shutdown_flag(transport, backend, Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Creates a new server sharing an externally controlled `shutdown` flag.
-    pub fn with_shutdown_flag(
-        transport: T,
-        backend: Arc<dyn UccdBackend>,
-        shutdown: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            transport,
-            backend,
-            shutdown,
-            max_frame_bytes: MAX_IPC_FRAME_BYTES,
-            max_response_bytes: MAX_IPC_RESPONSE_BYTES,
-            max_workers: DEFAULT_MAX_PIPE_WORKERS,
-            privileged_reserved_workers: DEFAULT_PRIVILEGED_RESERVED_WORKERS,
-            max_connections_per_unprivileged_client:
-                DEFAULT_MAX_CONNECTIONS_PER_UNPRIVILEGED_CLIENT,
-            worker_acquire_timeout: DEFAULT_WORKER_ACQUIRE_TIMEOUT,
-            first_frame_timeout: Duration::from_millis(u64::from(FIRST_FRAME_IO_TIMEOUT_MS)),
-            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
-            clock: default_clock(),
-        }
-    }
-
-    /// Injects a custom monotonic clock (for deterministic timeout testing).
-    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// Configures bounded worker concurrency and timeouts for this server.
-    pub fn with_worker_limits(
-        mut self,
-        max_workers: usize,
-        worker_acquire_timeout: Duration,
-        connection_timeout: Duration,
-    ) -> Self {
-        self.max_workers = max_workers.max(1);
-        self.privileged_reserved_workers = default_privileged_reserved(self.max_workers);
-        self.worker_acquire_timeout = worker_acquire_timeout;
-        self.connection_timeout = connection_timeout;
-        self
-    }
-
-    /// Configures privileged slot reservation, per-unprivileged-client connection limit,
-    /// and first-frame read timeout.
-    pub fn with_connection_quotas(
-        mut self,
-        privileged_reserved_workers: usize,
-        max_connections_per_unprivileged_client: usize,
-        first_frame_timeout: Duration,
-    ) -> Self {
-        self.privileged_reserved_workers = privileged_reserved_workers;
-        self.max_connections_per_unprivileged_client =
-            max_connections_per_unprivileged_client.max(1);
-        self.first_frame_timeout = first_frame_timeout;
-        self
-    }
-
-    /// Returns a cloned handle to the server's cooperative shutdown flag.
-    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.shutdown)
-    }
-
-    /// Signals the server loop to stop accepting and processing further requests.
-    pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        self.transport.signal_shutdown();
-    }
-
-    /// Returns `true` if shutdown has been requested.
-    pub fn is_shutdown(&self) -> bool {
+impl ConnectionServeContext {
+    fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
     }
 
-    /// Returns a reference to the underlying transport.
-    pub fn transport(&self) -> &T {
-        &self.transport
-    }
-
-    /// Pre-binds the transport's initial listening endpoint before signaling readiness
-    /// (e.g. `SERVICE_RUNNING`).
-    pub fn prepare_listener(&self) -> Result<(), NamedPipeError> {
-        if self.is_shutdown() {
-            self.transport.signal_shutdown();
-            return Err(NamedPipeError::Shutdown);
-        }
-        self.transport.prepare_listener()
-    }
-
-    /// Serves all frames on a single client connection until EOF, shutdown, timeout, or error.
-    ///
-    /// Guarantees `backend.on_client_disconnected(&caller.principal)` is invoked when the
-    /// connection terminates (preventing `RegisterPowerRequest` leaks).
-    ///
-    /// Returns `(requests_served, rejected_frames)`.
-    pub fn serve_connection(
+    fn serve_connection<C: NamedPipeConnection>(
         &self,
-        conn: &mut T::Connection,
-    ) -> Result<(usize, usize), NamedPipeError> {
-        self.serve_connection_inner(conn, None)
-    }
-
-    fn serve_connection_inner(
-        &self,
-        conn: &mut T::Connection,
-        mut permit: Option<&mut WorkerPermit<'_>>,
+        conn: &mut C,
+        mut permit: Option<&mut WorkerPermit>,
     ) -> Result<(usize, usize), NamedPipeError> {
         let mut caller: Option<CallerIdentity> = None;
         let mut disconnect_guard = ClientDisconnectGuard {
@@ -1107,9 +1040,11 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         Some(ref expected) => {
                             if frame_caller != *expected {
                                 tracing::warn!(
-                                    "Closing Named Pipe connection: caller identity changed between frames ('{}' -> '{}')",
+                                    "Closing Named Pipe connection: caller identity or authority changed between frames ('{}' {:?} -> '{}' {:?})",
                                     expected.principal,
-                                    frame_caller.principal
+                                    expected.windows_authority,
+                                    frame_caller.principal,
+                                    frame_caller.windows_authority
                                 );
                                 return Err(NamedPipeError::Io(format!(
                                     "pipe caller identity changed between frames ('{}' -> '{}')",
@@ -1231,155 +1166,380 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         drop(disconnect_guard);
         Ok((requests_served, rejected_frames))
     }
+}
+
+/// Framed JSON-RPC server running over any [`NamedPipeTransport`].
+pub struct NamedPipeServer<T: NamedPipeTransport> {
+    transport: T,
+    backend: Arc<dyn UccdBackend>,
+    shutdown: Arc<AtomicBool>,
+    max_frame_bytes: usize,
+    max_response_bytes: usize,
+    max_workers: usize,
+    privileged_reserved_workers: usize,
+    max_connections_per_unprivileged_client: usize,
+    worker_acquire_timeout: Duration,
+    first_frame_timeout: Duration,
+    connection_timeout: Duration,
+    worker_shutdown_timeout: Duration,
+    clock: Arc<dyn MonotonicClock>,
+}
+
+impl<T: NamedPipeTransport> NamedPipeServer<T> {
+    /// Creates a new server bound to `transport` and `backend` using [`MAX_IPC_FRAME_BYTES`].
+    pub fn new(transport: T, backend: Arc<dyn UccdBackend>) -> Self {
+        Self::with_shutdown_flag(transport, backend, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Creates a new server sharing an externally controlled `shutdown` flag.
+    pub fn with_shutdown_flag(
+        transport: T,
+        backend: Arc<dyn UccdBackend>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            transport,
+            backend,
+            shutdown,
+            max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_response_bytes: MAX_IPC_RESPONSE_BYTES,
+            max_workers: DEFAULT_MAX_PIPE_WORKERS,
+            privileged_reserved_workers: DEFAULT_PRIVILEGED_RESERVED_WORKERS,
+            max_connections_per_unprivileged_client:
+                DEFAULT_MAX_CONNECTIONS_PER_UNPRIVILEGED_CLIENT,
+            worker_acquire_timeout: DEFAULT_WORKER_ACQUIRE_TIMEOUT,
+            first_frame_timeout: Duration::from_millis(u64::from(FIRST_FRAME_IO_TIMEOUT_MS)),
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+            worker_shutdown_timeout: DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
+            clock: default_clock(),
+        }
+    }
+
+    /// Injects a custom monotonic clock (for deterministic timeout testing).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Configures bounded worker concurrency and timeouts for this server.
+    pub fn with_worker_limits(
+        mut self,
+        max_workers: usize,
+        worker_acquire_timeout: Duration,
+        connection_timeout: Duration,
+    ) -> Self {
+        self.max_workers = max_workers.max(1);
+        self.privileged_reserved_workers = default_privileged_reserved(self.max_workers);
+        self.worker_acquire_timeout = worker_acquire_timeout;
+        self.connection_timeout = connection_timeout;
+        self
+    }
+
+    /// Configures privileged slot reservation, per-unprivileged-client connection limit,
+    /// and first-frame read timeout.
+    pub fn with_connection_quotas(
+        mut self,
+        privileged_reserved_workers: usize,
+        max_connections_per_unprivileged_client: usize,
+        first_frame_timeout: Duration,
+    ) -> Self {
+        self.privileged_reserved_workers = privileged_reserved_workers;
+        self.max_connections_per_unprivileged_client =
+            max_connections_per_unprivileged_client.max(1);
+        self.first_frame_timeout = first_frame_timeout;
+        self
+    }
+
+    /// Configures the bounded deadline for joining active IPC worker threads during shutdown (`UCC-18`).
+    pub fn with_worker_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.worker_shutdown_timeout = timeout;
+        self
+    }
+
+    fn connection_context(&self) -> ConnectionServeContext {
+        ConnectionServeContext {
+            backend: Arc::clone(&self.backend),
+            shutdown: Arc::clone(&self.shutdown),
+            max_frame_bytes: self.max_frame_bytes,
+            max_response_bytes: self.max_response_bytes,
+            first_frame_timeout: self.first_frame_timeout,
+            connection_timeout: self.connection_timeout,
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    /// Returns a cloned handle to the server's cooperative shutdown flag.
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Signals the server loop to stop accepting and processing further requests.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.transport.signal_shutdown();
+    }
+
+    /// Returns `true` if shutdown has been requested.
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Returns a reference to the underlying transport.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Pre-binds the transport's initial listening endpoint before signaling readiness
+    /// (e.g. `SERVICE_RUNNING`).
+    pub fn prepare_listener(&self) -> Result<(), NamedPipeError> {
+        if self.is_shutdown() {
+            self.transport.signal_shutdown();
+            return Err(NamedPipeError::Shutdown);
+        }
+        self.transport.prepare_listener()
+    }
+
+    /// Serves all frames on a single client connection until EOF, shutdown, timeout, or error.
+    ///
+    /// Guarantees `backend.on_client_disconnected(&caller.principal)` is invoked when the
+    /// connection terminates (preventing `RegisterPowerRequest` leaks).
+    ///
+    /// Returns `(requests_served, rejected_frames)`.
+    pub fn serve_connection(
+        &self,
+        conn: &mut T::Connection,
+    ) -> Result<(usize, usize), NamedPipeError> {
+        let ctx = self.connection_context();
+        ctx.serve_connection(conn, None)
+    }
 
     /// Accepts and serves connections in a bounded worker pool until shutdown is requested
-    /// or the transport drains.
+    /// or the transport drains, then performs a bounded join on active IPC worker threads
+    /// (`UCC-18`) so hung workers cannot delay P0 hardware handoff indefinitely.
     pub fn run_until_shutdown(&self) -> Result<ServerStats, NamedPipeError> {
+        struct WorkerDoneGuard {
+            id: usize,
+            tx: std::sync::mpsc::Sender<usize>,
+        }
+
+        impl Drop for WorkerDoneGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(self.id);
+            }
+        }
+
         let connections_served = AtomicUsize::new(0);
-        let requests_served = AtomicUsize::new(0);
-        let rejected_frames = AtomicUsize::new(0);
-        let pool = BoundedWorkerPool::new(
+        let requests_served = Arc::new(AtomicUsize::new(0));
+        let rejected_frames = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(BoundedWorkerPool::new(
             self.max_workers,
             self.privileged_reserved_workers,
             self.max_connections_per_unprivileged_client,
-        );
+        ));
+        let serve_ctx = Arc::new(self.connection_context());
         const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
         const ACCEPT_ERROR_BACKOFF_SLICE: Duration = Duration::from_millis(10);
         const MAX_CONSECUTIVE_ACCEPT_ERRORS: usize = 64;
+        const WORKER_JOIN_POLL_SLICE: Duration = Duration::from_millis(25);
 
         let mut accept_err: Option<NamedPipeError> = None;
         let mut consecutive_accept_errors: usize = 0;
 
-        std::thread::scope(|scope| {
-            while !self.is_shutdown() {
-                let conn = match self.transport.accept_with_shutdown(&self.shutdown) {
-                    Ok(Some(c)) => {
-                        consecutive_accept_errors = 0;
-                        c
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if err.is_fatal_accept_error() {
-                            accept_err = Some(err);
-                            self.request_shutdown();
-                            break;
-                        }
-                        consecutive_accept_errors += 1;
-                        if consecutive_accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
-                            tracing::error!(
-                                "Named Pipe accept_with_shutdown failed {consecutive_accept_errors} consecutive times; shutting down server: {err}"
-                            );
-                            accept_err = Some(err);
-                            self.request_shutdown();
-                            break;
-                        }
-                        tracing::warn!(
-                            "Transient Named Pipe accept_with_shutdown error ({consecutive_accept_errors}/{MAX_CONSECUTIVE_ACCEPT_ERRORS}); retrying after {:?}: {err}",
-                            ACCEPT_ERROR_BACKOFF
-                        );
-                        let mut slept = Duration::ZERO;
-                        while slept < ACCEPT_ERROR_BACKOFF && !self.is_shutdown() {
-                            let step = ACCEPT_ERROR_BACKOFF
-                                .saturating_sub(slept)
-                                .min(ACCEPT_ERROR_BACKOFF_SLICE);
-                            std::thread::sleep(step);
-                            slept += step;
-                        }
-                        continue;
-                    }
-                };
-                let pre_caller = conn.pre_read_caller_identity();
-                let pre_key = if pre_caller.is_none() {
-                    conn.pre_read_client_key()
-                } else {
-                    None
-                };
-                let acquire_timeout = if pre_caller.as_ref().is_some_and(|id| id.is_privileged) {
-                    self.worker_acquire_timeout
-                } else {
-                    self.worker_acquire_timeout
-                        .min(UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT)
-                };
-                let Some(mut permit) = pool.acquire_timeout(
-                    pre_caller.as_ref(),
-                    pre_key.as_deref(),
-                    acquire_timeout,
-                    self.clock.as_ref(),
-                    self.shutdown.as_ref(),
-                ) else {
-                    if self.is_shutdown() {
-                        drop(conn);
-                        break;
-                    }
-                    if let Some(ref id) = pre_caller {
-                        tracing::warn!(
-                            "Dropping Named Pipe connection for '{}': worker/quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
-                            id.principal,
-                            self.max_workers,
-                            self.privileged_reserved_workers,
-                            self.max_connections_per_unprivileged_client,
-                            acquire_timeout
-                        );
-                    } else if let Some(ref key) = pre_key {
-                        tracing::warn!(
-                            "Dropping unidentified Named Pipe connection for '{}': unidentified/unprivileged quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
-                            key,
-                            self.max_workers,
-                            self.privileged_reserved_workers,
-                            self.max_connections_per_unprivileged_client,
-                            acquire_timeout
-                        );
-                    } else {
-                        tracing::warn!(
-                            "Dropping unidentified Named Pipe connection: bounded worker pool ({}) unidentified/unprivileged quota saturated after {:?}",
-                            self.max_workers,
-                            acquire_timeout
-                        );
-                    }
-                    drop(conn);
-                    continue;
-                };
-                let req_counter = &requests_served;
-                let rej_counter = &rejected_frames;
-                let spawn_res = std::thread::Builder::new()
-                    .name("uccd-pipe-worker".to_string())
-                    .spawn_scoped(scope, move || {
-                        let mut conn = conn;
-                        let outcome =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                self.serve_connection_inner(&mut conn, Some(&mut permit))
-                            }));
-                        drop(permit);
-                        match outcome {
-                            Ok(Ok((reqs, rejected))) => {
-                                req_counter.fetch_add(reqs, Ordering::Relaxed);
-                                rej_counter.fetch_add(rejected, Ordering::Relaxed);
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    "Named Pipe client session terminated with error: {err}"
-                                );
-                            }
-                            Err(_) => {
-                                tracing::error!(
-                                    "Named Pipe worker thread panicked while serving client session"
-                                );
-                            }
-                        }
-                    });
-                match spawn_res {
-                    Ok(_) => {
-                        connections_served.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(err) => {
-                        tracing::error!("Failed to spawn Named Pipe worker thread: {err}");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let mut active_workers: HashMap<usize, std::thread::JoinHandle<()>> = HashMap::new();
+        let mut next_worker_id: usize = 0;
+
+        let reap_completed =
+            |done_rx: &std::sync::mpsc::Receiver<usize>,
+             workers: &mut HashMap<usize, std::thread::JoinHandle<()>>| {
+                while let Ok(worker_id) = done_rx.try_recv() {
+                    if let Some(handle) = workers.remove(&worker_id) {
+                        let _ = handle.join();
                     }
                 }
+            };
+
+        while !self.is_shutdown() {
+            reap_completed(&done_rx, &mut active_workers);
+            let conn = match self.transport.accept_with_shutdown(&self.shutdown) {
+                Ok(Some(c)) => {
+                    consecutive_accept_errors = 0;
+                    c
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if err.is_fatal_accept_error() {
+                        accept_err = Some(err);
+                        self.request_shutdown();
+                        break;
+                    }
+                    consecutive_accept_errors += 1;
+                    if consecutive_accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                        tracing::error!(
+                            "Named Pipe accept_with_shutdown failed {consecutive_accept_errors} consecutive times; shutting down server: {err}"
+                        );
+                        accept_err = Some(err);
+                        self.request_shutdown();
+                        break;
+                    }
+                    tracing::warn!(
+                        "Transient Named Pipe accept_with_shutdown error ({consecutive_accept_errors}/{MAX_CONSECUTIVE_ACCEPT_ERRORS}); retrying after {:?}: {err}",
+                        ACCEPT_ERROR_BACKOFF
+                    );
+                    let mut slept = Duration::ZERO;
+                    while slept < ACCEPT_ERROR_BACKOFF && !self.is_shutdown() {
+                        let step = ACCEPT_ERROR_BACKOFF
+                            .saturating_sub(slept)
+                            .min(ACCEPT_ERROR_BACKOFF_SLICE);
+                        std::thread::sleep(step);
+                        slept += step;
+                    }
+                    continue;
+                }
+            };
+            let pre_caller = conn.pre_read_caller_identity();
+            let pre_key = if pre_caller.is_none() {
+                conn.pre_read_client_key()
+            } else {
+                None
+            };
+            let acquire_timeout = if pre_caller.as_ref().is_some_and(|id| id.is_privileged) {
+                self.worker_acquire_timeout
+            } else {
+                self.worker_acquire_timeout
+                    .min(UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT)
+            };
+            let Some(mut permit) = pool.acquire_timeout(
+                pre_caller.as_ref(),
+                pre_key.as_deref(),
+                acquire_timeout,
+                self.clock.as_ref(),
+                self.shutdown.as_ref(),
+            ) else {
+                if self.is_shutdown() {
+                    drop(conn);
+                    break;
+                }
+                if let Some(ref id) = pre_caller {
+                    tracing::warn!(
+                        "Dropping Named Pipe connection for '{}': worker/quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
+                        id.principal,
+                        self.max_workers,
+                        self.privileged_reserved_workers,
+                        self.max_connections_per_unprivileged_client,
+                        acquire_timeout
+                    );
+                } else if let Some(ref key) = pre_key {
+                    tracing::warn!(
+                        "Dropping unidentified Named Pipe connection for '{}': unidentified/unprivileged quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
+                        key,
+                        self.max_workers,
+                        self.privileged_reserved_workers,
+                        self.max_connections_per_unprivileged_client,
+                        acquire_timeout
+                    );
+                } else {
+                    tracing::warn!(
+                        "Dropping unidentified Named Pipe connection: bounded worker pool ({}) unidentified/unprivileged quota saturated after {:?}",
+                        self.max_workers,
+                        acquire_timeout
+                    );
+                }
+                drop(conn);
+                continue;
+            };
+
+            let worker_id = next_worker_id;
+            next_worker_id = next_worker_id.wrapping_add(1);
+            let worker_ctx = Arc::clone(&serve_ctx);
+            let req_counter = Arc::clone(&requests_served);
+            let rej_counter = Arc::clone(&rejected_frames);
+            let worker_done_tx = done_tx.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("uccd-pipe-worker".to_string())
+                .spawn(move || {
+                    let _done_guard = WorkerDoneGuard {
+                        id: worker_id,
+                        tx: worker_done_tx,
+                    };
+                    let mut conn = conn;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker_ctx.serve_connection(&mut conn, Some(&mut permit))
+                    }));
+                    drop(permit);
+                    match outcome {
+                        Ok(Ok((reqs, rejected))) => {
+                            req_counter.fetch_add(reqs, Ordering::Relaxed);
+                            rej_counter.fetch_add(rejected, Ordering::Relaxed);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                "Named Pipe client session terminated with error: {err}"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::error!(
+                                "Named Pipe worker thread panicked while serving client session"
+                            );
+                        }
+                    }
+                });
+            match spawn_res {
+                Ok(handle) => {
+                    active_workers.insert(worker_id, handle);
+                    connections_served.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    tracing::error!("Failed to spawn Named Pipe worker thread: {err}");
+                }
             }
-            if self.is_shutdown() {
-                self.transport.signal_shutdown();
+        }
+
+        drop(done_tx);
+        if self.is_shutdown() {
+            self.transport.signal_shutdown();
+        }
+
+        let join_deadline = self.clock.now().checked_add(self.worker_shutdown_timeout);
+        while !active_workers.is_empty() {
+            reap_completed(&done_rx, &mut active_workers);
+            if active_workers.is_empty() {
+                break;
             }
-        });
+            let remaining = match join_deadline {
+                Some(dl) => dl.saturating_duration_since(self.clock.now()),
+                None => self.worker_shutdown_timeout,
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            match done_rx.recv_timeout(remaining.min(WORKER_JOIN_POLL_SLICE)) {
+                Ok(worker_id) => {
+                    if let Some(handle) = active_workers.remove(&worker_id) {
+                        let _ = handle.join();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    reap_completed(&done_rx, &mut active_workers);
+                    for (_, handle) in active_workers.drain() {
+                        let _ = handle.join();
+                    }
+                    break;
+                }
+            }
+        }
+        reap_completed(&done_rx, &mut active_workers);
+
+        let unjoined_workers = active_workers.len();
+        if unjoined_workers > 0 {
+            tracing::warn!(
+                unjoined_workers,
+                timeout_ms = u64::try_from(self.worker_shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
+                "Named Pipe server shutdown deadline expired with active IPC workers still running; returning to allow P0 hardware handoff"
+            );
+        }
+        drop(active_workers);
 
         if let Some(err) = accept_err {
             return Err(err);
@@ -1389,6 +1549,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             connections_served: connections_served.load(Ordering::Relaxed),
             requests_served: requests_served.load(Ordering::Relaxed),
             rejected_frames: rejected_frames.load(Ordering::Relaxed),
+            unjoined_workers,
         })
     }
 }
@@ -1421,6 +1582,7 @@ mod win32 {
     const TOKEN_USER_CLASS: u32 = 1;
     const TOKEN_GROUPS_CLASS: u32 = 2;
     const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
+    const TOKEN_STATISTICS_CLASS: u32 = 10;
     const TOKEN_SESSION_ID_CLASS: u32 = 12;
     const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
@@ -2112,6 +2274,52 @@ mod win32 {
         Ok(session_id)
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct TokenStatistics {
+        token_id: Luid,
+        authentication_id: Luid,
+        expiration_time: i64,
+        token_type: u32,
+        impersonation_level: u32,
+        dynamic_charged: u32,
+        dynamic_available: u32,
+        group_count: u32,
+        privilege_count: u32,
+        modified_id: Luid,
+    }
+
+    fn query_token_logon_id(token: *mut c_void) -> Result<u64, NamedPipeError> {
+        let mut stats = TokenStatistics::default();
+        let mut ret_len: u32 = 0;
+        // SAFETY: `stats` and `ret_len` are valid stack locals sized for `TokenStatistics`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_STATISTICS_CLASS,
+                (&mut stats as *mut TokenStatistics).cast::<c_void>(),
+                std::mem::size_of::<TokenStatistics>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<TokenStatistics>() {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "GetTokenInformation(TokenStatistics) failed (Win32 error {err})"
+            )));
+        }
+        let luid = stats.authentication_id;
+        Ok((u64::from(luid.high_part as u32) << 32) | u64::from(luid.low_part))
+    }
+
     fn pre_read_inspect_privileged_identity(
         handle: *mut c_void,
         conn_id: u64,
@@ -2200,6 +2408,7 @@ mod win32 {
         identity: CallerIdentity,
         integrity_rid: u32,
         session_id: u32,
+        logon_id: u64,
     }
 
     fn inspect_pipe_client_identity(
@@ -2255,6 +2464,7 @@ mod win32 {
 
         let integrity_rid = query_token_integrity_rid(token.as_raw())?;
         let session_id = query_token_session_id(token.as_raw())?;
+        let logon_id = query_token_logon_id(token.as_raw())?;
         // SAFETY: `WTSGetActiveConsoleSessionId` takes no parameters and returns the active console session ID.
         let active_console_session_id = unsafe { WTSGetActiveConsoleSessionId() };
 
@@ -2267,24 +2477,21 @@ mod win32 {
         drop(token);
         drop(_revert_guard);
 
-        let (role, is_privileged) = validate_windows_client_security_context(
+        let identity = build_windows_caller_identity(
+            |role| pipe_client_principal(handle, role, user_sid.as_deref(), conn_id),
             is_system,
             is_admin,
             is_interactive,
             integrity_rid,
             session_id,
             active_console_session_id,
+            logon_id,
         )?;
-        let principal = pipe_client_principal(handle, role, user_sid.as_deref(), conn_id);
-        let identity = if is_privileged {
-            CallerIdentity::privileged(principal)
-        } else {
-            CallerIdentity::interactive(principal)
-        };
         Ok(VerifiedPipeClient {
             identity,
             integrity_rid,
             session_id,
+            logon_id,
         })
     }
 
@@ -3211,7 +3418,7 @@ mod tests {
         let clock = default_clock();
         let shutdown = AtomicBool::new(false);
         // max_workers=4, privileged_reserved=2 => max_unprivileged=2, max_per_client=1
-        let pool = BoundedWorkerPool::new(4, 2, 1);
+        let pool = Arc::new(BoundedWorkerPool::new(4, 2, 1));
 
         let priv_caller = CallerIdentity::privileged("BA:admin");
         let iu_alice = CallerIdentity::interactive("IU:alice");

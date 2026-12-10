@@ -130,6 +130,7 @@ struct HookPlatform {
     on_set_tcc_offset: Mutex<Option<PlatformHook>>,
     on_set_webcam: Mutex<Option<PlatformHook>>,
     on_set_dynamic_boost: Mutex<Option<PlatformHook>>,
+    on_set_fans_auto: Mutex<Option<PlatformHook>>,
 }
 
 impl HookPlatform {
@@ -158,6 +159,7 @@ impl HookPlatform {
             on_set_tcc_offset: Mutex::new(None),
             on_set_webcam: Mutex::new(None),
             on_set_dynamic_boost: Mutex::new(None),
+            on_set_fans_auto: Mutex::new(None),
         })
     }
 
@@ -182,6 +184,10 @@ impl HookPlatform {
         *self.on_set_tcc_offset.lock().unwrap() = None;
         *self.on_set_webcam.lock().unwrap() = None;
         *self.on_set_dynamic_boost.lock().unwrap() = None;
+        *self
+            .on_set_fans_auto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -211,6 +217,14 @@ impl PlatformBackend for HookPlatform {
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        let hook = self
+            .on_set_fans_auto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut f) = hook {
+            f();
+        }
         match self.p0_fans_auto_mode.load(Ordering::SeqCst) {
             1 => return Err(io_err("injected p0 fans_auto error")),
             2 => panic!("injected p0 fans_auto panic"),
@@ -1720,6 +1734,8 @@ fn suspend_resume_lid_closed_stale_epochs_and_p0_triad_fault_isolation() {
         );
 
         // Clear faults and resume on `newer` epoch.
+        // Because `set_fans_auto` failed during suspend (UCC-03), resume stays fail-closed in
+        // `Resuming` until `tick_fans_once` obtains fresh `set_fans_auto` confirmation.
         rig.platform.reset_faults();
         rig.backend.on_system_resume_epoch(newer);
         assert!(
@@ -1733,8 +1749,19 @@ fn suspend_resume_lid_closed_stale_epochs_and_p0_triad_fault_isolation() {
                 .snapshot()
                 .observed
                 .lifecycle,
+            ucc_contracts::LifecycleState::Resuming,
+            "UCC-03: resume after failed suspend set_fans_auto must hold Resuming until fresh confirmation"
+        );
+        rig.backend.tick_fans_once();
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .observed
+                .lifecycle,
             ucc_contracts::LifecycleState::Running,
-            "resume on newer epoch after clearing faults must transition lifecycle to Running"
+            "resume on newer epoch after clearing faults and fresh fan confirmation must transition lifecycle to Running"
         );
     }
 
@@ -2388,5 +2415,210 @@ fn lightbar_restart_restore_empty_state_map_dc_fallback_and_startup_emergency_ha
             .backend
             .apply_profile(&serde_json::to_string(&p).unwrap()));
         assert!(rig.backend.facade().is_profile_journal_blocked());
+    }
+}
+
+// ============================================================================
+// 15. UCC-05 & UCC-23 Regressions: Fan/Device Journal Boundary & DurabilityUncertain
+// ============================================================================
+
+#[test]
+fn ucc_05_and_ucc_23_journal_commit_waits_for_fan_device_and_blocks_confirmed_on_durability_error()
+{
+    fn latest_resource_state(
+        entries: &[(u64, ucc_contracts::JournalEntry)],
+        tx_id: u64,
+        resource: &str,
+    ) -> Option<WriteState> {
+        entries
+            .iter()
+            .rev()
+            .find(|(id, entry)| *id == tx_id && entry.resource.0 == resource)
+            .map(|(_, entry)| entry.state)
+    }
+
+    // Part A (UCC-05): Terminal ConfirmedApplied MUST NOT appear in TxJournal before
+    // `apply_fan_and_device_state_locked` completes, while `profile:settings` is already staged.
+    {
+        let rig = build_rig(true);
+        let mut auto_prof = default_office_profile();
+        auto_prof.id = "ucc05-auto-fans".into();
+        auto_prof.name = "UCC05 Auto Fans".into();
+        auto_prof.fan.use_control = false;
+        let prof_json = serde_json::to_string(&auto_prof).expect("serialize auto_prof");
+        assert!(rig.backend.save_custom_profile(&prof_json));
+
+        #[derive(Clone, Copy)]
+        struct MidTxSnapshot {
+            tx_id: u64,
+            unresolved: bool,
+            active: Option<WriteState>,
+            settings: Option<WriteState>,
+            fan_device: Option<WriteState>,
+        }
+
+        let observed_mid_tx = Arc::new(Mutex::new(None::<MidTxSnapshot>));
+        let observed_clone = Arc::clone(&observed_mid_tx);
+        let journal_clone = Arc::clone(rig.backend.tx_journal());
+        *rig.platform
+            .on_set_fans_auto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            let replay = journal_clone
+                .replay_and_recover()
+                .expect("replay journal mid fan/device stage");
+            let tx_id = replay.max_tx_id;
+            *observed_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(MidTxSnapshot {
+                tx_id,
+                unresolved: replay.unresolved_tx_ids.contains(&tx_id),
+                active: latest_resource_state(&replay.valid_entries, tx_id, "profile:active"),
+                settings: latest_resource_state(&replay.valid_entries, tx_id, "profile:settings"),
+                fan_device: latest_resource_state(
+                    &replay.valid_entries,
+                    tx_id,
+                    "profile:fan_device",
+                ),
+            });
+        }));
+
+        assert!(rig.backend.set_active_profile(&auto_prof.id));
+
+        let mid = observed_mid_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect(
+                "on_set_fans_auto hook must have fired during apply_fan_and_device_state_locked",
+            );
+        assert!(
+            mid.unresolved,
+            "tx {} must remain unresolved in TxJournal during fan/device stage",
+            mid.tx_id
+        );
+        assert_eq!(
+            mid.active,
+            Some(WriteState::Dispatched),
+            "profile:active must NOT be ConfirmedApplied before fan/device stage finishes"
+        );
+        assert_eq!(
+            mid.settings,
+            Some(WriteState::ConfirmedApplied),
+            "profile:settings stage should be recorded as ConfirmedApplied after settings save"
+        );
+        assert_eq!(
+            mid.fan_device,
+            Some(WriteState::Dispatched),
+            "profile:fan_device must NOT be ConfirmedApplied before fan/device stage finishes"
+        );
+
+        // After set_active_profile finishes cleanly, all per-resource entries reach ConfirmedApplied.
+        let post = rig
+            .backend
+            .tx_journal()
+            .replay_and_recover()
+            .expect("replay journal after commit");
+        assert!(post.unresolved_tx_ids.is_empty());
+        assert_eq!(
+            latest_resource_state(&post.valid_entries, mid.tx_id, "profile:active"),
+            Some(WriteState::ConfirmedApplied)
+        );
+        assert_eq!(
+            latest_resource_state(&post.valid_entries, mid.tx_id, "profile:settings"),
+            Some(WriteState::ConfirmedApplied)
+        );
+        assert_eq!(
+            latest_resource_state(&post.valid_entries, mid.tx_id, "profile:fan_device"),
+            Some(WriteState::ConfirmedApplied)
+        );
+    }
+
+    // Part B (UCC-05): Failed fan/device stage (!device_ok) MUST NOT record clean ConfirmedApplied
+    // for profile:active / profile:fan_device; it must record OutcomeUnknown + PartialDegraded.
+    {
+        let rig = build_rig(true);
+        let mut auto_prof = default_office_profile();
+        auto_prof.id = "ucc05-auto-fans-fail".into();
+        auto_prof.name = "UCC05 Auto Fans Fail".into();
+        auto_prof.fan.use_control = false;
+        let prof_json = serde_json::to_string(&auto_prof).expect("serialize auto_prof");
+        assert!(rig.backend.save_custom_profile(&prof_json));
+
+        rig.platform
+            .fail_set_fans_auto
+            .store(true, Ordering::SeqCst);
+        assert!(rig.backend.set_active_profile(&auto_prof.id));
+        rig.platform
+            .fail_set_fans_auto
+            .store(false, Ordering::SeqCst);
+
+        let snap = rig.backend.facade().state_store().load();
+        assert!(snap.applied.mode_reapply_pending);
+        assert_eq!(snap.transition_status, TransitionStatus::PartialDegraded);
+
+        let replay = rig
+            .backend
+            .tx_journal()
+            .replay_and_recover()
+            .expect("replay journal after fan/device failure");
+        let tx_id = replay.max_tx_id;
+        assert!(replay.unresolved_tx_ids.contains(&tx_id));
+        assert_eq!(
+            latest_resource_state(&replay.valid_entries, tx_id, "profile:active"),
+            Some(WriteState::OutcomeUnknown)
+        );
+        assert_eq!(
+            latest_resource_state(&replay.valid_entries, tx_id, "profile:fan_device"),
+            Some(WriteState::OutcomeUnknown)
+        );
+    }
+
+    // Part C (UCC-23): DurabilityUncertain classification + post-gate settings persistence failure
+    // must never publish ConfirmedApplied in TxJournal and must latch durability_unknown.
+    {
+        let err = ucc_config::ConfigError::DurabilityUncertain {
+            path: PathBuf::from("settings.json"),
+            source: std::io::Error::other("dir flush failed"),
+        };
+        assert!(err.is_durability_uncertain());
+
+        let rig = build_rig(true);
+        assert!(rig.backend.set_active_profile(PROFILE_ID_QUIET));
+
+        let bak_path = rig.root.join("settings.json.bak");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::create_dir(&bak_path).expect("create blocking bak dir");
+
+        assert!(!rig.backend.set_active_profile(PROFILE_ID_OFFICE));
+        assert!(rig.backend.facade().is_profile_journal_blocked());
+        assert!(
+            rig.backend
+                .facade()
+                .state_store()
+                .load()
+                .applied
+                .durability_unknown
+        );
+
+        let replay = rig
+            .backend
+            .tx_journal()
+            .replay_and_recover()
+            .expect("replay journal after settings durability failure");
+        let tx_id = replay.max_tx_id;
+        assert!(replay.unresolved_tx_ids.contains(&tx_id));
+        assert_ne!(
+            latest_resource_state(&replay.valid_entries, tx_id, "profile:active"),
+            Some(WriteState::ConfirmedApplied),
+            "Durability/post-gate settings failure must never publish ConfirmedApplied"
+        );
+        assert_eq!(
+            latest_resource_state(&replay.valid_entries, tx_id, "profile:active"),
+            Some(WriteState::OutcomeUnknown)
+        );
+        assert_eq!(
+            latest_resource_state(&replay.valid_entries, tx_id, "profile:settings"),
+            Some(WriteState::OutcomeUnknown)
+        );
+
+        let _ = std::fs::remove_dir(&bak_path);
     }
 }

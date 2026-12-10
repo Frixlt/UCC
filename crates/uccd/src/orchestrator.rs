@@ -6,7 +6,7 @@
 
 use crate::backend::{
     join_thread_with_deadline, run_water_cooler_ble_loop, CpuDefaultsSnapshot, DbusSignalEvent,
-    LiveUccdBackend,
+    DbusWatcherState, LiveUccdBackend,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -701,6 +701,10 @@ impl DaemonRuntime {
             }
         }
 
+        // Fail-closed before exporting D-Bus objects or acquiring bus names: refuse D-Bus
+        // SessionBound leases until NameOwnerChanged subscription is active (`UCC-27`).
+        backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+
         // Subscribe to NameOwnerChanged BEFORE exporting D-Bus objects or acquiring bus names
         // so any client that acquires a SessionBound lease or power request during startup
         // cannot disconnect before the bus match rule is installed.
@@ -715,11 +719,14 @@ impl DaemonRuntime {
             {
                 Err(err) => {
                     warn!(
-                        "Failed to subscribe to NameOwnerChanged; session lease revocation may be degraded: {err}"
+                        "Failed to subscribe to NameOwnerChanged; D-Bus SessionBound leases remain degraded: {err}"
                     );
                     None
                 }
-                Ok(stream) => Some(stream),
+                Ok(stream) => {
+                    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+                    Some(stream)
+                }
             },
         };
 
@@ -939,31 +946,131 @@ impl DaemonRuntime {
             }
         }));
 
-        // Drain the NameOwnerChanged stream subscribed before object export (`M8-RECHECK-10`, `M8-LIFE-01`).
-        if let Some(noc_stream) = early_noc_stream {
+        // Drain the NameOwnerChanged stream subscribed before object export (`M8-RECHECK-10`, `M8-LIFE-01`, `UCC-27`).
+        // On EOF or initial subscription failure, immediately enter `Degraded`, attempt to
+        // resubscribe and reconcile active D-Bus session owners via `NameHasOwner`, or fail-closed
+        // revoke all D-Bus `SessionBound` leases and retry recovery with bounded backoff.
+        {
+            let noc_conn = connection.clone();
             let b_noc = Arc::clone(&backend);
             let mut rx_noc_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                let mut noc_stream = std::pin::pin!(noc_stream);
+                const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+                const MAX_BACKOFF: Duration = Duration::from_secs(5);
+                let mut current_stream = early_noc_stream;
+                let mut backoff = INITIAL_BACKOFF;
+
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = rx_noc_stop.changed() => break,
-                        maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
-                            let Some(msg) = maybe_msg else { break; };
-                            if let Ok(args) = msg.args() {
-                                let name = args.name.as_str();
-                                let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                if name.starts_with(':')
-                                    && name == old_owner
-                                    && new_owner.is_empty()
-                                    && b_noc.record_dbus_client_disconnected(old_owner)
-                                {
-                                    b_noc.notify_disconnect_reconcile();
+                    if let Some(stream) = current_stream.take() {
+                        let mut noc_stream = std::pin::pin!(stream);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = rx_noc_stop.changed() => return,
+                                maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
+                                    let Some(msg) = maybe_msg else {
+                                        b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
+                                        warn!(
+                                            "NameOwnerChanged watcher stream hit EOF; entering degraded mode and attempting resubscribe"
+                                        );
+                                        break;
+                                    };
+                                    if let Ok(args) = msg.args() {
+                                        let name = args.name.as_str();
+                                        let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                        let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                        if name.starts_with(':')
+                                            && name == old_owner
+                                            && new_owner.is_empty()
+                                            && b_noc.record_dbus_client_disconnected(old_owner)
+                                        {
+                                            b_noc.notify_disconnect_reconcile();
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+
+                    if *rx_noc_stop.borrow() {
+                        return;
+                    }
+
+                    let resub_result = tokio::select! {
+                        biased;
+                        _ = rx_noc_stop.changed() => return,
+                        res = async {
+                            let dbus_proxy = zbus::fdo::DBusProxy::new(&noc_conn).await?;
+                            let stream = dbus_proxy
+                                .receive_name_owner_changed_with_args(&[(2, "")])
+                                .await?;
+                            Ok::<_, zbus::Error>((dbus_proxy, stream))
+                        } => res,
+                    };
+
+                    let mut recovered = false;
+                    match resub_result {
+                        Ok((dbus_proxy, new_stream)) => {
+                            let owners = b_noc.active_dbus_session_owners();
+                            let mut reconcile_ok = true;
+                            let mut any_revoked = false;
+                            for owner in owners {
+                                let Ok(bus_name) = zbus::names::BusName::try_from(owner.as_str()) else {
+                                    if b_noc.record_dbus_client_disconnected(&owner) {
+                                        any_revoked = true;
+                                    }
+                                    continue;
+                                };
+                                let has_owner_res = tokio::select! {
+                                    biased;
+                                    _ = rx_noc_stop.changed() => return,
+                                    res = dbus_proxy.name_has_owner(bus_name) => res,
+                                };
+                                match has_owner_res {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        if b_noc.record_dbus_client_disconnected(&owner) {
+                                            any_revoked = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            owner = %owner,
+                                            error = %err,
+                                            "NameHasOwner check failed during NameOwnerChanged watcher recovery"
+                                        );
+                                        reconcile_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if any_revoked {
+                                b_noc.notify_disconnect_reconcile();
+                            }
+                            if reconcile_ok {
+                                b_noc.set_dbus_watcher_state(DbusWatcherState::Healthy);
+                                backoff = INITIAL_BACKOFF;
+                                current_stream = Some(new_stream);
+                                recovered = true;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Failed to resubscribe to NameOwnerChanged; revoking D-Bus SessionBound leases fail-closed"
+                            );
+                        }
+                    }
+
+                    if !recovered {
+                        b_noc.set_dbus_watcher_state(DbusWatcherState::Degraded);
+                        let _ = b_noc.revoke_all_dbus_session_leases_fail_closed();
+                        tokio::select! {
+                            biased;
+                            _ = rx_noc_stop.changed() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                     }
                 }
             }));
@@ -1155,7 +1262,9 @@ impl DaemonRuntime {
                             if lb_backend.is_shutting_down() {
                                 break;
                             }
-                            if !lb_backend.is_lightbar_animating() {
+                            if !lb_backend.is_lightbar_animating()
+                                && !lb_backend.has_pending_lightbar_recovery()
+                            {
                                 anim_started = None;
                                 if *stop.0.lock().unwrap_or_else(|e| e.into_inner()) {
                                     break;
@@ -1165,6 +1274,7 @@ impl DaemonRuntime {
                                 loop {
                                     if lb_backend.is_shutting_down()
                                         || lb_backend.is_lightbar_animating()
+                                        || lb_backend.has_pending_lightbar_recovery()
                                     {
                                         break;
                                     }
@@ -1175,7 +1285,15 @@ impl DaemonRuntime {
                                 next_tick = now;
                                 continue;
                             }
-                            let wait_dur = next_tick.saturating_duration_since(now);
+                            let wait_dur = if lb_backend.is_lightbar_animating()
+                                || !lb_backend.facade().allows_mutation()
+                            {
+                                next_tick.saturating_duration_since(now)
+                            } else {
+                                lb_backend
+                                    .lightbar_recovery_wait_duration()
+                                    .unwrap_or_else(|| next_tick.saturating_duration_since(now))
+                            };
                             {
                                 let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                 if *stopped {
@@ -1191,7 +1309,9 @@ impl DaemonRuntime {
                                     }
                                 }
                             }
-                            if !lb_backend.is_lightbar_animating() {
+                            if !lb_backend.is_lightbar_animating()
+                                && !lb_backend.has_pending_lightbar_recovery()
+                            {
                                 continue;
                             }
                             let Some(_op_guard) = lb_backend.enter_worker_hw_op() else {

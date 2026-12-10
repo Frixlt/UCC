@@ -5585,3 +5585,361 @@ fn r10_a2_003_concurrent_charge_thresholds_preserve_start_less_than_end_invarian
         );
     }
 }
+
+#[test]
+fn ucc_24_post_activation_arbiter_free_fenced_and_p0_latch_block_writes_fail_closed() {
+    use ucc_contracts::OwnershipState;
+    use ucc_hardware::{DeviceVendor, PlatformBackend as _, PlatformWrite};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut caps = PlatformCapabilities::default();
+    caps.device.vendor = DeviceVendor::Uniwill;
+    caps.device.webcam_switch = true;
+    caps.device.fan_control = true;
+    caps.device.number_of_fans = 2;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    mock.set_webcam(true).expect("seed webcam");
+    mock.set_fan_temp(0, 65);
+    mock.set_fan_temp(1, 60);
+
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend.activate_hardware();
+
+    let initial_epoch = backend
+        .facade()
+        .allows_claimed_runtime_mutation()
+        .expect("activated Running backend must have a claimed runtime epoch");
+    assert!(backend.facade().allows_mutation());
+
+    // Enable manual fan control so tick_fans_once emits PlatformWrite::SetFanSpeed when admitted.
+    let mut prof = ucc_config::default_office_profile();
+    prof.id = "ucc24_fan_ctrl".to_string();
+    prof.name = "UCC24 Fan Ctrl".to_string();
+    prof.fan.use_control = true;
+    prof.fan.table_cpu = vec![
+        ucc_core::FanPoint::new(40, 35),
+        ucc_core::FanPoint::new(80, 90),
+    ];
+    prof.fan.table_gpu = vec![
+        ucc_core::FanPoint::new(40, 35),
+        ucc_core::FanPoint::new(80, 90),
+    ];
+    assert!(backend
+        .add_custom_profile(&serde_json::to_string(&prof).expect("serialize custom profile")));
+    assert!(backend.set_active_profile("ucc24_fan_ctrl"));
+
+    // Baseline while Claimed: run_arbited_write (via set_webcam) and tick_fans_once execute.
+    assert!(backend.set_webcam(false));
+    assert!(!mock.read_webcam().expect("read webcam"));
+    let journal_before_baseline_fan = mock.journal().len();
+    let _ = backend.tick_fans_once();
+    assert!(
+        mock.journal()[journal_before_baseline_fan..]
+            .iter()
+            .any(|w| matches!(w, PlatformWrite::SetFanSpeed { .. })),
+        "baseline tick_fans_once must write fan speed while Claimed"
+    );
+
+    // 1. After activate_hardware(), releasing arbiter to Free must fail-closed (no Free bypass).
+    let _ = backend
+        .facade()
+        .arbiter()
+        .release_ownership(OwnershipState::Free);
+    assert!(backend.facade().allows_claimed_runtime_mutation().is_none());
+    let writes_before_free = mock.journal().len();
+    assert!(
+        !backend.set_webcam(true),
+        "run_arbited_write must fail closed when arbiter is Free after activation"
+    );
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        mock.journal().len(),
+        writes_before_free,
+        "Free arbiter after activation must invoke 0 actuator writes in run_arbited_write and tick_fans_once"
+    );
+
+    // 2. Re-claiming advances epoch; engaging P0 fence sets Fenced + p0_latch_active and blocks writes.
+    let reclaimed_epoch = backend
+        .facade()
+        .arbiter()
+        .claim_ownership()
+        .expect("re-claim ownership");
+    assert!(reclaimed_epoch > initial_epoch);
+    assert_eq!(
+        backend.facade().allows_claimed_runtime_mutation(),
+        Some(reclaimed_epoch)
+    );
+    let _ = backend
+        .facade()
+        .arbiter()
+        .engage_p0_fence(OwnershipState::Fenced(0));
+    assert!(backend.facade().arbiter().p0_latch_active());
+    assert!(!backend.facade().allows_mutation());
+    assert!(backend.facade().allows_claimed_runtime_mutation().is_none());
+
+    let writes_before_fence = mock.journal().len();
+    assert!(
+        !backend.set_webcam(true),
+        "run_arbited_write must fail closed when arbiter is Fenced with P0 latch active"
+    );
+    let _ = backend.tick_fans_once();
+    assert_eq!(
+        mock.journal().len(),
+        writes_before_fence,
+        "Fenced/P0-latched arbiter must invoke 0 actuator writes"
+    );
+}
+
+#[test]
+fn ucc_27_degraded_dbus_watcher_rejects_and_revokes_session_bound_leases() {
+    use std::sync::atomic::Ordering;
+    use ucc_contracts::ActionErrorCode;
+    use uccd::backend::DbusWatcherState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    // Healthy watcher admits D-Bus SessionBound leases and power requests.
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+    assert!(backend.is_dbus_session_lease_admitted());
+
+    let dbus_session_req = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("ucc27-dbus-session-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "performance".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let r_dbus: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&dbus_session_req).expect("serialize dbus session req"),
+        ":1.270",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .expect("parse dbus session resp");
+    assert!(matches!(r_dbus.outcome, ActionOutcome::Applied { .. }));
+
+    let dbus_explicit_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::PowerInhibit,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "reason": "ucc27-explicit-before-degrade" }),
+        }),
+        lease: None,
+    };
+    let r_exp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&dbus_explicit_req).expect("serialize explicit req"),
+        ":1.270",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .expect("parse explicit resp");
+    assert!(matches!(r_exp.outcome, ActionOutcome::Applied { .. }));
+
+    let pipe_session_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+            payload: json!({
+                "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":80}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":80}]}"#
+            }),
+        }),
+        lease: None,
+    };
+    let r_pipe: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&pipe_session_req).expect("serialize pipe session req"),
+        "IU:pid:2700",
+        None,
+        PrivilegeLevel::Control,
+        true,
+    ))
+    .expect("parse pipe session resp");
+    assert!(matches!(r_pipe.outcome, ActionOutcome::Applied { .. }));
+
+    assert!(backend.register_power_request_with_sender(":1.271", "ucc27-app", "render", "ac"));
+
+    let owners = backend.active_dbus_session_owners();
+    assert!(owners.contains(&":1.270".to_string()));
+    assert!(owners.contains(&":1.271".to_string()));
+    assert!(
+        !owners.iter().any(|o| o.starts_with("IU:")),
+        "Named Pipe sessions must not be listed as D-Bus owners: {owners:?}"
+    );
+
+    // Transition watcher to Degraded: reject new D-Bus SessionBound leases fail-closed,
+    // while keeping ExplicitOrProfileBound and Named Pipe SessionBound working.
+    backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+    assert!(!backend.is_dbus_session_lease_admitted());
+
+    let denied_dbus_req = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("ucc27-dbus-session-denied".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let r_denied: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&denied_dbus_req).expect("serialize denied dbus req"),
+        ":1.272",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .expect("parse denied dbus resp");
+    assert!(
+        matches!(
+            r_denied.outcome,
+            ActionOutcome::Rejected(ref e)
+                if e.code == ActionErrorCode::HardwareUnavailable && e.retryable
+        ),
+        "Degraded watcher must reject new D-Bus SessionBound lease with retryable HardwareUnavailable: {r_denied:?}"
+    );
+    assert!(
+        !backend.set_temp_profile("quiet"),
+        "legacy SetTempProfile must reject while D-Bus watcher is Degraded"
+    );
+    assert!(
+        !backend.register_power_request_with_sender(":1.272", "ucc27-denied", "reason", "ac"),
+        "legacy D-Bus RegisterPowerRequest must reject while D-Bus watcher is Degraded"
+    );
+
+    // Explicit D-Bus lease and Named Pipe SessionBound lease must still succeed while Degraded.
+    let explicit_while_degraded = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::PowerInhibit,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+            payload: json!({ "reason": "ucc27-explicit-while-degraded" }),
+        }),
+        lease: None,
+    };
+    let r_exp2: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&explicit_while_degraded).expect("serialize explicit2 req"),
+        ":1.272",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .expect("parse explicit2 resp");
+    assert!(
+        matches!(r_exp2.outcome, ActionOutcome::Applied { .. }),
+        "ExplicitOrProfileBound lease must still be admitted while D-Bus watcher is Degraded: {r_exp2:?}"
+    );
+
+    let pipe_while_degraded = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("ucc27-pipe-while-degraded".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let r_pipe2: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&pipe_while_degraded).expect("serialize pipe2 req"),
+        "IU:pid:2701",
+        None,
+        PrivilegeLevel::Control,
+        true,
+    ))
+    .expect("parse pipe2 resp");
+    assert!(
+        matches!(r_pipe2.outcome, ActionOutcome::Applied { .. }),
+        "Named Pipe SessionBound lease must still be admitted while D-Bus watcher is Degraded: {r_pipe2:?}"
+    );
+
+    // Fail-closed revocation must immediately revoke all D-Bus SessionBound leases & power requests
+    // and trigger disconnect reconcile, while preserving Explicit and Named Pipe leases.
+    let disc_handle = backend.disconnect_reconcile_handle();
+    disc_handle.0.store(false, Ordering::SeqCst);
+    assert!(
+        backend.revoke_all_dbus_session_leases_fail_closed(),
+        "fail-closed revocation must report revoked D-Bus session state"
+    );
+    assert!(
+        disc_handle.0.load(Ordering::SeqCst),
+        "fail-closed revocation must trigger disconnect reconcile"
+    );
+    assert!(
+        backend.active_dbus_session_owners().is_empty(),
+        "all D-Bus SessionBound leases and D-Bus power requests must be revoked"
+    );
+    assert!(
+        !backend.revoke_all_dbus_session_leases_fail_closed(),
+        "subsequent fail-closed revocation must be an idempotent no-op"
+    );
+
+    let active_after: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json("root", Some(0)))
+            .expect("parse active leases after fail-closed revoke");
+    assert!(
+        active_after.leases.iter().all(|l| {
+            l.scope != LeaseScope::SessionBound
+                || l.session
+                    .as_ref()
+                    .is_some_and(|s| !s.connection_id.starts_with(':'))
+        }),
+        "no D-Bus SessionBound lease may survive fail-closed revocation: {:?}",
+        active_after.leases
+    );
+    assert!(
+        active_after
+            .leases
+            .iter()
+            .any(|l| l.scope == LeaseScope::ExplicitOrProfileBound),
+        "ExplicitOrProfileBound leases must survive D-Bus fail-closed revocation"
+    );
+    assert!(
+        active_after.leases.iter().any(|l| {
+            l.scope == LeaseScope::SessionBound
+                && l.session
+                    .as_ref()
+                    .is_some_and(|s| s.connection_id == "IU:pid:2700")
+        }),
+        "Named Pipe SessionBound leases must survive D-Bus fail-closed revocation"
+    );
+}

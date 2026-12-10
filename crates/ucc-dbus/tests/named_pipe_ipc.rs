@@ -1693,3 +1693,288 @@ fn r1_02_transient_accept_error_retries_and_serves_valid_connection() {
         "fatal accept error must not retry"
     );
 }
+
+#[test]
+fn ucc_08_windows_transport_authority_is_populated_and_stable_across_frames() -> Result<(), String>
+{
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use ucc_dbus::ipc::WindowsTransportAuthority;
+    use ucc_dbus::named_pipe::{
+        build_windows_caller_identity, NamedPipeConnection, NamedPipeError,
+        SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID,
+    };
+
+    let iu_authority = WindowsTransportAuthority {
+        session_id: 1,
+        integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+        logon_id: 0x0000_0001_0004_2A19,
+    };
+    let roundtrip_json = serde_json::to_string(&iu_authority)
+        .map_err(|e| format!("serialize WindowsTransportAuthority failed: {e}"))?;
+    let decoded_authority: WindowsTransportAuthority = serde_json::from_str(&roundtrip_json)
+        .map_err(|e| format!("deserialize WindowsTransportAuthority failed: {e}"))?;
+    assert_eq!(decoded_authority, iu_authority);
+
+    let iu_identity = build_windows_caller_identity(
+        |role| format!("{role}:sid:S-1-5-21-1001:pid:5000:conn:1"),
+        false,
+        false,
+        true,
+        iu_authority.integrity_rid,
+        iu_authority.session_id,
+        1,
+        iu_authority.logon_id,
+    )
+    .map_err(|e| format!("build_windows_caller_identity (IU) failed: {e}"))?;
+    assert_eq!(iu_identity.windows_authority, Some(iu_authority));
+    assert!(!iu_identity.is_privileged);
+    assert!(iu_identity.is_local);
+
+    let sy_authority = WindowsTransportAuthority {
+        session_id: 0,
+        integrity_rid: SECURITY_MANDATORY_SYSTEM_RID,
+        logon_id: 0x0000_0000_0000_03E7,
+    };
+    let sy_identity = build_windows_caller_identity(
+        |role| format!("{role}:sid:S-1-5-18:pid:4:conn:2"),
+        true,
+        false,
+        false,
+        sy_authority.integrity_rid,
+        sy_authority.session_id,
+        1,
+        sy_authority.logon_id,
+    )
+    .map_err(|e| format!("build_windows_caller_identity (SY) failed: {e}"))?;
+    assert_eq!(sy_identity.windows_authority, Some(sy_authority));
+    assert!(sy_identity.is_privileged);
+
+    struct StableAuthorityConn {
+        identity: CallerIdentity,
+        frames: VecDeque<String>,
+        responses: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NamedPipeConnection for StableAuthorityConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            Ok(self.identity.clone())
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            Ok(self.frames.pop_front())
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    let mut frames = VecDeque::new();
+    for id in 1..=3 {
+        let wire = encode_frame(&IpcRequest {
+            id,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame failed: {e}"))?;
+        frames.push_back(wire);
+    }
+
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    let mut conn = StableAuthorityConn {
+        identity: iu_identity,
+        frames,
+        responses: Arc::clone(&responses),
+    };
+
+    struct DummyTransport(PipeAclPolicy);
+    impl NamedPipeTransport for DummyTransport {
+        type Connection = StableAuthorityConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let server = NamedPipeServer::new(
+        DummyTransport(PipeAclPolicy::default_policy()),
+        Arc::new(DefaultUccdBackend::new()),
+    );
+    let (served, rejected) = server
+        .serve_connection(&mut conn)
+        .map_err(|e| format!("stable authority session must succeed: {e}"))?;
+    assert_eq!(served, 3);
+    assert_eq!(rejected, 0);
+    assert_eq!(responses.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn ucc_08_windows_transport_authority_change_between_frames_fails_closed() -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use ucc_dbus::ipc::WindowsTransportAuthority;
+    use ucc_dbus::named_pipe::{
+        NamedPipeConnection, NamedPipeError, SECURITY_MANDATORY_HIGH_RID,
+        SECURITY_MANDATORY_MEDIUM_RID,
+    };
+    use ucc_dbus::UccdBackend;
+
+    struct DisconnectBackend {
+        disconnected: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl UccdBackend for DisconnectBackend {
+        fn on_client_disconnected(&self, client_id: &str) {
+            self.disconnected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(client_id.to_string());
+        }
+    }
+
+    struct ShiftingAuthorityConn {
+        identities: Mutex<VecDeque<CallerIdentity>>,
+        frames: VecDeque<String>,
+        responses: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NamedPipeConnection for ShiftingAuthorityConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            let mut queue = self.identities.lock().unwrap_or_else(|e| e.into_inner());
+            queue.pop_front().ok_or_else(|| {
+                NamedPipeError::Io("unexpected extra caller_identity query".to_string())
+            })
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            Ok(self.frames.pop_front())
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    struct DummyTransport(PipeAclPolicy);
+    impl NamedPipeTransport for DummyTransport {
+        type Connection = ShiftingAuthorityConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let principal = "IU:sid:S-1-5-21-2002:pid:7777:conn:9";
+    let base_authority = WindowsTransportAuthority {
+        session_id: 1,
+        integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+        logon_id: 0x0000_0001_0000_1111,
+    };
+
+    let cases = [
+        (
+            "logon_id drift",
+            WindowsTransportAuthority {
+                logon_id: 0x0000_0001_0000_2222,
+                ..base_authority
+            },
+        ),
+        (
+            "session_id drift",
+            WindowsTransportAuthority {
+                session_id: 2,
+                ..base_authority
+            },
+        ),
+        (
+            "integrity_rid drift",
+            WindowsTransportAuthority {
+                integrity_rid: SECURITY_MANDATORY_HIGH_RID,
+                ..base_authority
+            },
+        ),
+    ];
+
+    for (label, drifted_authority) in cases {
+        let frame1 = encode_frame(&IpcRequest {
+            id: 1,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame 1 failed: {e}"))?;
+        let frame2 = encode_frame(&IpcRequest {
+            id: 2,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame 2 failed: {e}"))?;
+
+        let id1 = CallerIdentity::interactive(principal).with_windows_authority(base_authority);
+        let id2 = CallerIdentity::interactive(principal).with_windows_authority(drifted_authority);
+        assert_eq!(id1.principal, id2.principal);
+        assert_eq!(id1.is_privileged, id2.is_privileged);
+        assert_eq!(id1.is_local, id2.is_local);
+        assert_ne!(id1, id2, "{label}: CallerIdentity must differ");
+
+        let disconnected = Arc::new(Mutex::new(Vec::new()));
+        let responses = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = ShiftingAuthorityConn {
+            identities: Mutex::new(VecDeque::from([id1, id2])),
+            frames: VecDeque::from([frame1, frame2]),
+            responses: Arc::clone(&responses),
+        };
+        let server = NamedPipeServer::new(
+            DummyTransport(PipeAclPolicy::default_policy()),
+            Arc::new(DisconnectBackend {
+                disconnected: Arc::clone(&disconnected),
+            }),
+        );
+
+        let err = match server.serve_connection(&mut conn) {
+            Ok(stats) => {
+                return Err(format!(
+                    "{label}: expected fail-closed error, got Ok({stats:?})"
+                ));
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, NamedPipeError::Io(ref msg) if msg.contains("identity changed between frames")),
+            "{label}: unexpected error variant: {err:?}"
+        );
+        assert_eq!(
+            responses.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "{label}: second frame must NOT be executed after authority drift"
+        );
+        assert_eq!(
+            disconnected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            &[principal.to_string()],
+            "{label}: on_client_disconnected must fire on fail-closed termination"
+        );
+    }
+    Ok(())
+}

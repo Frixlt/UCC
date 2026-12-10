@@ -874,3 +874,283 @@ fn r9_01_windows_service_power_status_change_reconciles_ac_and_battery_profiles(
     lifecycle.detach_backend();
     backend.shutdown();
 }
+
+#[test]
+fn ucc_18_windows_stop_triggers_begin_shutdown_and_p0_before_hung_ipc_worker_exits(
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    use ucc_config::ConfigManager;
+    use ucc_dbus::{
+        encode_frame, CallerIdentity, IpcRequest, MockNamedPipeConnection, NamedPipeError,
+        NamedPipeServer, NamedPipeTransport, PipeAclPolicy, UccdBackend, WINDOWS_NAMED_PIPE_PATH,
+    };
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackendKind, PlatformCapabilities, PlatformWrite, PowerDeviceController,
+        TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    struct BlockingIpcBackend {
+        inner: Arc<LiveUccdBackend>,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl UccdBackend for BlockingIpcBackend {
+        fn get_device_name(&self) -> String {
+            {
+                let (lock, cvar) = &*self.entered;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = true;
+                cvar.notify_all();
+            }
+            {
+                let (lock, cvar) = &*self.release;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            let name = self.inner.get_device_name();
+            {
+                let (lock, cvar) = &*self.exited;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = true;
+                cvar.notify_all();
+            }
+            name
+        }
+    }
+
+    struct WaitUntilShutdownTransport {
+        acl: PipeAclPolicy,
+        pending: Mutex<VecDeque<MockNamedPipeConnection>>,
+        wakeup: (Mutex<bool>, Condvar),
+    }
+
+    impl NamedPipeTransport for WaitUntilShutdownTransport {
+        type Connection = MockNamedPipeConnection;
+
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.acl
+        }
+
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(queue.pop_front())
+        }
+
+        fn accept_with_shutdown(
+            &self,
+            shutdown: &AtomicBool,
+        ) -> Result<Option<Self::Connection>, NamedPipeError> {
+            if shutdown.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if let Some(conn) = self.accept()? {
+                return Ok(Some(conn));
+            }
+            let (lock, cvar) = &self.wakeup;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard && !shutdown.load(Ordering::SeqCst) {
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+            Ok(None)
+        }
+
+        fn signal_shutdown(&self) {
+            let (lock, cvar) = &self.wakeup;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
+    }
+
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(
+        tmp.path()
+            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+        "3200000",
+    );
+    sysfs.set_file(tmp.path().join("sys/devices/system/cpu/present"), "0-1");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+
+    let caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Mock,
+        device: DeviceCapabilities {
+            vendor: DeviceVendor::Uniwill,
+            number_of_fans: 2,
+            ..Default::default()
+        },
+        tdp_channels: 3,
+        perf_profiles_available: 3,
+    };
+    let platform = Arc::new(MockPlatformBackend::new(caps));
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "Test WinSvc UCC-18".into(),
+        platform: Arc::clone(&platform) as Arc<dyn ucc_hardware::PlatformBackend>,
+        sysfs,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lifecycle
+        .begin_start()
+        .map_err(|e| format!("begin_start failed: {e}"))?;
+    lifecycle
+        .mark_running()
+        .map_err(|e| format!("mark_running failed: {e}"))?;
+    lifecycle.attach_backend(Arc::clone(&backend));
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let exited = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let blocking_backend: Arc<dyn UccdBackend> = Arc::new(BlockingIpcBackend {
+        inner: Arc::clone(&backend),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        exited: Arc::clone(&exited),
+    });
+
+    let req_wire = encode_frame(&IpcRequest {
+        id: 1,
+        method: "GetDeviceName".to_string(),
+        params: serde_json::json!({}),
+    })
+    .map_err(|e| format!("encode_frame failed: {e}"))?;
+    let (conn, _out) = MockNamedPipeConnection::new(
+        CallerIdentity::interactive("IU:sid:S-1-5-21-ucc18:pid:4242:conn:1"),
+        vec![req_wire],
+    );
+    let transport = WaitUntilShutdownTransport {
+        acl: PipeAclPolicy::default_policy(),
+        pending: Mutex::new(VecDeque::from([conn])),
+        wakeup: (Mutex::new(false), Condvar::new()),
+    };
+
+    let stop_flag = lifecycle.stop_flag();
+    let server = NamedPipeServer::with_shutdown_flag(transport, blocking_backend, stop_flag)
+        .with_worker_shutdown_timeout(Duration::from_millis(150));
+
+    let backend_for_server = Arc::clone(&backend);
+    let server_thread = std::thread::spawn(move || {
+        run_named_pipe_server_lifecycle_with_readiness(&server, backend_for_server.as_ref(), || {})
+    });
+
+    // Wait until the IPC worker is deterministically blocked inside the backend call.
+    {
+        let (lock, cvar) = &*entered;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timed out waiting for IPC worker to enter backend call".to_string());
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    // Clear initial activation journal entries so we verify SetFansAuto is issued on Stop.
+    platform.clear_journal();
+    let stop_started = Instant::now();
+
+    let state_after_stop = lifecycle
+        .handle_control(ServiceControl::Stop)
+        .map_err(|e| format!("handle_control(Stop) failed: {e}"))?;
+    assert_eq!(state_after_stop, ServiceState::StopPending);
+    assert!(
+        backend.is_shutting_down(),
+        "ServiceLifecycle::begin_stop() must immediately invoke backend.begin_shutdown()"
+    );
+
+    let serve_stats = server_thread
+        .join()
+        .map_err(|_| "server thread panicked".to_string())?
+        .map_err(|e| format!("server lifecycle returned error: {e}"))?;
+    let stop_elapsed = stop_started.elapsed();
+
+    assert!(
+        stop_elapsed < Duration::from_secs(2),
+        "Stop + P0 handoff must complete within bounded time even with a hung IPC worker (took {stop_elapsed:?})"
+    );
+    assert_eq!(serve_stats.connections_served, 1);
+    assert_eq!(
+        serve_stats.unjoined_workers, 1,
+        "hung IPC worker must be reported in ServerStats::unjoined_workers"
+    );
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&PlatformWrite::SetFansAuto),
+        "P0 SetFansAuto must execute before the hung IPC worker unblocks: {journal:?}"
+    );
+    assert!(
+        !*exited.0.lock().unwrap_or_else(|e| e.into_inner()),
+        "IPC worker must still be blocked on its barrier when P0 SetFansAuto completes"
+    );
+
+    // Release the barrier so the hung IPC worker exits cleanly before the test finishes.
+    {
+        let (lock, cvar) = &*release;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+    {
+        let (lock, cvar) = &*exited;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("timed out waiting for released IPC worker to exit".to_string());
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    lifecycle.detach_backend();
+    lifecycle
+        .mark_stopped(0)
+        .map_err(|e| format!("mark_stopped failed: {e}"))?;
+    Ok(())
+}
