@@ -65,7 +65,15 @@ jobs:
         run: |
           set -euo pipefail
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
-          printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_branch_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
+          printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
+
+      - name: Record failed coverage assurance status
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f coverage-status.json ]; then
+            printf '{"check":"coverage","status":"FAILED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"step_failed"}\n' > coverage-status.json
+          fi
 
       - name: Upload coverage assurance status
         if: always()

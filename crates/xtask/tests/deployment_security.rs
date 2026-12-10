@@ -266,13 +266,25 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         .expect("release.yml must define arch-packages job");
     let publish_only = &dist_block[publish_start..arch_start];
     let arch_block = &dist_block[arch_start..];
+    let arch_repo_start = arch_block
+        .find(
+            "
+  publish-arch-repo:",
+        )
+        .expect("release.yml must define publish-arch-repo job after arch-packages");
+    let arch_packages_only = &arch_block[..arch_repo_start];
+    let publish_arch_repo_only = &arch_block[arch_repo_start..];
     assert!(
         publish_only.contains("fetch-depth: 0"),
         "release.yml publish job must fetch full git history (fetch-depth: 0) for pre-publish GA git-ancestry verification"
     );
     assert!(
-        !arch_block.contains("fetch-depth: 0"),
-        "release.yml arch-packages/publish-arch-pages jobs should stay shallow"
+        !arch_packages_only.contains("fetch-depth: 0"),
+        "release.yml arch-packages job should stay shallow"
+    );
+    assert!(
+        publish_arch_repo_only.contains("fetch-depth: 0"),
+        "release.yml publish-arch-repo job must fetch full git history (fetch-depth: 0) for UCC-20 GA git-ancestry verification"
     );
     let win_check = filter_hash_comment_lines(
         &fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
@@ -894,7 +906,9 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
         .unwrap()
         .parent()
         .unwrap();
-    let rel = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let rel = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap(),
+    );
 
     let arch_repo_pos = rel
         .find("publish-arch-repo:")

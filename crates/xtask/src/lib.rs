@@ -274,6 +274,48 @@ pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+/// Reads an optional existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) up to
+/// `max_bytes`. Returns `Ok(None)` strictly when the file does not exist (`NotFound`), and
+/// fails closed on symlinks, non-regular files (FIFOs/directories), permission errors, or
+/// files exceeding `max_bytes`.
+pub fn read_optional_regular_bytes_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let (file, meta) = match open_regular_file_nofollow(path) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file exceeds {} byte limit ({} bytes): {}",
+                max_bytes,
+                meta.len(),
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    io::Read::read_to_end(
+        &mut io::Read::take(file, max_bytes.saturating_add(1)),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file grew past {} byte limit during read: {}",
+                max_bytes,
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 /// Creates a unique sibling temporary file via `create_new(true)` (+ `O_NOFOLLOW` on Unix),
 /// retrying with a fresh suffix on `ErrorKind::AlreadyExists`.
 pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
@@ -1132,5 +1174,46 @@ mod tests {
         assert_eq!(&cmake[info.base_span.0..info.base_span.1], "1.2.3");
         assert_eq!(info.prerelease.as_deref(), Some("rc.4"));
         assert!(info.prerelease_stmt_span.is_some());
+    }
+
+    #[test]
+    fn r1_01_read_optional_regular_bytes_nofollow_handles_missing_oversized_and_special_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("does_not_exist.json");
+        assert_eq!(
+            read_optional_regular_bytes_nofollow(&missing, 1024).expect("missing returns None"),
+            None
+        );
+
+        let regular = tmp.path().join("manifest.json");
+        fs::write(&regular, b"hello").expect("write regular");
+        assert_eq!(
+            read_optional_regular_bytes_nofollow(&regular, 1024).expect("regular ok"),
+            Some(b"hello".to_vec())
+        );
+
+        let oversized_err = read_optional_regular_bytes_nofollow(&regular, 3)
+            .expect_err("oversized file must fail closed");
+        assert_eq!(oversized_err.kind(), io::ErrorKind::InvalidData);
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("manifest_link.json");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            assert!(
+                read_optional_regular_bytes_nofollow(&link, 1024).is_err(),
+                "symlink must fail closed instead of returning None or reading target"
+            );
+
+            let fifo = tmp.path().join("manifest.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_err = read_optional_regular_bytes_nofollow(&fifo, 1024)
+                .expect_err("FIFO must fail closed");
+            assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }

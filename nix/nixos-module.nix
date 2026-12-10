@@ -174,7 +174,6 @@ in
           "-/proc/fs"
           "-/usr/lib/modules"
         ];
-        ProtectKernelModules = true;
         ProtectKernelLogs = true;
         ProtectControlGroups = true;
         ProtectClock = true;
@@ -260,7 +259,6 @@ in
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
-          "-/usr/lib/modules"
         ];
         ReadWritePaths = [
           "/run/ucc"

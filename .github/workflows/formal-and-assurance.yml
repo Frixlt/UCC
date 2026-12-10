@@ -200,15 +200,15 @@ jobs:
           cargo bench --manifest-path tools/Cargo.toml --locked
 
   driver-in-vm-check:
-    name: Driver-in-VM unit tests & QEMU/KVM harness check
+    name: Driver-in-VM Python unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Run driver-in-vm Python test suite
+      - name: Run driver-in-vm Python test suite and CLI sanity check
         run: |
           set -euo pipefail
           if [ -f tests/test_driver_in_vm.py ]; then
@@ -216,17 +216,56 @@ jobs:
           else
             PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tools/driver-in-vm/test_driver_in_vm.py -v
           fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --help >/dev/null
+          printf '{"check":"driver-in-vm-unit","status":"SCENARIO_TESTED","mode":"python_unit_and_cli","reason":null}\n' > driver-in-vm-unit-status.json
 
-      - name: Check KVM/QEMU availability and invoke driver-in-vm harness
+      - name: Record failed driver-in-vm unit status
+        if: always()
         run: |
           set -euo pipefail
-          if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-            PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py
-            printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json
-          else
-            echo "::notice::KVM/QEMU (/dev/kvm + qemu-system-x86_64) unavailable on this runner; recording machine-readable BLOCKED status (CLI help check only)."
-            PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --help >/dev/null
-            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"cli_help_only","reason":"kvm_or_qemu_unavailable"}\n' > driver-in-vm-status.json
+          if [ ! -f driver-in-vm-unit-status.json ]; then
+            printf '{"check":"driver-in-vm-unit","status":"FAILED","mode":"python_unit_and_cli","reason":"step_failed"}\n' > driver-in-vm-unit-status.json
+          fi
+
+      - name: Upload driver-in-vm unit assurance status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: driver-in-vm-unit-status
+          if-no-files-found: error
+          retention-days: 7
+          path: driver-in-vm-unit-status.json
+
+  driver-in-vm-qemu:
+    name: Driver-in-VM QEMU/KVM guest harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run QEMU/KVM driver-in-vm harness (fail-closed if KVM unavailable)
+        run: |
+          set -euo pipefail
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is unavailable on this runner; refusing false-green pass for QEMU/KVM guest harness."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kvm_unavailable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py
+          printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json
+
+      - name: Record failed driver-in-vm assurance status
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f driver-in-vm-status.json ]; then
+            printf '{"check":"driver-in-vm","status":"FAILED","mode":"qemu_kvm_guest","reason":"step_failed"}\n' > driver-in-vm-status.json
           fi
 
       - name: Upload driver-in-vm assurance status

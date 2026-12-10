@@ -820,8 +820,9 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
     let mut failed_names = Vec::new();
     let mut saw_suite_root = false;
     let mut open_testsuites = 0_usize;
-    let mut open_testsuite = 0_usize;
-    let mut declared_suite_failures = 0_usize;
+    let mut suite_stack: Vec<(usize, usize)> = Vec::new();
+    let mut declared_testsuites_failures = 0_usize;
+    let mut declared_testsuite_failures_sum = 0_usize;
     let mut pos = 0_usize;
     while let Some(rel) = xml[pos..].find('<') {
         let tag_start = pos + rel;
@@ -848,10 +849,18 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
             continue;
         }
         if xml[tag_start..].starts_with("</testsuite>") {
-            if open_testsuite == 0 {
+            let Some((declared, observed)) = suite_stack.pop() else {
                 return Err(format!("Unexpected </testsuite> in {}", path.display()));
+            };
+            if declared > observed {
+                return Err(format!(
+                    "JUnit suite-level failures/errors ({declared}) exceed testcase failures ({observed}) in {}",
+                    path.display()
+                ));
             }
-            open_testsuite -= 1;
+            if let Some(parent) = suite_stack.last_mut() {
+                parent.1 = parent.1.saturating_add(observed);
+            }
             pos = tag_start + "</testsuite>".len();
             continue;
         }
@@ -866,7 +875,8 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
                 saw_suite_root = true;
                 let f_cnt = parse_optional_xml_usize_attr(open_tag, "failures", path)?;
                 let e_cnt = parse_optional_xml_usize_attr(open_tag, "errors", path)?;
-                declared_suite_failures = declared_suite_failures.max(f_cnt.saturating_add(e_cnt));
+                declared_testsuites_failures =
+                    declared_testsuites_failures.saturating_add(f_cnt.saturating_add(e_cnt));
                 if !open_tag.ends_with("/>") {
                     open_testsuites += 1;
                 }
@@ -884,9 +894,20 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
                 saw_suite_root = true;
                 let f_cnt = parse_optional_xml_usize_attr(open_tag, "failures", path)?;
                 let e_cnt = parse_optional_xml_usize_attr(open_tag, "errors", path)?;
-                declared_suite_failures = declared_suite_failures.max(f_cnt.saturating_add(e_cnt));
-                if !open_tag.ends_with("/>") {
-                    open_testsuite += 1;
+                let suite_declared = f_cnt.saturating_add(e_cnt);
+                if suite_stack.is_empty() {
+                    declared_testsuite_failures_sum =
+                        declared_testsuite_failures_sum.saturating_add(suite_declared);
+                }
+                if open_tag.ends_with("/>") {
+                    if suite_declared > 0 {
+                        return Err(format!(
+                            "JUnit suite-level failures/errors ({suite_declared}) exceed testcase failures (0) in {}",
+                            path.display()
+                        ));
+                    }
+                } else {
+                    suite_stack.push((suite_declared, 0));
                 }
                 pos = open_end + 1;
                 continue;
@@ -918,6 +939,9 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
             let body = &xml[open_end + 1..close_start];
             if has_child_tag(body, "failure") || has_child_tag(body, "error") {
                 failed_names.push(name);
+                if let Some(cur_suite) = suite_stack.last_mut() {
+                    cur_suite.1 = cur_suite.1.saturating_add(1);
+                }
             }
             pos = close_start + "</testcase>".len();
         }
@@ -929,15 +953,16 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
             path.display()
         ));
     }
-    if open_testsuites != 0 || open_testsuite != 0 {
+    if open_testsuites != 0 || !suite_stack.is_empty() {
         return Err(format!(
             "Truncated JUnit XML in {}: unclosed <testsuite>/<testsuites> element",
             path.display()
         ));
     }
-    if declared_suite_failures > failed_names.len() {
+    let total_declared = declared_testsuites_failures.max(declared_testsuite_failures_sum);
+    if total_declared > failed_names.len() {
         return Err(format!(
-            "JUnit suite-level failures/errors ({declared_suite_failures}) exceed testcase failures ({}) in {}",
+            "JUnit suite-level failures/errors ({total_declared}) exceed testcase failures ({}) in {}",
             failed_names.len(),
             path.display()
         ));
@@ -4234,5 +4259,34 @@ mod tests {
         let summary = parse_junit_xml(&valid).expect("valid closed junit must pass");
         assert_eq!(summary.total, 1);
         assert!(summary.failed_names.is_empty());
+    }
+
+    #[test]
+    fn r4_p2_01_parse_junit_xml_rejects_multisuite_masked_suite_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let xml = r#"<testsuites>
+  <testsuite name="gui" tests="1" failures="1" errors="0">
+    <testcase name="test_gui_audit"><failure message="visual diff"/></testcase>
+  </testsuite>
+  <testsuite name="core" tests="1" failures="0" errors="1">
+    <testcase name="test_power_policy"/>
+  </testsuite>
+</testsuites>"#;
+        let path = tmp.path().join("multisuite.xml");
+        fs::write(&path, xml).expect("write multisuite xml");
+
+        let err = parse_junit_xml(&path)
+            .expect_err("multi-suite XML with unattributed suite-level error must fail closed");
+        assert!(
+            err.contains("suite-level failures/errors"),
+            "unexpected error: {err}"
+        );
+
+        let verify_err = verify_junit_report(&path, true)
+            .expect_err("verify_junit_report(allow_gui_audit_failure=true) must also reject");
+        assert!(
+            verify_err.contains("suite-level failures/errors"),
+            "unexpected verify error: {verify_err}"
+        );
     }
 }
