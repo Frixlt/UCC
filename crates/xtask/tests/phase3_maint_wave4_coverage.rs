@@ -1033,7 +1033,13 @@ fn xtask_cli_desktop_transition_missing_required_flags_and_missing_restore_state
         .unwrap();
     assert!(!out_r.status.success());
     let stderr_r = String::from_utf8_lossy(&out_r.stderr);
-    assert!(!stderr_r.is_empty());
+    assert!(
+        stderr_r.contains("state")
+            || stderr_r.contains("No such file")
+            || stderr_r.contains("not found")
+            || stderr_r.contains("Failed"),
+        "expected missing restore state error in stderr, got: {stderr_r}"
+    );
 }
 
 #[test]

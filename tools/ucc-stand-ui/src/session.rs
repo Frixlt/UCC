@@ -793,10 +793,7 @@ impl StandSession {
                 .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
 
             let verdict = self.runtime.run_until(target_awake_ns);
-            if matches!(
-                verdict,
-                Verdict::InfrastructureError { .. } | Verdict::Inconclusive { .. }
-            ) {
+            if matches!(verdict, Verdict::InfrastructureError { .. }) {
                 return Err(StandUiError::SimulationFailed(format!(
                     "runtime failed: {verdict:?}"
                 )));

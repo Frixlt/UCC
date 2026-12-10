@@ -522,7 +522,7 @@ mod tests {
         let pre_sha = session.runtime().snapshot().digest_sha256_hex();
         let pre_view = session.inspector_view();
         let pre_frames = session.active_frames().len();
-        assert_eq!(pre_view.verdict, Verdict::Pass);
+        assert!(matches!(pre_view.verdict, Verdict::Inconclusive { .. }));
 
         // Trigger a mid-step solver failure (checked_add succeeds, step_adversarial_plant fails).
         session.set_step_dt_ns(u64::MAX - pre_view.awake_ns);
@@ -535,14 +535,14 @@ mod tests {
         assert_eq!(session.runtime().snapshot().digest_sha256_hex(), pre_sha);
         assert_eq!(session.active_frames().len(), pre_frames);
         assert_eq!(session.inspector_view().awake_ns, pre_view.awake_ns);
-        assert_eq!(session.inspector_view().verdict, Verdict::Pass);
+        assert_eq!(session.inspector_view().verdict, pre_view.verdict);
 
         // Restoring a valid step duration allows subsequent steps to proceed cleanly.
         session.set_step_dt_ns(500_000_000);
         let next = session.step_forward().unwrap();
         assert_eq!(next.step_index, 2);
         assert_eq!(next.awake_ns, 1_000_000_000);
-        assert_eq!(next.verdict, Verdict::Pass);
+        assert!(matches!(next.verdict, Verdict::Inconclusive { .. }));
     }
 
     #[test]

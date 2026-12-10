@@ -3487,6 +3487,10 @@ pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
 pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
     #[derive(Deserialize)]
     struct SbomComponent<'a> {
+        #[serde(rename = "type", borrow)]
+        comp_type: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        name: Option<std::borrow::Cow<'a, str>>,
         #[serde(borrow)]
         purl: Option<std::borrow::Cow<'a, str>>,
     }
@@ -3537,7 +3541,24 @@ pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
     }
     let mut seen_purls: BTreeSet<&str> = BTreeSet::new();
     for comp in &components {
+        let comp_type = comp
+            .comp_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("SBOM component missing non-empty type")?;
+        let _ = comp_type;
+        let comp_name = comp
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("SBOM component missing non-empty name")?;
+        let _ = comp_name;
         let purl = comp.purl.as_deref().ok_or("SBOM component missing purl")?;
+        if purl.trim().is_empty() || !purl.starts_with("pkg:") || purl.len() <= 4 {
+            return Err(format!("Invalid SBOM component purl: {purl:?}"));
+        }
         if !seen_purls.insert(purl) {
             return Err(format!("Duplicate SBOM purl: {purl}"));
         }
@@ -3565,7 +3586,7 @@ pub fn run_parser_check(
     ];
     for rel in json_targets {
         let path = repo_root.join(rel);
-        let text = fs::read_to_string(&path)
+        let text = crate::read_regular_to_string_nofollow(&path)
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         let dups = find_duplicate_json_keys(&text)
             .map_err(|e| format!("{} failed JSON validation: {e}", path.display()))?;

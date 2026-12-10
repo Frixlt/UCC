@@ -30,7 +30,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 2. **Elimination of `m16_integration.rs` B6 Leak**: `SimulatedHardwarePlane::independent_safety_violations` previously checked `ucc_contracts::FORBIDDEN_PUMP_VOLTAGE_CODE` directly; it now evaluates `ucc_safety_contract::FourWayOracle` on `ObservedPumpVoltage::RawCode`.
 3. **Elimination of Thermal Calibration Inverse Crime**: `ucc-sim-cal` previously validated Backward Euler only against Backward Euler synthetic trajectories. Added `ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction` using an independent 4th-order Runge-Kutta (`h = 10 ms`) ODE integrator.
 4. **Remaining Known Circularity / Refinement Gaps** (documented honestly):
-   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on **13/16** bugs; **3/16** (`BUG-09` kernel `fan_writers` TOCTOU, plus `BUG-11` and `BUG-14` whose target mechanisms remain userspace shadow models) are explicitly tracked as shadow-modeled.
+   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on **15/16** bugs; **1/16** (`BUG-09` kernel `fan_writers` TOCTOU) is explicitly tracked as shadow-modeled.
    - `SimRuntime` maintains both a 1-node legacy `ThermalPlantStep` and the 3-node `AdversarialPlantEnvelope`; all high-assurance thermal margin evaluations (`evaluate_thermal_margin`, `ucc-sim-cal`) use the 3-node coupled model.
 
 ---
@@ -101,7 +101,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 - **Static C/Rust Fixes Applied**:
   - `ring_buffer.rs`: modular `wrapping_sub`/`wrapping_add` arithmetic across `u64::MAX`.
   - `uwcc_rs.rs`: `uwcc_rs_wmi_peek` returns `-22` (`-EINVAL`) on null output pointers + wrap-safe cursor fast-path.
-  - `acpi_shim.c`: `system_freezable_wq` for deferred restore during `suspending`; bytewise `readb` composition replacing unaligned `readw(tpnv + 0x31)`.
+  - `acpi_shim.c`: `uwcc_deadman_work` pinned exclusively to `UWCC_SYSTEM_WQ` (deferring while `suspending=true` and re-arming on `PM_POST_*`); bytewise `readb` composition replacing unaligned `readw(tpnv + 0x31)`.
   - `run_driver_in_vm.py`: bounded `--timeout <= 600s`, `MAX_SERIAL_LINES = 200_000`, `MAX_OBS_LOG_BYTES = 16 MiB`, `--require-debug-kernel`, and expanded `DMESG_BAD_PATTERNS` (`BUG: KASAN:`, `BUG: KCSAN:`, `UBSAN:`, `lockdep_rcu_suspicious`, `possible circular locking`, `soft lockup`, `hard LOCKUP`, `BUG: sleeping function`, `slab-out-of-bounds`, `use-after-free`).
 - **Explicitly `BLOCKED` in Sandbox**: Live QEMU/KVM `driver-in-vm` boot, out-of-tree Kbuild compilation, KASAN/KCSAN/UBSAN/Lockdep/KCOV/Syzkaller runs (`qemu-system-x86_64`, `/dev/kvm`, `/usr/lib/modules`, `clang`, `syzkaller` are absent in this container).
 
@@ -161,7 +161,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 14. Structured Handoffs (Agent 1, Agent 2, Agent 4) & v1.3.0–v2.0.0 Roadmap
 
 ### Handoff for Agent 1 (Core / Contracts / Safety Invariants)
-1. **Production Bug Corpus Wiring**: `13/16` bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` are wired directly to production crates; `BUG-09` (kernel `fan_writers` TOCTOU), `BUG-11`, and `BUG-14` remain shadow-modeled until kernel/target-mechanism harnesses land.
+1. **Production Bug Corpus Wiring**: `15/16` bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` are wired directly to production crates; only `BUG-09` (kernel `fan_writers` TOCTOU) remains shadow-modeled until live kernel harnesses land.
 2. **Formal Proof Targets**: Add Kani harnesses for `ucc-core` `WriteState` / `BootTimestamp` fencing and Loom concurrency tests for `ucc-daemon-core` `LeaseManager` / `HardwareArbiter`.
 
 ### Handoff for Agent 2 (Daemon / Hardware / UI / Packaging)
@@ -194,11 +194,11 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, base
    - Strengthened `OracleOriginProof` with zero-dependency pure-Rust SHA-256 `trace_observation_digest_sha256` / `bind_origin_proof`, per-channel non-SUT observer provenance (`channel_sources`), and same-timestamp cross/within-channel contradiction checks in `evaluate_scoped` while preserving `B6`/`C12` source hygiene (zero new dependencies, zero `macro_rules!`/`std::fs`/`include_str!`).
    - **Agent 4 Handoff (`tools/ucc-stand-ui`, out of Agent 3 scope)**: `tools/ucc-stand-ui/src/session.rs:795-803` treats `Verdict::Inconclusive` from `runtime.run_until()` as `StandUiError::SimulationFailed`, and `tools/ucc-stand-ui/src/lib.rs:525, 538, 545` asserts `Verdict::Pass` after single-step `OracleAudit`. Agent 4 must update Stand UI verdict consumption to distinguish diagnostic `Inconclusive` from `Violation` / `InfrastructureError` or invoke `SimRuntime::evaluate_run_verdict()`.
 3. **`UCC-17` (`tools/ucc-sim-runtime/src/plant.rs`) — Continuous-Interval Thermal Excursion Enclosure**:
-   - Upgraded `evaluate_thermal_margin` with exact Metzler-system ($\mu_\infty(A)=0$) Peano-kernel upper bound (`max(T0, T1) + 0.125 * h^2 * ||T''(0)||_inf + eps_rk4`) plus left-first adaptive branch-and-bound subdivision (`MAX_SUBDIV_DEPTH=28`, `MAX_SUBDIV_NODES=8192`, `MIN_SUBDIV_DT_S=1e-7`, fail-closed at left endpoint).
+   - Upgraded `evaluate_thermal_margin` with exact Metzler-system ($\mu_\infty(A)=0$) Peano-kernel upper bound (`max(T0, T1) + 0.125 * h^2 * ||T''(0)||_inf + eps_rk4`) plus left-first adaptive branch-and-bound subdivision (`MAX_SUBDIV_DEPTH=28`, `MAX_TOTAL_SUBDIV_NODES=32_768`, `MIN_SUBDIV_DT_S=1e-7`, fail-closed at left endpoint).
    - Catches the exact non-monotonic inter-step excursion reproducer (`CPU=99 °C, GPU=25 °C, Sink=99.5 °C, Ambient=25 °C, limit=99.003 °C, dt=0.27 s`) across all tested step sizes (`0.5 s` down to `0.001 s`), verified by `ucc17_non_monotonic_inter_step_cpu_excursion_detected_at_coarse_step` and `ucc17_non_monotonic_inter_step_gpu_excursion_detected_at_coarse_step`.
 
 4. **`UCC-02` (`kernel/uwcc-rs/src/acpi_shim.c`, `tools/driver-in-vm/test_driver_in_vm.py`) — Kernel IOCTL Origin Verification (`owner_tgid`) & HIL Thermal Ceiling**:
-   - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_HB_CLAIM` and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
+   - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_IOC_HEARTBEAT` (`UWCC_HEARTBEAT_CLAIM`) and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
    - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (25/25 pass). Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
 5. **`UCC-14` (dGPU D3cold / Power Rail Hardware Validation)**:
    - Userspace Linux PCI `power/runtime_status == "active"` pre-`dlopen` guard is closed in Agent 1 (`41b088f7`), and `kernel/uwcc-rs` strictly reads EC registers via ACPI `ECRR` without touching PCI GPU config space. Physical dGPU power-rail attribution and positive-control hardware validation on target Uniwill hardware remain **`VERIFICATION BLOCKED`** until HIL execution.

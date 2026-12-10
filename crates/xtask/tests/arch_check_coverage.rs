@@ -2047,3 +2047,91 @@ fn r2_f4_no_hardcoded_o_nofollow_fails_closed_when_crate_src_is_regular_file() {
         "regular file replacing crates/<crate>/src must fail closed, got {rep:?}"
     );
 }
+
+#[test]
+fn r2_round21_clock_hygiene_rejects_assoc_default_braced_raw_and_ref_bindings_and_allows_entrypoint_ufcs(
+) {
+    let bad_cases = [
+        (
+            "monotonic_now",
+            "crates/uccd/src/w1.rs",
+            "use ucc_hardware::traits::RealClock;\npub fn f() { let _ = RealClock::monotonic_now(); }\n",
+        ),
+        (
+            "real_clock_ufcs_now",
+            "crates/uccd/src/w2.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = RealClock::now(&RealClock); }\n",
+        ),
+        (
+            "angle_real_clock_ufcs_now",
+            "crates/uccd/src/w3.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = <RealClock>::now(&RealClock); }\n",
+        ),
+        (
+            "default_dot_now",
+            "crates/uccd/src/w4.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = RealClock::default().now(); }\n",
+        ),
+        (
+            "braced_dot_now",
+            "crates/uccd/src/w5.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = RealClock {}.now(); }\n",
+        ),
+        (
+            "raw_lhs_binding",
+            "crates/uccd/src/w6.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let r#clk = RealClock; let _ = r#clk.now(); }\n",
+        ),
+        (
+            "raw_rhs_binding",
+            "crates/uccd/src/w7.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let c = r#RealClock; let _ = c.now(); }\n",
+        ),
+        (
+            "ref_pattern_binding",
+            "crates/uccd/src/w8.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let ref c = RealClock; let _ = Clock::now(c); }\n",
+        ),
+        (
+            "braced_local_binding",
+            "crates/uccd/src/w9.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let c = RealClock {}; let _ = c.now(); }\n",
+        ),
+        (
+            "default_local_binding",
+            "crates/uccd/src/w10.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let c = RealClock::default(); let _ = c.now(); }\n",
+        ),
+    ];
+    for (label, rel_path, src) in bad_cases {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(root, rel_path, src);
+        let rep = check_clock_hygiene(root);
+        assert!(
+            rep.error.is_none(),
+            "case `{label}` must not error: {:?}",
+            rep.error
+        );
+        assert!(
+            !rep.passed && !rep.violations.is_empty(),
+            "case `{label}` must be rejected by CLOCK_HYGIENE, got {rep:?}"
+        );
+    }
+
+    // R2-P2-1: OS-boundary entrypoint (`crates/uccd/src/main.rs`) must allow Clock::now(&RealClock)
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    seed_all_clock_targets_clean(root);
+    write_file(
+        root,
+        "crates/uccd/src/main.rs",
+        "use ucc_hardware::traits::{Clock, RealClock};\npub fn main() { let _ = Clock::now(&RealClock); }\n",
+    );
+    let rep = check_clock_hygiene(root);
+    assert!(
+        rep.passed && rep.error.is_none() && rep.violations.is_empty(),
+        "OS-boundary entrypoint must permit Clock::now(&RealClock), got {rep:?}"
+    );
+}

@@ -254,18 +254,6 @@ jobs:
             exit 1
           fi
           KVER="${UCC_DRIVER_VM_KVER:-$(uname -r)}"
-          missing_pkgs=()
-          command -v qemu-system-x86_64 >/dev/null 2>&1 || missing_pkgs+=(qemu-system-x86)
-          command -v busybox >/dev/null 2>&1 || missing_pkgs+=(busybox-static)
-          command -v iasl >/dev/null 2>&1 || missing_pkgs+=(acpica-tools)
-          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
-          command -v cpio >/dev/null 2>&1 || missing_pkgs+=(cpio)
-          command -v modprobe >/dev/null 2>&1 || missing_pkgs+=(kmod)
-          [ -d "/usr/lib/modules/${KVER}/build" ] || [ -d "/lib/modules/${KVER}/build" ] || missing_pkgs+=("linux-headers-${KVER}")
-          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
-            sudo apt-get -o Acquire::Retries=5 update
-            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${missing_pkgs[@]}"
-          fi
           kcfg=""
           for c in "/usr/lib/modules/${KVER}/build/.config" "/lib/modules/${KVER}/build/.config" "/boot/config-${KVER}"; do
             if [ -r "$c" ]; then
@@ -282,6 +270,18 @@ jobs:
             echo "::error::Guest kernel image vmlinuz for ${KVER} is not readable on this runner; refusing false-green pass."
             printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"vmlinuz_unreadable"}\n' > driver-in-vm-status.json
             exit 1
+          fi
+          missing_pkgs=()
+          command -v qemu-system-x86_64 >/dev/null 2>&1 || missing_pkgs+=(qemu-system-x86)
+          command -v busybox >/dev/null 2>&1 || missing_pkgs+=(busybox-static)
+          command -v iasl >/dev/null 2>&1 || missing_pkgs+=(acpica-tools)
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          command -v cpio >/dev/null 2>&1 || missing_pkgs+=(cpio)
+          command -v modprobe >/dev/null 2>&1 || missing_pkgs+=(kmod)
+          [ -d "/usr/lib/modules/${KVER}/build" ] || [ -d "/lib/modules/${KVER}/build" ] || missing_pkgs+=("linux-headers-${KVER}")
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${missing_pkgs[@]}"
           fi
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --kver "$KVER" --report-out driver-in-vm-report.json
           printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json

@@ -908,7 +908,10 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
             .is_empty()
     );
 
-    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).is_ok());
+    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":"pkg:cargo/foo@0.1.0"}]}"#).is_ok());
+    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":""}]}"#).is_err());
+    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"type":"library","name":"foo","purl":"not-a-purl"}]}"#).is_err());
+    assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).is_err());
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).is_err());
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
