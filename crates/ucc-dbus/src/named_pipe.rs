@@ -2607,8 +2607,20 @@ mod win32 {
             )))
         }
 
-        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`].
+        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] using
+        /// the default IPC I/O timeout (`SERVER_IO_TIMEOUT_MS`).
         pub fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, NamedPipeError> {
+            self.call_with_timeout(req, SERVER_IO_TIMEOUT_MS)
+        }
+
+        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] with
+        /// an explicit overlapped I/O timeout in milliseconds.
+        pub fn call_with_timeout(
+            &mut self,
+            req: &IpcRequest,
+            timeout_ms: u32,
+        ) -> Result<IpcResponse, NamedPipeError> {
+            let timeout_ms = timeout_ms.max(1);
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
             write_all_and_flush(
@@ -2616,7 +2628,7 @@ mod win32 {
                 &wire,
                 true,
                 None,
-                SERVER_IO_TIMEOUT_MS,
+                timeout_ms,
                 &crate::clock::RealDbusClock,
             )?;
             let Some(raw_resp) = read_framed_line(
@@ -2625,7 +2637,7 @@ mod win32 {
                 MAX_IPC_FRAME_BYTES,
                 true,
                 None,
-                SERVER_IO_TIMEOUT_MS,
+                timeout_ms,
                 &crate::clock::RealDbusClock,
             )?
             else {

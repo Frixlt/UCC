@@ -50,22 +50,32 @@ fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
     }
 }
 
+const READ_IPC_TIMEOUT_MS: u32 = 12_000;
+const WRITE_IPC_TIMEOUT_MS: u32 = 45_000;
+const MAX_JSON_DEPTH: usize = 8;
+
 fn map_ipc_failure(msg: String) -> zbus::Error {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("unauthorized")
+    // Check unknown method before authorization denied because `ipc.rs` emits
+    // `"authorization denied: unknown IPC method '...'"`.
+    if lower.contains("unknown ipc method") || lower.contains("unknown method") {
+        zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(msg)))
+    } else if lower.contains("authorization denied")
+        || lower.contains("unauthorized")
         || lower.contains("access denied")
         || lower.contains("permission denied")
         || lower.contains("not authorized")
     {
         zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg)))
-    } else if lower.contains("unknown method") {
-        zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(msg)))
     } else {
         zbus::Error::Failure(msg)
     }
 }
 
-fn json_to_owned_value(v: &Value) -> Option<OwnedValue> {
+fn json_to_owned_value_depth(v: &Value, depth: usize) -> Option<OwnedValue> {
+    if depth == 0 {
+        return None;
+    }
     match v {
         Value::Bool(b) => Some(OwnedValue::from(*b)),
         Value::Number(n) => {
@@ -82,6 +92,15 @@ fn json_to_owned_value(v: &Value) -> Option<OwnedValue> {
             }
         }
         Value::String(s) => OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok(),
+        Value::Object(obj) => {
+            let mut map: HashMap<String, OwnedValue> = HashMap::with_capacity(obj.len());
+            for (k, val) in obj {
+                if let Some(ov) = json_to_owned_value_depth(val, depth - 1) {
+                    map.insert(k.clone(), ov);
+                }
+            }
+            OwnedValue::try_from(zbus::zvariant::Value::from(map)).ok()
+        }
         _ => None,
     }
 }
@@ -94,7 +113,7 @@ fn json_to_fan_data(val: Value) -> zbus::Result<HashMap<String, OwnedValue>> {
     };
     let mut out = HashMap::with_capacity(obj.len());
     for (k, v) in obj {
-        if let Some(ov) = json_to_owned_value(v) {
+        if let Some(ov) = json_to_owned_value_depth(v, MAX_JSON_DEPTH) {
             out.insert(k.clone(), ov);
         }
     }
@@ -104,19 +123,24 @@ fn json_to_fan_data(val: Value) -> zbus::Result<HashMap<String, OwnedValue>> {
 /// Async-compatible Windows Named Pipe proxy matching the `UccdProxy` method surface used by `ucc-cli`.
 #[derive(Clone)]
 pub struct Win32IpcProxy {
-    client: Arc<Mutex<Win32NamedPipeClient>>,
+    client: Arc<Mutex<Option<Win32NamedPipeClient>>>,
     next_id: Arc<AtomicU64>,
 }
 
 impl Win32IpcProxy {
     pub fn from_client(client: Win32NamedPipeClient) -> Self {
         Self {
-            client: Arc::new(Mutex::new(client)),
+            client: Arc::new(Mutex::new(Some(client))),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    async fn call_raw(&self, method: &'static str, params: Value) -> zbus::Result<Value> {
+    async fn call_raw_with_timeout(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout_ms: u32,
+    ) -> zbus::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = IpcRequest {
             id,
@@ -126,7 +150,23 @@ impl Win32IpcProxy {
         let client = Arc::clone(&self.client);
         let resp = tokio::task::spawn_blocking(move || {
             let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
-            guard.call(&req)
+            let Some(pipe) = guard.as_mut() else {
+                return Err(NamedPipeError::Disconnected);
+            };
+            match pipe.call_with_timeout(&req, timeout_ms) {
+                Ok(resp) if resp.id == id => Ok(resp),
+                Ok(resp) => {
+                    *guard = None;
+                    Err(NamedPipeError::InvalidFrame(format!(
+                        "mismatched IPC response id (expected {id}, got {})",
+                        resp.id
+                    )))
+                }
+                Err(err) => {
+                    *guard = None;
+                    Err(err)
+                }
+            }
         })
         .await
         .map_err(|err| zbus::Error::Failure(format!("IPC worker task failed: {err}")))?
@@ -143,21 +183,57 @@ impl Win32IpcProxy {
     }
 
     async fn call_string(&self, method: &'static str, params: Value) -> zbus::Result<String> {
-        let val = self.call_raw(method, params).await?;
+        self.call_string_with_timeout(method, params, READ_IPC_TIMEOUT_MS)
+            .await
+    }
+
+    async fn call_write_string(&self, method: &'static str, params: Value) -> zbus::Result<String> {
+        self.call_string_with_timeout(method, params, WRITE_IPC_TIMEOUT_MS)
+            .await
+    }
+
+    async fn call_string_with_timeout(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout_ms: u32,
+    ) -> zbus::Result<String> {
+        let val = self
+            .call_raw_with_timeout(method, params, timeout_ms)
+            .await?;
         val.as_str().map(ToOwned::to_owned).ok_or_else(|| {
             zbus::Error::Failure(format!("IPC method '{method}' returned non-string result"))
         })
     }
 
     async fn call_bool(&self, method: &'static str, params: Value) -> zbus::Result<bool> {
-        let val = self.call_raw(method, params).await?;
+        self.call_bool_with_timeout(method, params, READ_IPC_TIMEOUT_MS)
+            .await
+    }
+
+    async fn call_write_bool(&self, method: &'static str, params: Value) -> zbus::Result<bool> {
+        self.call_bool_with_timeout(method, params, WRITE_IPC_TIMEOUT_MS)
+            .await
+    }
+
+    async fn call_bool_with_timeout(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout_ms: u32,
+    ) -> zbus::Result<bool> {
+        let val = self
+            .call_raw_with_timeout(method, params, timeout_ms)
+            .await?;
         val.as_bool().ok_or_else(|| {
             zbus::Error::Failure(format!("IPC method '{method}' returned non-bool result"))
         })
     }
 
     async fn call_i32(&self, method: &'static str, params: Value) -> zbus::Result<i32> {
-        let val = self.call_raw(method, params).await?;
+        let val = self
+            .call_raw_with_timeout(method, params, READ_IPC_TIMEOUT_MS)
+            .await?;
         val.as_i64()
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| {
@@ -169,7 +245,9 @@ impl Win32IpcProxy {
         &self,
         method: &'static str,
     ) -> zbus::Result<HashMap<String, OwnedValue>> {
-        let val = self.call_raw(method, json!({})).await?;
+        let val = self
+            .call_raw_with_timeout(method, json!({}), READ_IPC_TIMEOUT_MS)
+            .await?;
         json_to_fan_data(val)
     }
 }
@@ -236,9 +314,9 @@ ipc_no_arg! {
     get_webcam_sw_status => "GetWebcamSWStatus": bool [call_bool],
     is_water_cooler_enabled => "IsWaterCoolerEnabled": bool [call_bool],
     odm_power_limits_json => "ODMPowerLimitsJSON": String [call_string],
-    revert_fan_profiles => "RevertFanProfiles": bool [call_bool],
-    scan_power_devices => "ScanPowerDevices": bool [call_bool],
-    turn_off_water_cooler_led => "TurnOffWaterCoolerLED": bool [call_bool],
+    revert_fan_profiles => "RevertFanProfiles": bool [call_write_bool],
+    scan_power_devices => "ScanPowerDevices": bool [call_write_bool],
+    turn_off_water_cooler_led => "TurnOffWaterCoolerLED": bool [call_write_bool],
 }
 
 impl Win32IpcProxy {
@@ -255,7 +333,7 @@ impl Win32IpcProxy {
     }
 
     pub async fn apply_fan_profiles(&self, fan_profiles_json: &str) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "ApplyFanProfiles",
             json!({ "fanProfilesJson": fan_profiles_json }),
         )
@@ -263,22 +341,22 @@ impl Win32IpcProxy {
     }
 
     pub async fn apply_profile(&self, profile_json: &str) -> zbus::Result<bool> {
-        self.call_bool("ApplyProfile", json!({ "profileJson": profile_json }))
+        self.call_write_bool("ApplyProfile", json!({ "profileJson": profile_json }))
             .await
     }
 
     pub async fn delete_custom_profile(&self, profile_id: &str) -> zbus::Result<bool> {
-        self.call_bool("DeleteCustomProfile", json!({ "profileId": profile_id }))
+        self.call_write_bool("DeleteCustomProfile", json!({ "profileId": profile_id }))
             .await
     }
 
     pub async fn enable_water_cooler(&self, enable: bool) -> zbus::Result<bool> {
-        self.call_bool("EnableWaterCooler", json!({ "enable": enable }))
+        self.call_write_bool("EnableWaterCooler", json!({ "enable": enable }))
             .await
     }
 
     pub async fn execute_action_json(&self, request_json: &str) -> zbus::Result<String> {
-        self.call_string("ExecuteActionJSON", json!({ "requestJson": request_json }))
+        self.call_write_string("ExecuteActionJSON", json!({ "requestJson": request_json }))
             .await
     }
 
@@ -288,27 +366,27 @@ impl Win32IpcProxy {
     }
 
     pub async fn save_custom_profile(&self, profile_json: &str) -> zbus::Result<bool> {
-        self.call_bool("SaveCustomProfile", json!({ "profileJson": profile_json }))
+        self.call_write_bool("SaveCustomProfile", json!({ "profileJson": profile_json }))
             .await
     }
 
     pub async fn set_active_profile(&self, id: &str) -> zbus::Result<bool> {
-        self.call_bool("SetActiveProfile", json!({ "id": id }))
+        self.call_write_bool("SetActiveProfile", json!({ "id": id }))
             .await
     }
 
     pub async fn set_charge_end_threshold(&self, value: i32) -> zbus::Result<bool> {
-        self.call_bool("SetChargeEndThreshold", json!({ "value": value }))
+        self.call_write_bool("SetChargeEndThreshold", json!({ "value": value }))
             .await
     }
 
     pub async fn set_charge_start_threshold(&self, value: i32) -> zbus::Result<bool> {
-        self.call_bool("SetChargeStartThreshold", json!({ "value": value }))
+        self.call_write_bool("SetChargeStartThreshold", json!({ "value": value }))
             .await
     }
 
     pub async fn set_charging_priority(&self, priority_descriptor: &str) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetChargingPriority",
             json!({ "priority": priority_descriptor }),
         )
@@ -316,7 +394,7 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_charging_profile(&self, profile_descriptor: &str) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetChargingProfile",
             json!({ "profile": profile_descriptor }),
         )
@@ -324,7 +402,7 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_display_brightness(&self, brightness: i32) -> zbus::Result<bool> {
-        self.call_bool("SetDisplayBrightness", json!({ "brightness": brightness }))
+        self.call_write_bool("SetDisplayBrightness", json!({ "brightness": brightness }))
             .await
     }
 
@@ -332,7 +410,7 @@ impl Win32IpcProxy {
         &self,
         keyboard_backlight_states_json: &str,
     ) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetKeyboardBacklightStatesJSON",
             json!({ "json": keyboard_backlight_states_json }),
         )
@@ -340,22 +418,22 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_lightbar_settings_json(&self, json: &str) -> zbus::Result<bool> {
-        self.call_bool("SetLightbarSettingsJSON", json!({ "json": json }))
+        self.call_write_bool("SetLightbarSettingsJSON", json!({ "json": json }))
             .await
     }
 
     pub async fn set_manual_power_mode(&self, mode_val: &str) -> zbus::Result<bool> {
-        self.call_bool("SetManualPowerMode", json!({ "mode": mode_val }))
+        self.call_write_bool("SetManualPowerMode", json!({ "mode": mode_val }))
             .await
     }
 
     pub async fn set_power_device_settings_json(&self, json: &str) -> zbus::Result<bool> {
-        self.call_bool("SetPowerDeviceSettingsJSON", json!({ "json": json }))
+        self.call_write_bool("SetPowerDeviceSettingsJSON", json!({ "json": json }))
             .await
     }
 
     pub async fn set_state_map(&self, state: &str, profile_id: &str) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetStateMap",
             json!({ "state": state, "profileId": profile_id }),
         )
@@ -363,12 +441,12 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_temp_profile(&self, profile_name: &str) -> zbus::Result<bool> {
-        self.call_bool("SetTempProfile", json!({ "profileName": profile_name }))
+        self.call_write_bool("SetTempProfile", json!({ "profileName": profile_name }))
             .await
     }
 
     pub async fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetWaterCoolerFanSpeed",
             json!({ "speed": duty_cycle_percent }),
         )
@@ -382,7 +460,7 @@ impl Win32IpcProxy {
         blue: i32,
         mode_val: i32,
     ) -> zbus::Result<bool> {
-        self.call_bool(
+        self.call_write_bool(
             "SetWaterCoolerLEDColor",
             json!({ "red": red, "green": green, "blue": blue, "mode": mode_val }),
         )
@@ -390,29 +468,33 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_water_cooler_pump_voltage(&self, voltage: i32) -> zbus::Result<bool> {
-        self.call_bool("SetWaterCoolerPumpVoltage", json!({ "voltage": voltage }))
+        self.call_write_bool("SetWaterCoolerPumpVoltage", json!({ "voltage": voltage }))
             .await
     }
 
     pub async fn set_webcam(&self, enabled: bool) -> zbus::Result<bool> {
-        self.call_bool("SetWebcam", json!({ "enabled": enabled }))
+        self.call_write_bool("SetWebcam", json!({ "enabled": enabled }))
             .await
     }
 
     pub async fn set_fn_lock_status(&self, status: bool) -> zbus::Result<()> {
         let _ = self
-            .call_raw("SetFnLockStatus", json!({ "status": status }))
+            .call_raw_with_timeout(
+                "SetFnLockStatus",
+                json!({ "status": status }),
+                WRITE_IPC_TIMEOUT_MS,
+            )
             .await?;
         Ok(())
     }
 
     pub async fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool> {
-        self.call_bool("SetHotkeyAction", json!({ "key": key, "action": action }))
+        self.call_write_bool("SetHotkeyAction", json!({ "key": key, "action": action }))
             .await
     }
 
     pub async fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool> {
-        self.call_bool("TriggerLightbarAnimation", json!({ "force": force }))
+        self.call_write_bool("TriggerLightbarAnimation", json!({ "force": force }))
             .await
     }
 }

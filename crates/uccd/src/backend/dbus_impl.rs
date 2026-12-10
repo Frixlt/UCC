@@ -1489,6 +1489,9 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if cleared {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let dec = self.current_decision();
                     let base_changed = self.base_profile_id_for_current_power_state()
                         != self.facade.state_store().load().desired.base_profile_id;
@@ -3301,6 +3304,9 @@ impl LiveUccdBackend {
                     return false;
                 }
                 if self.is_vendor_unsupported() {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let phys_src = self.detect_physical_power_source();
                     let committed = {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -3504,6 +3510,12 @@ impl LiveUccdBackend {
         id: &str,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode};
+        let Some(_hw_guard) = self.enter_hardware_op() else {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon is shutting down or activation blocks deferred base profile persistence",
+            ));
+        };
         if self
             .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()

@@ -2526,12 +2526,14 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
-            self.mark_startup_degraded(false);
             self.set_activation_pending(false);
-            self.facade.mark_running(false);
-            if applied_profile && !self.is_vendor_unsupported() {
+            let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
+            self.facade.mark_running(start_degraded);
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
         }
         tracing::info!(
@@ -3206,9 +3208,11 @@ impl LiveUccdBackend {
                 release_resuming_if_superseded();
                 return;
             }
-            if applied_profile && !self.is_vendor_unsupported() {
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
             let _ = self
@@ -3301,8 +3305,11 @@ impl LiveUccdBackend {
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {
                 applied_profile = self.reconcile_power_state_checked(true, true);
-                if applied_profile && !self.is_vendor_unsupported() {
-                    let _ = self.facade.mark_reconciled();
+                if applied_profile
+                    && !self.is_vendor_unsupported()
+                    && self.facade.mark_reconciled().is_ok()
+                {
+                    self.mark_startup_degraded(false);
                 }
             }
             if !applied_profile {
