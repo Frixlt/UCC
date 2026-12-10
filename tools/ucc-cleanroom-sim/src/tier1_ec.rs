@@ -444,8 +444,14 @@ impl Tier1EcModel {
 
         if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
             self.pending_ramfan_magic_0 = effective_next == 0xFD;
+            if !self.pending_ramfan_magic_0 && !self.pending_ramfan_magic_1 {
+                self.pending_ramfan_trigger = None;
+            }
         } else if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
             self.pending_ramfan_magic_1 = effective_next == 0xC9;
+            if !self.pending_ramfan_magic_0 && !self.pending_ramfan_magic_1 {
+                self.pending_ramfan_trigger = None;
+            }
         } else if is_latched_factory_trigger {
             self.pending_ramfan_trigger = Some(effective_next);
         } else if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
