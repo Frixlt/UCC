@@ -814,6 +814,10 @@ impl LightbarController {
         }
         if !self.has_lid_logo {
             self.pending_lid_logo_off = false;
+            if !self.pending_front_off {
+                self.last_ok = true;
+                self.last_error.clear();
+            }
             return Ok(());
         }
         if let Err(e) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
@@ -949,6 +953,11 @@ impl LightbarController {
             )));
         }
         if !self.has_lid_logo {
+            self.pending_lid_logo_off = false;
+            if !self.pending_front_off {
+                self.last_ok = true;
+                self.last_error.clear();
+            }
             return Ok(());
         }
         let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
@@ -1141,6 +1150,10 @@ impl LightbarController {
                     }
                 } else {
                     self.pending_lid_logo_off = false;
+                    if !self.pending_front_off {
+                        self.last_ok = true;
+                        self.last_error.clear();
+                    }
                 }
             }
             self.lid_closed = true;
@@ -1446,8 +1459,8 @@ impl LightbarController {
         self.active_animation = prof.mode;
         self.base_color = self.resolve_color();
         if !self.pending_front_off
-            && !(self.lid_logo_probe_failed
-                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+            && !self.pending_lid_logo_off
+            && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
         {
             self.last_ok = true;
             self.last_error.clear();
@@ -1798,8 +1811,8 @@ impl LightbarController {
             return Err(err);
         }
         if !self.pending_front_off
-            && !(self.lid_logo_probe_failed
-                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+            && !self.pending_lid_logo_off
+            && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
         {
             self.last_ok = true;
             self.last_error.clear();
