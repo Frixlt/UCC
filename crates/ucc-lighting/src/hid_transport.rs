@@ -1051,8 +1051,13 @@ impl UniwillHidTransport {
                     Ok((Some(fresh), new_epoch))
                         if fresh.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE =>
                     {
-                        state.cached_dev = Some(Some(Arc::new(fresh.clone())));
-                        state.cached_enum_epoch = new_epoch;
+                        let same_device = fresh.path == dev.path
+                            && fresh.vendor_id == dev.vendor_id
+                            && fresh.product_id == dev.product_id;
+                        if !same_device {
+                            state.invalidate();
+                        }
+                        state.set_cached_dev(Some(Arc::new(fresh.clone())), new_epoch, self);
                         fresh
                     }
                     _ => dev.clone(),

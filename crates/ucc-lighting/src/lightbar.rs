@@ -928,6 +928,9 @@ impl LightbarController {
         let Some(logo) = self.config.lid_logo else {
             return Ok(());
         };
+        if self.caps.is_none() || self.detect_failed || self.lid_logo_probe_failed {
+            self.discover();
+        }
         if self.detect_failed || self.lid_logo_probe_failed {
             return Err(LightingError::Io(std::io::Error::other(
                 self.last_error.clone(),
@@ -941,6 +944,23 @@ impl LightbarController {
             self.last_ok = false;
             self.last_error = e.to_string();
             return Err(e);
+        }
+        if !on && self.transport.lid_logo_off_extinguishes_front() {
+            // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` (`stop_fx`), which
+            // extinguishes the front bar; invalidate dedup caches and restore an active
+            // front animation immediately.
+            let prev_front_color = self.last_written_color;
+            self.last_written_brightness = None;
+            self.last_written_color = None;
+            if self.config.managed && self.animating {
+                let front_br = self.current_profile().brightness_val;
+                if front_br > 0 {
+                    self.write_brightness_result(front_br)?;
+                    if let Some(front_rgb) = prev_front_color {
+                        self.write_color_result(front_rgb)?;
+                    }
+                }
+            }
         }
         self.pending_lid_logo_off = false;
         self.last_ok = true;
@@ -1002,6 +1022,7 @@ impl LightbarController {
         if self.config.managed || self.pending_front_off {
             self.config.managed = false;
             if self.caps.is_some() {
+                self.pending_front_off = true;
                 if let Err(e) = self.write_color_result(RgbColor::BLACK) {
                     front_err = Some(e);
                 } else if let Err(e) = self.write_brightness_result(0) {
@@ -1009,6 +1030,13 @@ impl LightbarController {
                 } else {
                     self.pending_front_off = false;
                 }
+            } else if self.detect_failed {
+                self.pending_front_off = true;
+                front_err = Some(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            } else {
+                self.pending_front_off = false;
             }
         }
         let mut logo_err = None;
@@ -1311,10 +1339,16 @@ impl LightbarController {
         {
             return Ok(false);
         }
-        if self.caps.is_none() {
+        if self.caps.is_none() || self.detect_failed {
             self.discover();
         }
         if self.caps.is_none() {
+            if self.detect_failed {
+                self.last_ok = false;
+                return Err(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            }
             self.last_ok = false;
             self.last_error = "Lightbar hardware unavailable".into();
             return Err(LightingError::Unavailable);
@@ -1322,8 +1356,12 @@ impl LightbarController {
 
         self.active_animation = prof.mode;
         self.base_color = self.resolve_color();
-        self.last_ok = true;
-        self.last_error.clear();
+        if !(self.lid_logo_probe_failed
+            && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+        {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
 
         self.last_written_color = None;
         self.consecutive_anim_errors = 0;
@@ -1665,8 +1703,12 @@ impl LightbarController {
         if let Some(err) = first_err {
             return Err(err);
         }
-        self.last_ok = true;
-        self.last_error.clear();
+        if !(self.lid_logo_probe_failed
+            && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+        {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
         Ok(())
     }
 
@@ -1730,20 +1772,29 @@ impl LightbarController {
             prof.mode,
             LightbarAnimation::Flash | LightbarAnimation::PulseOff
         );
-        if self.caps.is_none() {
+        if self.caps.is_none()
+            || self.detect_failed
+            || (self.lid_logo_probe_failed
+                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+        {
             self.discover();
+        }
+        if self.caps.is_none() {
+            if self.detect_failed {
+                self.last_ok = false;
+                return Err(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            }
+            self.last_ok = false;
+            self.last_error = "Lightbar hardware unavailable".into();
+            return Err(LightingError::Unavailable);
         }
         let lid_logo_probe_err = (self.lid_logo_probe_failed
             && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
             .then(|| self.last_error.clone());
         self.last_ok = true;
         self.last_error.clear();
-
-        if self.caps.is_none() {
-            self.last_ok = false;
-            self.last_error = "Lightbar hardware unavailable".into();
-            return Err(LightingError::Unavailable);
-        }
 
         let idle_color = if prof.enabled && !self.flash_off {
             pre_resolved.unwrap_or_else(|| self.resolve_color())
@@ -2439,6 +2490,200 @@ mod tests {
         assert!(
             transport.color_writes.lock().unwrap().is_empty(),
             "front lightbar must not write idle color when enabled=false"
+        );
+    }
+
+    #[test]
+    fn w18_03_04_05_06_lightbar_shutdown_retry_reprobe_and_lid_open_anim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct W18Transport {
+            fail_detect: AtomicBool,
+            fail_has_lid_logo: AtomicBool,
+            fail_front: AtomicBool,
+            color_writes: Mutex<Vec<RgbColor>>,
+            brightness_writes: Mutex<Vec<u32>>,
+            lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
+        }
+
+        impl LightingTransport for W18Transport {
+            fn detect_keyboard(
+                &self,
+            ) -> Result<Option<crate::transport::KeyboardCapabilities>, LightingError> {
+                Ok(None)
+            }
+            fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+                Err(LightingError::Unavailable)
+            }
+            fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+                Ok(Vec::new())
+            }
+            fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Err(LightingError::Unavailable)
+            }
+            fn detect_lightbar(
+                &self,
+            ) -> Result<Option<crate::transport::LightbarCapabilities>, LightingError> {
+                if self.fail_detect.load(Ordering::Acquire) {
+                    return Err(LightingError::Io(std::io::Error::other(
+                        "transient detect failure",
+                    )));
+                }
+                Ok(Some(crate::transport::LightbarCapabilities {
+                    zones: 1,
+                    max_brightness: 255,
+                }))
+            }
+            fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+                if self.fail_front.load(Ordering::Acquire) {
+                    return Err(LightingError::Io(std::io::Error::other(
+                        "transient front error",
+                    )));
+                }
+                self.color_writes.lock().unwrap().push(rgb);
+                Ok(())
+            }
+            fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+                if self.fail_front.load(Ordering::Acquire) {
+                    return Err(LightingError::Io(std::io::Error::other(
+                        "transient front error",
+                    )));
+                }
+                self.brightness_writes.lock().unwrap().push(brightness);
+                Ok(())
+            }
+            fn has_lid_logo(&self) -> Result<bool, LightingError> {
+                if self.fail_has_lid_logo.load(Ordering::Acquire) {
+                    return Err(LightingError::Io(std::io::Error::other(
+                        "transient lid logo probe error",
+                    )));
+                }
+                Ok(true)
+            }
+            fn write_lid_logo(
+                &self,
+                enabled: bool,
+                rgb: RgbColor,
+                brightness: u8,
+            ) -> Result<(), LightingError> {
+                self.lid_logo_writes
+                    .lock()
+                    .unwrap()
+                    .push((enabled, rgb, brightness));
+                Ok(())
+            }
+            fn lid_logo_off_extinguishes_front(&self) -> bool {
+                true
+            }
+        }
+
+        // 1. W18-03: shutdown() preserves pending_front_off on transient I/O error so retry succeeds.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": { "ac": { "enabled": true, "brightness_val": 180 } }
+        }))
+        .unwrap();
+        transport.fail_front.store(true, Ordering::Release);
+        assert!(ctrl.shutdown().is_err());
+        assert!(
+            ctrl.pending_front_off,
+            "shutdown error must set pending_front_off"
+        );
+        transport.fail_front.store(false, Ordering::Release);
+        transport.color_writes.lock().unwrap().clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_front_off);
+        assert_eq!(
+            transport.color_writes.lock().unwrap().as_slice(),
+            &[RgbColor::BLACK],
+            "retried shutdown must turn front lightbar off"
+        );
+
+        // 2. W18-04: lid_logo_probe_failed recovers on set_lid_closed(false) / apply_idle_result_with_color
+        // and trigger_result() does not blank last_error while lid_logo_probe_failed is set.
+        let transport = Arc::new(W18Transport::default());
+        transport.fail_has_lid_logo.store(true, Ordering::Release);
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        let err = ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": { "ac": { "enabled": true, "brightness_val": 180 } },
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }));
+        assert!(matches!(err, Err(LightingError::Io(_))));
+        assert!(ctrl.lid_logo_probe_failed);
+        assert!(ctrl.trigger_result(true).unwrap());
+        assert!(
+            !ctrl.last_error.is_empty(),
+            "trigger_result must not blank lid_logo_probe_failed error"
+        );
+        // Once probe recovers, lid-open re-probes and succeeds.
+        ctrl.animating = false;
+        ctrl.lid_closed = true;
+        transport.fail_has_lid_logo.store(false, Ordering::Release);
+        ctrl.set_lid_closed(false).unwrap();
+        assert!(!ctrl.lid_logo_probe_failed);
+        assert!(ctrl.has_lid_logo);
+
+        // 3. W18-05: opening lid during active front animation on 048D:7001 restores front brightness/color.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": { "ac": { "enabled": true, "brightness_val": 180 } },
+            "lid_logo": { "enabled": false }
+        }))
+        .unwrap();
+        ctrl.set_lid_closed(true).unwrap();
+        assert!(ctrl.trigger_result(true).unwrap());
+        assert!(ctrl.is_animating());
+        transport.color_writes.lock().unwrap().clear();
+        transport.brightness_writes.lock().unwrap().clear();
+        ctrl.set_lid_closed(false).unwrap();
+        assert_eq!(
+            ctrl.last_written_brightness,
+            Some(180),
+            "opening lid during front animation on 048D:7001 must restore front brightness"
+        );
+        assert!(
+            !transport.brightness_writes.lock().unwrap().is_empty(),
+            "opening lid during front animation on 048D:7001 must re-send front brightness"
+        );
+        assert!(
+            !transport.color_writes.lock().unwrap().is_empty(),
+            "opening lid during front animation on 048D:7001 must restore front color"
+        );
+
+        // 4. W18-06: detect_lightbar() I/O failure is preserved as LightingError::Io, not masked as Unavailable.
+        let transport = Arc::new(W18Transport::default());
+        transport.fail_detect.store(true, Ordering::Release);
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        let cfg_err = ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": { "ac": { "enabled": true, "brightness_val": 180 } }
+        }));
+        assert!(
+            matches!(cfg_err, Err(LightingError::Io(_))),
+            "detect_lightbar I/O error in configure must not be masked as Unavailable, got {cfg_err:?}"
+        );
+        let trig_err = ctrl.trigger_result(true);
+        assert!(
+            matches!(trig_err, Err(LightingError::Io(_))),
+            "detect_lightbar I/O error in trigger_result must not be masked as Unavailable, got {trig_err:?}"
         );
     }
 }

@@ -356,6 +356,7 @@ impl From<&WinHidDeviceRecord> for CachedHidMeta {
 /// Windows USB HID [`HidDeviceTransport`] backed by [`WinHidSysApi`].
 pub struct WindowsHidTransport {
     sys: Arc<dyn WinHidSysApi>,
+    enumerate_lock: Mutex<()>,
     device_cache: Mutex<BTreeMap<String, CachedHidMeta>>,
 }
 
@@ -363,11 +364,30 @@ impl WindowsHidTransport {
     pub fn new(sys: Arc<dyn WinHidSysApi>) -> Self {
         Self {
             sys,
+            enumerate_lock: Mutex::new(()),
             device_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn refresh_cache(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+    fn lookup_cached_field<T: Copy>(
+        cache: &BTreeMap<String, CachedHidMeta>,
+        path: &str,
+        extract: &impl Fn(CachedHidMeta) -> T,
+    ) -> Option<T> {
+        cache
+            .get(path)
+            .or_else(|| {
+                if path.bytes().any(|b| b.is_ascii_uppercase()) {
+                    cache.get(&path.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .copied()
+            .map(extract)
+    }
+
+    fn refresh_cache_locked(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
         let mut records = self.sys.enumerate_hid_devices()?;
         let mut cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
@@ -376,6 +396,14 @@ impl WindowsHidTransport {
             cache.insert(rec.path.clone(), CachedHidMeta::from(&*rec));
         }
         Ok(records)
+    }
+
+    fn refresh_cache(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+        let _enum_guard = self
+            .enumerate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache_locked()
     }
 
     fn invalidate_cache(&self) {
@@ -390,23 +418,23 @@ impl WindowsHidTransport {
         path: &str,
         extract: impl Fn(CachedHidMeta) -> T,
     ) -> Result<T, LightingError> {
-        if let Some(val) = {
+        {
             let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .get(path)
-                .or_else(|| {
-                    if path.bytes().any(|b| b.is_ascii_uppercase()) {
-                        cache.get(&path.to_ascii_lowercase())
-                    } else {
-                        None
-                    }
-                })
-                .copied()
-                .map(&extract)
-        } {
-            return Ok(val);
+            if let Some(val) = Self::lookup_cached_field(&cache, path, &extract) {
+                return Ok(val);
+            }
         }
-        let records = self.refresh_cache()?;
+        let _enum_guard = self
+            .enumerate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = Self::lookup_cached_field(&cache, path, &extract) {
+                return Ok(val);
+            }
+        }
+        let records = self.refresh_cache_locked()?;
         records
             .iter()
             .find(|r| r.path.eq_ignore_ascii_case(path))
@@ -1400,5 +1428,93 @@ mod tests {
             "expected Io(NotFound) for mismatched VID/PID, got {mismatch_err:?}"
         );
         assert_eq!(open_calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn w18_01_concurrent_resolve_field_and_enumerate_are_serialized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        struct SerializedEnumSys {
+            active_enums: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            enum_calls: AtomicUsize,
+            device: WinHidDeviceRecord,
+        }
+
+        impl WinHidSysApi for SerializedEnumSys {
+            fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+                let prev = self.active_enums.fetch_add(1, Ordering::AcqRel);
+                let cur = prev + 1;
+                self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+                self.enum_calls.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.active_enums.fetch_sub(1, Ordering::AcqRel);
+                Ok(vec![self.device.clone()])
+            }
+
+            fn set_feature_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+                Ok(())
+            }
+
+            fn set_output_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+                Ok(())
+            }
+
+            fn get_feature_report(
+                &self,
+                _path: &str,
+                _buf: &mut [u8],
+            ) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let sys = Arc::new(SerializedEnumSys {
+            active_enums: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            enum_calls: AtomicUsize::new(0),
+            device: WinHidDeviceRecord {
+                path: r"\\?\hid#vid_048d&pid_600b#1".into(),
+                vendor_id: 0x048D,
+                product_id: 0x600B,
+                version_number: 1,
+                usage_page: 0xFF89,
+                usage: 0x00CC,
+                feature_report_byte_length: 9,
+                output_report_byte_length: 65,
+            },
+        });
+        let transport = Arc::new(WindowsHidTransport::new(Arc::clone(&sys) as _));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let t1 = {
+            let tr = Arc::clone(&transport);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                tr.send_feature_report(
+                    r"\\?\hid#vid_048d&pid_600b#1",
+                    &[0x08, 0x02, 1, 5, 50, 0, 0, 0],
+                )
+            })
+        };
+        let t2 = {
+            let tr = Arc::clone(&transport);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                tr.enumerate_devices()
+            })
+        };
+
+        t1.join().unwrap().unwrap();
+        let devs = t2.join().unwrap().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(
+            sys.max_concurrent.load(Ordering::Acquire),
+            1,
+            "WindowsHidTransport must serialize enumerate_hid_devices across resolve_field and enumerate_devices"
+        );
     }
 }
