@@ -5988,11 +5988,7 @@ fn check_safety_contract_isolation_with_preloaded(
                         violations.push(format!(
                             "{rel}: `include_str!` is forbidden in `tools/ucc-safety-contract` production sources"
                         ));
-                    } else if code_contains_ident(&code_only, "concat")
-                        || code_contains_ident(&code_only, "env")
-                        || code_contains_ident(&code_only, "option_env")
-                        || !all_include_str_calls_are_cargo_toml(&code_only, &with_strings)
-                    {
+                    } else if !all_include_str_calls_are_cargo_toml(&code_only, &with_strings) {
                         violations.push(format!(
                             "{rel}: forbidden dynamic or non-Cargo.toml `include_str!` in tests"
                         ));

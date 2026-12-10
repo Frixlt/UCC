@@ -44,10 +44,6 @@ thread_local! {
     static CURRENT_WORKER_DOMAIN: Cell<Option<HardwareDomain>> = const { Cell::new(None) };
 }
 
-thread_local! {
-    static WORKER_P0_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 #[derive(Debug)]
 pub(crate) struct FenceState {
     /// Atomically packs `(OwnershipState tag, p0_latch bit, 61-bit epoch)` (`F-02`).
@@ -305,7 +301,6 @@ impl HardwareArbiter {
                 continue;
             };
             let _in_flight_guard = InFlightGuard::new(in_flight);
-            WORKER_P0_RELEASED.with(|c| c.set(false));
             struct P0PendingGuard<'a> {
                 is_p0: bool,
                 fence: &'a FenceState,
@@ -313,7 +308,7 @@ impl HardwareArbiter {
             }
             impl Drop for P0PendingGuard<'_> {
                 fn drop(&mut self) {
-                    if self.is_p0 && !WORKER_P0_RELEASED.with(|c| c.replace(false)) {
+                    if self.is_p0 {
                         self.fence.p0_pending[self.dom_idx].fetch_sub(1, Ordering::AcqRel);
                     }
                 }
@@ -385,7 +380,7 @@ impl HardwareArbiter {
         timeout: Duration,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let start = std::time::Instant::now(); // CLOCK_HYGIENE: RealClock adapter
+        let mut remaining = timeout;
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -422,13 +417,12 @@ impl HardwareArbiter {
             if all_idle {
                 return true;
             }
-            let now = std::time::Instant::now(); // CLOCK_HYGIENE: RealClock adapter
-            let elapsed = now.saturating_duration_since(start);
-            if elapsed >= timeout {
+            if remaining.is_zero() {
                 return false;
             }
-            let remaining = timeout.saturating_sub(elapsed);
-            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            let step = remaining.min(Duration::from_millis(1));
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
         }
     }
 
@@ -460,10 +454,7 @@ impl HardwareArbiter {
                         stopped_domain = Some(domain);
                         break;
                     }
-                    if q.total_len() > 0
-                        || exec.in_flight.load(Ordering::SeqCst)
-                        || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
-                    {
+                    if q.total_len() > 0 || exec.in_flight.load(Ordering::SeqCst) {
                         busy_domain = Some(domain);
                         break;
                     }
@@ -707,13 +698,6 @@ impl HardwareArbiter {
                                 }
                             }
                         };
-                        // W20-08: Release `p0_pending` BEFORE clearing `in_flight` so
-                        // `InvP0PendingAccounting` holds before waking the caller or allowing
-                        // `claim_ownership()` to observe quiescence.
-                        if priority == ArbiterPriority::P0Safety {
-                            fence.p0_pending[dom_idx].fetch_sub(1, Ordering::AcqRel);
-                            WORKER_P0_RELEASED.with(|c| c.set(true));
-                        }
                         // R3-1 / F-02: Only clear `in_flight` on the worker execution path
                         // (`Ok(token)`) so external `QueuedTask::cancel()` calls never clobber
                         // an active task's quiescence flag.
