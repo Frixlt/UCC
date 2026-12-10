@@ -1091,7 +1091,7 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     transport.set_heartbeat_fault(None);
 
     // 3. write_tcc_reg_compat: EACCES triggers claim + retry; retry PermissionDenied preserves lease,
-    //    while retry ESTALE invalidates it.
+    // while retry ESTALE invalidates lease.
     transport.set_reg(uwcc_ec_reg::TCC_OFFSET_C, 10);
     transport.queue_write_faults(
         uwcc_ec_reg::TCC_OFFSET_C,

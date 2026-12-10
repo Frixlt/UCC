@@ -2485,3 +2485,875 @@ fn w16_02_dispatch_set_active_profile_promotes_persist_outcome_unknown() {
         resp.outcome
     );
 }
+
+#[test]
+fn w17_01_restore_snapshot_preserves_valid_prev_lease_when_failed_upsert_expired() {
+    let mgr = LeaseManager::default();
+    let boot_id = [0x17; 16];
+    let t0_awake = 1_000_000_000u64;
+    let t0_boot = BootTimestamp {
+        boot_id,
+        boot_ns: 1_000_000_000,
+    };
+
+    // Acquire long-lived Lease A (60s TTL).
+    let (lease_a, prev_a) = mgr
+        .acquire_with_previous(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: admin_auth().principal,
+                session: None,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: false,
+                is_active_console: true,
+                payload: json!({ "profile_id": "profile_a" }),
+            },
+            t0_awake,
+        )
+        .expect("acquire lease A");
+    assert!(prev_a.is_none());
+
+    // Upsert short-TTL Lease B (10ms TTL) replacing Lease A.
+    let (_lease_b, snap_a) = mgr
+        .acquire_with_previous(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: admin_auth().principal,
+                session: None,
+                ttl_ms: Some(10),
+                revoke_on_power_state_change: false,
+                is_active_console: true,
+                payload: json!({ "profile_id": "profile_b" }),
+            },
+            t0_awake + 1_000_000,
+        )
+        .expect("upsert lease B");
+    let snap_a = snap_a.expect("upsert must return snapshot of Lease A");
+
+    // Hardware I/O takes 25ms (> Lease B's 10ms TTL) and fails; caller rolls back Lease A.
+    let t_post_io_awake = t0_awake + 26_000_000;
+    let t_post_io_boot = BootTimestamp {
+        boot_id,
+        boot_ns: t0_boot.boot_ns + 26_000_000,
+    };
+    mgr.restore_snapshot_at_dual(snap_a, t_post_io_awake, t_post_io_boot);
+
+    let eff = mgr
+        .effective_lease_dual(&LeaseResource::TempProfile, t_post_io_awake, t_post_io_boot)
+        .expect("valid Lease A must be restored even after short-TTL Lease B expired during I/O");
+    assert_eq!(eff.lease_id, lease_a.lease_id);
+    assert_eq!(eff.payload, json!({ "profile_id": "profile_a" }));
+}
+
+#[test]
+fn w17_02_03_tx_owned_unknown_epoch_claims_phase2_and_never_hijacks_external_durability() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{HardwareDomain, StateSnapshot};
+
+    struct NoopAppliedStep;
+    impl TxStep for NoopAppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w17_noop")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    // W17-03: External durability_unknown=true with TransitionStatus::Converged must NOT be hijacked
+    // by a subsequent ProfileTxEngine unknown-outcome path and then cleared on a durable commit.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx.jsonl")));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    store.commit_transition(|st| {
+        st.applied.durability_unknown = true;
+        *st.transition_status = ucc_daemon_core::state::TransitionStatus::Converged;
+    });
+    let engine = ProfileTxEngine::new(Arc::clone(&store), journal);
+
+    let res_rec = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::RecoveryRequired {
+            reason: "simulated recovery required".to_string(),
+        },
+    );
+    assert!(matches!(res_rec.outcome, TxOutcome::Unknown));
+
+    let res_ok = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res_ok.outcome, TxOutcome::Committed));
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine must not hijack and clear externally latched durability_unknown"
+    );
+}
+
+#[test]
+fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already_latched() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::state::TransitionStatus;
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{CapabilityRegistry, HardwareDomain};
+
+    struct NoopAppliedStep;
+    impl TxStep for NoopAppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w19_noop")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    struct ExpiringFanCurvePort {
+        clock: Arc<MockDeterministicClock>,
+    }
+    impl ActionHardwarePort for ExpiringFanCurvePort {
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => {
+                    self.clock.advance_awake(Duration::from_millis(25));
+                    self.clock.advance_boot(Duration::from_millis(25));
+                    Ok(json!({ "ok": true }))
+                }
+                CoreCommand::RevertFanProfiles => Err(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "simulated revert failure producing PartiallyApplied",
+                )),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w19_01_tx.jsonl")));
+    let sidecar_dir = tmp.path().join("sidecar_dir");
+    std::fs::create_dir_all(&sidecar_dir).expect("create sidecar dir");
+    let sidecar_path = sidecar_dir.join("idem.json");
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x19; 16],
+        1_000_000_000,
+        1_000_000_000,
+        1_000_000_000,
+    ));
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), journal);
+
+    // Step 1: ProfileTxEngine latches durability_unknown = true and owns unknown_outcome_epoch E.
+    let res_rec = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::RecoveryRequired {
+            reason: "simulated recovery required".to_string(),
+        },
+    );
+    assert!(matches!(res_rec.outcome, TxOutcome::Unknown));
+    let epoch_owned_by_engine = store.load().unknown_outcome_epoch;
+    assert!(store.load().applied.durability_unknown);
+    assert!(epoch_owned_by_engine > 0);
+
+    // Step 2: Attach sidecar, then replace its parent directory with a regular file so commit_completed fails.
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::new(ExpiringFanCurvePort {
+            clock: Arc::clone(&clock),
+        }),
+    )
+    .with_idempotency_store(&sidecar_path)
+    .expect("attach sidecar store");
+
+    std::fs::remove_dir_all(&sidecar_dir).expect("remove sidecar dir");
+    std::fs::write(&sidecar_dir, b"not a dir").expect("replace sidecar dir with file");
+
+    let mut env = make_env(
+        1901,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(10),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env.request.idempotency_key = Some("w19-01-idem-key".to_string());
+    let resp = exec.execute(env);
+    assert!(
+        matches!(resp.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "expected PartiallyApplied from post-IO reconcile failure, got {:?}",
+        resp.outcome
+    );
+
+    let snap = store.load();
+    assert!(snap.applied.durability_unknown);
+    assert_eq!(snap.transition_status, TransitionStatus::Unknown);
+    assert!(
+        snap.unknown_outcome_epoch > epoch_owned_by_engine,
+        "sidecar persist failure must advance unknown_outcome_epoch even when durability_unknown was already latched (before={epoch_owned_by_engine}, after={})",
+        snap.unknown_outcome_epoch
+    );
+
+    // Step 3: ProfileTxEngine completing a durable commit must NOT clear the external sidecar latch.
+    let res_ok = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res_ok.outcome, TxOutcome::Committed));
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine must not clear external sidecar durability_unknown latch"
+    );
+}
+
+#[test]
+fn w20_01_phase2_journal_intent_failure_downgrades_converged_to_partial_degraded() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{HardwareDomain, TransitionStatus};
+
+    struct OkStep;
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w20_01")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w20_01.jsonl")));
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    let r1 = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(r1.outcome, TxOutcome::Committed));
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
+
+    journal.set_inject_enospc(true);
+    let r2 = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(r2.outcome, TxOutcome::RolledBack));
+    assert!(r2.durability_unknown);
+    let snap = store.load();
+    assert!(snap.applied.durability_unknown);
+    assert_eq!(
+        snap.transition_status,
+        TransitionStatus::PartialDegraded,
+        "Phase 2 intent-write failure must downgrade Converged to PartialDegraded when latching durability_unknown"
+    );
+}
+
+#[test]
+fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
+    use std::sync::Barrier;
+    use ucc_daemon_core::CapabilityRegistry;
+
+    struct DualThreadPort {
+        clock: Arc<MockDeterministicClock>,
+        b_entered: Arc<Barrier>,
+        a_done: Arc<Barrier>,
+    }
+    impl ActionHardwarePort for DualThreadPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.b_entered.wait();
+            self.a_done.wait();
+            Err(ActionError::non_retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "clean pre-mutation display reject",
+            ))
+        }
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => {
+                    self.clock.advance_awake(Duration::from_millis(25));
+                    self.clock.advance_boot(Duration::from_millis(25));
+                    Ok(json!({ "ok": true }))
+                }
+                CoreCommand::RevertFanProfiles => Err(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "simulated revert failure",
+                )),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sidecar_dir = tmp.path().join("sidecar_dir");
+    std::fs::create_dir_all(&sidecar_dir).expect("create dir");
+    let sidecar_path = sidecar_dir.join("idem.json");
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x20; 16],
+        1_000_000_000,
+        1_000_000_000,
+        1_000_000_000,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let b_entered = Arc::new(Barrier::new(2));
+    let a_done = Arc::new(Barrier::new(2));
+    let exec = Arc::new(
+        ActionExecutor::with_hardware_port(
+            Arc::clone(&store),
+            Arc::new(LeaseManager::default()),
+            arbiter,
+            Arc::new(CapabilityRegistry::default()),
+            Arc::new(EventBus::new()),
+            Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+            false,
+            Arc::new(DualThreadPort {
+                clock: Arc::clone(&clock),
+                b_entered: Arc::clone(&b_entered),
+                a_done: Arc::clone(&a_done),
+            }),
+        )
+        .with_idempotency_store(&sidecar_path)
+        .expect("attach sidecar"),
+    );
+
+    std::fs::remove_dir_all(&sidecar_dir).expect("remove dir");
+    std::fs::write(&sidecar_dir, b"not a dir").expect("replace with file");
+
+    let snap_epoch_before = store.load().unknown_outcome_epoch;
+    let exec_b = Arc::clone(&exec);
+    let handle_b = std::thread::spawn(move || {
+        exec_b.execute(make_env(
+            2003,
+            admin_auth(),
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+        ))
+    });
+
+    // Wait until Thread B has snapshotted prev_unknown and entered set_display_brightness.
+    b_entered.wait();
+
+    let mut env_a = make_env(
+        2002,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(10),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env_a.request.idempotency_key = Some("w20-02-key".to_string());
+    let resp_a = exec.execute(env_a);
+    assert!(matches!(
+        resp_a.outcome,
+        ActionOutcome::PartiallyApplied { .. }
+    ));
+    assert!(
+        store.load().unknown_outcome_epoch > snap_epoch_before,
+        "snapshot unknown_outcome_epoch must still advance for ProfileTxEngine isolation"
+    );
+
+    // Release Thread B now that Thread A's sidecar persist failure has committed.
+    a_done.wait();
+    let resp_b = handle_b.join().expect("thread B join");
+    assert!(
+        matches!(resp_b.outcome, ActionOutcome::Rejected { .. }),
+        "concurrent unrelated action must stay Rejected rather than being falsely promoted to OutcomeUnknown, got {:?}",
+        resp_b.outcome
+    );
+}
+
+#[test]
+fn w20_08_p0_pending_released_before_in_flight_clear_and_claim_ownership() {
+    use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
+
+    let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+    arbiter.claim_ownership().expect("initial claim");
+    for _ in 0..32 {
+        let res = arbiter.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P0Safety,
+            None,
+            Duration::from_secs(1),
+            |_token| 42u32,
+        );
+        assert_eq!(res.expect("p0 task"), 42);
+        arbiter.claim_ownership().expect(
+            "claim_ownership immediately after P0Safety completion must observe p0_pending == 0",
+        );
+    }
+}
+
+#[test]
+fn w21_01_journal_dispatched_to_superseded_is_unresolved_fail_closed() {
+    use ucc_contracts::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
+    use ucc_daemon_core::{JournalTransactionGuard, TxJournal};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("w21_01_journal.jsonl");
+    let journal = TxJournal::new(&path);
+    let intent = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey::new("ec.w21_01"),
+        expected_resource_rev: 0,
+        baseline_value: ResourceValue::U64(0),
+        target_value: ResourceValue::U64(1),
+        state: WriteState::NotStarted,
+    };
+    let mut guard = JournalTransactionGuard::begin(&journal, 1, vec![intent]).expect("begin");
+    guard.mark_dispatched().expect("mark_dispatched");
+    guard
+        .finish_all_with_state(WriteState::Superseded)
+        .expect("finish superseded");
+
+    let report = TxJournal::new(&path).replay_and_recover().expect("replay");
+    assert!(
+        report.unresolved_tx_ids.contains(&1),
+        "Dispatched -> Superseded must fail closed as unresolved rather than rewriting to ConfirmedNotApplied"
+    );
+    let store = running_store();
+    let _engine = ucc_daemon_core::tx::ProfileTxEngine::new(
+        Arc::clone(&store),
+        Arc::new(TxJournal::new(&path)),
+    );
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine::new must latch durability_unknown on Dispatched -> Superseded recovery"
+    );
+}
+
+#[test]
+fn w22_01_tx_engine_fails_closed_after_u64_max_without_wraparound() {
+    use ucc_contracts::{
+        CasOutcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
+    };
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::HardwareDomain;
+
+    struct OkStep;
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w22_01")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w22_01.jsonl")));
+    journal
+        .append_durable(
+            u64::MAX - 1,
+            &JournalEntry {
+                op_id: OpId(1),
+                resource: ResourceKey::new("ec.w22_01"),
+                expected_resource_rev: 0,
+                baseline_value: ResourceValue::U64(0),
+                target_value: ResourceValue::U64(1),
+                state: WriteState::ConfirmedApplied,
+            },
+        )
+        .expect("seed u64::MAX - 1");
+
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    // ReadOnlyPreview must not consume the final u64::MAX tx_id.
+    let preview = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: true,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(preview.outcome, TxOutcome::RolledBack));
+    assert_eq!(preview.tx_id, 0);
+
+    // First real execution consumes u64::MAX cleanly.
+    let at_max = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(at_max.outcome, TxOutcome::Committed));
+    assert_eq!(at_max.tx_id, u64::MAX);
+
+    // Next execution must fail closed instead of wrapping tx_id to 0.
+    let exhausted = engine.execute(
+        TxRequest {
+            generation: 3,
+            expected_resource_rev: 0,
+            now_awake_ns: 3_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "performance".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(exhausted.outcome, TxOutcome::Unknown));
+    assert_eq!(exhausted.tx_id, 0);
+    assert!(exhausted.durability_unknown);
+    assert!(exhausted.mode_reapply_pending);
+    assert!(store.load().applied.durability_unknown);
+
+    let replay = journal.replay_and_recover().expect("replay");
+    assert_eq!(replay.max_tx_id, u64::MAX);
+    assert!(replay.unresolved_tx_ids.is_empty());
+}
+
+#[test]
+fn w22_02_temp_fan_release_uses_internal_reconciler_auth_for_privileged_fallback() {
+    use ucc_daemon_core::CapabilityRegistry;
+
+    #[derive(Default)]
+    struct AuthCheckingFanPort {
+        calls: Mutex<Vec<(String, CallerPrincipal, PrivilegeLevel, bool)>>,
+    }
+
+    impl ActionHardwarePort for AuthCheckingFanPort {
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            auth: &AuthContext,
+            session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            let required = ActionPayload::Core(cmd.clone()).required_privilege();
+            if auth.granted < required {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::AuthDenied,
+                    format!("requires {:?}, got {:?}", required, auth.granted),
+                ));
+            }
+            let kind = match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => "apply_fan_profiles",
+                CoreCommand::RevertFanProfiles => "revert_fan_profiles",
+                _ => "other",
+            };
+            self.calls.lock().unwrap().push((
+                kind.to_string(),
+                auth.principal.clone(),
+                auth.granted,
+                session.is_some(),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x22; 16],
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let port = Arc::new(AuthCheckingFanPort::default());
+    let exec = ActionExecutor::with_hardware_port(
+        store,
+        Arc::new(LeaseManager::default()),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        clock,
+        false,
+        port.clone(),
+    );
+
+    let user_auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, Some(":1.1000".to_string())),
+        granted: PrivilegeLevel::Control,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
+    let user_session = SessionIdentity {
+        connection_id: ":1.1000".to_string(),
+        generation: 1,
+        principal: "uid:1000".to_string(),
+    };
+
+    // 1. Principal A (ManageHardware) acquires a TempFanCurves lease requiring ManageHardware
+    //    (contains a custom pump curve).
+    let priv_payload = json!({
+        "tableCPU": [{"temp": 50, "speed": 40}, {"temp": 90, "speed": 100}],
+        "tablePump": [{"temp": 50, "speed": 2}, {"temp": 80, "speed": 3}]
+    });
+    assert_eq!(
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: priv_payload.clone(),
+        })
+        .required_privilege(),
+        PrivilegeLevel::ManageHardware
+    );
+    let r1 = exec.execute(make_env(
+        2201,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: priv_payload,
+        }),
+        None,
+    ));
+    assert!(
+        matches!(r1.outcome, ActionOutcome::Applied { .. }),
+        "{r1:?}"
+    );
+
+    // 2. Principal B (Control) acquires a newer Control-level TempFanCurves lease.
+    let mut env2 = make_env(
+        2202,
+        user_auth.clone(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env2.session = Some(user_session.clone());
+    let r2 = exec.execute(env2);
+    let l2_id = match r2.outcome {
+        ActionOutcome::Applied { data, .. } => data["lease_id"].as_u64().expect("lease_id"),
+        other => panic!("expected Applied for L2, got {other:?}"),
+    };
+
+    // 3. Principal B (Control) releases L2 -> fallback to L1 (ManageHardware) must succeed
+    //    via lease_reconciler internal_auth rather than failing with AuthDenied.
+    let mut env3 = make_env(
+        2203,
+        user_auth,
+        ActionPayload::Core(CoreCommand::ReleaseLease { lease_id: l2_id }),
+        None,
+    );
+    env3.session = Some(user_session);
+    let r3 = exec.execute(env3);
+    assert!(
+        matches!(r3.outcome, ActionOutcome::Applied { .. }),
+        "ReleaseLease fallback to privileged TempFanCurves must use lease_reconciler auth, got {r3:?}"
+    );
+
+    let calls = port.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].0, "apply_fan_profiles");
+    assert_eq!(calls[2].1, CallerPrincipal::internal("lease_reconciler"));
+    assert_eq!(calls[2].2, PrivilegeLevel::ManageHardware);
+    assert!(
+        !calls[2].3,
+        "reconciler fallback must not attach releasing caller's session"
+    );
+}

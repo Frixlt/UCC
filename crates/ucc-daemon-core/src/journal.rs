@@ -427,7 +427,7 @@ impl TxJournal {
             let key = (*tx_id, entry.op_id.0);
             let is_mut = matches!(
                 entry.state,
-                WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+                WriteState::Dispatched | WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
             );
             match latest.entry(key) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {

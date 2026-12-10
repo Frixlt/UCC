@@ -385,13 +385,15 @@ impl ActionExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false)
+            .map(|_| ())
     }
 
+    /// Returns `Ok(true)` if `MAX_PASSES` was exhausted without converging (`degraded`), `Ok(false)` on clean convergence.
     pub(crate) fn reconcile_temp_fan_curves_io_locked(
         &self,
         degrade_on_error: bool,
         mut force_io: bool,
-    ) -> Result<(), ActionError> {
+    ) -> Result<bool, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
         let mut cur_now_boot = self.clock.boot_now();
@@ -414,7 +416,7 @@ impl ActionExecutor {
             if let Some(err) = pre_err {
                 if applied_any {
                     self.mark_reconcile_partial_degraded();
-                    return if degrade_on_error { Err(err) } else { Ok(()) };
+                    return if degrade_on_error { Err(err) } else { Ok(true) };
                 }
                 return Err(err);
             }
@@ -436,7 +438,7 @@ impl ActionExecutor {
                     });
                     self.event_bus.notify_stream(rev);
                 }
-                return Ok(());
+                return Ok(false);
             }
 
             let cmd = if let Some(eff) = next_fan.as_ref() {
@@ -453,7 +455,7 @@ impl ActionExecutor {
                 );
                 if applied_any {
                     self.mark_reconcile_partial_degraded();
-                    return if degrade_on_error { Err(err) } else { Ok(()) };
+                    return if degrade_on_error { Err(err) } else { Ok(true) };
                 }
                 return Err(err);
             };
@@ -470,7 +472,7 @@ impl ActionExecutor {
                     self.mark_reconcile_partial_degraded();
                 }
                 return if applied_any && !degrade_on_error {
-                    Ok(())
+                    Ok(true)
                 } else {
                     Err(err)
                 };
@@ -499,10 +501,10 @@ impl ActionExecutor {
                 maybe_mark_converged(st);
             });
             self.event_bus.notify_stream(rev);
-            return Ok(());
+            return Ok(false);
         }
         self.mark_reconcile_partial_degraded();
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn post_io_reconcile_temp_fan_locked(
@@ -521,13 +523,15 @@ impl ActionExecutor {
         {
             return false;
         }
-        let err = self
-            .reconcile_temp_fan_curves_io_locked(true, !committed_key)
-            .is_err();
+        let (err, degraded) = match self.reconcile_temp_fan_curves_io_locked(true, !committed_key) {
+            Ok(degraded) => (false, degraded),
+            Err(_) => (true, true),
+        };
         if err {
             self.mark_reconcile_partial_degraded();
         }
-        err || self.state_store.load().transition_status == TransitionStatus::PartialDegraded
+        err || degraded
+            || self.state_store.load().transition_status == TransitionStatus::PartialDegraded
     }
 
     pub(crate) fn commit_lease_resource_outcome(

@@ -27,8 +27,8 @@ type CancelCheckHook = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct ProfileTxEngine {
     state_store: Arc<StateStore>,
     journal: Arc<TxJournal>,
-    tx_lock: Mutex<()>,
-    next_tx_id: AtomicU64,
+    /// Serializes transactions and guards the monotonic next `tx_id` (`None` when `u64::MAX` is exhausted).
+    tx_lock: Mutex<Option<u64>>,
     latest_profile_gen: AtomicU64,
     p0_latch: AtomicBool,
     cancel_check: Option<CancelCheckHook>,
@@ -49,7 +49,7 @@ impl ProfileTxEngine {
                     let mut replay_owned_epoch = 0u64;
                     if !report.unresolved_tx_ids.is_empty() {
                         state_store.commit_transition(|st| {
-                            let claim = !st.has_latched_unknown();
+                            let claim = !st.has_latched_unknown() && !st.applied.durability_unknown;
                             st.applied.mode_reapply_pending = true;
                             st.applied.durability_unknown = true;
                             st.mark_unknown_outcome();
@@ -59,7 +59,7 @@ impl ProfileTxEngine {
                         });
                     }
                     match report.max_tx_id.checked_add(1) {
-                        Some(next) => (next.max(1), None, unresolved_res, replay_owned_epoch),
+                        Some(next) => (Some(next.max(1)), None, unresolved_res, replay_owned_epoch),
                         None => {
                             state_store.commit_transition(|st| {
                                 st.applied.mode_reapply_pending = true;
@@ -67,7 +67,7 @@ impl ProfileTxEngine {
                                 st.mark_unknown_outcome();
                             });
                             (
-                                u64::MAX,
+                                None,
                                 Some("journal tx_id space exhausted".to_owned()),
                                 unresolved_res,
                                 0u64,
@@ -81,14 +81,13 @@ impl ProfileTxEngine {
                         st.applied.durability_unknown = true;
                         st.mark_unknown_outcome();
                     });
-                    (1, Some(err.to_string()), BTreeSet::new(), 0u64)
+                    (Some(1), Some(err.to_string()), BTreeSet::new(), 0u64)
                 }
             };
         Self {
             state_store,
             journal,
-            tx_lock: Mutex::new(()),
-            next_tx_id: AtomicU64::new(start_tx_id),
+            tx_lock: Mutex::new(start_tx_id),
             latest_profile_gen: AtomicU64::new(initial_gen),
             p0_latch: AtomicBool::new(false),
             cancel_check: None,
@@ -145,19 +144,18 @@ impl ProfileTxEngine {
     where
         FP: FnOnce() -> PersistOutcome,
     {
-        let _tx_guard = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let tx_id = self.next_tx_id.fetch_add(1, Ordering::AcqRel);
+        let mut next_tx_id = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if req.read_only_preview {
             return self.early_rolled_back(
-                tx_id,
+                0,
                 false,
                 "rejected in ReadOnlyPreview mode (0 hardware writes)".to_string(),
             );
         }
         if let Some(ref err) = self.startup_journal_error {
             return TxExecutionReport {
-                tx_id,
+                tx_id: 0,
                 outcome: TxOutcome::Unknown,
                 superseded: false,
                 durability_unknown: true,
@@ -168,7 +166,7 @@ impl ProfileTxEngine {
         }
         if self.is_cancelled() {
             return self.early_rolled_back(
-                tx_id,
+                0,
                 false,
                 "cancelled before execution (p0_latch / cancellation; 0 hardware writes)"
                     .to_string(),
@@ -176,11 +174,29 @@ impl ProfileTxEngine {
         }
         if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
             return self.early_rolled_back(
-                tx_id,
+                0,
                 true,
                 "superseded before execution (0 hardware writes)".to_string(),
             );
         }
+        // W22-01: Allocate tx_id with checked arithmetic so u64::MAX never wraps to 0.
+        let Some(tx_id) = *next_tx_id else {
+            self.state_store.commit_transition(|st| {
+                st.applied.mode_reapply_pending = true;
+                st.applied.durability_unknown = true;
+                st.mark_unknown_outcome();
+            });
+            return TxExecutionReport {
+                tx_id: 0,
+                outcome: TxOutcome::Unknown,
+                superseded: false,
+                durability_unknown: true,
+                mode_reapply_pending: true,
+                entries: Vec::new(),
+                detail: "journal tx_id space exhausted (fail-closed)".to_string(),
+            };
+        };
+        *next_tx_id = tx_id.checked_add(1);
         self.latest_profile_gen
             .fetch_max(req.generation, Ordering::AcqRel);
 
@@ -261,7 +277,15 @@ impl ProfileTxEngine {
         if let Err(io_err) = batch_res {
             let mut pending = false;
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.durability_unknown = true;
+                self.claim_durability_unknown_if_latched(st, prev_dur);
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
                 pending = st.applied.mode_reapply_pending;
             });
             return TxExecutionReport {
@@ -381,6 +405,7 @@ impl ProfileTxEngine {
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
             let mut effective_dur_unknown = journal_write_degraded;
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.mode_reapply_pending = true;
                 st.applied.durability_unknown |= journal_write_degraded;
                 effective_dur_unknown = st.applied.durability_unknown;
@@ -388,7 +413,7 @@ impl ProfileTxEngine {
                     st.observed
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
-                self.mark_tx_unknown_outcome(st);
+                self.mark_tx_unknown_outcome(st, prev_dur);
             });
             return TxExecutionReport {
                 tx_id,
@@ -540,9 +565,10 @@ impl ProfileTxEngine {
             PersistOutcome::RecoveryRequired { reason } => {
                 self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
                 self.state_store.commit_transition(|st| {
+                    let prev_dur = st.applied.durability_unknown;
                     st.applied.mode_reapply_pending = true;
                     st.applied.durability_unknown = true;
-                    self.mark_tx_unknown_outcome(st);
+                    self.mark_tx_unknown_outcome(st, prev_dur);
                 });
                 TxExecutionReport {
                     tx_id,
@@ -754,6 +780,7 @@ impl ProfileTxEngine {
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         self.state_store.commit_transition(|st| {
+            let prev_dur = st.applied.durability_unknown;
             st.applied.mode_reapply_pending |= mode_reapply_pending;
             st.applied.durability_unknown |= journal_write_degraded;
             for dom in &degraded_domains {
@@ -765,8 +792,9 @@ impl ProfileTxEngine {
                     .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
             }
             match outcome {
-                TxOutcome::Unknown => self.mark_tx_unknown_outcome(st),
+                TxOutcome::Unknown => self.mark_tx_unknown_outcome(st, prev_dur),
                 TxOutcome::PartiallyApplied => {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
                     if matches!(
                         *st.transition_status,
                         TransitionStatus::Converged | TransitionStatus::InProgress
@@ -775,6 +803,7 @@ impl ProfileTxEngine {
                     }
                 }
                 TxOutcome::RolledBack | TxOutcome::Committed => {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
                     let thermal_unhealthy = matches!(
                         st.observed.thermal_safety,
                         crate::state::ThermalSafetyState::SensorInvalid

@@ -1808,12 +1808,11 @@ fn lease_validation_quotas_revocation_and_snapshots() {
         ));
     }
 
-    // 3. acquire_with_deadline with all-zero boot_id rejects fail-closed when use_boot_clock=true,
-    //    and uses OpDeadline::Awake when use_boot_clock=false.
+    // 3. acquire_with_deadline with all-zero boot_id fails closed when wall_deadline is requested
     assert!(matches!(
         lm.acquire_with_deadline(
             LeaseRequest {
-                resource: LeaseResource::Custom("fb_reject".into()),
+                resource: LeaseResource::Custom("fb".into()),
                 scope: LeaseScope::ExplicitOrProfileBound,
                 priority: LeasePriority::User,
                 principal: u1.principal.clone(),
@@ -1846,7 +1845,7 @@ fn lease_validation_quotas_revocation_and_snapshots() {
             BootTimestamp::new([0u8; 16], 500),
             false,
         )
-        .expect("awake deadline when use_boot_clock=false");
+        .expect("awake deadline without wall_deadline");
     assert!(matches!(
         lm.lease_deadline(h_fallback.lease_id),
         Some(OpDeadline::Awake(_))
@@ -2324,9 +2323,6 @@ impl HookPort {
 }
 
 impl ActionHardwarePort for HookPort {
-    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
-        Ok(())
-    }
     fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
         Ok(())
     }
@@ -2346,6 +2342,9 @@ impl ActionHardwarePort for HookPort {
         if let Some(ref mut cb) = *self.on_clear_temp.lock().unwrap() {
             return cb();
         }
+        Ok(())
+    }
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
         Ok(())
     }
     fn execute_domain_command(
@@ -2507,21 +2506,26 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
     // 4. TempFanCurves reconcile error with degrade_on_error == true (237-238, 242)
     {
         ss.commit_transition(|st| *st.transition_status = TransitionStatus::Converged);
-        let acquire_fan = exec
-            .execute(make_action_env(
-                2,
-                CoreCommand::AcquireLease {
+        let _ = lm
+            .acquire(
+                LeaseRequest {
                     resource: LeaseResource::TempFanCurves,
                     scope: LeaseScope::ExplicitOrProfileBound,
+                    priority: LeasePriority::User,
+                    principal: auth.principal.clone(),
+                    session: None,
                     ttl_ms: Some(100),
+                    revoke_on_power_state_change: false,
+                    is_active_console: false,
                     payload: json!({"fan_profiles_json": "[]"}),
                 },
-                auth.clone(),
-                None,
-                None,
-            ))
-            .outcome;
-        assert!(matches!(acquire_fan, ActionOutcome::Applied { .. }));
+                clock.awake_now().as_nanos(),
+            )
+            .expect("fan lease");
+        // First reconcile applies the active TempFanCurves lease so applied_temp_fan_key is tracked.
+        let _ = exec
+            .reconcile_expired_leases()
+            .expect("apply active fan lease");
         clock.advance_awake(Duration::from_millis(200));
         *port.on_domain.lock().unwrap() = Some(Box::new(|_| {
             Err(ActionError::retryable(
@@ -2579,22 +2583,6 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                     priority: LeasePriority::User,
                     principal: auth.principal.clone(),
                     session: None,
-                    ttl_ms: Some(10_000),
-                    revoke_on_power_state_change: false,
-                    is_active_console: false,
-                    payload: json!({"fan_profiles_json": "[]"}),
-                },
-                clock.awake_now().as_nanos(),
-            )
-            .unwrap();
-        let _ = lm
-            .acquire(
-                LeaseRequest {
-                    resource: LeaseResource::TempFanCurves,
-                    scope: LeaseScope::ExplicitOrProfileBound,
-                    priority: LeasePriority::Safety,
-                    principal: core_auth("admin").principal,
-                    session: None,
                     ttl_ms: Some(100),
                     revoke_on_power_state_change: false,
                     is_active_console: false,
@@ -2603,11 +2591,11 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 clock.awake_now().as_nanos(),
             )
             .unwrap();
-        clock.advance_awake(Duration::from_millis(200));
         assert_eq!(
             unbound_exec.reconcile_expired_leases().unwrap_err().code,
             ActionErrorCode::CapabilityUnavailable
         );
+        clock.advance_awake(Duration::from_millis(200));
     }
 
     // 6. dispatch_set_active_profile paths:

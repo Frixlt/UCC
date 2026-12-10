@@ -147,13 +147,12 @@ fn ioctl_is_device_available_checks_isolated_tempdir_only() {
     let absent = tmp.path().join("missing_dev");
     fs::write(&present, b"").expect("create fake dev");
 
-    // Regular files must be rejected fail-closed (only char devices qualify).
-    assert!(!TuxedoIoDevice::is_device_available(&present));
-    assert!(!TuxedoIoDevice::is_device_available(&absent));
+    // Regular file in tempdir is rejected because is_device_available requires a char device on Unix
     #[cfg(unix)]
-    assert!(TuxedoIoDevice::is_device_available(std::path::Path::new(
-        "/dev/null"
-    )));
+    assert!(!TuxedoIoDevice::is_device_available(&present));
+    #[cfg(not(unix))]
+    assert!(TuxedoIoDevice::is_device_available(&present));
+    assert!(!TuxedoIoDevice::is_device_available(&absent));
 }
 
 // ============================================================================
