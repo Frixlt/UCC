@@ -2284,3 +2284,204 @@ fn w14_01_lighting_and_lifecycle_preserve_degraded_ec_health_under_writer_lock()
         "LifecycleCoordinator::mark_running must publish Degraded EC health from arbiter"
     );
 }
+
+#[test]
+fn w16_01_commit_persist_state_preserves_foreign_durability_unknown() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{HardwareDomain, StateSnapshot};
+
+    struct NoopAppliedStep;
+    impl TxStep for NoopAppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.noop_hw")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("journal.json")));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    // Foreign subsystem (e.g., ActionExecutor / SettingsPersistence) latches durability_unknown.
+    store.commit_transition(|st| {
+        st.applied.durability_unknown = true;
+    });
+
+    // A clean ProfileTxEngine transaction with PersistOutcome::Durable must NOT clear
+    // another subsystem's latched durability_unknown flag.
+    let res = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res.outcome, TxOutcome::Committed));
+    assert!(
+        store.load().applied.durability_unknown,
+        "foreign durability_unknown must remain latched after unrelated ProfileTxEngine commit"
+    );
+
+    // Conversely, when ProfileTxEngine itself latches durability_unknown (AppliedButDurabilityUnknown)
+    // from a clean Converged state, a subsequent Durable commit on the same engine IS allowed to clear it.
+    store.commit_transition(|st| {
+        st.applied.durability_unknown = false;
+        *st.transition_status = ucc_daemon_core::state::TransitionStatus::Converged;
+    });
+    let res_unk = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::AppliedButDurabilityUnknown {
+            reason: "simulated dir fsync failure".to_string(),
+        },
+    );
+    assert!(matches!(res_unk.outcome, TxOutcome::Unknown));
+    assert!(store.load().applied.durability_unknown);
+
+    let res_ok = engine.execute(
+        TxRequest {
+            generation: 3,
+            expected_resource_rev: 0,
+            now_awake_ns: 3_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "performance".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res_ok.outcome, TxOutcome::Committed));
+    assert!(
+        !store.load().applied.durability_unknown,
+        "ProfileTxEngine must still clear durability_unknown that it latched itself"
+    );
+}
+
+#[test]
+fn w16_02_dispatch_set_active_profile_promotes_persist_outcome_unknown() {
+    struct UnknownPersistPort {
+        store: Arc<StateStore>,
+    }
+    impl ActionHardwarePort for UnknownPersistPort {
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.store.commit_transition(|st| {
+                st.applied.durability_unknown = true;
+            });
+            Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "simulated deferred base profile persist outcome unknown",
+            ))
+        }
+    }
+
+    let store = running_store();
+    store.commit_transition(|st| {
+        st.desired.base_profile_id = "default".to_string();
+        st.desired.active_profile_id = "default".to_string();
+    });
+    let lease_mgr = Arc::new(LeaseManager::default());
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x16; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    // Hold an overriding TempProfile lease so SetActiveProfile takes the deferred-base-profile path.
+    lease_mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::Safety,
+                principal: core_auth().principal,
+                session: None,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "turbo" }),
+            },
+            clock.awake_now().as_nanos(),
+            clock.boot_now(),
+        )
+        .expect("acquire temp profile lease");
+
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let port = Arc::new(UnknownPersistPort {
+        store: Arc::clone(&store),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&lease_mgr),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        port,
+    );
+
+    let resp = exec.execute(make_env(
+        1604,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        None,
+    ));
+    assert!(
+        matches!(resp.outcome, ActionOutcome::OutcomeUnknown { .. }),
+        "SetActiveProfile must promote deferred persist outcome_unknown to ActionOutcome::OutcomeUnknown, got {:?}",
+        resp.outcome
+    );
+}

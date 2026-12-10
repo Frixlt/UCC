@@ -970,6 +970,96 @@ impl Drop for WinJobGuard {
     }
 }
 
+#[cfg(windows)]
+fn resume_windows_process_threads(pid: u32) -> Result<(), std::io::Error> {
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = (-1isize) as *mut core::ffi::c_void;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
+        fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_thread_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn ResumeThread(h_thread: *mut core::ffi::c_void) -> u32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 Toolhelp32 thread snapshot call.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry = ThreadEntry32 {
+        dw_size: core::mem::size_of::<ThreadEntry32>() as u32,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        dw_flags: 0,
+    };
+    let mut resumed_any = false;
+    let mut first_err: Option<std::io::Error> = None;
+    // SAFETY: `snap` is a valid snapshot handle and `entry.dw_size` is initialized.
+    if unsafe { Thread32First(snap, &mut entry) } != 0 {
+        loop {
+            if entry.th32_owner_process_id == pid {
+                // SAFETY: Valid thread ID from snapshot.
+                let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if !th.is_null() {
+                    // SAFETY: `th` is a valid thread handle with THREAD_SUSPEND_RESUME.
+                    let prev_count = unsafe { ResumeThread(th) };
+                    // SAFETY: Closing our owned thread handle.
+                    unsafe { CloseHandle(th) };
+                    if prev_count != u32::MAX {
+                        resumed_any = true;
+                    } else if first_err.is_none() {
+                        first_err = Some(std::io::Error::last_os_error());
+                    }
+                } else if first_err.is_none() {
+                    first_err = Some(std::io::Error::last_os_error());
+                }
+            }
+            entry.dw_size = core::mem::size_of::<ThreadEntry32>() as u32;
+            // SAFETY: Continuing iteration over `snap`.
+            if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    } else {
+        first_err = Some(std::io::Error::last_os_error());
+    }
+    // SAFETY: Closing snapshot handle.
+    unsafe { CloseHandle(snap) };
+    if resumed_any {
+        Ok(())
+    } else {
+        Err(first_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("No suspended thread found for child PID {pid}"),
+            )
+        }))
+    }
+}
+
 #[cfg(unix)]
 fn cleanup_child_tree_for_status(child: &mut std::process::Child, status_reaped: bool) {
     if status_reaped {
@@ -1310,6 +1400,13 @@ impl ProcessRunner for RealProcessRunner {
                 cmd.env(key, val);
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_SUSPENDED: prevent the child from spawning grandchildren before Job Object assignment.
+            const CREATE_SUSPENDED: u32 = 0x0000_0004;
+            cmd.creation_flags(CREATE_SUSPENDED);
+        }
         let mut child = cmd
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -1318,7 +1415,17 @@ impl ProcessRunner for RealProcessRunner {
             .spawn()?;
 
         #[cfg(windows)]
-        let mut win_job = WinJobGuard::create_and_assign(&mut child)?;
+        let mut win_job = {
+            let job = WinJobGuard::create_and_assign(&mut child)?;
+            if let Err(err) = resume_windows_process_threads(child.id()) {
+                if let Some(j) = job {
+                    j.terminate_and_close();
+                }
+                terminate_child_tree(&mut child);
+                return Err(err);
+            }
+            job
+        };
 
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
         let mut stdout_handle = child.stdout.take().map(|r| {
@@ -1339,15 +1446,25 @@ impl ProcessRunner for RealProcessRunner {
              stdout_handle: &mut Option<std::thread::JoinHandle<()>>,
              stderr_handle: &mut Option<std::thread::JoinHandle<()>>| {
                 #[cfg(windows)]
-                if let Some(job) = win_job.take() {
+                let can_join_pipes = if let Some(job) = win_job.take() {
                     job.terminate_and_close();
-                }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(windows))]
+                let can_join_pipes = true;
                 terminate_child_tree(child);
-                if let Some(h) = stdout_handle.take() {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle.take() {
-                    let _ = h.join();
+                if can_join_pipes {
+                    if let Some(h) = stdout_handle.take() {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle.take() {
+                        let _ = h.join();
+                    }
+                } else {
+                    let _ = stdout_handle.take();
+                    let _ = stderr_handle.take();
                 }
             };
 

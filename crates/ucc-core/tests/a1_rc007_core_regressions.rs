@@ -332,3 +332,38 @@ fn w7_03_pump_point_serde_rejects_forbidden_v12_level() {
     )
     .is_err());
 }
+
+#[test]
+fn w16_11_fan_point_serde_rejects_speed_over_100_and_slice_clamps() {
+    use ucc_core::{FanCurve, FanPoint, FanProfile, TemporaryFanCurves};
+
+    assert!(serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":101}"#).is_err());
+    assert!(serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":255}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":100}"#).unwrap(),
+        FanPoint::new(50, 100)
+    );
+    assert!(serde_json::from_str::<FanProfile>(
+        r#"{"name":"bad","tableCPU":[{"temp":50,"speed":150}],"tableGPU":[],"tablePump":[]}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<TemporaryFanCurves>(
+        r#"{"cpu":[{"temp":50,"speed":120}],"gpu":[],"pump":[]}"#
+    )
+    .is_err());
+
+    // Programmatically constructed out-of-range FanPoint must still clamp to 100%.
+    let raw = [
+        FanPoint {
+            temp: 40,
+            speed: 150,
+        },
+        FanPoint {
+            temp: 80,
+            speed: 255,
+        },
+    ];
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 40), 100);
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 60), 100);
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 90), 100);
+}

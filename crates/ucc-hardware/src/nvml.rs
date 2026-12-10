@@ -939,7 +939,19 @@ impl NvApiState {
             self.attempted = true;
             return;
         };
-        let Ok(lib) = (unsafe { Library::new(path) }) else {
+        #[cfg(windows)]
+        let load_res = unsafe {
+            const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+            libloading::os::windows::Library::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .map(Library::from)
+        };
+        #[cfg(not(windows))]
+        let load_res = unsafe { Library::new(path) };
+        let Ok(lib) = load_res else {
             self.attempted = true;
             return;
         };
@@ -1289,6 +1301,92 @@ pub fn windows_nvapi_candidate_path(system_root: Option<&str>) -> String {
     format!(r"{sys_root}\System32\nvapi64.dll")
 }
 
+#[cfg(windows)]
+fn resolve_windows_system32_dir() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let resolved = if len == 0 {
+        None
+    } else if len < buf.len() {
+        String::from_utf16(&buf[..len]).ok()
+    } else {
+        buf.resize(len + 1, 0);
+        // SAFETY: `buf` is resized to hold the full path plus NUL terminator.
+        let len2 = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 > 0 && len2 < buf.len() {
+            String::from_utf16(&buf[..len2]).ok()
+        } else {
+            None
+        }
+    };
+    sanitize_windows_trusted_root(resolved.as_deref(), r"C:\Windows\System32")
+}
+
+#[cfg(windows)]
+fn resolve_windows_program_files_dir() -> String {
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // FOLDERID_ProgramFiles = {905E63B6-C1BF-494E-B29C-65B732D3D21A}
+    const FOLDERID_PROGRAM_FILES: Guid = Guid {
+        data1: 0x905E_63B6,
+        data2: 0xC1BF,
+        data3: 0x494E,
+        data4: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+    let mut wide_ptr: *mut u16 = core::ptr::null_mut();
+    // SAFETY: `FOLDERID_PROGRAM_FILES` is a valid KNOWNFOLDERID and `wide_ptr` receives
+    // a COM-allocated NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_PROGRAM_FILES,
+            0,
+            core::ptr::null_mut(),
+            &mut wide_ptr,
+        )
+    };
+    let resolved = if hr >= 0 && !wide_ptr.is_null() {
+        let mut len = 0usize;
+        // SAFETY: `wide_ptr` is NUL-terminated by Win32; cap scan at 32768 UTF-16 units.
+        while len < 32_768 && unsafe { *wide_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(wide_ptr, len) };
+        let s = String::from_utf16(slice).ok();
+        // SAFETY: `wide_ptr` was allocated by `SHGetKnownFolderPath`.
+        unsafe { CoTaskMemFree(wide_ptr.cast()) };
+        s
+    } else {
+        if !wide_ptr.is_null() {
+            unsafe { CoTaskMemFree(wide_ptr.cast()) };
+        }
+        None
+    };
+    sanitize_windows_trusted_root(resolved.as_deref(), r"C:\Program Files")
+}
+
 impl NvmlWrapper {
     /// Attempts to load `libnvidia-ml.so.1`/`libnvidia-ml.so` (Unix) or `nvml.dll` (Windows)
     pub fn new(power_guard: NvidiaPowerGuard) -> Result<Self, NvmlError> {
@@ -1301,14 +1399,28 @@ impl NvmlWrapper {
         }
         #[cfg(windows)]
         {
-            let sys_root = std::env::var("SystemRoot").ok();
-            let prog_files = std::env::var("ProgramFiles").ok();
-            let candidates =
-                windows_nvml_candidate_paths(sys_root.as_deref(), prog_files.as_deref());
+            const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+            let sys32_dir = resolve_windows_system32_dir();
+            let prog_files_dir = resolve_windows_program_files_dir();
+            let candidates = [
+                (
+                    format!(r"{sys32_dir}\nvml.dll"),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                ),
+                (
+                    format!(r"{prog_files_dir}\NVIDIA Corporation\NVSMI\nvml.dll"),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                ),
+            ];
             let mut last_err: Option<libloading::Error> = None;
             let mut loaded: Option<Library> = None;
-            for candidate in &candidates {
-                match unsafe { Library::new(candidate) } {
+            for (candidate, flags) in &candidates {
+                match unsafe {
+                    libloading::os::windows::Library::load_with_flags(candidate, *flags)
+                        .map(Library::from)
+                } {
                     Ok(lib) => {
                         loaded = Some(lib);
                         break;
@@ -1325,7 +1437,7 @@ impl NvmlWrapper {
                     None => return Err(NvmlError::NoGpuFound),
                 },
             };
-            let nvapi_path = PathBuf::from(windows_nvapi_candidate_path(sys_root.as_deref()));
+            let nvapi_path = PathBuf::from(format!(r"{sys32_dir}\nvapi64.dll"));
             Self::from_library(power_guard, lib, Some(nvapi_path))
         }
         #[cfg(not(any(unix, windows)))]

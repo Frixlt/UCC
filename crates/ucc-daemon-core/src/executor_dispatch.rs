@@ -644,7 +644,13 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(err);
                 }
             }
+            let prev_unknown_persist = self.snapshot_unknown_cursor();
             if let Err(err) = port.persist_deferred_base_profile(&profile_id) {
+                if self.is_outcome_unknown(&err, prev_unknown_persist) {
+                    return ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    };
+                }
                 if !needs_hw_apply {
                     let (post_ns, post_boot) =
                         (self.clock.awake_now().as_nanos(), self.clock.boot_now());
