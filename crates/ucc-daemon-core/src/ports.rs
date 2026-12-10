@@ -170,7 +170,7 @@ pub struct ArbiterCommandPort {
     arbiter: Arc<HardwareArbiter>,
     timeout: Duration,
     handler: EffectHandler,
-    completed_ops: Mutex<CompletedOpsRing>,
+    completed_ops: Arc<Mutex<CompletedOpsRing>>,
 }
 
 impl ArbiterCommandPort {
@@ -187,7 +187,7 @@ impl ArbiterCommandPort {
             arbiter,
             timeout,
             handler: Arc::new(handler),
-            completed_ops: Mutex::new(CompletedOpsRing::new(Self::MAX_COMPLETED_OPS)),
+            completed_ops: Arc::new(Mutex::new(CompletedOpsRing::new(Self::MAX_COMPLETED_OPS))),
         }
     }
 }
@@ -223,6 +223,7 @@ impl CommandPort for ArbiterCommandPort {
         let deadline = cmd.deadline;
         let lane = cmd.lane;
         let handler = Arc::clone(&self.handler);
+        let completed_ops = Arc::clone(&self.completed_ops);
 
         let res = self.arbiter.execute_sync(
             domain,
@@ -240,22 +241,20 @@ impl CommandPort for ArbiterCommandPort {
                     });
                 }
                 handler(&cmd)?;
+                completed_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(op_id);
                 Ok(tok.issued_epoch())
             },
         );
 
         match res {
-            Ok(Ok(owner_generation)) => {
-                self.completed_ops
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(op_id);
-                Ok(OpReceipt {
-                    op_id,
-                    owner_generation,
-                    deadline,
-                })
-            }
+            Ok(Ok(owner_generation)) => Ok(OpReceipt {
+                op_id,
+                owner_generation,
+                deadline,
+            }),
             Ok(Err(reject)) => Err(reject),
             Err(ArbiterError::QueueFull { priority, .. }) => Err(DispatchReject::Backpressure {
                 lane,

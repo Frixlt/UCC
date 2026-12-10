@@ -640,6 +640,9 @@ void *nvapi_QueryInterface(uint32_t id) {
 fn nvml_power_guard_default_and_windows_probe_error_paths() {
     // Constructing default guard does zero host I/O
     let default_guard = NvidiaPowerGuard::default();
+    #[cfg(windows)]
+    assert!(default_guard.has_windows_probe());
+    #[cfg(not(windows))]
     assert!(!default_guard.has_windows_probe());
 
     let probe = Arc::new(ScriptedWindowsProbe::new(Err(NvmlError::GpuSuspended)));

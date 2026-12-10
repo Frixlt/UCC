@@ -855,8 +855,10 @@ impl LightbarController {
             self.write_brightness_result(0)?;
         }
         self.pending_front_off = false;
-        self.last_ok = true;
-        self.last_error.clear();
+        if !self.pending_lid_logo_off && !self.lid_logo_probe_failed {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
         Ok(())
     }
 
@@ -1477,6 +1479,7 @@ impl LightbarController {
         if !self.pending_front_off
             && !self.pending_lid_logo_off
             && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
+            && !(self.has_lid_logo && self.config.lid_logo.is_some())
         {
             self.last_ok = true;
             self.last_error.clear();
@@ -1829,6 +1832,8 @@ impl LightbarController {
         if !self.pending_front_off
             && !self.pending_lid_logo_off
             && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
+            && (front_elapsed.is_some() || !self.config.managed)
+            && (logo_elapsed.is_some() || !self.has_lid_logo || self.config.lid_logo.is_none())
         {
             self.last_ok = true;
             self.last_error.clear();

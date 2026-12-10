@@ -402,7 +402,7 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(true))? {
+        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false))? {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "TempFanCurves reconciliation exhausted retry passes",
@@ -667,7 +667,7 @@ impl ActionExecutor {
                 now_ns,
                 now_boot,
                 true,
-                true,
+                false,
                 None,
                 Some(&mut profile_switched),
             )
@@ -721,6 +721,13 @@ impl ActionExecutor {
         };
         if profile_degraded || fan_res.is_err() {
             self.mark_reconcile_partial_degraded();
+        } else if (needs_temp || needs_fan || profile_switched)
+            && self.state_store.load().transition_status == TransitionStatus::PartialDegraded
+        {
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                self.maybe_mark_converged(st, true);
+            });
+            self.event_bus.notify_stream(rev);
         }
         (temp_res, fan_res)
     }

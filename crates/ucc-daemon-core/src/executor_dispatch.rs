@@ -645,11 +645,14 @@ impl ActionExecutor {
                 if self.is_outcome_unknown(&err, prev_unknown_persist) {
                     if needs_hw_apply {
                         let post_ns = self.clock.awake_now().as_nanos();
-                        let _ = self.state_store.commit_transition(|st| {
+                        let (rev, _) = self.state_store.commit_transition(|st| {
                             st.desired.active_profile_id = temp_id.clone();
+                            st.desired.revisions.profile_gen =
+                                st.desired.revisions.profile_gen.saturating_add(1);
                             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                         });
+                        self.publish_profile_applied(temp_id.clone(), rev);
                         drop(_profile_io);
                         let _ = self.reconcile_temp_fan_after_profile_switch(
                             pre_switch_applied_fan_key,
@@ -672,11 +675,14 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(err);
                 }
                 let post_ns = self.clock.awake_now().as_nanos();
-                let _ = self.state_store.commit_transition(|st| {
+                let (rev, _) = self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = temp_id.clone();
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                 });
+                self.publish_profile_applied(temp_id.clone(), rev);
                 self.mark_reconcile_partial_degraded();
                 drop(_profile_io);
                 let _ = self.reconcile_temp_fan_after_profile_switch(
