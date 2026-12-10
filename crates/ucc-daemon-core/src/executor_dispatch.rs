@@ -501,9 +501,11 @@ impl ActionExecutor {
             ActionPayload::Core(
                 cmd @ (CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles),
             ) => self.dispatch_fan_profiles_command(ctx, cmd, deadline_awake_ns),
+            ActionPayload::Core(cmd @ CoreCommand::ApplyProfile { .. }) => {
+                self.dispatch_apply_profile(ctx, cmd, deadline_awake_ns)
+            }
             ActionPayload::Core(
-                cmd @ (CoreCommand::ApplyProfile { .. }
-                | CoreCommand::AddCustomProfile { .. }
+                cmd @ (CoreCommand::AddCustomProfile { .. }
                 | CoreCommand::SaveCustomProfile { .. }
                 | CoreCommand::UpdateCustomProfile { .. }
                 | CoreCommand::DeleteCustomProfile { .. }
@@ -527,18 +529,6 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
-                let _profile_io = if matches!(cmd, CoreCommand::ApplyProfile { .. }) {
-                    let guard = self
-                        .profile_io_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
-                        return rej;
-                    }
-                    Some(guard)
-                } else {
-                    None
-                };
                 let prev_unknown = self.snapshot_unknown_cursor();
                 match port.execute_domain_command(
                     &cmd,
@@ -547,26 +537,10 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    Ok(data) => {
-                        let post_snap = self.state_store.load();
-                        if matches!(cmd, CoreCommand::ApplyProfile { .. })
-                            && post_snap.applied.mode_reapply_pending
-                        {
-                            ActionOutcome::PartiallyApplied {
-                                details: json!({
-                                    "generation": post_snap.published_revision,
-                                    "mode_reapply_pending": true,
-                                    "transition_status": post_snap.transition_status.as_str(),
-                                    "data": data,
-                                }),
-                            }
-                        } else {
-                            ActionOutcome::Applied {
-                                generation: post_snap.published_revision,
-                                data,
-                            }
-                        }
-                    }
+                    Ok(data) => ActionOutcome::Applied {
+                        generation: self.state_store.load().published_revision,
+                        data,
+                    },
                     Err(err) => {
                         if self.is_outcome_unknown(&err, prev_unknown) {
                             ActionOutcome::OutcomeUnknown {
@@ -626,6 +600,11 @@ impl ActionExecutor {
 
         if let Some(temp_id) = overriding_temp_id {
             let needs_hw_apply = cur_active != temp_id;
+            let (pre_switch_applied_fan_key, pre_switch_clear_epoch) = if needs_hw_apply {
+                self.applied_temp_fan_snapshot()
+            } else {
+                (None, 0)
+            };
             if needs_hw_apply {
                 let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.apply_temp_profile(&temp_id) {
@@ -662,16 +641,21 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(err);
                 }
                 let post_ns = self.clock.awake_now().as_nanos();
-                let (rev, _) = self.state_store.commit_transition(|st| {
+                let _ = self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = temp_id.clone();
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                 });
                 self.mark_reconcile_partial_degraded();
+                drop(_profile_io);
+                let _ = self.reconcile_temp_fan_after_profile_switch(
+                    pre_switch_applied_fan_key,
+                    pre_switch_clear_epoch,
+                );
                 let post_snap = self.state_store.load();
                 return ActionOutcome::PartiallyApplied {
                     details: json!({
-                        "generation": rev,
+                        "generation": post_snap.published_revision,
                         "active_profile_id": temp_id,
                         "persist_error": err.message,
                         "transition_status": post_snap.transition_status.as_str(),
@@ -721,12 +705,23 @@ impl ActionExecutor {
                     Ok(_) => {}
                 }
             }
+            drop(_profile_io);
+            let fan_reconcile_degraded = if needs_hw_apply {
+                self.reconcile_temp_fan_after_profile_switch(
+                    pre_switch_applied_fan_key,
+                    pre_switch_clear_epoch,
+                )
+            } else {
+                false
+            };
             let post_snap = self.state_store.load();
             let (final_rev, final_effective_id) = if !committed_profile && needs_hw_apply {
                 (
                     post_snap.published_revision,
                     post_snap.desired.active_profile_id.clone(),
                 )
+            } else if needs_hw_apply {
+                (post_snap.published_revision, temp_id)
             } else {
                 (rev, temp_id)
             };
@@ -735,23 +730,18 @@ impl ActionExecutor {
                 "effective_profile_id": final_effective_id,
                 "deferred_by_temp_lease": true,
             });
-            let partial_degraded = !committed_profile
+            let partial_degraded = (!committed_profile
                 && needs_hw_apply
                 && (reconcile_failed
-                    || post_snap.transition_status == TransitionStatus::PartialDegraded);
-            if needs_hw_apply && (post_snap.applied.mode_reapply_pending || partial_degraded) {
-                return ActionOutcome::PartiallyApplied {
-                    details: json!({
-                        "generation": final_rev,
-                        "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
-                        "transition_status": post_snap.transition_status.as_str(),
-                        "data": data,
-                    }),
-                };
-            }
-            return ActionOutcome::Applied {
-                generation: final_rev,
-                data,
+                    || post_snap.transition_status == TransitionStatus::PartialDegraded))
+                || fan_reconcile_degraded;
+            return if needs_hw_apply {
+                self.profile_switch_outcome(final_rev, data, partial_degraded)
+            } else {
+                ActionOutcome::Applied {
+                    generation: final_rev,
+                    data,
+                }
             };
         }
 
@@ -759,8 +749,7 @@ impl ActionExecutor {
         let cmd = CoreCommand::SetActiveProfile {
             profile_id: profile_id.clone(),
         };
-        let pre_switch_applied_fan_key = self.applied_temp_fan_key();
-        let pre_switch_clear_epoch = self.applied_temp_fan_clear_epoch();
+        let (pre_switch_applied_fan_key, pre_switch_clear_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
         match port.execute_domain_command(
             &cmd,
@@ -776,22 +765,8 @@ impl ActionExecutor {
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
                 );
-                let post_snap = self.state_store.load();
-                if post_snap.applied.mode_reapply_pending || fan_reconcile_degraded {
-                    ActionOutcome::PartiallyApplied {
-                        details: json!({
-                            "generation": post_snap.published_revision,
-                            "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
-                            "transition_status": post_snap.transition_status.as_str(),
-                            "data": data,
-                        }),
-                    }
-                } else {
-                    ActionOutcome::Applied {
-                        generation: post_snap.published_revision,
-                        data,
-                    }
-                }
+                let rev = self.state_store.load().published_revision;
+                self.profile_switch_outcome(rev, data, fan_reconcile_degraded)
             }
             Err(err) => {
                 if self.is_outcome_unknown(&err, prev_unknown) {

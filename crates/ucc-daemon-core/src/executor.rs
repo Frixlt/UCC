@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::executor_dispatch::DispatchContext;
+use crate::executor_helpers::unbound_hw_error;
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, CallerPrincipal,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, CallerPrincipal, CoreCommand,
     ExecuteActionResponseDto, GetActiveLeasesResponseDto, GetCapabilitiesResponseDto,
     GetDiagnosticsResponseDto, LeaseResource, OwnershipState, SessionIdentity, SystemEvent,
     TrustZone, CONTRACT_VERSION,
@@ -353,19 +355,7 @@ impl ActionExecutor {
             let needs_fan = self.needs_temp_fan_reconcile(fan_expired, now_ns, now_boot);
             (needs_temp, needs_fan)
         };
-        let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(true)
-        } else {
-            Ok(())
-        };
-        let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(true).map(|r| r.applied)
-        } else {
-            Ok(None)
-        };
-        if fan_res.is_err() || temp_res.is_err() {
-            self.mark_reconcile_partial_degraded();
-        }
+        let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
         fan_res?;
         temp_res
     }
@@ -389,19 +379,7 @@ impl ActionExecutor {
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
             (revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(true).map(|_| ())
-        } else {
-            Ok(())
-        };
-        let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(true)
-        } else {
-            Ok(())
-        };
-        if temp_res.is_err() || fan_res.is_err() {
-            self.mark_reconcile_partial_degraded();
-        }
+        let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
         temp_res?;
         fan_res?;
         Ok(count)
@@ -428,22 +406,91 @@ impl ActionExecutor {
             let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
             (revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(true).map(|_| ())
-        } else {
-            Ok(())
-        };
-        let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(true)
-        } else {
-            Ok(())
-        };
-        if temp_res.is_err() || fan_res.is_err() {
-            self.mark_reconcile_partial_degraded();
-        }
+        let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
         temp_res?;
         fan_res?;
         Ok(count)
+    }
+
+    pub(super) fn dispatch_apply_profile(
+        &self,
+        ctx: DispatchContext,
+        cmd: CoreCommand,
+        deadline_awake_ns: Option<u64>,
+    ) -> ActionOutcome {
+        let Some(port) = self.hardware_port.as_ref() else {
+            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+        };
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cmd_now_ns, revoked_temp_profiles) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                return rej;
+            }
+            let cur_ns = self.clock.awake_now().as_nanos();
+            let cur_boot = self.clock.boot_now();
+            let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                &LeaseResource::TempProfile,
+                cur_ns,
+                cur_boot,
+            );
+            if let Some(active) = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                cur_ns,
+                cur_boot,
+            ) {
+                self.lease_manager.restore_removed_snapshots_at_dual(
+                    revoked,
+                    Some(cur_ns),
+                    Some(cur_boot),
+                );
+                return ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::SafetyRejected,
+                    format!(
+                        "direct '{}' rejected while TempProfile lease {} is active; release or wait for lease expiry",
+                        ctx.action_id, active.lease_id
+                    ),
+                ));
+            }
+            (cur_ns, revoked)
+        };
+        let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
+        let prev_unknown = self.snapshot_unknown_cursor();
+        match port.execute_domain_command(
+            &cmd,
+            &ctx.auth,
+            ctx.session.as_ref(),
+            ctx.lease.as_ref(),
+            cmd_now_ns,
+        ) {
+            Ok(data) => {
+                drop(_profile_io);
+                let fan_degraded = self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch);
+                let rev = self.state_store.load().published_revision;
+                self.profile_switch_outcome(rev, data, fan_degraded)
+            }
+            Err(err) => {
+                if self.is_outcome_unknown(&err, prev_unknown) {
+                    ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    }
+                } else {
+                    if !revoked_temp_profiles.is_empty() {
+                        let (post_ns, post_boot) =
+                            (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                        self.lease_manager.restore_removed_snapshots_at_dual(
+                            revoked_temp_profiles,
+                            Some(post_ns),
+                            Some(post_boot),
+                        );
+                    }
+                    ActionOutcome::Rejected(err)
+                }
+            }
+        }
     }
 
     /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
@@ -455,6 +502,13 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         guard.0 = None;
         guard.1 = guard.1.wrapping_add(1);
+    }
+
+    pub(crate) fn applied_temp_fan_snapshot(&self) -> (Option<(u64, u64)>, u64) {
+        *self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
