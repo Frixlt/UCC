@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 use ucc_dbus::{
     register_uccd_service, Authorizer, UccdBackend, UccdInterface, UccdLegacyInterface, DBUS_PATH,
     DBUS_PATH_ALT,
@@ -66,6 +66,68 @@ impl Drop for ShutdownHandoffGuard {
             ));
         }
     }
+}
+
+fn run_shutdown_worker_body(
+    backend: &LiveUccdBackend,
+    drain_deadline: Instant,
+    join_deadline: Instant,
+    os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
+    handoff_guard: ShutdownHandoffGuard,
+    context_label: &'static str,
+) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shutdown_err = if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
+            backend.mark_shutdown_wait_expired();
+            warn!(
+                "Timed out draining in-flight hardware operations during {context_label}; forcing EC handoff"
+            );
+            backend.emergency_ec_handoff();
+            None
+        } else {
+            backend.shutdown_checked().err()
+        };
+        for (name, handle) in os_workers {
+            join_thread_with_deadline(name, handle, join_deadline, backend.clock.as_ref());
+        }
+        (shutdown_err, backend.take_unrestored_cpu_defaults())
+    }));
+    match res {
+        Ok((None, unrestored_cpu)) => handoff_guard.complete(unrestored_cpu),
+        Ok((Some(msg), _)) => {
+            error!("Hardware shutdown ({context_label}) reported P0 failure: {msg}");
+            handoff_guard.fail(format!("{context_label} failed: {msg}"));
+        }
+        Err(payload) => {
+            let msg = format_panic_payload(payload);
+            error!("Hardware shutdown ({context_label}) panicked: {msg}");
+            handoff_guard.fail(format!("{context_label} panicked: {msg}"));
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn run_shutdown_handoff_for_test(
+    bus_name: &str,
+    backend: Arc<LiveUccdBackend>,
+    os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
+) -> Result<(), String> {
+    let handoff_guard = register_in_flight_shutdown(bus_name);
+    let deadline = backend.clock.now() + Duration::from_secs(5);
+    run_shutdown_worker_body(
+        backend.as_ref(),
+        deadline,
+        deadline,
+        os_workers,
+        handoff_guard,
+        "predecessor cleanup",
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build test runtime: {e}"))?;
+    rt.block_on(wait_for_predecessor_shutdown(bus_name))
+        .map(|_| ())
 }
 
 fn register_in_flight_shutdown(bus_name: &str) -> ShutdownHandoffGuard {
@@ -283,6 +345,9 @@ async fn unregister_uccd_paths(connection: &zbus::Connection) {
 }
 
 async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignalEvent) {
+    if matches!(event, DbusSignalEvent::LockSessionsRequested) {
+        return;
+    }
     let server = connection.object_server();
     for path in [DBUS_PATH, DBUS_PATH_ALT] {
         if let Ok(iface) = server
@@ -533,26 +598,14 @@ impl DaemonRuntime {
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
-                            backend.mark_shutdown_wait_expired();
-                            warn!(
-                                "Timed out draining in-flight hardware operations during startup abort; forcing EC handoff"
-                            );
-                            backend.emergency_ec_handoff();
-                        } else {
-                            backend.shutdown();
-                        }
-                        backend.take_unrestored_cpu_defaults()
-                    }));
-                    match res {
-                        Ok(unrestored_cpu) => handoff_guard.complete(unrestored_cpu),
-                        Err(payload) => {
-                            let msg = format_panic_payload(payload);
-                            error!("Startup-abort hardware shutdown panicked: {msg}");
-                            handoff_guard.fail(format!("startup-abort cleanup panicked: {msg}"));
-                        }
-                    }
+                    run_shutdown_worker_body(
+                        backend.as_ref(),
+                        drain_deadline,
+                        drain_deadline,
+                        Vec::new(),
+                        handoff_guard,
+                        "startup-abort cleanup",
+                    );
                     let _ = done_tx.send(());
                 }) {
                 Ok(_) => {
@@ -1303,10 +1356,15 @@ impl DaemonRuntime {
                             const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
                             const WMI_DGPU_THERMAL_LATCH: u32 = 0x00C8;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+                            const THERMAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
                             const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
                             const DC_ADAPTER_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
+                            let mut cpu_thermal_warn_limiter =
+                                ThermalWarnLimiter::new(THERMAL_WARN_INTERVAL);
+                            let mut dgpu_thermal_warn_limiter =
+                                ThermalWarnLimiter::new(THERMAL_WARN_INTERVAL);
                             let mut last_win_lock_trigger: Option<Instant> = None;
                             let mut last_dc_adapter_trigger: Option<Instant> = None;
                             #[cfg(target_os = "linux")]
@@ -1451,17 +1509,37 @@ impl DaemonRuntime {
                                             }
                                             // Log thermal warnings / dGPU latch events directly without uinput injection.
                                             if evt.code == wmi_code::OSD_STATUS_C1 {
-                                                warn!(
-                                                    code = "0x00c1",
-                                                    "EC CPU thermal warning WMI event received"
-                                                );
+                                                if let Some(suppressed) = cpu_thermal_warn_limiter
+                                                    .record_event(wmi_backend.clock.as_ref())
+                                                {
+                                                    warn!(
+                                                        code = "0x00c1",
+                                                        suppressed,
+                                                        "EC CPU thermal warning WMI event received"
+                                                    );
+                                                } else {
+                                                    debug!(
+                                                        code = "0x00c1",
+                                                        "Suppressed repeated EC CPU thermal warning WMI event"
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             if evt.code == WMI_DGPU_THERMAL_LATCH {
-                                                warn!(
-                                                    code = "0x00c8",
-                                                    "EC dGPU thermal latch (>= 75 C) WMI event received"
-                                                );
+                                                if let Some(suppressed) = dgpu_thermal_warn_limiter
+                                                    .record_event(wmi_backend.clock.as_ref())
+                                                {
+                                                    warn!(
+                                                        code = "0x00c8",
+                                                        suppressed,
+                                                        "EC dGPU thermal latch (>= 75 C) WMI event received"
+                                                    );
+                                                } else {
+                                                    debug!(
+                                                        code = "0x00c8",
+                                                        "Suppressed repeated EC dGPU thermal latch (>= 75 C) WMI event received"
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             // Route system EC events off the 50ms polling thread.
@@ -1807,34 +1885,14 @@ impl DaemonRuntime {
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
-                        backend.mark_shutdown_wait_expired();
-                        warn!(
-                            "Timed out draining in-flight hardware operations; forcing EC handoff"
-                        );
-                        backend.emergency_ec_handoff();
-                    } else {
-                        backend.shutdown();
-                    }
-                    for (name, handle) in os_workers {
-                        join_thread_with_deadline(
-                            name,
-                            handle,
-                            join_deadline,
-                            backend.clock.as_ref(),
-                        );
-                    }
-                    backend.take_unrestored_cpu_defaults()
-                }));
-                match res {
-                    Ok(unrestored_cpu) => handoff_guard.complete(unrestored_cpu),
-                    Err(payload) => {
-                        let msg = format_panic_payload(payload);
-                        error!("Hardware shutdown thread panicked: {msg}");
-                        handoff_guard.fail(format!("predecessor cleanup panicked: {msg}"));
-                    }
-                }
+                run_shutdown_worker_body(
+                    backend.as_ref(),
+                    drain_deadline,
+                    join_deadline,
+                    os_workers,
+                    handoff_guard,
+                    "predecessor cleanup",
+                );
                 let _ = done_tx.send(());
             }) {
             Ok(_) => {
@@ -2471,4 +2529,58 @@ async fn run_logind_monitor_session(
     drop(sleep_inhibitor_fd);
     drop(inhibitor_fd);
     exited_on_stop
+}
+
+struct ThermalWarnLimiter {
+    cooldown: Duration,
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl ThermalWarnLimiter {
+    const fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record_event(&mut self, clock: &dyn Clock) -> Option<u64> {
+        match self.last_logged {
+            Some(prev) if clock.elapsed_since(prev) < self.cooldown => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                let suppressed = self.suppressed;
+                self.last_logged = Some(clock.now());
+                self.suppressed = 0;
+                Some(suppressed)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThermalWarnLimiter;
+    use std::time::Duration;
+    use ucc_hardware::traits::MockClock;
+
+    #[test]
+    fn thermal_warn_limiter_rate_limits_and_reports_suppressed_count() {
+        let clock = MockClock::new();
+        let mut limiter = ThermalWarnLimiter::new(Duration::from_secs(60));
+
+        assert_eq!(limiter.record_event(&clock), Some(0));
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(limiter.record_event(&clock), None);
+        clock.advance(Duration::from_secs(54));
+        assert_eq!(limiter.record_event(&clock), None);
+
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(limiter.record_event(&clock), Some(2));
+        assert_eq!(limiter.record_event(&clock), None);
+    }
 }

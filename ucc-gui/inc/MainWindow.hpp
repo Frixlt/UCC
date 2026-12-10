@@ -140,7 +140,7 @@ namespace ucc
 
     // Slot: called when DBus connection status changes
     void onUccdConnectionChanged( bool connected );
-    void resetAllAsyncOpsOnDisconnect();
+    void resetAllAsyncOps( bool includePowerMode = true );
     void loadProfileDetails( const QString &profileId );
     void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
     void updateFanEditorFromProfile( const QString &fanProfileId );

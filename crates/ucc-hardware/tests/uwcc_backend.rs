@@ -3839,3 +3839,90 @@ fn set_fan_boost_false_in_ufme_mode_does_not_claim_deadman_lease() {
     );
     assert!(!backend.is_deadman_lease_claimed());
 }
+
+#[cfg(unix)]
+#[test]
+fn deadman_claim_retries_transient_eagain_and_fails_fast_on_ebusy() {
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    struct ClaimRetryTransport {
+        inner: MockUwccTransport,
+        fail_remaining: AtomicUsize,
+        claim_attempts: AtomicUsize,
+        fail_with_busy: bool,
+    }
+
+    impl UwccTransport for ClaimRetryTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 {
+                self.claim_attempts.fetch_add(1, Ordering::SeqCst);
+                let prev = self.fail_remaining.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.fail_remaining.fetch_sub(1, Ordering::SeqCst);
+                    let kind = if self.fail_with_busy {
+                        std::io::ErrorKind::Other
+                    } else {
+                        std::io::ErrorKind::WouldBlock
+                    };
+                    return Err(PlatformError::Io {
+                        context: "heartbeat_claim",
+                        source: std::io::Error::from(kind),
+                    });
+                }
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    // Case 1: Two transient EAGAIN/WouldBlock responses during post-resume restore drain,
+    // followed by success on the 3rd attempt -> set_tdp(0, 20) succeeds cleanly.
+    let retry_tx = Arc::new(ClaimRetryTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        fail_remaining: AtomicUsize::new(2),
+        claim_attempts: AtomicUsize::new(0),
+        fail_with_busy: false,
+    });
+    retry_tx.inner.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x00);
+    let retry_backend = UwccBackend::new(Arc::clone(&retry_tx) as _, None, None);
+    retry_backend.set_tdp(0, 20).unwrap();
+    assert_eq!(retry_tx.claim_attempts.load(Ordering::SeqCst), 3);
+    assert!(retry_backend.is_deadman_lease_claimed());
+    drop(retry_backend);
+
+    // Case 2: Non-retryable EBUSY/Other failure fails immediately on the 1st CLAIM attempt.
+    let busy_tx = Arc::new(ClaimRetryTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        fail_remaining: AtomicUsize::new(5),
+        claim_attempts: AtomicUsize::new(0),
+        fail_with_busy: true,
+    });
+    busy_tx.inner.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x00);
+    let busy_backend = UwccBackend::new(Arc::clone(&busy_tx) as _, None, None);
+    let err = busy_backend.set_tdp(0, 20).unwrap_err();
+    assert!(matches!(err, PlatformError::Io { .. }));
+    assert_eq!(busy_tx.claim_attempts.load(Ordering::SeqCst), 1);
+}

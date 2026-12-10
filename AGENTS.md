@@ -1,6 +1,6 @@
 # AGENTS.md (`ucc-rusted`)
 
-Hybrid Linux laptop control center (`v1.1.3` / `phase3/v1.2.0`): 12 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
+Hybrid Linux laptop control center (`v1.2.0` / `phase3/v1.2.0`): 12 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
 
 ## 1. Task → File Map (jump directly, avoid repo-wide scans)
 

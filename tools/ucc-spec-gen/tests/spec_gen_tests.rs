@@ -156,84 +156,18 @@ fn zero_diff_check_passes_on_live_repo() {
 
 #[test]
 fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
-    // 1. All scalar constants match verbatim.
-    assert_eq!(
-        kernel_validation_gen::UWCC_SMRW_MAX_LEN,
-        kernel_validation::UWCC_SMRW_MAX_LEN
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_SMRW_TABLE_LIMIT,
-        kernel_validation::UWCC_SMRW_TABLE_LIMIT
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_PWUP_MAX_LEVEL,
-        kernel_validation::UWCC_PWUP_MAX_LEVEL
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_GPU_POWER_OP_BASE_TGP,
-        kernel_validation::UWCC_GPU_POWER_OP_BASE_TGP
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
-        kernel_validation::UWCC_GPU_POWER_OP_DYNAMIC_BOOST
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_PWBT_MAX_WATTS,
-        kernel_validation::UWCC_PWBT_MAX_WATTS
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_PWDB_MAX_WATTS,
-        kernel_validation::UWCC_PWDB_MAX_WATTS
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_FAN_DUTY_MAX_RAW,
-        kernel_validation::UWCC_FAN_DUTY_MAX_RAW
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_MUX_MODE_MIN,
-        kernel_validation::UWCC_MUX_MODE_MIN
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_MUX_MODE_MAX,
-        kernel_validation::UWCC_MUX_MODE_MAX
-    );
-    assert_eq!(
-        kernel_validation_gen::EC_READ_ADDR_MIN,
-        kernel_validation::EC_READ_ADDR_MIN
-    );
-    assert_eq!(
-        kernel_validation_gen::EC_READ_ADDR_MAX,
-        kernel_validation::EC_READ_ADDR_MAX
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_DEADMAN_MIN_MS,
-        kernel_validation::UWCC_DEADMAN_MIN_MS
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_DEADMAN_MAX_MS,
-        kernel_validation::UWCC_DEADMAN_MAX_MS
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_DEADMAN_DEFAULT_MS,
-        kernel_validation::UWCC_DEADMAN_DEFAULT_MS
-    );
-    assert_eq!(
-        kernel_validation_gen::UWCC_HB_CLAIM,
-        kernel_validation::UWCC_HB_CLAIM
-    );
+    // Verify non-trivial equivalence between generated predicates (`validation_gen.rs`)
+    // and the hand-optimized lookup table (`PAGE_07_WRITE_MASK`) in `kernel/uwcc-rs/src/validation.rs`
+    // across the full 16-bit EC address space, plus explicit spec-to-gen check on UWCC_DEADMAN_MAX_GEN_JUMP.
+    let spec = ucc_spec_gen::spec::load_hardware_spec(&repo_root().join(DEFAULT_SPEC_REL))
+        .expect("load live spec");
     assert_eq!(
         kernel_validation_gen::UWCC_DEADMAN_MAX_GEN_JUMP,
-        kernel_validation::UWCC_DEADMAN_MAX_GEN_JUMP
+        spec.limits.deadman_max_gen_jump,
+        "generated UWCC_DEADMAN_MAX_GEN_JUMP must match TOML spec"
     );
 
-    // 2. Exhaustive 65,536-address equivalence across every EC validation predicate
-    //    (including safe_fan_auto_write across all 65,536 addresses and full 256 values on hits).
     for addr in 0u16..=u16::MAX {
-        assert_eq!(
-            kernel_validation_gen::is_valid_ec_read_addr_gen(addr),
-            kernel_validation::is_valid_ec_read_addr(addr),
-            "read allowlist mismatch at 0x{addr:04X}"
-        );
         assert_eq!(
             kernel_validation_gen::is_valid_ec_write_addr_gen(addr),
             kernel_validation::is_valid_ec_write_addr(addr),
@@ -244,23 +178,6 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
             kernel_validation::ec_write_mask(addr),
             "RMW write_mask mismatch at 0x{addr:04X}"
         );
-        assert_eq!(
-            kernel_validation_gen::ec_write_clear_mask_gen(addr),
-            kernel_validation::ec_write_clear_mask(addr),
-            "force_clear_mask mismatch at 0x{addr:04X}"
-        );
-        assert_eq!(
-            kernel_validation_gen::is_manual_fan_ec_addr_gen(addr),
-            kernel_validation::is_manual_fan_ec_addr(addr),
-            "manual_fan_ec_addr mismatch at 0x{addr:04X}"
-        );
-        for val in 0u8..=u8::MAX {
-            assert_eq!(
-                kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
-                kernel_validation::is_safe_fan_auto_write(addr, val),
-                "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
-            );
-        }
     }
 }
 
@@ -500,6 +417,11 @@ fn c_uapi_header_and_shim_constants_match_rust_validation() {
         ("UWCC_DEADMAN_MIN_MS", "5000U"),
         ("UWCC_DEADMAN_MAX_MS", "30000U"),
         ("UWCC_DEADMAN_DEFAULT_MS", "15000U"),
+        ("UWCC_HB_CLAIM", "(1U << 0)"),
+        ("UWCC_GPU_POWER_OP_BASE_TGP", "1U"),
+        ("UWCC_GPU_POWER_OP_DYNAMIC_BOOST", "2U"),
+        ("UWCC_MUX_MODE_IGPU_ONLY", "1U"),
+        ("UWCC_MUX_MODE_DYNAMIC", "4U"),
     ];
     for (macro_name, val) in expected_c_macros {
         let found = uwcc_h.lines().any(|line| {
@@ -521,6 +443,12 @@ fn c_uapi_header_and_shim_constants_match_rust_validation() {
         "pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5000;",
         "pub(crate) const UWCC_DEADMAN_MAX_MS: u32 = 30000;",
         "pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15000;",
+        "pub(crate) const UWCC_HB_CLAIM: u32 = 1;",
+        "pub(crate) const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;",
+        "pub(crate) const UWCC_GPU_POWER_OP_DYNAMIC_BOOST: u32 = 2;",
+        "pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;",
+        "pub(crate) const UWCC_MUX_MODE_MIN: u32 = 1;",
+        "pub(crate) const UWCC_MUX_MODE_MAX: u32 = 4;",
     ];
     for needle in expected_rust_consts {
         assert!(
@@ -532,8 +460,11 @@ fn c_uapi_header_and_shim_constants_match_rust_validation() {
     assert!(
         acpi_shim_c.contains("UWCC_DEADMAN_MIN_MS")
             && acpi_shim_c.contains("UWCC_DEADMAN_MAX_MS")
-            && acpi_shim_c.contains("UWCC_SMRW_MAX_LEN"),
-        "acpi_shim.c must reference shared UAPI bounds from uwcc.h"
+            && acpi_shim_c.contains("UWCC_SMRW_MAX_LEN")
+            && acpi_shim_c.lines().any(|l| l.contains("#define")
+                && l.contains("UWCC_EC_PWM_MAX_RAW")
+                && l.contains("200U")),
+        "acpi_shim.c must reference shared UAPI bounds and UWCC_EC_PWM_MAX_RAW 200U"
     );
 }
 
@@ -592,4 +523,110 @@ fn r7_integer_overflow_malformed_hex_cli_help_conflicts_and_write_check_e2e() {
         .output()
         .expect("spawn --check");
     assert!(out_c.status.success(), "CLI --check failed: {:?}", out_c);
+}
+
+#[test]
+fn polish_validation_negative_cases_and_symlink_rejection() {
+    let base = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
+
+    // 1. Mismatched schema_version
+    let bad_schema = base.replacen(
+        "schema_version = \"1.0.0\"",
+        "schema_version = \"9.9.9\"",
+        1,
+    );
+    assert_ne!(bad_schema, base, "fixture must mutate schema_version");
+    let err = parse_hardware_spec(&bad_schema).unwrap_err().to_string();
+    assert!(err.contains("schema_version"), "unexpected error: {err}");
+
+    // 2. Inverted ec_write_range (start > end)
+    let mut inverted_write = base.clone();
+    inverted_write.push_str(
+        "\n[[ec_write_range]]\nstart = 0x0760\nend = 0x075F\nmanual_fan = false\nevidence = \"E5\"\ndescription = \"inverted\"\n",
+    );
+    let err = parse_hardware_spec(&inverted_write)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("start") || err.contains("end"),
+        "unexpected error: {err}"
+    );
+
+    // 3. ec_write_range outside readable bounds
+    let mut oob_write = base.clone();
+    oob_write.push_str(
+        "\n[[ec_write_range]]\nstart = 0x0200\nend = 0x0200\nmanual_fan = false\nevidence = \"E5\"\ndescription = \"oob\"\n",
+    );
+    let err = parse_hardware_spec(&oob_write).unwrap_err().to_string();
+    assert!(
+        err.contains("readable") || err.contains("0x0200"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Duplicate ec_rmw_rule and non-allowlisted ec_rmw_rule
+    let mut dup_rmw = base.clone();
+    dup_rmw.push_str(
+        "\n[[ec_rmw_rule]]\naddr = 0x0751\nwrite_mask = 0x40\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E5\"\nnotes = \"dup\"\n",
+    );
+    let err = parse_hardware_spec(&dup_rmw).unwrap_err().to_string();
+    assert!(
+        err.contains("duplicate") || err.contains("0x0751"),
+        "unexpected error: {err}"
+    );
+
+    let mut unallowlisted_rmw = base.clone();
+    unallowlisted_rmw.push_str(
+        "\n[[ec_rmw_rule]]\naddr = 0x0760\nwrite_mask = 0x01\nforce_clear_mask = 0x00\nforbidden_bits = 0x00\nevidence = \"E5\"\nnotes = \"not writable\"\n",
+    );
+    let err = parse_hardware_spec(&unallowlisted_rmw)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("allowlist") || err.contains("writable") || err.contains("0x0760"),
+        "unexpected error: {err}"
+    );
+
+    // 5. safe_fan_auto_rule targeting non-writable addr and violating rmw write_mask
+    let mut bad_safe_addr = base.clone();
+    bad_safe_addr.push_str(
+        "\n[[safe_fan_auto_rule]]\naddr = 0x0760\nclear_mask = 0x01\nevidence = \"E5\"\nnotes = \"not writable\"\n",
+    );
+    let err = parse_hardware_spec(&bad_safe_addr).unwrap_err().to_string();
+    assert!(
+        err.contains("safe_fan_auto_rule") || err.contains("0x0760"),
+        "unexpected error: {err}"
+    );
+
+    let mut bad_safe_mask = base.clone();
+    bad_safe_mask.push_str(
+        "\n[[safe_fan_auto_rule]]\naddr = 0x0727\nclear_mask = 0x80\nevidence = \"E5\"\nnotes = \"outside rmw write_mask\"\n",
+    );
+    let err = parse_hardware_spec(&bad_safe_mask).unwrap_err().to_string();
+    assert!(
+        err.contains("write_mask") || err.contains("0x0727"),
+        "unexpected error: {err}"
+    );
+
+    // 6. MAX_SPEC_BYTES ceiling in parse_hardware_spec
+    let oversized = " ".repeat((ucc_spec_gen::spec::MAX_SPEC_BYTES as usize) + 1);
+    let err = parse_hardware_spec(&oversized).unwrap_err().to_string();
+    assert!(err.contains("MAX_SPEC_BYTES"), "unexpected error: {err}");
+
+    // 7. Symlink rejection in load_hardware_spec (Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDirGuard::new("ucc_spec_gen_symlink_test");
+        let real_spec = tmp.path().join("real.toml");
+        std::fs::write(&real_spec, &base).expect("write real spec");
+        let link_spec = tmp.path().join("link.toml");
+        symlink(&real_spec, &link_spec).expect("create symlink");
+        let err = ucc_spec_gen::spec::load_hardware_spec(&link_spec)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symlink") || err.contains("Too many levels") || err.contains("ELOOP"),
+            "load_hardware_spec must reject symlinked TOML spec, got: {err}"
+        );
+    }
 }

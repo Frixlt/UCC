@@ -200,6 +200,14 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT on minimal kernels"
     );
     assert!(
+        uccd_svc.contains("ReadOnlyPaths=-/usr/lib/modules"),
+        "uccd.service must expose /usr/lib/modules read-only so GetDriverHealthJSON can run modinfo for #50"
+    );
+    assert!(
+        uccd_svc.contains("systemd-suspend.service"),
+        "uccd.service must order After= sleep units to avoid racing resume restore"
+    );
+    assert!(
         uccd_svc.contains("RestrictAddressFamilies=AF_UNIX AF_NETLINK"),
         "uccd.service must restrict address families to AF_UNIX AF_NETLINK"
     );
@@ -237,6 +245,8 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "\"-/proc/sys\"",
         "\"-/proc/sysrq-trigger\"",
         "\"-/sys/firmware\"",
+        "\"-/usr/lib/modules\"",
+        "\"systemd-suspend.service\"",
         "\"AF_UNIX\"",
         "\"AF_NETLINK\"",
     ] {
@@ -1414,4 +1424,24 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
             assert!(status.success(), "{shell} -n syntax check failed for {rel}");
         }
     }
+}
+
+#[test]
+fn t_pkg_installed_version_marker_is_packaged() {
+    let root = repo_root();
+    let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("installed_version") && cmake.contains("DESTINATION share/ucc"),
+        "CMakeLists.txt must generate and install share/ucc/installed_version"
+    );
+    let deb_install = std::fs::read_to_string(root.join("debian/ucc.install")).unwrap();
+    assert!(
+        deb_install.contains("usr/share/ucc/installed_version"),
+        "debian/ucc.install must package usr/share/ucc/installed_version"
+    );
+    let rpm_spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
+    assert!(
+        rpm_spec.contains("%{_datadir}/ucc/installed_version"),
+        "ucc.spec must package %{{_datadir}}/ucc/installed_version"
+    );
 }

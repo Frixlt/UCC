@@ -206,5 +206,214 @@ class CausalVmRestoreTests(unittest.TestCase):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
 
+    def test_accepts_live_qemu_6_pair_shape_without_causal_windows(self) -> None:
+        # Live QEMU shape includes idempotent close(fd1) release-restore after Phase 1 tok2
+        # and idempotent close(fd) release-restore after Phase 3 tok5, without causal_windows.
+        events = _baseline_events()
+        # Insert idempotent release-restore pair after Phase 1 (index 12)
+        events.insert(12, _ev("W", "07C6", "0000"))
+        events.insert(13, _ev("W", "0751", "0000"))
+        # Insert idempotent release-restore pair after Phase 3 (immediately before F-14 tail)
+        f14_idx = len(events) - 4
+        events.insert(f14_idx, _ev("W", "07C6", "0000"))
+        events.insert(f14_idx + 1, _ev("W", "0751", "0000"))
+        report = copy.deepcopy(_baseline_guest_report())
+        del report["causal_windows"]
+        res = RUNNER.verify_causal_vm_restore(events, guest_report=report)
+        self.assertEqual(res["auto_fan_restore_pairs"], 6)
+        self.assertEqual(res["physical_progress_episodes"], 3)
+
+    def test_rejects_stale_manual_entered_idx_after_non_adjacent_exit(self) -> None:
+        events = _baseline_events()
+        # Corrupt Phase 1 restore by inserting unrelated write between 07C6=0000 and 0751=0000,
+        # then appending a no-op pair over already-auto state.
+        p1_c6 = events.index(_ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 1, _ev("W", "1804", "0096"))
+        events.insert(p1_c6 + 3, _ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 4, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "physical progress|lacked physical"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_rejects_failed_phase_zero_token_and_bool_causal_windows(self) -> None:
+        report_fail = copy.deepcopy(_baseline_guest_report())
+        report_fail["tests"][3]["passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "failed in guest_report"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_fail)
+
+        report_all_false = copy.deepcopy(_baseline_guest_report())
+        report_all_false["all_passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "all_passed must be True"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_all_false)
+
+        report_zero_tok = copy.deepcopy(_baseline_guest_report())
+        report_zero_tok["tests"][3]["detail"] = "tok1=0 tok2=2 timeout_auto_restored=1"
+        with self.assertRaisesRegex(RuntimeError, "non-monotonic C03 token"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_zero_tok)
+
+        report_bool_win = copy.deepcopy(_baseline_guest_report())
+        report_bool_win["causal_windows"]["deadman_c03_timeout"] = {
+            "start_event_idx": False,
+            "end_event_idx": 15,
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_bool_win)
+
+    def test_rejects_extra_manual_progress_episode(self) -> None:
+        events = _baseline_events()
+        # Append an unexpected 4th manual->auto episode before rmmod
+        events.insert(-2, _ev("W", "07C6", "0004"))
+        events.insert(-2, _ev("W", "0751", "0040"))
+        events.insert(-2, _ev("W", "07C6", "0000"))
+        events.insert(-2, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected manual->auto physical progress episode count"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_parse_observer_log_extract_between_and_atomic_symlink_rejection(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            obs_path = pathlib.Path(td) / "obs.log"
+            obs_lines = [f"UWCC_OBS:{e['tag']} {e['addr']} {e['val']}" for e in _baseline_events()]
+            obs_path.write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+            parsed = RUNNER.parse_and_verify_observer_log(obs_path, guest_report=_baseline_guest_report())
+            self.assertEqual(parsed["physical_progress_episodes"], 3)
+            obs_path.write_text("CORRUPT_LINE\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                RUNNER.parse_and_verify_observer_log(obs_path)
+
+            self.assertEqual(RUNNER.extract_between("A\nBEGIN\nhello\nEND\nB", "BEGIN", "END"), "hello")
+            with self.assertRaises(RuntimeError):
+                RUNNER.extract_between("no markers here", "BEGIN", "END")
+
+            real_out = pathlib.Path(td) / "real.json"
+            real_out.write_text("{}", encoding="utf-8")
+            link_out = pathlib.Path(td) / "link.json"
+            link_out.symlink_to(real_out)
+            with self.assertRaises(RuntimeError):
+                RUNNER._write_report_atomic(link_out, '{"ok": true}')
+            good_out = pathlib.Path(td) / "good.json"
+            RUNNER._write_report_atomic(good_out, '{"ok": true}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": true}')
+            RUNNER._write_report_atomic(good_out, '{"ok": false}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": false}')
+
+
+
+    def test_qmp_watcher_records_error_response(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'{"error":{"class":"GenericError","desc":"boom"}}\n')
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
+            self.assertIn("boom", str(qmp_state.get("error")))
+
+    def test_check_dmesg_and_serial_tail_rejects_post_dmesg_panic(self) -> None:
+        serial = (
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "uwcc_rs: dead-man switch restored automatic EC fan control\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "Kernel panic - not syncing: poweroff fault\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "serial tail after"):
+            RUNNER.check_dmesg_and_serial_tail(serial)
+
+    def test_rejects_missing_manual_c6_bit2_after_stale_c6_zero_exit(self) -> None:
+        events = _baseline_events()
+        # Find the first manual 07C6=0004 entry and insert an auto-exit 07C6=0000 before 0751=0040
+        # so the subsequent manual entry via 0751=0040 must NOT inherit stale 0x04 in manual_c6.
+        c6_idx = next(i for i, e in enumerate(events) if e == _ev("W", "07C6", "0004"))
+        events.insert(c6_idx + 1, _ev("W", "07C6", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "0x07C6"):
+            RUNNER.verify_causal_vm_restore(events)
+
+    def test_rejects_restore_pairs_out_of_bounds_and_causal_window_bounds(self) -> None:
+        # Remove the final 4th (rmmod) restore pair so only 3 restore pairs remain (< 4).
+        too_few = _baseline_events()
+        last_c6 = max(i for i, e in enumerate(too_few) if e == _ev("W", "07C6", "0000"))
+        del too_few[last_c6 : last_c6 + 2]
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+            RUNNER.verify_causal_vm_restore(too_few)
+
+        # Append 3 extra restore pairs so 7 restore pairs exist (> 6).
+        too_many = _baseline_events()
+        for _ in range(3):
+            too_many.extend([_ev("W", "07C6", "0000"), _ev("W", "0751", "0000")])
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+            RUNNER.verify_causal_vm_restore(too_many)
+
+        base = _baseline_events()
+        rep_oob = _baseline_guest_report()
+        rep_oob["causal_windows"]["pm_suspend_resume_restore"]["end_event_idx"] = len(base)
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_oob)
+
+        rep_ov = _baseline_guest_report()
+        rep_ov["causal_windows"]["deadman_c03_timeout"]["end_event_idx"] = 15
+        with self.assertRaisesRegex(RuntimeError, "overlapping/non-monotonic causal window"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_ov)
+
+    def test_resolve_qemu_explicit_missing_fails_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "explicit --qemu"):
+            RUNNER.resolve_qemu("/nonexistent/path/to/qemu-system-x86_64")
+
+    def test_qmp_watcher_rejects_non_dict_json(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'null\n')
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
+            self.assertIn("non-object JSON", str(qmp_state.get("error")))
+
+    def test_run_driver_in_vm_rejects_non_positive_timeout(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(kver="6.12.0-arch1-1", timeout=0)
+        with self.assertRaisesRegex(ValueError, "timeout must be > 0"):
+            RUNNER.run_driver_in_vm(args)
+
+
 if __name__ == "__main__":
     unittest.main()

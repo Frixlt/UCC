@@ -80,6 +80,7 @@ jobs:
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
           target/debug/xtask semantic-check --inventory-only
+          target/debug/xtask parser-check
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
@@ -91,8 +92,6 @@ jobs:
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -604,7 +603,7 @@ jobs:
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
-          key: release-cmake-RelWithDebInfo
+          key: cmake-RelWithDebInfo
 
       - name: Build RelWithDebInfo ucc-gui, verify ldd & run full CTest
         env:
@@ -675,14 +674,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-rust-msrv-1.89.0
+          shared-key: rust-msrv-1.89.0
           save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
 
       - name: Check workspace targets (MSRV)
-        run: cargo check --workspace --all-targets --locked
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo check --manifest-path tools/Cargo.toml --workspace --all-targets --locked
 
       - name: Clippy workspace (MSRV)
-        run: cargo clippy --workspace --locked -- -D clippy::correctness
+        run: |
+          cargo clippy --workspace --locked -- -D clippy::correctness
+          cargo clippy --manifest-path tools/Cargo.toml --workspace --locked -- -D clippy::correctness
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
@@ -707,7 +713,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-win-msvc-native-v3
+          shared-key: win-msvc-native-v3
           save-if: "false"
           workspaces: |
             . -> target
@@ -811,13 +817,7 @@ jobs:
             fi
             NOTES_TMP="$(mktemp)"
             trap 'rm -f "$NOTES_TMP"' EXIT
-            AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::${AUTH_B64}"
-            GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
-              git fetch --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
-            if git show "FETCH_HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
+            if git show "HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
               && grep -q '[^[:space:]]' "$NOTES_TMP"; then
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
                 --title "$GITHUB_REF_NAME" \
@@ -1023,6 +1023,7 @@ jobs:
             echo "SHA256SUMS mismatch (${ACTUAL_PACKAGES_SHA256} != ${EXPECTED_PACKAGES_SHA256})" >&2
             exit 1
           fi
+          (cd arch-pages-site/arch/x86_64 && cmp -s SHA256SUMS arch-packages-manifest.sha256 && sha256sum -c SHA256SUMS && sha256sum -c arch-packages-manifest.sha256)
 
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           ARTIFACT_VERSION="$(tr -d '[:space:]' < arch-pages-site/arch/x86_64/VERSION.txt)"

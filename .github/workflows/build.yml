@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**']
+    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**', 'polish/**']
   pull_request:
   workflow_dispatch:
 
@@ -292,14 +292,13 @@ jobs:
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
           target/debug/xtask semantic-check --inventory-only
+          target/debug/xtask parser-check
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
       - name: Clippy
@@ -345,7 +344,7 @@ jobs:
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rust-interop-fixtures-1.99.1
+          shared-key: rust-interop-fixtures-1.99.1
       - name: Build interop_daemon, ucc-import-check & ucc-session-agent test fixtures
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
@@ -401,7 +400,7 @@ jobs:
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rust-msrv-1.89.0
+          shared-key: rust-msrv-1.89.0
           workspaces: |
             . -> target
             tools -> tools/target

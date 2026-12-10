@@ -484,7 +484,7 @@ impl LiveUccdBackend {
                 return false;
             }
             if let Some(prev) = prev_webcam {
-                if !self.set_webcam_internal(prev) {
+                if !self.set_webcam_internal_checked(prev, true) {
                     warn!(prev, "Failed restoring webcam state during rollback");
                     ok = false;
                 }
@@ -696,12 +696,26 @@ impl LiveUccdBackend {
             self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
             let set_res = self.platform.set_tdp(rb_idx, prev_w);
             self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
-            if set_res.is_err() {
+            if let Err(ref err) = set_res {
+                warn!(
+                    channel = rb_idx,
+                    prev_w,
+                    error = %err,
+                    "Failed restoring TDP channel during rollback"
+                );
                 ok = false;
             } else {
                 match self.platform.read_tdp(rb_idx) {
                     Ok(actual) if actual == prev_w => {}
-                    _ => ok = false,
+                    other => {
+                        warn!(
+                            channel = rb_idx,
+                            prev_w,
+                            readback = ?other,
+                            "TDP channel readback mismatch during rollback"
+                        );
+                        ok = false;
+                    }
                 }
             }
         }
@@ -969,7 +983,7 @@ impl LiveUccdBackend {
         // Reconcile display brightness & webcam if overwritten and unmanaged by latest
         if undo.wrote_webcam && !latest.profile.webcam.use_status {
             if let Some(prev) = latest.hw_webcam.or(undo.prev_webcam) {
-                if !self.set_webcam_internal(prev) {
+                if !self.set_webcam_internal_checked(prev, allow_during_shutdown_rollback) {
                     repair_ok = false;
                 }
             } else {

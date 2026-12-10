@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::math::canonicalize_f64;
 use crate::solver::{BackwardEulerSolver, SolverError};
 
-/// Reserved `ResourceKey::Custom` slot used to embed `AdversarialPlantEnvelope`
-/// inside `WorldSnapshot::hardware_state.resources` for bit-exact `C09` checkpoint/restore.
+/// Legacy schema v1 reserved `ResourceKey::Custom` slot formerly used to embed
+/// `AdversarialPlantEnvelope` inside `WorldSnapshot::hardware_state.resources` (rejected in v2).
 pub const PLANT_SNAPSHOT_RESOURCE_KEY: &str = "__plant_envelope_state";
 
 fn serialize_canonical_opt_f64_pair<S>(
@@ -1026,7 +1026,6 @@ impl AdversarialPlantEnvelope {
         let mut substeps_executed = 0u64;
         let mut peak_cpu = canonicalize_f64(next.cpu_temp_c);
         let mut peak_gpu = canonicalize_f64(next.gpu_temp_c);
-        let mut dirty_since_step = false;
 
         if is_sorted {
             for ev in events {
@@ -1044,7 +1043,6 @@ impl AdversarialPlantEnvelope {
                 }
                 next.apply_change(&ev.change);
                 next.validate_state(solver)?;
-                dirty_since_step = true;
             }
         } else {
             let mut order: Vec<usize> = (0..events.len()).collect();
@@ -1065,7 +1063,6 @@ impl AdversarialPlantEnvelope {
                 }
                 next.apply_change(&ev.change);
                 next.validate_state(solver)?;
-                dirty_since_step = true;
             }
         }
 
@@ -1079,11 +1076,6 @@ impl AdversarialPlantEnvelope {
             if out.gpu_temp_c > peak_gpu {
                 peak_gpu = out.gpu_temp_c;
             }
-            dirty_since_step = false;
-        }
-
-        if dirty_since_step {
-            next.validate_state(solver)?;
         }
         next.last_boot_ns = end_boot_ns;
         *self = next;

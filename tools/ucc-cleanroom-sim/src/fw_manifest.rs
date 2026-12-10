@@ -930,11 +930,11 @@ fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, ManifestErro
 
 fn artifact_from_map(
     mut map: BTreeMap<String, String>,
-    field: &'static str,
+    _field: &'static str,
 ) -> Result<FirmwareArtifact, ManifestError> {
     let path = map
         .remove("path")
-        .ok_or(ManifestError::MissingField(field))?;
+        .ok_or(ManifestError::MissingField("path"))?;
     let sha256 = map
         .remove("sha256")
         .ok_or(ManifestError::MissingField("sha256"))?;
@@ -1214,11 +1214,21 @@ fn extract_json_artifact(
     };
     let path = match map.remove("path") {
         Some(JsonValue::String(s)) => s,
-        _ => return Err(ManifestError::MissingField(field)),
+        Some(_) => {
+            return Err(ManifestError::ParseError(format!(
+                "field '{field}.path' must be a JSON string"
+            )))
+        }
+        None => return Err(ManifestError::MissingField("path")),
     };
     let sha256 = match map.remove("sha256") {
         Some(JsonValue::String(s)) => s,
-        _ => return Err(ManifestError::MissingField("sha256")),
+        Some(_) => {
+            return Err(ManifestError::ParseError(format!(
+                "field '{field}.sha256' must be a JSON string"
+            )))
+        }
+        None => return Err(ManifestError::MissingField("sha256")),
     };
     if let Some((unknown, _)) = map.into_iter().next() {
         return Err(ManifestError::ParseError(format!(

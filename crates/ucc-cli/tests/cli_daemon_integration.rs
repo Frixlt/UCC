@@ -51,7 +51,7 @@ impl UccdBackend for CliTestBackend {
     fn get_fan_profile(&self, name: &str) -> String {
         match name {
             "office" | "balanced" | "turbo" => format!(
-                r#"{{"name":"{name}","curve":[{{"temp":40,"speed":25}},{{"temp":80,"speed":95}}]}}"#
+                r#"{{"name":"{name}","tableCPU":[{{"temp":40,"speed":25}},{{"temp":80,"speed":95}}]}}"#
             ),
             _ => "{}".to_string(),
         }
@@ -235,7 +235,26 @@ async fn test_cli_fan_human_and_json() {
 
     assert!(json_val["builtin"].is_array() || json_val["availableFanProfiles"].is_array());
 
-    // 3. JSON fan get profile output
+    // 3. Text fan get profile output
+    let get_text_output = cli_command_on_bus(&daemon.address, &bus_name)
+        .args(["fan", "get", "office"])
+        .output()
+        .expect("run ucc-cli fan get office");
+    assert!(
+        get_text_output.status.success(),
+        "Exit code must be 0 for fan get office"
+    );
+    let get_text = String::from_utf8_lossy(&get_text_output.stdout);
+    assert!(
+        get_text.contains("CPU fan curve:")
+            && get_text.contains("40")
+            && get_text.contains("25")
+            && get_text.contains("80")
+            && get_text.contains("95"),
+        "fan get office must render tableCPU curve rows, got:\n{get_text}"
+    );
+
+    // 4. JSON fan get profile output
     let get_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("fan")
         .arg("get")
@@ -252,7 +271,7 @@ async fn test_cli_fan_human_and_json() {
     let get_json: serde_json::Value =
         serde_json::from_str(&get_json_str).expect("stdout must be valid JSON");
     assert_eq!(get_json["name"].as_str(), Some("office"));
-    assert!(get_json["curve"].is_array());
+    assert_eq!(get_json["tableCPU"].as_array().map(Vec::len), Some(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

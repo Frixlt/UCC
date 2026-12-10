@@ -1240,7 +1240,20 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        if self.write_aborted_by_shutdown()
+        self.set_webcam_internal_checked(enabled, false)
+    }
+
+    pub(super) fn set_webcam_internal_checked(
+        &self,
+        enabled: bool,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let shutdown_aborted = if allow_during_shutdown_rollback {
+            self.shutdown_wait_expired.load(Ordering::SeqCst)
+        } else {
+            self.write_aborted_by_shutdown()
+        };
+        if shutdown_aborted
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.webcam_sw_available_impl()
@@ -2517,6 +2530,7 @@ impl LiveUccdBackend {
             self.set_activation_pending(false);
             self.facade.mark_running(false);
             if applied_profile && !self.is_vendor_unsupported() {
+                self.mark_startup_degraded(false);
                 let _ = self.facade.mark_reconciled();
             }
         }
@@ -2940,7 +2954,17 @@ impl LiveUccdBackend {
                 && self.facade.state_store().snapshot().observed.lifecycle
                     == ucc_contracts::LifecycleState::Resuming
             {
-                self.facade.mark_running(self.is_vendor_unsupported());
+                let safety_check =
+                    if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                    } else {
+                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                    };
+                let _ = self.facade.try_mark_running_from_resume(
+                    self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
+                    safety_check,
+                    true,
+                );
             }
         };
         self.platform.reset_deadman_lease();
@@ -3127,7 +3151,18 @@ impl LiveUccdBackend {
                 {
                     false
                 } else {
-                    let marked_running = self.facade.try_mark_running(self.is_vendor_unsupported());
+                    let safety_check =
+                        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                        } else {
+                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                        };
+                    let marked_running = self.facade.try_mark_running_from_resume(
+                        self.is_vendor_unsupported()
+                            || self.startup_degraded.load(Ordering::SeqCst),
+                        safety_check,
+                        true,
+                    );
                     // F-28 / R2-1 / R2-2 / R2-4:
                     // 1. If `try_mark_running` left lifecycle in `Resuming` (e.g. blocked by
                     //    `ResumePreconditionFailed` while thermal watchdog is active), arm
@@ -3172,6 +3207,7 @@ impl LiveUccdBackend {
                 return;
             }
             if applied_profile && !self.is_vendor_unsupported() {
+                self.mark_startup_degraded(false);
                 let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
@@ -3400,6 +3436,12 @@ impl LiveUccdBackend {
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
     pub fn shutdown(&self) {
+        let _ = self.shutdown_checked();
+    }
+
+    /// Bounded hardware cleanup on shutdown returning `Err` if the P0 hardware
+    /// handoff callback panicked instead of panicking directly (`R3-1`).
+    pub fn shutdown_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.platform.reset_deadman_lease();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
@@ -3415,13 +3457,12 @@ impl LiveUccdBackend {
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
-        if !skip_hw && port_panicked {
-            panic!("P0 shutdown hardware handoff callback panicked");
-        }
+        let p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             if ran_fans_auto {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
-            } else if !report.ec_poisoned
+            } else if !p0_panicked
+                && !report.ec_poisoned
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
@@ -3444,5 +3485,76 @@ impl LiveUccdBackend {
                 self.clock.as_ref(),
             );
         }
+        if p0_panicked {
+            Err("P0 shutdown hardware handoff callback panicked".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod r4_w3_2_tests {
+    use super::*;
+    use ucc_hardware::{
+        DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs, PlatformBackendKind,
+        PlatformCapabilities, PlatformWrite,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r4_w3_2_webcam_rollback_allowed_during_graceful_shutdown_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let caps = PlatformCapabilities {
+            backend: PlatformBackendKind::Mock,
+            device: DeviceCapabilities {
+                vendor: DeviceVendor::Uniwill,
+                number_of_fans: 2,
+                webcam_switch: true,
+                ..Default::default()
+            },
+            tdp_channels: 3,
+            perf_profiles_available: 3,
+        };
+        let platform = Arc::new(MockPlatformBackend::new(caps));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestWebcamRollback".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+        assert!(backend.set_webcam_internal(false));
+        platform.clear_journal();
+
+        backend.begin_shutdown();
+        // Normal writes abort once graceful shutdown starts, while rollback writes remain
+        // permitted until `shutdown_wait_expired` is set.
+        assert!(
+            !backend.set_webcam_internal(true),
+            "normal webcam write must abort during graceful shutdown"
+        );
+        assert!(
+            backend.set_webcam_internal_checked(true, true),
+            "rollback webcam restore must succeed while graceful shutdown rollback window is open"
+        );
+        assert!(
+            platform.journal().contains(&PlatformWrite::SetWebcam(true)),
+            "rollback must write SetWebcam(true) to platform"
+        );
+
+        backend.mark_shutdown_wait_expired();
+        assert!(
+            !backend.set_webcam_internal_checked(false, true),
+            "rollback webcam restore must abort once shutdown_wait_expired is set"
+        );
     }
 }

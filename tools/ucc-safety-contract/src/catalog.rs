@@ -652,14 +652,14 @@ impl SafetyLimits {
                 reason: "deadman_min_ms must be > 0 and <= deadman_max_ms".to_owned(),
             });
         }
-        if self.max_fan_duty_pct == 0 || self.max_fan_duty_pct > 100 {
+        if self.max_fan_duty_pct < 30 || self.max_fan_duty_pct > 100 {
             return Err(CatalogValidationError::InvalidLimits {
-                reason: "max_fan_duty_pct must be within 1..=100".to_owned(),
+                reason: "max_fan_duty_pct must be within 30..=100".to_owned(),
             });
         }
-        if self.max_platform_pl4_watts <= 0.0 {
+        if self.max_platform_pl4_watts <= 0.0 || self.max_platform_pl4_watts > 10_000.0 {
             return Err(CatalogValidationError::InvalidLimits {
-                reason: "max_platform_pl4_watts must be strictly > 0.0 W".to_owned(),
+                reason: "max_platform_pl4_watts must be within (0.0, 10_000.0] W".to_owned(),
             });
         }
         if self.ec_write_allowlist.contains_key(&0x0753) {
@@ -730,12 +730,12 @@ impl SafetyLimits {
             || !self.thermal_ambient_max_tolerance_c.is_finite()
             || !(self.thermal_ambient_min_c - self.thermal_ambient_max_tolerance_c).is_finite()
             || !self.thermal_max_slew_c_per_s.is_finite()
-            || self.thermal_ambient_min_c >= self.cpu_temp_max_c
+            || self.thermal_ambient_min_c >= self.cpu_temp_max_c.min(self.gpu_temp_max_c)
             || self.thermal_ambient_max_tolerance_c < 0.0
             || self.thermal_max_slew_c_per_s <= 0.0
         {
             return Err(CatalogValidationError::InvalidLimits {
-                reason: "thermal causality limits must be finite with ambient_min < cpu_temp_max, tolerance >= 0, max_slew > 0"
+                reason: "thermal causality limits must be finite with ambient_min < min(cpu_temp_max, gpu_temp_max), tolerance >= 0, max_slew > 0"
                     .to_owned(),
             });
         }

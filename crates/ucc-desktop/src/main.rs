@@ -361,7 +361,9 @@ struct DaemonSnapshot {
     profile_ids: Vec<String>,
     profile_names: Vec<String>,
     profiles_complete: bool,
+    active_ok: bool,
     active_id: Option<String>,
+    active_name: Option<String>,
     active_idx: Option<usize>,
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
@@ -777,6 +779,8 @@ struct SettingsWire<'a> {
 struct ActiveProfileIdWire<'a> {
     #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
+    name: Option<Cow<'a, str>>,
 }
 
 fn make_refresh_interval(connected: bool) -> tokio::time::Interval {
@@ -873,24 +877,27 @@ fn merge_snapshot(prev: &DaemonSnapshot, mut next: DaemonSnapshot) -> DaemonSnap
     {
         next.profile_ids = prev.profile_ids.clone();
         next.profile_names = prev.profile_names.clone();
+    }
+
+    if next.active_ok {
         next.active_idx = next
             .active_id
             .as_deref()
-            .and_then(|id| next.profile_ids.iter().position(|pid| pid == id))
-            .or(prev.active_idx);
+            .filter(|id| !id.is_empty() && *id != "unapplied")
+            .and_then(|id| next.profile_ids.iter().position(|pid| pid == id));
+    } else {
+        if next.profile_ids == prev.profile_ids {
+            next.active_idx = prev.active_idx;
+        } else if let Some(prev_id) = prev.active_idx.and_then(|i| prev.profile_ids.get(i)) {
+            next.active_idx = next.profile_ids.iter().position(|pid| pid == prev_id);
+        } else {
+            next.active_idx = None;
+        }
         if next.active_id.is_none() {
             next.active_id = prev.active_id.clone();
         }
-    } else if next.active_idx.is_none() {
-        if let Some(ref active_id) = next.active_id {
-            next.active_idx = next.profile_ids.iter().position(|pid| pid == active_id);
-        }
-        if next.active_idx.is_none() {
-            if next.profile_ids == prev.profile_ids {
-                next.active_idx = prev.active_idx;
-            } else if let Some(prev_id) = prev.active_idx.and_then(|i| prev.profile_ids.get(i)) {
-                next.active_idx = next.profile_ids.iter().position(|pid| pid == prev_id);
-            }
+        if next.active_name.is_none() {
+            next.active_name = prev.active_name.clone();
         }
     }
     if next.wc_supported.is_none() {
@@ -1102,17 +1109,26 @@ async fn fetch_snapshot(
         }
     };
 
-    let active_id = match active_res {
+    let (active_ok, active_id, active_name) = match active_res {
         None => return Err(SnapshotError::Shutdown),
         Some(Ok(s)) => {
             any_ok = true;
-            serde_json::from_str::<ActiveProfileIdWire<'_>>(&s)
+            let (id, name) = serde_json::from_str::<ActiveProfileIdWire<'_>>(&s)
                 .ok()
-                .and_then(|v| v.id.filter(|id| !id.is_empty()).map(Cow::into_owned))
+                .map(|v| {
+                    (
+                        v.id.filter(|id| !id.is_empty()).map(Cow::into_owned),
+                        v.name
+                            .filter(|name| !name.trim().is_empty())
+                            .map(Cow::into_owned),
+                    )
+                })
+                .unwrap_or((None, None));
+            (true, id, name)
         }
         Some(Err(err)) => {
             record_err(err);
-            None
+            (false, None, None)
         }
     };
 
@@ -1257,6 +1273,7 @@ async fn fetch_snapshot(
 
     let active_idx = active_id
         .as_deref()
+        .filter(|id| *id != "unapplied")
         .and_then(|id| list.iter().position(|(pid, _)| pid == id));
 
     let (profile_ids, profile_names) = list.into_iter().unzip();
@@ -1264,7 +1281,9 @@ async fn fetch_snapshot(
         profile_ids,
         profile_names,
         profiles_complete,
+        active_ok,
         active_id,
+        active_name,
         active_idx,
         wc_supported,
         wc_enabled,
@@ -1548,8 +1567,10 @@ async fn main() {
         res = tokio::time::timeout(
             startup_timeout,
             spawn_tray_bounded_with_quit(
+                state.profile_ids.clone(),
                 state.profile_names.clone(),
-                state.active_idx.unwrap_or(0),
+                state.active_idx,
+                state.active_name.clone(),
                 connected,
                 state.wc_supported.unwrap_or(false),
                 state.wc_enabled.unwrap_or(false),
@@ -1635,8 +1656,8 @@ async fn main() {
                             || next.profile_ids != state.profile_ids)
                             && !next.profile_names.is_empty();
                         let active_changed = !profiles_changed
-                            && next.active_idx.is_some()
-                            && next.active_idx != state.active_idx;
+                            && (next.active_idx != state.active_idx
+                                || next.active_name != state.active_name);
                         let wc_changed = next.wc_supported != state.wc_supported
                             || next.wc_enabled != state.wc_enabled
                             || next.wc_connected != state.wc_connected;
@@ -1668,9 +1689,10 @@ async fn main() {
                             || wc_changed
                             || fan_auto_changed
                         {
-                            let next_profiles =
-                                profiles_changed.then(|| next.profile_names.clone());
-                            let next_active_idx = next.active_idx.unwrap_or(0);
+                            let next_profiles = profiles_changed
+                                .then(|| (next.profile_ids.clone(), next.profile_names.clone()));
+                            let next_active_idx = next.active_idx;
+                            let next_active_name = next.active_name.clone();
                             let next_wc_supported = next.wc_supported.unwrap_or(false);
                             let next_wc_enabled = next.wc_enabled.unwrap_or(false);
                             let next_wc_connected = next.wc_connected.unwrap_or(false);
@@ -1679,10 +1701,15 @@ async fn main() {
                                     if reconnected {
                                         tray.set_daemon_connected(true);
                                     }
-                                    if let Some(profiles) = next_profiles {
-                                        tray.set_profiles(profiles, next_active_idx);
+                                    if let Some((profile_ids, profiles)) = next_profiles {
+                                        tray.set_profiles_with_ids(
+                                            profile_ids,
+                                            profiles,
+                                            next_active_idx,
+                                            next_active_name,
+                                        );
                                     } else if active_changed {
-                                        tray.set_active_profile(next_active_idx);
+                                        tray.set_active_profile(next_active_idx, next_active_name);
                                     }
                                     if reconnected || fan_auto_changed {
                                         tray.set_fan_auto(next_fan_auto);
@@ -1760,12 +1787,19 @@ async fn main() {
                                     if let Some(resolved_idx) =
                                         state.profile_ids.iter().position(|pid| pid == &id)
                                     {
+                                        let resolved_name =
+                                            state.profile_names.get(resolved_idx).cloned();
+                                        state.active_ok = true;
                                         state.active_id = Some(id);
+                                        state.active_name = resolved_name.clone();
                                         state.active_idx = Some(resolved_idx);
                                         fan_auto = true;
                                         if handle
                                             .update(move |tray| {
-                                                tray.set_active_profile(resolved_idx);
+                                                tray.set_active_profile(
+                                                    Some(resolved_idx),
+                                                    resolved_name,
+                                                );
                                                 tray.set_fan_auto(true);
                                             })
                                             .await
@@ -1782,10 +1816,11 @@ async fn main() {
                                 }
                                 Some(Ok(false)) => {
                                     warn!("Daemon rejected profile switch to {id}");
-                                    let current_idx = state.active_idx.unwrap_or(0);
+                                    let current_idx = state.active_idx;
+                                    let current_name = state.active_name.clone();
                                     if handle
                                         .update(move |tray| {
-                                            tray.set_active_profile(current_idx);
+                                            tray.set_active_profile(current_idx, current_name);
                                         })
                                         .await
                                         .is_none()
@@ -1800,10 +1835,11 @@ async fn main() {
                                     if is_disconnect_error(&err) {
                                         mark_disconnected!(err);
                                     } else {
-                                        let current_idx = state.active_idx.unwrap_or(0);
+                                        let current_idx = state.active_idx;
+                                        let current_name = state.active_name.clone();
                                         if handle
                                             .update(move |tray| {
-                                                tray.set_active_profile(current_idx);
+                                                tray.set_active_profile(current_idx, current_name);
                                             })
                                             .await
                                             .is_none()
@@ -1964,7 +2000,7 @@ async fn main() {
                             }
                         }));
                     }
-                    TrayAction::SelectProfile(idx) => {
+                    TrayAction::SelectProfile(id) => {
                         if preview {
                             warn!("Ignoring SelectProfile in preview mode");
                             continue;
@@ -1973,7 +2009,7 @@ async fn main() {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
-                        if let Some(id) = state.profile_ids.get(idx).cloned() {
+                        if state.profile_ids.iter().any(|known| known == &id) {
                             let task_proxy = proxy.clone();
                             let task_shutdown = shutdown_rx.clone();
                             write_tasks.spawn_category(WriteCategory::Profile, async move {
@@ -2284,7 +2320,9 @@ mod tests {
             profile_ids: vec!["office".into(), "gaming".into()],
             profile_names: vec!["Office".into(), "Gaming".into()],
             profiles_complete: true,
+            active_ok: true,
             active_id: Some("office".into()),
+            active_name: Some("Office".into()),
             active_idx: Some(0),
             wc_supported: Some(true),
             wc_enabled: Some(false),
@@ -2295,7 +2333,9 @@ mod tests {
             profile_ids: vec![],
             profile_names: vec![],
             profiles_complete: false,
+            active_ok: true,
             active_id: Some("gaming".into()),
+            active_name: Some("Gaming".into()),
             active_idx: None,
             wc_supported: None,
             wc_enabled: None,
@@ -2308,6 +2348,90 @@ mod tests {
         assert_eq!(merged.active_id.as_deref(), Some("gaming"));
         assert_eq!(merged.active_idx, Some(1));
         assert_eq!(merged.wc_supported, Some(true));
+    }
+
+    #[test]
+    fn r6_1_merge_snapshot_clears_active_idx_on_unapplied_and_preserves_on_rpc_error() {
+        let prev = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: true,
+            active_id: Some("gaming".into()),
+            active_name: Some("Gaming".into()),
+            active_idx: Some(1),
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+
+        // 1. Daemon reports active_ok = true with active_id = "unapplied" -> clears stale active_idx.
+        let unapplied_next = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: true,
+            active_id: Some("unapplied".into()),
+            active_name: Some("Hardware Baseline (Unapplied)".into()),
+            active_idx: None,
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+        let merged_unapplied = merge_snapshot(&prev, unapplied_next);
+        assert_eq!(merged_unapplied.active_idx, None);
+        assert_eq!(merged_unapplied.active_id.as_deref(), Some("unapplied"));
+        assert_eq!(
+            merged_unapplied.active_name.as_deref(),
+            Some("Hardware Baseline (Unapplied)")
+        );
+
+        // Verify tray rendering from the merged unapplied snapshot.
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let (quit_tx, _quit_rx) = watch::channel(false);
+        let tray = ucc_desktop::tray::UccTray::new_bounded_with_quit(
+            merged_unapplied.profile_names.clone(),
+            merged_unapplied.active_idx,
+            true,
+            tx,
+            quit_tx,
+        )
+        .with_active_profile_label(merged_unapplied.active_name.clone());
+        let tooltip = ksni::Tray::tool_tip(&tray);
+        assert!(tooltip
+            .description
+            .contains("Profile: Hardware Baseline (Unapplied)"));
+        assert!(!tooltip.description.contains("Office"));
+        let radio = ksni::Tray::menu(&tray)
+            .into_iter()
+            .find_map(|item| match item {
+                ksni::MenuItem::RadioGroup(rg) => Some(rg),
+                _ => None,
+            })
+            .expect("RadioGroup must exist");
+        assert_eq!(radio.selected, ucc_desktop::tray::NO_ACTIVE_PROFILE);
+        assert!(radio.selected >= radio.options.len());
+
+        // 2. RPC error (active_ok = false) -> preserves previous active_idx and active_name.
+        let rpc_err_next = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: false,
+            active_id: None,
+            active_name: None,
+            active_idx: None,
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+        let merged_err = merge_snapshot(&prev, rpc_err_next);
+        assert_eq!(merged_err.active_idx, Some(1));
+        assert_eq!(merged_err.active_id.as_deref(), Some("gaming"));
+        assert_eq!(merged_err.active_name.as_deref(), Some("Gaming"));
     }
 
     #[tokio::test]

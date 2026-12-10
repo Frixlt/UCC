@@ -120,6 +120,10 @@ signals:
   void error( const QString &message );
 
 private:
+  void applyActiveProfileState( bool hasActiveProfileJson,
+                                const QString &activeProfileJsonStr,
+                                bool allowActiveIdUpdate,
+                                bool allowStateMapFallback );
   void updateProfiles( bool forceRefresh = false );
   void onProfileChanged( const std::string &profileId,
                          const std::string &keyboardProfileId,
@@ -148,6 +152,7 @@ private:
   QStringList m_customKeyboardProfiles;
 
   QString m_activeProfileId;
+  QString m_activeProfileDisplayName;
   QJsonObject m_activeProfileSnapshot;
   QString m_activeProfileSnapshotId;
   QString m_activeKeyboardProfileId;

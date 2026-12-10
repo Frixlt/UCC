@@ -212,7 +212,20 @@ impl ProfileTxController {
         faults: &mut FaultEngine,
     ) -> ProfileTxReport {
         let tx_id = self.state.next_tx_id;
-        self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
+        let Some(next_tx_id) = tx_id.checked_add(1) else {
+            self.state.last_tx_entries.clear();
+            self.state.last_tx_outcome = Some(TxOutcome::Rejected);
+            return ProfileTxReport {
+                tx_id,
+                outcome: TxOutcome::Rejected,
+                entries: Vec::new(),
+                diagnostics: vec![TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: "transaction id sequence exhausted at u64::MAX".to_owned(),
+                }],
+            };
+        };
+        self.state.next_tx_id = next_tx_id;
 
         if self.state.health == ControllerHealth::Poisoned {
             self.state.last_tx_entries.clear();

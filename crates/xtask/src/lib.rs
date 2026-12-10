@@ -206,6 +206,74 @@ pub fn open_regular_file_nonblock(path: &Path) -> io::Result<(fs::File, fs::Meta
     Ok((file, meta))
 }
 
+/// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
+/// FIFOs cannot cause TOCTOU races or hangs, and verifies `metadata().is_file()`.
+pub fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlink is forbidden: {}", path.display()),
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Maximum regular text file size (32 MiB) accepted by [`read_regular_to_string_nofollow`].
+pub const MAX_REGULAR_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
+/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()` and a
+/// `MAX_REGULAR_TEXT_BYTES` upper bound, and reads it into a UTF-8 `String`.
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    if meta.len() > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file exceeds {} byte limit ({} bytes): {}",
+                MAX_REGULAR_TEXT_BYTES,
+                meta.len(),
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    io::Read::read_to_end(
+        &mut io::Read::take(file, MAX_REGULAR_TEXT_BYTES + 1),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file grew past {} byte limit during read: {}",
+                MAX_REGULAR_TEXT_BYTES,
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// Creates a unique sibling temporary file via `create_new(true)` (+ `O_NOFOLLOW` on Unix),
 /// retrying with a fresh suffix on `ErrorKind::AlreadyExists`.
 pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
@@ -263,7 +331,20 @@ where
         0o644
     };
 
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    // Declare `guard` before `file` so on unwind `file` drops/closes before `guard` removes `tmp`
+    // (required on Windows to avoid ERROR_SHARING_VIOLATION).
+    let mut guard = TempFileGuard(None);
     let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
+    guard.0 = Some(tmp.clone());
     let result = (|| -> io::Result<T> {
         let out = write_fn(&mut file)?;
         #[cfg(unix)]
@@ -275,17 +356,9 @@ where
         Ok(out)
     })();
     drop(file);
-    let out = match result {
-        Ok(val) => val,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    };
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+    let out = result?;
+    fs::rename(&tmp, path)?;
+    guard.0 = None;
     sync_parent_dir(path)?;
     Ok(out)
 }

@@ -142,9 +142,7 @@ where
         Some(raw) => raw
             .parse::<SocketAddr>()
             .map_err(|_| format!("Invalid --bind socket address `{raw}`"))?,
-        None => "127.0.0.1:8787"
-            .parse()
-            .expect("valid default loopback addr"),
+        None => SocketAddr::from(([127, 0, 0, 1], 8787)),
     };
 
     if bind_explicit && mode != CliMode::GuiServe {

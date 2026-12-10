@@ -95,7 +95,32 @@ impl PartialOrd for FsmState {
 
 impl Ord for FsmState {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.pack().cmp(&other.pack())
+        let deadman_key = |dm: DeadmanState| match dm {
+            DeadmanState::Disarmed => (0u8, 0u8, 0u8, 0u8),
+            DeadmanState::Expired => (1u8, 0u8, 0u8, 0u8),
+            DeadmanState::Armed {
+                armed_gen,
+                armed_boot_id,
+                ttl,
+            } => (2u8, armed_gen, armed_boot_id, ttl),
+        };
+        let structural_key = |s: &Self| {
+            (
+                s.tx as u8,
+                encode_core_write_state(s.write_state),
+                s.lifecycle as u8,
+                s.owner_gen,
+                s.last_seq,
+                s.boot_id,
+                deadman_key(s.deadman),
+                s.hw_fan_mode as u8,
+                s.tx_had_uncertain,
+                s.reconcile_attempts,
+            )
+        };
+        self.pack()
+            .cmp(&other.pack())
+            .then_with(|| structural_key(self).cmp(&structural_key(other)))
     }
 }
 
@@ -306,7 +331,7 @@ impl FsmAction {
 /// Seven orthogonal safety invariants checked on every reachable state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SafetyInvariant {
-    /// `tx == RolledBack` is forbidden if `tx_had_uncertain` is set.
+    /// C04: `tx == RolledBack` is permitted only when `write_state.allows_rolled_back_outcome()` (never directly from `OutcomeUnknown`).
     Inv1NoFalseRolledBack,
     /// `deadman == Expired` forces `hw_fan_mode == Auto`.
     Inv2DeadmanExpiredForcesAuto,
@@ -316,7 +341,7 @@ pub enum SafetyInvariant {
     Inv4NoStaleDeadmanOwnerGen,
     /// `lifecycle == Suspended` forbids in-flight `Applying` / `RollingBack` transactions.
     Inv5SuspendedForbidsInflightTx,
-    /// `reconcile_attempts` is strictly bounded (`<= MAX_RECONCILE_ATTEMPTS`).
+    /// C04: `reconcile_attempts` is bounded (`<= MAX_RECONCILE_ATTEMPTS`) and must be `0` while in `TxPhase::CompensationConflict`.
     Inv6BoundedReconcileOnConflict,
     /// `hw_fan_mode == Custom` requires valid owner, armed deadman, and `Running` lifecycle.
     Inv7CustomFanRequiresArmedOwnerAndRunning,
@@ -377,7 +402,7 @@ impl SafetyInvariant {
 pub enum FsmMutant {
     /// Clean reference model (no bug).
     None,
-    /// Mutant 1: allows `TxRollbackAck` to enter `RolledBack` even when `tx_had_uncertain` is true.
+    /// Mutant 1: allows transitioning directly from `OutcomeUnknown` to `RolledBack` without compensation.
     AllowFalseRolledBackAfterUnknown,
     /// Mutant 2: `DeadmanExpireFallback` leaves `hw_fan_mode` in `Custom` instead of `Auto`.
     DeadmanExpireLeavesCustomFan,
@@ -605,7 +630,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
 
     // 13. ReconcileRetry (C04: clean model allows bounded retries only when Running & OutcomeUnknown, never CompensationConflict)
     if s.lifecycle == LifecyclePhase::Running
-        && (matches!(s.tx, TxPhase::OutcomeUnknown)
+        && ((matches!(s.tx, TxPhase::OutcomeUnknown) && !s.write_state.is_terminal())
             || (matches!(s.tx, TxPhase::CompensationConflict)
                 && mutant == FsmMutant::UnboundedReconcileRetryOnConflict))
     {

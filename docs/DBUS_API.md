@@ -507,13 +507,24 @@
 ```json
 {
   "healthy": true,
-  "kernel": "6.12.10-arch1-1",
+  "kernel": "7.3.8-1-cachyos",
+  "platformBackend": "uwcc",
+  "startupState": "ready",
+  "deadman_supported": true,
+  "deadman_status": "supported",
+  "deadman_warning": "",
+  "runningUccdVersion": "1.2.0",
+  "installedUccdVersion": "unknown",
+  "loadedDriverSrcversion": "3D2C8485BA15095DC88E996",
+  "installedDriverSrcversion": "unknown",
+  "pendingRestart": false,
+  "pendingReboot": false,
   "issues": [],
   "message": ""
 }
 ```
 
-При наличии проблем `healthy` равен `false`, `issues` содержит массив описаний, `message` формируется в виде многострочной сводки с указанием версии ядра.
+При наличии проблем `healthy` равен `false`, `issues` содержит массив описаний, `message` формируется в виде многострочной сводки с указанием версии ядра. На бэкенде `uwcc` диагностика RGB-клавиатуры и Lightbar проверяет как sysfs LED-интерфейсы (`/sys/class/leds/rgb:*`), так и активные нативные `hidraw`-контроллеры (`keyboard_ctrl` / `lightbar_ctrl`); поля `pendingRestart` и `pendingReboot` отслеживают несовпадение запущенной и установленной на диске версий `uccd` / `uwcc_rs`.
 
 ### 5.9. Бинарный формат `GetMonitorDataSince`
 
@@ -558,7 +569,7 @@
 - Протокол: построчные UTF-8 JSON-RPC фреймы (`\n`-delimited):
   - Запрос: `IpcRequest { "id": u64, "method": String, "params": Value }`
   - Ответ: `IpcResponse { "id": u64, "ok": bool, "result"?: Value, "error"?: String }`
-- Ограничение фрейма: `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`). Декодер `decode_frame_bounded` работает fail-closed (отклоняет пустые, невалидные и превышающие лимит фреймы, после чего сервер закрывает соединение).
+- Ограничение фрейма: `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
 - Ограничение коротких идентификаторов: `MAX_IPC_IDENTIFIER_BYTES = 64` байта.
 - Классификация доступа (`required_access_level` -> `IpcAccessLevel::{Read, Control, ManageHardware}`) полностью зеркалирует `AuthAction` из D-Bus, включая динамическую эскалацию и строгий запрет `FORBIDDEN_PUMP_VOLTAGE_CODE = 1` (`V12`). Неизвестные имена методов возвращают `None` и отклоняются.
 

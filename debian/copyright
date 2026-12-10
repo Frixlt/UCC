@@ -11,16 +11,50 @@ Copyright: 2024 Erhan Bilgili <erhan.bilgili@gmail.com>
  2026 Frixit
 License: GPL-3.0-or-later
 
+Files: kernel/uwcc-rs/*
+Copyright: 2026 Frixit
+ 2026 ucc-rusted contributors
+License: GPL-2.0-only
+Comment: Rust-for-Linux kernel module (Linux kernel interface requires GPL-2.0-only;
+ UAPI header kernel/uwcc-rs/include/uapi/uwcc.h carries GPL-2.0-only WITH Linux-syscall-note).
+
 Files: uccd/3rdparty/tuxedo_io_lib/*
 Copyright: 2019-2022 TUXEDO Computers GmbH <tux@tuxedocomputers.com>
 License: GPL-3.0-or-later
 Comment: TUXEDO IO code derived from https://github.com/tuxedocomputers/tuxedo-control-center
+
+Files: kernel/uwcc-rs/*
+Copyright: 2026 Frixit
+License: GPL-2.0-only
+Comment: Out-of-tree Linux kernel module (`uwcc-rs`) for Uniwill INOU0000 EC/WMI/hwmon.
+
+Files: kernel/uwcc-rs/include/uapi/uwcc.h
+Copyright: 2026 Frixit
+License: GPL-2.0-only with Linux-syscall-note exception
+Comment: Userspace ABI header shared between `uwcc-rs` kernel module and userspace clients.
 
 Files: debian/*
 Copyright: 2024 Erhan Bilgili <erhan.bilgili@gmail.com>
  2026 noteMASTER11
  2026 Frixit
 License: GPL-3.0-or-later
+
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2 only.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License
+ along with this program; if not, write to the Free Software
+ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ .
+ On Debian systems, the complete text of the GNU General
+ Public License version 2 can be found in "/usr/share/common-licenses/GPL-2".
 
 License: GPL-3.0-or-later
  This program is free software: you can redistribute it and/or modify
@@ -38,3 +72,36 @@ License: GPL-3.0-or-later
  .
  On Debian systems, the complete text of the GNU General
  Public License version 3 can be found in "/usr/share/common-licenses/GPL-3".
+
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation; version 2 of the License.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License along
+ with this program; if not, write to the Free Software Foundation, Inc.,
+ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ .
+ On Debian systems, the complete text of the GNU General
+ Public License version 2 can be found in "/usr/share/common-licenses/GPL-2".
+
+License: GPL-2.0-only with Linux-syscall-note exception
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation; version 2 of the License.
+ .
+ NOTE! This copyright does *not* cover user programs that use kernel
+ services by normal system calls - this is merely considered normal use
+ of the kernel, and does *not* fall under the heading of "derived work".
+ Also note that the GPL below is copyrighted by the Free Software
+ Foundation, but the instance of code that it refers to (the Linux
+ kernel) is copyrighted by Linus Torvalds and others who actually wrote
+ it.
+ .
+ On Debian systems, the complete text of the GNU General
+ Public License version 2 can be found in "/usr/share/common-licenses/GPL-2".

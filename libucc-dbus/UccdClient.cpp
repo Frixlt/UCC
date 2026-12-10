@@ -33,6 +33,7 @@
 #include <QVariantMap>
 #include <QtGlobal>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 
@@ -56,9 +57,15 @@ static std::optional< bool > parseEnvBool( const QString &raw )
 
 ResolvedDbusTarget resolveDbusTarget()
 {
-  const QString customService = qEnvironmentVariable( "UCCD_DBUS_SERVICE" ).trimmed();
+  const char *rawService = std::getenv( "UCCD_DBUS_SERVICE" );
+  const char *rawSession = std::getenv( "UCCD_DBUS_SESSION" );
+  if ( ( !rawService || !*rawService ) && ( !rawSession || !*rawSession ) )
+    return ResolvedDbusTarget{ dbusService(), false };
+
+  const QString customService =
+    rawService ? QString::fromLocal8Bit( rawService ).trimmed() : QString();
   const std::optional< bool > sessionOverride =
-    parseEnvBool( qEnvironmentVariable( "UCCD_DBUS_SESSION" ) );
+    rawSession ? parseEnvBool( QString::fromLocal8Bit( rawSession ) ) : std::nullopt;
   const bool useSession = sessionOverride.value_or( !customService.isEmpty() );
   const QString serviceName = customService.isEmpty() ? dbusService() : customService;
   return ResolvedDbusTarget{ serviceName, useSession };
@@ -314,10 +321,12 @@ void UccdClient::connectToDaemon()
 {
   const bool wasConnected = isConnected();
 
-  // Check if the service actually has an owner on the bus. We must NOT
-  // just create a QDBusInterface, because with a D-Bus activation .service
-  // file the bus would auto-start uccd during the introspection call that
-  // QDBusInterface performs in its constructor.
+  // Check if the service actually has an owner on the bus. We intentionally do
+  // NOT create a QDBusInterface here: constructing QDBusInterface performs a
+  // synchronous Introspect round-trip on the caller (GUI) thread and could
+  // auto-activate uccd via D-Bus activation if the service were not running.
+  // Async callers dispatch directly via QDBusMessage + QDBusConnection::asyncCall(),
+  // while synchronous helpers create m_interface lazily via ensureInterface().
   const ResolvedDbusTarget target = resolveDbusTarget();
   auto bus = target.bus();
   auto *busIface = bus.interface();
@@ -325,6 +334,8 @@ void UccdClient::connectToDaemon()
   if ( !busIface )
   {
     m_connected = false;
+    m_destination.clear();
+    m_useSessionBus = target.useSession;
     m_interface.reset();  // no interface while disconnected
     qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
                << ( target.useSession ? "session" : "system" ) << "bus";
@@ -338,6 +349,8 @@ void UccdClient::connectToDaemon()
     if ( !owner.isValid() || owner.value().isEmpty() )
     {
       m_connected = false;
+      m_destination.clear();
+      m_useSessionBus = target.useSession;
       m_interface.reset();  // no interface while disconnected
       qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
                  << ( target.useSession ? "session" : "system" ) << "bus";
@@ -348,34 +361,23 @@ void UccdClient::connectToDaemon()
   else if ( !busIface->isServiceRegistered( destination ) )
   {
     m_connected = false;
+    m_destination.clear();
+    m_useSessionBus = target.useSession;
     m_interface.reset();  // no interface while disconnected
     qWarning() << "[UccdClient] uccd D-Bus service not registered on the"
                << ( target.useSession ? "session" : "system" ) << "bus";
     return;
   }
 
-  // The service is running - safe to introspect without triggering activation.
-  // Do NOT pass a parent to QDBusInterface - unique_ptr owns its lifetime.
-  m_interface = std::make_unique< QDBusInterface >(
-    destination,
-    dbusPath(),
-    dbusInterface(),
-    bus );
+  // Drop any cached synchronous interface so a reconnected/new owner gets a fresh one on demand.
+  m_interface.reset();
+  m_destination = destination;
+  m_useSessionBus = target.useSession;
+  m_connected = true;
 
-  m_connected = m_interface->isValid();
-
-  if ( m_connected )
-  {
-    subscribeDbusSignals();
-    if ( !wasConnected )
-      emit connectionStatusChanged( true );
-  }
-  else
-  {
-    qWarning() << "[UccdClient] uccd D-Bus interface not valid:"
-               << m_interface->lastError().message();
-    m_interface.reset();
-  }
+  subscribeDbusSignals();
+  if ( !wasConnected )
+    emit connectionStatusChanged( true );
 }
 
 // D-Bus service watcher slots
@@ -395,6 +397,7 @@ void UccdClient::onServiceUnregistered( const QString &service )
   Q_UNUSED( service )
   qWarning() << "[UccdClient] uccd disappeared from the system bus";
   m_connected = false;
+  m_destination.clear();
   m_interface.reset();
   emit connectionStatusChanged( false );
 }
@@ -414,7 +417,36 @@ void UccdClient::onServiceOwnerChanged( const QString &service, const QString &o
 
 bool UccdClient::isConnected() const
 {
-  return m_connected && m_interface && m_interface->isValid();
+  return m_connected && !m_destination.isEmpty();
+}
+
+QDBusConnection UccdClient::currentBus() const
+{
+  return m_useSessionBus ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
+}
+
+QDBusInterface *UccdClient::ensureInterface() const
+{
+  if ( !isConnected() )
+    return nullptr;
+
+  if ( !m_interface || !m_interface->isValid() || m_interface->service() != m_destination )
+  {
+    // Do NOT pass a parent to QDBusInterface - unique_ptr owns its lifetime.
+    m_interface = std::make_unique< QDBusInterface >(
+      m_destination,
+      dbusPath(),
+      dbusInterface(),
+      currentBus() );
+    if ( !m_interface->isValid() )
+    {
+      qWarning() << "[UccdClient] uccd D-Bus interface not valid:"
+                 << m_interface->lastError().message();
+      m_interface.reset();
+      return nullptr;
+    }
+  }
+  return m_interface.get();
 }
 
 // Signal handlers
@@ -439,10 +471,16 @@ std::optional< T > UccdClient::callMethod( const QString &method, const Args &..
     return std::nullopt;
   }
 
-  const int prevTimeout = m_interface->timeout();
-  m_interface->setTimeout( methodTimeoutMs( method ) );
-  QDBusReply< T > reply = m_interface->call( method, args... );
-  m_interface->setTimeout( prevTimeout );
+  QDBusInterface *iface = ensureInterface();
+  if ( !iface )
+  {
+    return std::nullopt;
+  }
+
+  const int prevTimeout = iface->timeout();
+  iface->setTimeout( methodTimeoutMs( method ) );
+  QDBusReply< T > reply = iface->call( method, args... );
+  iface->setTimeout( prevTimeout );
   if ( reply.isValid() )
   {
     return reply.value();
@@ -459,10 +497,16 @@ bool UccdClient::callVoidMethod( const QString &method, const Args &...args ) co
     return false;
   }
 
-  const int prevTimeout = m_interface->timeout();
-  m_interface->setTimeout( methodTimeoutMs( method ) );
-  QDBusMessage reply = m_interface->call( method, args... );
-  m_interface->setTimeout( prevTimeout );
+  QDBusInterface *iface = ensureInterface();
+  if ( !iface )
+  {
+    return false;
+  }
+
+  const int prevTimeout = iface->timeout();
+  iface->setTimeout( methodTimeoutMs( method ) );
+  QDBusMessage reply = iface->call( method, args... );
+  iface->setTimeout( prevTimeout );
   if ( reply.type() != QDBusMessage::ReplyMessage )
   {
     qWarning() << "DBus call failed:" << method << "-" << reply.errorMessage();
@@ -522,10 +566,18 @@ DeviceSupportStatus UccdClient::checkDeviceSupport( QString *errorDetail )
   if ( !mayDispatchUccdMethod( QStringLiteral( "IsDeviceSupported" ) ) )
     return DeviceSupportStatus::DaemonUnavailable;
 
-  const int prevTimeout = m_interface->timeout();
-  m_interface->setTimeout( methodTimeoutMs( QStringLiteral( "IsDeviceSupported" ) ) );
-  QDBusReply< bool > reply = m_interface->call( QStringLiteral( "IsDeviceSupported" ) );
-  m_interface->setTimeout( prevTimeout );
+  QDBusInterface *iface = ensureInterface();
+  if ( !iface )
+  {
+    if ( errorDetail )
+      *errorDetail = QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
+    return DeviceSupportStatus::DaemonUnavailable;
+  }
+
+  const int prevTimeout = iface->timeout();
+  iface->setTimeout( methodTimeoutMs( QStringLiteral( "IsDeviceSupported" ) ) );
+  QDBusReply< bool > reply = iface->call( QStringLiteral( "IsDeviceSupported" ) );
+  iface->setTimeout( prevTimeout );
   if ( reply.isValid() )
   {
     if ( reply.value() )
@@ -701,7 +753,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
   {
     connectToDaemon();
   }
-  if ( !isConnected() || !m_interface )
+  if ( !isConnected() )
   {
     if ( callback )
       callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
@@ -709,7 +761,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
   }
 
   auto message = QDBusMessage::createMethodCall(
-    m_interface->service(),
+    m_destination,
     dbusPath(),
     dbusInterface(),
     method );
@@ -717,7 +769,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
     message.setArguments( args );
   message.setAutoStartService( false );
 
-  QDBusPendingCall pending = m_interface->connection().asyncCall( message, methodTimeoutMs( method ) );
+  QDBusPendingCall pending = currentBus().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );
@@ -772,7 +824,7 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
   {
     connectToDaemon();
   }
-  if ( !isConnected() || !m_interface )
+  if ( !isConnected() )
   {
     if ( callback )
       callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
@@ -780,7 +832,7 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
   }
 
   auto message = QDBusMessage::createMethodCall(
-    m_interface->service(),
+    m_destination,
     dbusPath(),
     dbusInterface(),
     method );
@@ -788,7 +840,7 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
     message.setArguments( args );
   message.setAutoStartService( false );
 
-  QDBusPendingCall pending = m_interface->connection().asyncCall( message, methodTimeoutMs( method ) );
+  QDBusPendingCall pending = currentBus().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );
@@ -1439,15 +1491,15 @@ std::optional< double > readJsonDouble( QDBusInterface *iface, const QString &me
 // System Monitoring implementations
 std::optional< int > UccdClient::getCpuTemperature()
 {
-  return readFanDataValue( m_interface.get(), "GetFanDataCPU", "temp" );
+  return readFanDataValue( ensureInterface(), "GetFanDataCPU", "temp" );
 }
 
 std::optional< int > UccdClient::getGpuTemperature()
 {
-  if ( auto temp = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "temp", false, true ) )
+  if ( auto temp = readJsonInt( ensureInterface(), "GetDGpuInfoValuesJSON", "temp", false, true ) )
     return temp;
 
-  return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "temp", false, true );
+  return readJsonInt( ensureInterface(), "GetIGpuInfoValuesJSON", "temp", false, true );
 }
 
 std::optional< int > UccdClient::getGpuFrequency()
@@ -1467,7 +1519,7 @@ std::optional< int > UccdClient::getGpuFrequency()
 
   for ( const QString &method : { QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "GetIGpuInfoValuesJSON" ) } )
   {
-    const auto obj = readJsonObject( m_interface.get(), method );
+    const auto obj = readJsonObject( ensureInterface(), method );
     if ( !obj )
       continue;
 
@@ -1482,41 +1534,41 @@ std::optional< int > UccdClient::getGpuFrequency()
 
 std::optional< double > UccdClient::getCpuPower()
 {
-  return readJsonDouble( m_interface.get(), "GetCpuPowerValuesJSON", "powerDraw" );
+  return readJsonDouble( ensureInterface(), "GetCpuPowerValuesJSON", "powerDraw" );
 }
 
 std::optional< double > UccdClient::getGpuPower()
 {
-  if ( auto power = readJsonDouble( m_interface.get(), "GetDGpuInfoValuesJSON", "powerDraw" ) )
+  if ( auto power = readJsonDouble( ensureInterface(), "GetDGpuInfoValuesJSON", "powerDraw" ) )
   {
     return power;
   }
-  return readJsonDouble( m_interface.get(), "GetIGpuInfoValuesJSON", "powerDraw" );
+  return readJsonDouble( ensureInterface(), "GetIGpuInfoValuesJSON", "powerDraw" );
 }
 
 // Extended discrete GPU metrics
 
 std::optional< int > UccdClient::getDGpuGrClockOffsetMHz()
 {
-  auto v = readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "grClockOffsetMHz" ), true );
+  auto v = readJsonInt( ensureInterface(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "grClockOffsetMHz" ), true );
   return ( v && *v != -999 ) ? v : std::nullopt;
 }
 
 std::optional< int > UccdClient::getDGpuMemClockOffsetMHz()
 {
-  auto v = readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memClockOffsetMHz" ), true );
+  auto v = readJsonInt( ensureInterface(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memClockOffsetMHz" ), true );
   return ( v && *v != -999 ) ? v : std::nullopt;
 }
 
 std::optional< int > UccdClient::getFanSpeedRPM()
 {
-  return readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataCPU" ), QStringLiteral( "realRpm" ) );
+  return readFanDataValue( ensureInterface(), QStringLiteral( "GetFanDataCPU" ), QStringLiteral( "realRpm" ) );
 }
 
 std::optional< int > UccdClient::getGpuFanSpeedRPM()
 {
-  auto gpu1 = readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataGPU1" ), QStringLiteral( "realRpm" ) );
-  auto gpu2 = readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataGPU2" ), QStringLiteral( "realRpm" ) );
+  auto gpu1 = readFanDataValue( ensureInterface(), QStringLiteral( "GetFanDataGPU1" ), QStringLiteral( "realRpm" ) );
+  auto gpu2 = readFanDataValue( ensureInterface(), QStringLiteral( "GetFanDataGPU2" ), QStringLiteral( "realRpm" ) );
 
   if ( gpu1 && gpu2 )
   {
@@ -1536,13 +1588,13 @@ std::optional< int > UccdClient::getGpuFanSpeedRPM()
 // Return raw fan speed percentage (0-100) as reported by uccd
 std::optional< int > UccdClient::getFanSpeedPercent()
 {
-  return readFanDataValue( m_interface.get(), "GetFanDataCPU", "speed" );
+  return readFanDataValue( ensureInterface(), "GetFanDataCPU", "speed" );
 }
 
 std::optional< int > UccdClient::getGpuFanSpeedPercent()
 {
-  auto gpu1 = readFanDataValue( m_interface.get(), "GetFanDataGPU1", "speed" );
-  auto gpu2 = readFanDataValue( m_interface.get(), "GetFanDataGPU2", "speed" );
+  auto gpu1 = readFanDataValue( ensureInterface(), "GetFanDataGPU1", "speed" );
+  auto gpu2 = readFanDataValue( ensureInterface(), "GetFanDataGPU2", "speed" );
 
   if ( gpu1 && gpu2 )
   {

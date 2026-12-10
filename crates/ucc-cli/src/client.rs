@@ -3,14 +3,19 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use ucc_dbus::DBUS_SERVICE;
+#[cfg(not(windows))]
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
+#[cfg(not(windows))]
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value as ZValue};
+#[cfg(not(windows))]
 use zbus::Connection;
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(12);
@@ -635,14 +640,114 @@ fn attach_sub_assignments(
     }
 }
 
+#[cfg(not(windows))]
+pub type CliProxy = UccdProxy<'static>;
+#[cfg(windows)]
+pub type CliProxy = crate::win_ipc::Win32IpcProxy;
+
 pub struct CliClient {
+    #[cfg(not(windows))]
     _conn: Connection,
-    proxy: UccdProxy<'static>,
+    proxy: CliProxy,
     read_sem: Arc<Semaphore>,
 }
 
+/// Handle returned by [`CliClient::acquire_temp_profile_lease`] for deterministic release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempProfileLeaseHandle {
+    /// M16 `SessionBound` lease acquired via `ExecuteActionJSON` (with optional server TTL).
+    Lease {
+        lease_id: Option<u64>,
+        has_ttl: bool,
+    },
+    /// Legacy `SetTempProfile` fallback when talking to a pre-M16 daemon.
+    Legacy,
+}
+
+/// Returns `true` if `err` indicates the daemon does not implement a newer M16 D-Bus/IPC method.
+pub fn is_unknown_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
+        ),
+        _ => false,
+    }
+}
+
 impl CliClient {
+    /// Connect to `uccd` (D-Bus on Unix, Windows Named Pipe on Windows), emitting
+    /// `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    #[cfg(windows)]
+    pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
+        let pipe_env = std::env::var("UCCD_PIPE_PATH").ok();
+        let pipe_path = crate::win_ipc::resolve_pipe_path(pipe_env.as_deref());
+        let base_connect_err = crate::win_ipc::windows_connect_error(&pipe_path);
+        let connect_timeout = Duration::from_secs(2);
+        let pipe_path_clone = pipe_path.clone();
+        let client = match tokio::time::timeout(
+            connect_timeout,
+            tokio::task::spawn_blocking(move || {
+                ucc_dbus::Win32NamedPipeClient::connect(&pipe_path_clone)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(Ok(client))) => client,
+            Ok(Ok(Err(err))) => {
+                let code = match err {
+                    ucc_dbus::NamedPipeError::InvalidAcl(_) => 1,
+                    _ => 2,
+                };
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: {err}"),
+                    json_mode,
+                    code,
+                ));
+            }
+            Ok(Err(err)) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
+            }
+            Err(_) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: Named Pipe connection timed out"),
+                    json_mode,
+                    2,
+                ));
+            }
+        };
+        let proxy = crate::win_ipc::Win32IpcProxy::from_client(client);
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, proxy.get_device_name()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let (code, msg) = classify_rpc_error(&err, &base_connect_err);
+                return Err(crate::format::err_json(&msg, json_mode, code));
+            }
+            Err(_) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: GetDeviceName timed out"),
+                    json_mode,
+                    2,
+                ));
+            }
+        }
+        Ok(Self {
+            proxy,
+            read_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS)),
+        })
+    }
+
     /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    #[cfg(not(windows))]
     pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
         let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
         let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
@@ -756,9 +861,189 @@ impl CliClient {
         })
     }
 
-    /// Access the typed UccdProxy.
-    pub fn proxy(&self) -> &UccdProxy<'static> {
+    /// Access the typed daemon proxy (`UccdProxy` on Unix, `Win32IpcProxy` on Windows).
+    pub fn proxy(&self) -> &CliProxy {
         &self.proxy
+    }
+
+    /// Acquire a `SessionBound` `TempProfile` lease via M16 `ExecuteActionJSON` (with optional
+    /// server-side TTL), falling back to legacy `SetTempProfile` on `UnknownMethod` or
+    /// `UnsupportedInVersion`.
+    pub async fn acquire_temp_profile_lease(
+        &self,
+        profile_id: &str,
+        ttl: Option<Duration>,
+        json_mode: bool,
+    ) -> Result<TempProfileLeaseHandle, i32> {
+        self.ensure_writable(json_mode)?;
+        let ttl_ms = ttl.and_then(|d| {
+            let ms = u64::try_from(d.as_millis()).ok()?;
+            (1..=ucc_contracts::MAX_LEASE_TTL_MS)
+                .contains(&ms)
+                .then_some(ms)
+        });
+        let req = ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.profile.set_temp"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetTempProfile {
+                    profile_id: profile_id.to_string(),
+                },
+            ),
+            lease: Some(ucc_contracts::LeaseSpec {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ttl_ms,
+            }),
+        };
+        let req_json = serde_json::to_string(&req).map_err(|err| {
+            crate::format::err_json(
+                &format!("Failed to serialize temp profile lease request: {err}"),
+                json_mode,
+                1,
+            )
+        })?;
+        match with_write_rpc_timeout(self.proxy().execute_action_json(&req_json)).await {
+            Ok(resp_raw) => {
+                let resp: ucc_contracts::ExecuteActionResponseDto = serde_json::from_str(&resp_raw)
+                    .map_err(|err| {
+                        crate::format::err_json(
+                            &format!("Malformed ExecuteActionJSON response: {err}"),
+                            json_mode,
+                            1,
+                        )
+                    })?;
+                match resp.outcome {
+                    ucc_contracts::ActionOutcome::Applied { data, .. } => {
+                        let lease_id = data.get("lease_id").and_then(Value::as_u64);
+                        Ok(TempProfileLeaseHandle::Lease {
+                            lease_id,
+                            has_ttl: ttl_ms.is_some(),
+                        })
+                    }
+                    ucc_contracts::ActionOutcome::Rejected(err)
+                        if err.code == ucc_contracts::ActionErrorCode::UnsupportedInVersion =>
+                    {
+                        self.run_write_rpc_quiet(
+                            self.proxy().set_temp_profile(profile_id),
+                            json_mode,
+                        )
+                        .await?;
+                        Ok(TempProfileLeaseHandle::Legacy)
+                    }
+                    ucc_contracts::ActionOutcome::Rejected(err) => Err(crate::format::err_json(
+                        &format!("Daemon rejected temporary profile '{profile_id}': {}", err.message),
+                        json_mode,
+                        1,
+                    )),
+                    other => Err(crate::format::err_json(
+                        &format!(
+                            "Unexpected daemon outcome for temporary profile '{profile_id}': {other:?}"
+                        ),
+                        json_mode,
+                        1,
+                    )),
+                }
+            }
+            Err(err) if is_unknown_method(&err) => {
+                self.run_write_rpc_quiet(self.proxy().set_temp_profile(profile_id), json_mode)
+                    .await?;
+                Ok(TempProfileLeaseHandle::Legacy)
+            }
+            Err(err) => {
+                let (code, msg) = classify_rpc_error(
+                    &err,
+                    &format!("Failed to set temporary profile '{profile_id}'"),
+                );
+                Err(crate::format::err_json(&msg, json_mode, code))
+            }
+        }
+    }
+
+    /// Release a previously acquired temporary profile lease (or clear legacy `SetTempProfile("")`).
+    pub async fn release_temp_profile_lease(
+        &self,
+        handle: &TempProfileLeaseHandle,
+        profile_id: &str,
+    ) -> Result<(), (i32, String)> {
+        match handle {
+            TempProfileLeaseHandle::Lease {
+                lease_id: Some(lease_id),
+                has_ttl,
+            } => {
+                let req = ucc_contracts::ActionRequest {
+                    id: ucc_contracts::ActionId::new("core.lease.release"),
+                    schema_version: ucc_contracts::CONTRACT_VERSION,
+                    idempotency_key: None,
+                    expected_revision: None,
+                    deadline_ms: None,
+                    payload: ucc_contracts::ActionPayload::Core(
+                        ucc_contracts::CoreCommand::ReleaseLease {
+                            lease_id: *lease_id,
+                        },
+                    ),
+                    lease: None,
+                };
+                let req_json = serde_json::to_string(&req).map_err(|err| {
+                    (
+                        1,
+                        format!("Failed to serialize lease release request: {err}"),
+                    )
+                })?;
+                match with_write_rpc_timeout(self.proxy().execute_action_json(&req_json)).await {
+                    Ok(resp_raw) => {
+                        let resp: ucc_contracts::ExecuteActionResponseDto =
+                            serde_json::from_str(&resp_raw).map_err(|err| {
+                                (1, format!("Malformed ExecuteActionJSON response: {err}"))
+                            })?;
+                        match resp.outcome {
+                            ucc_contracts::ActionOutcome::Applied { .. } => Ok(()),
+                            ucc_contracts::ActionOutcome::Rejected(err)
+                                if *has_ttl
+                                    && err.code == ucc_contracts::ActionErrorCode::ValidationError
+                                    && err.message.to_ascii_lowercase().contains("not found") =>
+                            {
+                                // Server-side TTL already expired cleanly before explicit release.
+                                Ok(())
+                            }
+                            ucc_contracts::ActionOutcome::Rejected(err) => Err((
+                                1,
+                                format!(
+                                    "Daemon rejected reverting temporary profile '{profile_id}': {}",
+                                    err.message
+                                ),
+                            )),
+                            other => Err((
+                                1,
+                                format!(
+                                    "Unexpected daemon outcome reverting temporary profile '{profile_id}': {other:?}"
+                                ),
+                            )),
+                        }
+                    }
+                    Err(err) => Err(classify_rpc_error(
+                        &err,
+                        &format!("Failed to revert temporary profile '{profile_id}'"),
+                    )),
+                }
+            }
+            TempProfileLeaseHandle::Lease { lease_id: None, .. }
+            | TempProfileLeaseHandle::Legacy => {
+                match with_write_rpc_timeout(self.proxy().set_temp_profile("")).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err((
+                        1,
+                        format!("Daemon rejected reverting temporary profile '{profile_id}'"),
+                    )),
+                    Err(err) => Err(classify_rpc_error(
+                        &err,
+                        &format!("Failed to revert temporary profile '{profile_id}'"),
+                    )),
+                }
+            }
+        }
     }
 
     /// Access the read concurrency semaphore bounding parallel read RPCs.

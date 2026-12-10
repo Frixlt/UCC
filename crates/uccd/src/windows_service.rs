@@ -203,6 +203,147 @@ impl ServiceStatusReporter for MockServiceStatusReporter {
     }
 }
 
+enum PendingSleepTask {
+    Suspend { epoch: u64 },
+    Resume { epoch: u64 },
+}
+
+#[derive(Default)]
+struct PendingPowerState {
+    sleep: Option<PendingSleepTask>,
+    power_status_changed: bool,
+    closed: bool,
+}
+
+struct PowerEventDispatcher {
+    backend: Arc<LiveUccdBackend>,
+    queue: Arc<(std::sync::Mutex<PendingPowerState>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PowerEventDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerEventDispatcher")
+            .field("worker_active", &self.worker.is_some())
+            .finish()
+    }
+}
+
+impl PowerEventDispatcher {
+    fn new(backend: Arc<LiveUccdBackend>) -> Self {
+        let queue = Arc::new((
+            std::sync::Mutex::new(PendingPowerState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker_queue = Arc::clone(&queue);
+        let worker_backend = Arc::clone(&backend);
+        let worker = std::thread::Builder::new()
+            .name("uccd-win-power".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_queue;
+                loop {
+                    let (sleep_task, power_changed) = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !state.closed && state.sleep.is_none() && !state.power_status_changed
+                        {
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if state.closed {
+                            break;
+                        }
+                        (
+                            state.sleep.take(),
+                            std::mem::take(&mut state.power_status_changed),
+                        )
+                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(task) = sleep_task {
+                            match task {
+                                PendingSleepTask::Suspend { epoch } => {
+                                    if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                        worker_backend.on_system_suspend_epoch(epoch);
+                                    }
+                                }
+                                PendingSleepTask::Resume { epoch } => {
+                                    if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                        worker_backend.on_system_resume_epoch(epoch);
+                                    }
+                                }
+                            }
+                        }
+                        if power_changed {
+                            worker_backend.notify_power_event();
+                        }
+                    }));
+                    if res.is_err() {
+                        tracing::error!("Windows SCM power event worker caught panic");
+                    }
+                }
+            })
+            .ok();
+        Self {
+            backend,
+            queue,
+            worker,
+        }
+    }
+
+    fn dispatch(&self, kind: PowerEventKind) {
+        if self.worker.is_none() {
+            tracing::warn!("Windows SCM power event worker unavailable; dropping event");
+            return;
+        }
+        let (lock, cvar) = &*self.queue;
+        match kind {
+            PowerEventKind::Suspend => {
+                let epoch = self.backend.begin_sleep_epoch();
+                self.backend.mark_suspending_immediate();
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.sleep = Some(PendingSleepTask::Suspend { epoch });
+                    cvar.notify_one();
+                }
+            }
+            PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
+                let epoch = self.backend.begin_sleep_epoch();
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.sleep = Some(PendingSleepTask::Resume { epoch });
+                    cvar.notify_one();
+                }
+            }
+            PowerEventKind::PowerStatusChange => {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed {
+                    state.power_status_changed = true;
+                    cvar.notify_one();
+                }
+            }
+            PowerEventKind::Other(_) => {}
+        }
+    }
+}
+
+impl Drop for PowerEventDispatcher {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+            crate::backend::join_thread_with_deadline(
+                "uccd-win-power",
+                handle,
+                deadline,
+                self.backend.clock.as_ref(),
+            );
+        }
+    }
+}
+
 /// Deterministic Windows Service Control Manager lifecycle state machine.
 ///
 /// Enforces valid SCM transitions:
@@ -217,6 +358,7 @@ pub struct ServiceLifecycle<R: ServiceStatusReporter> {
     last_win32_exit_code: u32,
     stop_requested: Arc<AtomicBool>,
     power_events: Vec<PowerEventKind>,
+    power_dispatcher: Option<PowerEventDispatcher>,
     reporter: R,
 }
 
@@ -230,8 +372,24 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             last_win32_exit_code: 0,
             stop_requested: Arc::new(AtomicBool::new(false)),
             power_events: Vec::new(),
+            power_dispatcher: None,
             reporter,
         }
+    }
+
+    /// Attaches a [`LiveUccdBackend`] so `SERVICE_CONTROL_POWEREVENT` controls are
+    /// synchronously fenced on suspend and forwarded to a bounded worker thread (`R3-2`).
+    pub fn attach_backend(&mut self, backend: Arc<LiveUccdBackend>) {
+        self.power_dispatcher = Some(PowerEventDispatcher::new(backend));
+    }
+
+    fn take_power_dispatcher(&mut self) -> Option<PowerEventDispatcher> {
+        self.power_dispatcher.take()
+    }
+
+    /// Detaches any bound [`LiveUccdBackend`] and joins the bounded power-event worker.
+    pub fn detach_backend(&mut self) {
+        drop(self.take_power_dispatcher());
     }
 
     /// Returns the current [`ServiceState`].
@@ -455,6 +613,9 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                         self.power_events.remove(0);
                     }
                     self.power_events.push(kind);
+                    if let Some(ref dispatcher) = self.power_dispatcher {
+                        dispatcher.dispatch(kind);
+                    }
                 }
                 Ok(self.state)
             }
@@ -483,7 +644,20 @@ struct BackendShutdownGuard<'a> {
 
 impl Drop for BackendShutdownGuard<'_> {
     fn drop(&mut self) {
-        self.backend.shutdown();
+        self.backend.begin_shutdown();
+        let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+        if !self.backend.wait_in_flight_hw_ops_until(deadline) {
+            self.backend.mark_shutdown_wait_expired();
+            tracing::warn!(
+                "Windows service backend shutdown timed out waiting for in-flight hardware ops; running emergency EC handoff"
+            );
+            self.backend.emergency_ec_handoff();
+        } else if let Err(err) = self.backend.shutdown_checked() {
+            tracing::error!(
+                error = %err,
+                "Windows service backend shutdown reported P0 hardware handoff failure"
+            );
+        }
     }
 }
 
@@ -502,7 +676,7 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
 /// Activates hardware on `backend`, invokes `on_ready` once initialization has completed,
 /// serves `server` until its shutdown flag is set or its transport drains, and guarantees
 /// `backend.shutdown()` on exit (normal, error, or panic) (`R4-1`).
-pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+fn run_named_pipe_server_body_with_readiness<T, F>(
     server: &NamedPipeServer<T>,
     backend: &LiveUccdBackend,
     on_ready: F,
@@ -511,11 +685,6 @@ where
     T: NamedPipeTransport,
     F: FnOnce(),
 {
-    if server.is_shutdown() {
-        backend.shutdown();
-        return Ok(ServerStats::default());
-    }
-    let _shutdown_guard = BackendShutdownGuard { backend };
     server.prepare_listener()?;
     if server.is_shutdown() {
         return Ok(ServerStats::default());
@@ -529,6 +698,46 @@ where
         return Ok(ServerStats::default());
     }
     server.run_until_shutdown()
+}
+
+pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard { backend };
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(server, backend, on_ready)
+}
+
+/// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active
+/// Windows SCM power-event dispatcher *inside* the [`BackendShutdownGuard`] scope so
+/// `uccd-win-power` is always detached and joined before `begin_shutdown()` /
+/// `shutdown_checked()` executes (`R3-1`).
+#[cfg(windows)]
+pub fn run_named_pipe_server_lifecycle_with_power_binding<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: Arc<LiveUccdBackend>,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard {
+        backend: backend.as_ref(),
+    };
+    let _power_binding = bind_active_service_backend(Arc::clone(&backend));
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), on_ready)
 }
 
 /// Drives a [`ServiceLifecycle`] through `Stopped -> StartPending -> Running -> StopPending -> Stopped`
@@ -553,19 +762,36 @@ where
         return Ok(Ok(ServerStats::default()));
     }
 
-    let server = NamedPipeServer::with_shutdown_flag(
-        transport,
-        Arc::clone(&backend) as Arc<dyn UccdBackend>,
-        Arc::clone(&stop_flag),
-    );
     let mut ready_err: Option<ServiceError> = None;
-    let serve_res =
-        run_named_pipe_server_lifecycle_with_readiness(&server, backend.as_ref(), || {
-            if let Err(err) = lifecycle.mark_running() {
+    let serve_res = {
+        // Drop order: `_detach_guard` (stops and joins `uccd-win-power`) runs BEFORE
+        // `_shutdown_guard` (`begin_shutdown` -> `wait_in_flight_hw_ops_until` -> `shutdown_checked`).
+        struct LifecycleDetachGuard<'a, R: ServiceStatusReporter> {
+            lifecycle: &'a mut ServiceLifecycle<R>,
+        }
+        impl<R: ServiceStatusReporter> Drop for LifecycleDetachGuard<'_, R> {
+            fn drop(&mut self) {
+                self.lifecycle.detach_backend();
+            }
+        }
+
+        let _shutdown_guard = BackendShutdownGuard {
+            backend: backend.as_ref(),
+        };
+        lifecycle.attach_backend(Arc::clone(&backend));
+        let detach_guard = LifecycleDetachGuard { lifecycle };
+        let server = NamedPipeServer::with_shutdown_flag(
+            transport,
+            Arc::clone(&backend) as Arc<dyn UccdBackend>,
+            Arc::clone(&stop_flag),
+        );
+        run_named_pipe_server_body_with_readiness(&server, backend.as_ref(), || {
+            if let Err(err) = detach_guard.lifecycle.mark_running() {
                 stop_flag.store(true, Ordering::SeqCst);
                 ready_err = Some(err);
             }
-        });
+        })
+    };
     if let Some(err) = ready_err {
         let _ = lifecycle.mark_stopped(1);
         return Err(err);
@@ -823,6 +1049,12 @@ mod win32_scm {
                 None => 0,
             };
 
+            let remaining_dispatcher = {
+                let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take_power_dispatcher()
+            };
+            drop(remaining_dispatcher);
+
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             let stop_failed = (guard.state() == ServiceState::Running
                 && guard.begin_stop().is_err())
@@ -831,6 +1063,39 @@ mod win32_scm {
                 let _ = guard.force_mark_stopped(exit_code);
             }
         }));
+    }
+
+    /// RAII guard that binds a [`LiveUccdBackend`] to the active Windows SCM lifecycle
+    /// for `SERVICE_CONTROL_POWEREVENT` dispatch and detaches it cleanly on drop (`R3-2`).
+    pub struct ActiveServiceBackendGuard {
+        lifecycle: Option<Arc<Mutex<ServiceLifecycle<Win32ServiceStatusReporter>>>>,
+    }
+
+    impl Drop for ActiveServiceBackendGuard {
+        fn drop(&mut self) {
+            if let Some(lifecycle) = self.lifecycle.take() {
+                let dispatcher = {
+                    let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.take_power_dispatcher()
+                };
+                drop(dispatcher);
+            }
+        }
+    }
+
+    /// Binds `backend` to the active Windows SCM [`ServiceLifecycle`] if running under SCM.
+    pub fn bind_active_service_backend(backend: Arc<LiveUccdBackend>) -> ActiveServiceBackendGuard {
+        let lifecycle = {
+            let guard = active_service_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|s| s.lifecycle.clone())
+        };
+        if let Some(ref lc) = lifecycle {
+            let mut guard = lc.lock().unwrap_or_else(|e| e.into_inner());
+            guard.attach_backend(backend);
+        }
+        ActiveServiceBackendGuard { lifecycle }
     }
 
     struct ActiveServiceSlotGuard;
@@ -931,5 +1196,68 @@ mod win32_scm {
 
 #[cfg(windows)]
 pub use win32_scm::{
-    run_windows_service, run_windows_service_with_readiness, Win32ServiceStatusReporter,
+    bind_active_service_backend, run_windows_service, run_windows_service_with_readiness,
+    ActiveServiceBackendGuard, Win32ServiceStatusReporter,
 };
+
+#[cfg(test)]
+mod r3_w3_1_tests {
+    use super::*;
+    use crate::{LidPolicyConfig, UccdDependencies};
+    use std::sync::Arc;
+    use ucc_config::ConfigManager;
+    use ucc_hardware::{
+        MockPlatformBackend, MockSysfs, PlatformBackend, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+
+    #[test]
+    fn r3_w3_1_backend_shutdown_guard_timeout_marks_expired_and_skips_shutdown_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(MockPlatformBackend::uniwill_default());
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "TestWinSvcTimeout".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::default()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::default(),
+            lid_policy: LidPolicyConfig::default(),
+        });
+        backend.activate_hardware();
+
+        // Hold both an in-flight worker hardware op guard and `cooler_controller` mutex:
+        // if BackendShutdownGuard::drop fell through to `shutdown_checked()` after timing
+        // out, it would deadlock on `cooler_controller` instead of returning after
+        // `mark_shutdown_wait_expired()` + `emergency_ec_handoff()`.
+        let _hw_guard = backend
+            .enter_worker_hw_op()
+            .expect("worker hw op guard should be acquired before shutdown");
+        let _cooler_lock = backend
+            .cooler_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        platform.clear_journal();
+
+        {
+            let _shutdown_guard = BackendShutdownGuard { backend: &backend };
+        }
+
+        assert!(
+            backend
+                .shutdown_wait_expired
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "BackendShutdownGuard::drop must mark shutdown_wait_expired on drain timeout"
+        );
+        let journal = platform.journal();
+        assert!(
+            journal.contains(&ucc_hardware::PlatformWrite::SetFansAuto),
+            "emergency_ec_handoff must still release fans to EC auto: {journal:?}"
+        );
+    }
+}

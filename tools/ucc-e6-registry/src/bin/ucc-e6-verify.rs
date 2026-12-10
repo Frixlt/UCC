@@ -893,7 +893,21 @@ mod tests {
             .status()
         {
             Ok(status) => status,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let env_truthy = |name: &str| {
+                    std::env::var(name).ok().is_some_and(|v| {
+                        let trimmed = v.trim();
+                        !trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("0")
+                            && !trimmed.eq_ignore_ascii_case("false")
+                    })
+                };
+                if env_truthy("CI") || env_truthy("UCC_REQUIRE_MKFIFO_TESTS") {
+                    panic!("mkfifo binary is required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}");
+                }
+                eprintln!("skipping FIFO test: mkfifo not found in PATH ({e})");
+                return;
+            }
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         };
         assert!(

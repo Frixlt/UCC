@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::arch_check::{
-    self, check_dir_not_symlink, check_path_no_symlinks, collect_all_rs_files,
-    decode_toml_statements, expand_workspace_member_pattern, load_workspace_inventory,
-    parse_toml_string_field, preprocess_rust_source, run_semantic_clippy_check,
+    self, check_dir_not_symlink, check_file_not_symlink, check_path_no_symlinks,
+    collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
+    load_workspace_inventory, parse_toml_string_field, preprocess_rust_source,
+    run_semantic_clippy_check, run_semantic_clippy_check_with_preloaded_inventory,
     split_once_outside_quotes, split_toml_key_segments, WorkspaceInventory,
 };
 
@@ -53,15 +54,24 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_all_rs_files(dir, None, out)
 }
 
+const MAX_TOOLS_DIR_DEPTH: usize = 64;
+
 fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_tools_rs_files_inner(dir, dir, out)
+    collect_tools_rs_files_inner(dir, dir, 0, out)
 }
 
 fn collect_tools_rs_files_inner(
     tools_root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        return Err(format!(
+            "directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}): {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -82,11 +92,12 @@ fn collect_tools_rs_files_inner(
             let name = path.file_name().and_then(|n| n.to_str());
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_root
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
-            collect_tools_rs_files_inner(tools_root, &path, out)?;
+            collect_tools_rs_files_inner(tools_root, &path, depth + 1, out)?;
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -99,6 +110,21 @@ fn collect_tools_manifest_dirs(
     dir: &Path,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    collect_tools_manifest_dirs_inner(tools_root, dir, 0, out)
+}
+
+fn collect_tools_manifest_dirs_inner(
+    tools_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        return Err(format!(
+            "directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}): {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -119,11 +145,12 @@ fn collect_tools_manifest_dirs(
             let name = path.file_name().and_then(|n| n.to_str());
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_root
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
-            collect_tools_manifest_dirs(tools_root, &path, out)?;
+            collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
         } else if meta.is_file()
             && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
             && dir != tools_root
@@ -231,9 +258,10 @@ fn extract_use_tree_aliases(tree: &str, aliases: &mut BTreeMap<String, Vec<Strin
 /// from a generic parameter list header `<...>` (ignoring lifetimes and `const` parameters).
 fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
     let trimmed = header.trim();
-    let Some(open) = trimmed.find('<') else {
+    if !trimmed.starts_with('<') {
         return Vec::new();
-    };
+    }
+    let open = 0usize;
     let bytes = trimmed.as_bytes();
     let mut i = open + 1;
     let mut angle = 1usize;
@@ -247,8 +275,8 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
             continue;
         }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     close = Some(i);
@@ -284,8 +312,10 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
             continue;
         }
         match ibytes[j] {
-            b'<' if p_brace == 0 => p_angle += 1,
-            b'>' if p_brace == 0 => p_angle = p_angle.saturating_sub(1),
+            b'<' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => p_angle += 1,
+            b'>' if p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
+                p_angle = p_angle.saturating_sub(1);
+            }
             b'(' => p_paren += 1,
             b')' => p_paren = p_paren.saturating_sub(1),
             b'[' => p_bracket += 1,
@@ -310,14 +340,14 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
 
     let mut out = Vec::new();
     for raw_param in raw_params {
-        let p = raw_param.trim();
+        let p = strip_leading_attributes(raw_param);
         if p.starts_with('\'') {
             continue;
         }
         let Some((param_name, after_param)) = read_rust_ident(p.as_bytes(), 0) else {
             continue;
         };
-        if param_name == "const" {
+        if !p.starts_with("r#") && param_name == "const" {
             continue;
         }
         let pbytes = p.as_bytes();
@@ -332,8 +362,10 @@ fn extract_default_type_params(header: &str) -> Vec<(String, String)> {
                 continue;
             }
             match pbytes[k] {
-                b'<' if d_brace == 0 => d_angle += 1,
-                b'>' if d_brace == 0 => d_angle = d_angle.saturating_sub(1),
+                b'<' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => d_angle += 1,
+                b'>' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => {
+                    d_angle = d_angle.saturating_sub(1);
+                }
                 b'(' => d_paren += 1,
                 b')' => d_paren = d_paren.saturating_sub(1),
                 b'[' => d_bracket += 1,
@@ -393,8 +425,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         continue;
                     }
                     match b {
-                        b'<' if brace == 0 => angle += 1,
-                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
+                        b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+                        b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                            angle = angle.saturating_sub(1);
+                        }
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
@@ -429,8 +463,10 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
                         continue;
                     }
                     match b {
-                        b'<' if r_brace == 0 => r_angle += 1,
-                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => r_angle += 1,
+                        b'>' if r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
+                            r_angle = r_angle.saturating_sub(1);
+                        }
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -756,10 +792,6 @@ fn check_uccd_facade_struct_with_aliases(
                     j += 2;
                     continue;
                 }
-                if b == b'<' && j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
-                    j += 2;
-                    continue;
-                }
                 if angle == 0 && paren == 0 && bracket == 0 && brace == 0 && is_ident_start(b) {
                     if let Some((kw, kw_end)) = read_ident(bytes, j) {
                         let kw_prev_is_ident = j > 0 && is_ident_continue(bytes[j - 1]);
@@ -962,7 +994,7 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let loc = count_non_test_loc(&content);
                 if loc > MAX_DAEMON_CORE_NON_TEST_LOC {
@@ -1011,7 +1043,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
                 let cleaned = preprocess_rust_source(&content, true, true);
                 collect_type_and_use_aliases(&cleaned, &mut aliases);
@@ -1062,7 +1094,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                                             .unwrap_or(file)
                                             .to_string_lossy()
                                             .replace('\\', "/");
-                                        match fs::read_to_string(file) {
+                                        match crate::read_regular_to_string_nofollow(file) {
                                             Ok(content) => {
                                                 let cleaned =
                                                     preprocess_rust_source(&content, true, true);
@@ -1386,7 +1418,9 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
             i += 2;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
         let end = i + ch.len_utf8();
         tokens.push(&src[i..end]);
         i = end;
@@ -1394,18 +1428,24 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
     tokens
 }
 
+#[cfg(test)]
 fn count_pattern_occurrences(haystack: &str, patterns: &[&str]) -> usize {
     let hay_tokens = tokenize_rust_wiring(haystack);
+    let tokenized: Vec<Vec<&str>> = patterns.iter().map(|p| tokenize_rust_wiring(p)).collect();
+    let slices: Vec<&[&str]> = tokenized.iter().map(Vec::as_slice).collect();
+    count_tokenized_patterns(&hay_tokens, &slices)
+}
+
+fn count_tokenized_patterns(hay_tokens: &[&str], patterns: &[&[&str]]) -> usize {
     let mut total = 0usize;
-    for pat in patterns {
-        let pat_tokens = tokenize_rust_wiring(pat);
+    for pat_tokens in patterns {
         let pat_len = pat_tokens.len();
         if pat_len == 0 || pat_len > hay_tokens.len() {
             continue;
         }
         let mut i = 0usize;
         while i + pat_len <= hay_tokens.len() {
-            if hay_tokens[i..i + pat_len] == pat_tokens[..] {
+            if &hay_tokens[i..i + pat_len] == *pat_tokens {
                 total += 1;
                 i += pat_len;
             } else {
@@ -1938,7 +1978,7 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => raw_files.push((normalize_lexical_path(file), rel, content)),
             Err(err) => errors.push(format!("{rel}: failed reading file: {err}")),
         }
@@ -1984,49 +2024,43 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
         cleaned_files.push((rel.clone(), cleaned));
     }
 
-    // 1. ProfileTxEngine::execute in crates/uccd/src/
+    const TX_PATTERNS: &[&[&str]] = &[
+        &["ProfileTxEngine", "::", "execute"],
+        &["tx_engine", ".", "execute"],
+        &["tx_engine", "(", ")", ".", "execute"],
+    ];
+    const CTRL_PATTERNS: &[&[&str]] = &[&["controllers", "::"]];
+    const ARB_PATTERNS: &[&[&str]] = &[
+        &["HardwareArbiter", "::", "execute_sync"],
+        &["arbiter", ".", "execute_sync"],
+        &["arbiter", "(", ")", ".", "execute_sync"],
+    ];
+
+    // 1-3. Single-pass tokenized wiring scan across crates/uccd/src/
     let mut tx_callers = 0usize;
     let mut tx_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(
-            cleaned,
-            &[
-                "ProfileTxEngine::execute",
-                "tx_engine.execute",
-                "tx_engine().execute",
-            ],
-        );
-        if c > 0 {
-            tx_callers += c;
-            tx_files.push(rel.clone());
-        }
-    }
-
-    // 2. controllers::* in crates/uccd/src/
     let mut ctrl_callers = 0usize;
     let mut ctrl_files = Vec::new();
-    for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(cleaned, &["controllers::"]);
-        if c > 0 {
-            ctrl_callers += c;
-            ctrl_files.push(rel.clone());
-        }
-    }
-
-    // 3. HardwareArbiter::execute_sync in crates/uccd/src/
     let mut arb_callers = 0usize;
     let mut arb_files = Vec::new();
     for (rel, cleaned) in &cleaned_files {
-        let c = count_pattern_occurrences(
-            cleaned,
-            &[
-                "HardwareArbiter::execute_sync",
-                "arbiter.execute_sync",
-                "arbiter().execute_sync",
-            ],
-        );
-        if c > 0 {
-            arb_callers += c;
+        if !cleaned.contains("execute") && !cleaned.contains("controllers") {
+            continue;
+        }
+        let hay_tokens = tokenize_rust_wiring(cleaned);
+        let c_tx = count_tokenized_patterns(&hay_tokens, TX_PATTERNS);
+        if c_tx > 0 {
+            tx_callers += c_tx;
+            tx_files.push(rel.clone());
+        }
+        let c_ctrl = count_tokenized_patterns(&hay_tokens, CTRL_PATTERNS);
+        if c_ctrl > 0 {
+            ctrl_callers += c_ctrl;
+            ctrl_files.push(rel.clone());
+        }
+        let c_arb = count_tokenized_patterns(&hay_tokens, ARB_PATTERNS);
+        if c_arb > 0 {
+            arb_callers += c_arb;
             arb_files.push(rel.clone());
         }
     }
@@ -2080,19 +2114,21 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     let traceability_path = repo_root.join(REQUIREMENTS_TRACEABILITY_REL_PATH);
     let traceability_v1_2_0 =
         match check_path_no_symlinks(repo_root, REQUIREMENTS_TRACEABILITY_REL_PATH) {
-            Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&traceability_path) {
-                Ok(content) => parse_traceability_v1_2_0(&content),
-                Err(err) => {
-                    errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
-                    TraceabilityReleaseSummary {
-                        release: "1.2.0",
-                        total: 0,
-                        verified: 0,
-                        open: 0,
-                        other: 0,
+            Ok(Some(meta)) if meta.is_file() => {
+                match crate::read_regular_to_string_nofollow(&traceability_path) {
+                    Ok(content) => parse_traceability_v1_2_0(&content),
+                    Err(err) => {
+                        errors.push(format!("{REQUIREMENTS_TRACEABILITY_REL_PATH}: {err}"));
+                        TraceabilityReleaseSummary {
+                            release: "1.2.0",
+                            total: 0,
+                            verified: 0,
+                            open: 0,
+                            other: 0,
+                        }
                     }
                 }
-            },
+            }
             Ok(_) => {
                 errors.push(format!(
                     "{REQUIREMENTS_TRACEABILITY_REL_PATH}: file missing"
@@ -2296,7 +2332,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
         violations.push(format!("tools/Cargo.toml: {err}"));
         return Vec::new();
     }
-    let content = match fs::read_to_string(&path) {
+    let content = match crate::read_regular_to_string_nofollow(&path) {
         Ok(c) => c,
         Err(err) => {
             violations.push(format!("tools/Cargo.toml: failed reading file: {err}"));
@@ -2801,7 +2837,7 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
             return;
         }
     }
-    let content = match fs::read_to_string(&path) {
+    let content = match crate::read_regular_to_string_nofollow(&path) {
         Ok(c) => c,
         Err(err) => {
             violations.push(format!("tools/clippy.toml: failed reading file: {err}"));
@@ -2867,6 +2903,27 @@ fn check_no_shadowing_clippy_configs(
     dir: &Path,
     violations: &mut Vec<String>,
 ) {
+    check_no_shadowing_clippy_configs_inner(repo_root, tools_dir, dir, 0, violations);
+}
+
+fn check_no_shadowing_clippy_configs_inner(
+    repo_root: &Path,
+    tools_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    violations: &mut Vec<String>,
+) {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        let rel = dir
+            .strip_prefix(repo_root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        violations.push(format!(
+            "{rel}: directory nesting exceeds maximum depth ({MAX_TOOLS_DIR_DEPTH}) during clippy config check"
+        ));
+        return;
+    }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
@@ -2925,11 +2982,18 @@ fn check_no_shadowing_clippy_configs(
         if meta.is_dir() {
             if name == Some(".git")
                 || (name == Some("target")
-                    && (dir == tools_dir || dir.join("Cargo.toml").is_file()))
+                    && (dir == tools_dir
+                        || fs::symlink_metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file())))
             {
                 continue;
             }
-            check_no_shadowing_clippy_configs(repo_root, tools_dir, &path, violations);
+            check_no_shadowing_clippy_configs_inner(
+                repo_root,
+                tools_dir,
+                &path,
+                depth + 1,
+                violations,
+            );
         }
     }
 }
@@ -2969,17 +3033,6 @@ fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
         }
     }
     false
-}
-
-fn check_file_not_symlink(p: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => {
-            Err(format!("symlink is forbidden: {}", p.display()))
-        }
-        Ok(m) => Ok(m.is_file()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
-    }
 }
 
 fn extract_inline_table_string_field(inline_table: &str, key: &str) -> Option<String> {
@@ -3103,7 +3156,7 @@ fn collect_crate_root_targets_with_statements(
     } else {
         let manifest_path = cdir.join("Cargo.toml");
         if check_file_not_symlink(&manifest_path)? {
-            let manifest = fs::read_to_string(&manifest_path)
+            let manifest = crate::read_regular_to_string_nofollow(&manifest_path)
                 .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
             decoded_owned = combine_multiline_toml_statements(&manifest);
             Some(decoded_owned.as_slice())
@@ -3212,7 +3265,34 @@ fn resolve_workspace_member_dirs(
             ));
             continue;
         }
+        if Path::new(&normalized)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(s) if s == "target"))
+        {
+            violations.push(format!(
+                "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
+            ));
+            continue;
+        }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let mut norm_target_segs: Vec<&str> = Vec::with_capacity(segments.len());
+        for &seg in &segments {
+            if seg == "." {
+                continue;
+            }
+            if seg == "**" && norm_target_segs.last() == Some(&"**") {
+                continue;
+            }
+            norm_target_segs.push(seg);
+        }
+        if (rel_member.contains('*') || rel_member.contains('?'))
+            && pattern_matches_crate_under_target(tools_dir, &norm_target_segs, false, 0)
+        {
+            violations.push(format!(
+                "tools/Cargo.toml: workspace member `{rel_member}` must not reference `target/`"
+            ));
+            continue;
+        }
         let mut matched = Vec::new();
         if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
             violations.push(format!("tools/Cargo.toml: {err}"));
@@ -3237,6 +3317,120 @@ fn resolve_workspace_member_dirs(
     crate_dirs
 }
 
+fn pattern_matches_crate_under_target(
+    dir: &Path,
+    segments: &[&str],
+    passed_target: bool,
+    depth: usize,
+) -> bool {
+    if depth > MAX_TOOLS_DIR_DEPTH {
+        return passed_target;
+    }
+    let Some((&seg, rest)) = segments.split_first() else {
+        if !passed_target {
+            return false;
+        }
+        let manifest = dir.join("Cargo.toml");
+        return match fs::symlink_metadata(&manifest) {
+            Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+    };
+    if seg == "." {
+        return pattern_matches_crate_under_target(dir, rest, passed_target, depth);
+    }
+    if seg == "**" {
+        if pattern_matches_crate_under_target(dir, rest, passed_target, depth) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return passed_target;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                if passed_target {
+                    return true;
+                }
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                if passed_target {
+                    return true;
+                }
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                if passed_target {
+                    return true;
+                }
+                continue;
+            };
+            if name_str == ".git" {
+                continue;
+            }
+            let next_target = passed_target || name_str == "target";
+            if meta.file_type().is_symlink() {
+                if next_target {
+                    return true;
+                }
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            if pattern_matches_crate_under_target(&path, segments, next_target, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return passed_target;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            if passed_target {
+                return true;
+            }
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            if passed_target {
+                return true;
+            }
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            if passed_target {
+                return true;
+            }
+            continue;
+        };
+        if name_str == ".git" || !crate::arch_check::glob_segment_matches(seg, name_str) {
+            continue;
+        }
+        let next_target = passed_target || name_str == "target";
+        if meta.file_type().is_symlink() {
+            if next_target {
+                return true;
+            }
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        if pattern_matches_crate_under_target(&path, rest, next_target, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_tools_rs_file(
     repo_root: &Path,
     file: &Path,
@@ -3248,7 +3442,7 @@ fn check_tools_rs_file(
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
-    match fs::read_to_string(file) {
+    match crate::read_regular_to_string_nofollow(file) {
         Ok(content) => {
             let first = content.lines().next().unwrap_or("");
             if first != "// SPDX-License-Identifier: GPL-3.0-or-later" {
@@ -3339,7 +3533,7 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(&manifest_path)
             .to_string_lossy()
             .replace('\\', "/");
-        let manifest_stmts = match fs::read_to_string(&manifest_path) {
+        let manifest_stmts = match crate::read_regular_to_string_nofollow(&manifest_path) {
             Ok(cargo_toml) => {
                 let stmts = combine_multiline_toml_statements(&cargo_toml);
                 if !crate_inherits_workspace_lints(&stmts) {
@@ -3720,7 +3914,7 @@ fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport
             };
         }
     }
-    match fs::read_to_string(&path) {
+    match crate::read_regular_to_string_nofollow(&path) {
         Ok(content) => check_requirements_traceability_content(&content),
         Err(err) => Phase3GateReport {
             rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
@@ -3745,13 +3939,7 @@ pub fn load_tools_workspace_inventory(repo_root: &Path) -> Result<WorkspaceInven
     load_workspace_inventory(&repo_root.join("tools/Cargo.toml"))
 }
 
-/// Runs compiler/Clippy semantic lint enforcement against the isolated `tools/` workspace
-/// using `tools/clippy.toml` and an isolated `CARGO_TARGET_DIR`.
-pub fn run_tools_semantic_clippy_check(
-    repo_root: &Path,
-    extra_args: &[&str],
-    target_dir: &Path,
-) -> Result<(), String> {
+fn validate_tools_semantic_clippy_paths(repo_root: &Path) -> Result<(), String> {
     let manifest_meta = check_path_no_symlinks(repo_root, "tools/Cargo.toml")?;
     if !manifest_meta.is_some_and(|m| m.is_file()) {
         return Err(format!(
@@ -3766,9 +3954,44 @@ pub fn run_tools_semantic_clippy_check(
             repo_root.display()
         ));
     }
+    if check_path_no_symlinks(repo_root, "tools/.clippy.toml")?.is_some() {
+        return Err(format!(
+            "shadowing tools/.clippy.toml is forbidden under {}",
+            repo_root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Runs compiler/Clippy semantic lint enforcement against the isolated `tools/` workspace
+/// using `tools/clippy.toml` and an isolated `CARGO_TARGET_DIR`.
+pub fn run_tools_semantic_clippy_check(
+    repo_root: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    validate_tools_semantic_clippy_paths(repo_root)?;
     run_semantic_clippy_check(
         &repo_root.join("tools/Cargo.toml"),
         &repo_root.join("tools"),
+        extra_args,
+        target_dir,
+    )
+}
+
+/// Variant of [`run_tools_semantic_clippy_check`] that reuses an already-validated
+/// `tools/Cargo.toml` workspace inventory to avoid invoking `cargo metadata` twice.
+pub fn run_tools_semantic_clippy_check_with_inventory(
+    repo_root: &Path,
+    tools_inventory: &WorkspaceInventory,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    validate_tools_semantic_clippy_paths(repo_root)?;
+    run_semantic_clippy_check_with_preloaded_inventory(
+        &repo_root.join("tools/Cargo.toml"),
+        &repo_root.join("tools"),
+        tools_inventory,
         extra_args,
         target_dir,
     )
@@ -5813,20 +6036,39 @@ disallowed_types.priority = 0xZZ
         let report = check_uccd_facade_complexity(tmp.path());
         fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-        if unreadable {
-            assert!(
-                !report.passed,
-                "unreadable crates/ dir must fail UCCD_FACADE_COMPLEXITY closed: {report:#?}"
+        if !unreadable {
+            let env_truthy = |name: &str| {
+                std::env::var(name).ok().is_some_and(|v| {
+                    let trimmed = v.trim();
+                    !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("0")
+                        && !trimmed.eq_ignore_ascii_case("false")
+                })
+            };
+            if env_truthy("CI") || env_truthy("UCC_REQUIRE_NON_ROOT_TESTS") {
+                panic!(
+                    "chmod 0o111 did not prevent read_dir (running as root?); \
+                     non-root permission tests are required in CI / UCC_REQUIRE_NON_ROOT_TESTS=1"
+                );
+            }
+            eprintln!(
+                "skipping round16_uccd_facade_complexity_fails_closed_on_crates_read_dir_error: \
+                 running with DAC bypass (e.g. root)"
             );
-            assert!(
-                report
-                    .violations
-                    .iter()
-                    .any(|v| v.contains("crates: read_dir failed:")),
-                "expected crates read_dir failure violation, got: {:?}",
-                report.violations
-            );
+            return;
         }
+        assert!(
+            !report.passed,
+            "unreadable crates/ dir must fail UCCD_FACADE_COMPLEXITY closed: {report:#?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("crates: read_dir failed:")),
+            "expected crates read_dir failure violation, got: {:?}",
+            report.violations
+        );
     }
 
     #[cfg(unix)]
@@ -6306,6 +6548,326 @@ status = "verified"
         assert_eq!(
             rep.targets[2].production_callers, 0,
             "custom_dir/sub.rs must be excluded"
+        );
+    }
+
+    #[test]
+    fn tools_semantic_clippy_with_inventory_rejects_empty_mismatched_and_escaped_inventories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let crate_dir = tools_dir.join("dummy");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"dummy\"]\n",
+        )
+        .unwrap();
+        fs::write(tools_dir.join("clippy.toml"), "disallowed-types = []\n").unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let target_dir = tmp.path().join("target-check");
+
+        // 1. Empty packages list must fail closed.
+        let empty_inv = WorkspaceInventory {
+            workspace_root: tools_dir.clone(),
+            packages: Vec::new(),
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &empty_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("has no packages"),
+            "expected empty inventory rejection, got: {err}"
+        );
+
+        // 2. Mismatched workspace_root (repo root instead of tools/) must fail closed.
+        let mismatched_inv = WorkspaceInventory {
+            workspace_root: tmp.path().to_path_buf(),
+            packages: vec![crate::arch_check::PackageInventory {
+                name: "dummy".to_string(),
+                manifest_path: crate_dir.join("Cargo.toml"),
+                crate_root: crate_dir.clone(),
+                features: Vec::new(),
+                targets: vec![crate::arch_check::TargetInventory {
+                    name: "dummy".to_string(),
+                    kinds: vec!["lib".to_string()],
+                    src_path: crate_dir.join("src/lib.rs"),
+                }],
+            }],
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &mismatched_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("does not match manifest directory"),
+            "expected mismatched workspace_root rejection, got: {err}"
+        );
+
+        // 3. Member manifest outside tools/ workspace_root must fail closed.
+        let outside_manifest = tmp.path().join("Cargo.toml");
+        fs::write(&outside_manifest, "[workspace]\n").unwrap();
+        let escaped_inv = WorkspaceInventory {
+            workspace_root: tools_dir.clone(),
+            packages: vec![crate::arch_check::PackageInventory {
+                name: "escaped".to_string(),
+                manifest_path: outside_manifest,
+                crate_root: tmp.path().to_path_buf(),
+                features: Vec::new(),
+                targets: Vec::new(),
+            }],
+        };
+        let err = run_tools_semantic_clippy_check_with_inventory(
+            tmp.path(),
+            &escaped_inv,
+            &[],
+            &target_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside workspace root"),
+            "expected escaped manifest rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn uccd_facade_const_shift_in_alias_and_default_type_param_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uccd_src = tmp.path().join("crates/uccd/src");
+        fs::create_dir_all(&uccd_src).unwrap();
+        fs::write(
+            uccd_src.join("facade.rs"),
+            r#"
+type HiddenLock = [std::sync::Mutex<u8>; 1 << 2];
+pub struct UccdFacade<T = [std::sync::RwLock<u8>; 1 << 1]> {
+    a: HiddenLock,
+    b: T,
+}
+"#,
+        )
+        .unwrap();
+        let rep = check_uccd_facade_complexity(tmp.path());
+        assert!(
+            !rep.passed,
+            "expected const-shift alias and default type param to be flagged: {rep:?}"
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("a: HiddenLock")),
+            "expected Mutex alias violation: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("b: T")),
+            "expected RwLock default type param violation: {:?}",
+            rep.violations
+        );
+    }
+
+    #[test]
+    fn tools_hygiene_rejects_target_member_and_shadowing_dot_clippy_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let sneaky = tools_dir.join("target/sneaky/src");
+        fs::create_dir_all(&sneaky).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["target/sneaky"]
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+"#,
+        )
+        .unwrap();
+        fs::write(tools_dir.join("clippy.toml"), "disallowed-methods = []\n").unwrap();
+        fs::write(
+            tools_dir.join("target/sneaky/Cargo.toml"),
+            r#"[package]
+name = "sneaky"
+version = "0.1.0"
+edition = "2021"
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(sneaky.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let rep = check_tools_workspace_hygiene(tmp.path());
+        assert!(
+            !rep.passed
+                && rep
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("must not reference `target/`")),
+            "expected target/ member rejection: {rep:?}"
+        );
+
+        // Shadowing tools/.clippy.toml must fail closed in run_tools_semantic_clippy_check.
+        fs::write(tools_dir.join(".clippy.toml"), "disallowed-methods = []\n").unwrap();
+        let err =
+            run_tools_semantic_clippy_check(tmp.path(), &[], &tmp.path().join("t")).unwrap_err();
+        assert!(
+            err.contains("tools/.clippy.toml"),
+            "expected tools/.clippy.toml rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn round7_nested_ufcs_and_attributed_generic_defaults_do_not_bypass_facade_check() {
+        let src_ufcs_default = r#"
+            pub struct UccdFacade<
+                A = <<Foo as Tr1>::Assoc as Tr2>::Item,
+                B = std::sync::Mutex<u8>,
+            > {
+                a: A,
+                b: B,
+            }
+        "#;
+        let violations =
+            check_uccd_facade_struct("facade.rs", src_ufcs_default).unwrap_or_default();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "expected Mutex default after nested UFCS to be detected, got: {violations:?}"
+        );
+
+        let src_ufcs_const = r#"
+            pub struct UccdFacade<
+                A = <<Foo as Tr1>::Assoc as Tr2>::Item,
+                const N: usize = { 1 },
+            > {
+                lock: std::sync::Mutex<u8>,
+            }
+        "#;
+        let violations2 = check_uccd_facade_struct("facade.rs", src_ufcs_const).unwrap_or_default();
+        assert!(
+            violations2.iter().any(|v| v.contains("forbidden business lock")),
+            "expected Mutex body after nested UFCS + const block to be detected, got: {violations2:?}"
+        );
+
+        let src_attr_generic = r#"
+            pub struct UccdFacade<#[allow(unused)] T = std::sync::Mutex<u8>> {
+                lock: T,
+            }
+        "#;
+        let violations3 =
+            check_uccd_facade_struct("facade.rs", src_attr_generic).unwrap_or_default();
+        assert!(
+            violations3
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "expected attributed default generic Mutex to be detected, got: {violations3:?}"
+        );
+
+        // `where` clause without struct generics must not be parsed as default type params.
+        assert!(
+            extract_default_type_params("where Foo: Iterator<Item = std::sync::Mutex<u8>>")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn round7_glob_member_matching_target_crate_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(tools_dir.join("real-crate/src")).unwrap();
+        fs::write(
+            tools_dir.join("real-crate/Cargo.toml"),
+            "[package]\nname = \"real-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tools_dir.join("target/sneaky/src")).unwrap();
+        fs::write(
+            tools_dir.join("target/sneaky/Cargo.toml"),
+            "[package]\nname = \"sneaky\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        let _dirs = resolve_workspace_member_dirs(
+            &tools_dir,
+            &["real-crate".to_string(), "t*/*".to_string()],
+            &mut violations,
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("must not reference `target/`")),
+            "expected glob matching tools/target/sneaky to be rejected, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_raw_const_generic_and_symlink_under_target_are_rejected() {
+        let src_raw = r#"
+            pub struct UccdFacade<r#const = std::sync::Mutex<u8>> {
+                lock: r#const,
+            }
+        "#;
+        let violations = check_uccd_facade_struct("facade.rs", src_raw).unwrap_or_default();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("forbidden business lock")),
+            "expected raw ident r#const default Mutex to be detected, got: {violations:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let tools_dir = tmp.path().join("tools");
+            let ext_crate = tmp.path().join("ext_crate");
+            fs::create_dir_all(ext_crate.join("src")).unwrap();
+            fs::write(
+                ext_crate.join("Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::create_dir_all(tools_dir.join("target")).unwrap();
+            std::os::unix::fs::symlink(&ext_crate, tools_dir.join("target/sneaky")).unwrap();
+            let mut v = Vec::new();
+            let _ = resolve_workspace_member_dirs(&tools_dir, &["t*/*".to_string()], &mut v);
+            assert!(
+                v.iter().any(|m| m.contains("must not reference `target/`")),
+                "expected symlink under tools/target/ to be rejected fail-closed, got: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_pattern_matches_crate_under_target_depth_limit_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            pattern_matches_crate_under_target(tmp.path(), &["**"], true, MAX_TOOLS_DIR_DEPTH + 1),
+            "depth > MAX_TOOLS_DIR_DEPTH with passed_target=true must fail closed (return true)"
+        );
+        assert!(
+            !pattern_matches_crate_under_target(
+                tmp.path(),
+                &["**"],
+                false,
+                MAX_TOOLS_DIR_DEPTH + 1
+            ),
+            "depth > MAX_TOOLS_DIR_DEPTH with passed_target=false must return false (handled by expand_workspace_member_pattern)"
         );
     }
 }

@@ -157,10 +157,7 @@ pub enum KeyStatus {
 
 /// Computes the canonical composite key fingerprint per RFC §2.2:
 /// `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`.
-pub fn compute_hybrid_key_fingerprint(
-    ed25519_pk: &[u8; ED25519_PUBLIC_KEY_LEN],
-    ml_dsa_87_pk: &[u8; ML_DSA_87_PUBLIC_KEY_LEN],
-) -> String {
+fn compute_hybrid_key_fingerprint_slices(ed25519_pk: &[u8], ml_dsa_87_pk: &[u8]) -> String {
     let mut buf = Vec::with_capacity(
         lp_len("ed25519".len()) + ed25519_pk.len() + lp_len("ml-dsa-87".len()) + ml_dsa_87_pk.len(),
     );
@@ -169,6 +166,13 @@ pub fn compute_hybrid_key_fingerprint(
     push_lp_str(&mut buf, "ml-dsa-87");
     buf.extend_from_slice(ml_dsa_87_pk);
     digest_to_hex(&sha256(&buf))
+}
+
+pub fn compute_hybrid_key_fingerprint(
+    ed25519_pk: &[u8; ED25519_PUBLIC_KEY_LEN],
+    ml_dsa_87_pk: &[u8; ML_DSA_87_PUBLIC_KEY_LEN],
+) -> String {
+    compute_hybrid_key_fingerprint_slices(ed25519_pk, ml_dsa_87_pk)
 }
 
 /// Public trust-anchor metadata for a registered v3 composite (`ML-DSA-87 + Ed25519`) signing key.
@@ -224,6 +228,33 @@ impl SigningKeyRecord {
             })?;
         let ml_vk = Box::new(MlDsaVerifyingKey::<MlDsa87>::decode(&ml_enc));
         Ok((ed_vk, ml_vk))
+    }
+
+    /// Validates key hex encoding, composite fingerprint, and canonical Ed25519 key
+    /// without eagerly expanding the ML-DSA-87 NTT matrix.
+    fn validate_public_key_material(&self) -> Result<(), RegistryError> {
+        let ed_bytes = decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(
+            &self.ed25519_public_key_hex,
+            "ed25519_public_key_hex",
+        )?;
+        let ml_bytes = decode_hex_fixed::<ML_DSA_87_PUBLIC_KEY_LEN>(
+            &self.ml_dsa_87_public_key_hex,
+            "ml_dsa_87_public_key_hex",
+        )?;
+        let computed_fp = compute_hybrid_key_fingerprint(&ed_bytes, &ml_bytes);
+        if computed_fp != self.key_fingerprint_sha256 {
+            return Err(RegistryError::FingerprintMismatch {
+                key_id: self.key_id.clone(),
+            });
+        }
+        let _ed_vk = parse_canonical_ed25519_vk(&ed_bytes, &self.key_id)?;
+        let _ml_enc =
+            MlDsaEncodedVerifyingKey::<MlDsa87>::try_from(ml_bytes.as_slice()).map_err(|_| {
+                RegistryError::InvalidPublicKey {
+                    key_id: self.key_id.clone(),
+                }
+            })?;
+        Ok(())
     }
 
     /// Checks whether `capability_id` is authorized by this key's `allowed_capability_prefixes`.
@@ -329,6 +360,9 @@ pub struct MaintainerSigner {
     key_id: String,
     ed25519_signing_key: Ed25519SigningKey,
     ml_dsa_87_signing_key: Box<MlDsaSigningKey<MlDsa87>>,
+    ed25519_public_key_hex: String,
+    ml_dsa_87_public_key_hex: String,
+    key_fingerprint_sha256: String,
 }
 
 impl fmt::Debug for MaintainerSigner {
@@ -383,10 +417,19 @@ impl MaintainerSigner {
         let ed25519_signing_key = Ed25519SigningKey::from_bytes(ed25519_seed);
         let ml_seed = Zeroizing::new(MlDsaSeed::from(*ml_dsa_87_seed));
         let ml_dsa_87_signing_key = Box::new(MlDsaSigningKey::<MlDsa87>::from_seed(&ml_seed));
+        let ed_pk = ed25519_signing_key.verifying_key().to_bytes();
+        let ml_pk = ml_dsa_87_signing_key.verifying_key().encode();
+        let ed25519_public_key_hex = encode_hex(&ed_pk);
+        let ml_dsa_87_public_key_hex = encode_hex(ml_pk.as_slice());
+        let key_fingerprint_sha256 =
+            compute_hybrid_key_fingerprint_slices(&ed_pk, ml_pk.as_slice());
         Ok(Self {
             key_id,
             ed25519_signing_key,
             ml_dsa_87_signing_key,
+            ed25519_public_key_hex,
+            ml_dsa_87_public_key_hex,
+            key_fingerprint_sha256,
         })
     }
 
@@ -407,22 +450,15 @@ impl MaintainerSigner {
     }
 
     pub fn ed25519_public_key_hex(&self) -> String {
-        encode_hex(&self.ed25519_signing_key.verifying_key().to_bytes())
+        self.ed25519_public_key_hex.clone()
     }
 
     pub fn ml_dsa_87_public_key_hex(&self) -> String {
-        let encoded = self.ml_dsa_87_signing_key.verifying_key().encode();
-        encode_hex(encoded.as_slice())
+        self.ml_dsa_87_public_key_hex.clone()
     }
 
     pub fn key_fingerprint_sha256(&self) -> String {
-        let ed_pk = self.ed25519_signing_key.verifying_key().to_bytes();
-        let ml_pk = self.ml_dsa_87_signing_key.verifying_key().encode();
-        let ml_pk_arr: &[u8; ML_DSA_87_PUBLIC_KEY_LEN] = ml_pk
-            .as_slice()
-            .try_into()
-            .expect("ML-DSA-87 encoded verifying key length is ML_DSA_87_PUBLIC_KEY_LEN");
-        compute_hybrid_key_fingerprint(&ed_pk, ml_pk_arr)
+        self.key_fingerprint_sha256.clone()
     }
 
     /// Produces a deterministic hybrid (`Ed25519 + ML-DSA-87`, `ctx = b""`) signature over `payload`.
@@ -1428,7 +1464,13 @@ impl UpgradeBundleV2ToV3 {
                                     ),
                                 });
                             }
-                            KeyStatus::Active => unreachable!("Active v2 rejected above"),
+                            KeyStatus::Active => {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: "legacy v2 continuity anchor must not be Active"
+                                        .to_string(),
+                                });
+                            }
                         }
                         saw_v2_anchor = true;
                     }
@@ -1890,8 +1932,14 @@ impl TrustedE6Registry {
             allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.keys.insert(key_id.clone(), rec);
-        Ok(&self.keys[&key_id])
+        match self.keys.entry(key_id) {
+            std::collections::btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(rec)),
+            std::collections::btree_map::Entry::Occupied(occupied) => {
+                Err(RegistryError::DuplicateKeyId {
+                    key_id: occupied.key().clone(),
+                })
+            }
+        }
     }
 
     /// Atomically rotates an active key to `RotatedOut` and activates a replacement composite
@@ -1989,8 +2037,14 @@ impl TrustedE6Registry {
             allowed_capability_prefixes: new_allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.keys.insert(new_key_id.clone(), rec);
-        Ok(&self.keys[&new_key_id])
+        match self.keys.entry(new_key_id) {
+            std::collections::btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(rec)),
+            std::collections::btree_map::Entry::Occupied(occupied) => {
+                Err(RegistryError::DuplicateKeyId {
+                    key_id: occupied.key().clone(),
+                })
+            }
+        }
     }
 
     /// Permanently revokes a key and purges all records signed by it so subsequent revocation
@@ -2261,6 +2315,7 @@ impl TrustedE6Registry {
         let mut seen_ed_pks = BTreeSet::new();
         let mut seen_ml_pks = BTreeSet::new();
         let mut parsed_keys: BTreeMap<&str, ParsedKeyPair> = BTreeMap::new();
+        parsed_keys.insert(bundle.bundle_signer_key_id.as_str(), (ed_vk, ml_vk));
         for (map_key, key_rec) in &bundle.keys {
             if map_key != &key_rec.key_id {
                 return Err(RegistryError::MapKeyMismatch {
@@ -2287,8 +2342,7 @@ impl TrustedE6Registry {
                     public_key_hex: key_rec.ml_dsa_87_public_key_hex.clone(),
                 });
             }
-            let parsed = validate_key_record(key_rec, bundle.registry_epoch)?;
-            parsed_keys.insert(key_rec.key_id.as_str(), parsed);
+            validate_key_record(key_rec, bundle.registry_epoch)?;
             if let Some(existing) = self.keys.get(map_key) {
                 validate_key_transition(existing, key_rec, self.registry_epoch)?;
             } else if key_rec.created_at_epoch <= self.registry_epoch {
@@ -2352,7 +2406,7 @@ impl TrustedE6Registry {
             verify_record_against_keys_cached(
                 rec,
                 &bundle.keys,
-                Some(&parsed_keys),
+                Some(&mut parsed_keys),
                 &mut payload_buf,
                 bundle.registry_epoch,
                 RecordVerificationPolicy {
@@ -2388,29 +2442,35 @@ impl TrustedE6Registry {
         validate_capability_prefix("capability_id", capability_id)?;
         applicability.validate()?;
 
-        let mut best: Option<&SignedEvidenceRecord> = None;
-        let mut payload_buf = Vec::new();
-        for rec in self.records.values() {
-            if rec.capability_id != capability_id
-                || &rec.applicability != applicability
-                || rec.evidence_level < min_level
-            {
-                continue;
-            }
-            if let Some(key) = self.keys.get(&rec.signer_key_id) {
-                if let Some(exp) = key.expires_at_epoch {
-                    if self.registry_epoch > exp {
-                        continue;
+        let mut candidates: Vec<&SignedEvidenceRecord> = self
+            .records
+            .values()
+            .filter(|rec| {
+                if rec.capability_id != capability_id
+                    || &rec.applicability != applicability
+                    || rec.evidence_level < min_level
+                {
+                    return false;
+                }
+                if let Some(key) = self.keys.get(&rec.signer_key_id) {
+                    if let Some(exp) = key.expires_at_epoch {
+                        if self.registry_epoch > exp {
+                            return false;
+                        }
                     }
                 }
-            }
-            if best.is_some_and(|cur| rec.evidence_level <= cur.evidence_level) {
-                continue;
-            }
+                true
+            })
+            .collect();
+        // Stable sort preserves ascending record_id tie-breaking within the same evidence level.
+        candidates.sort_by_key(|rec| std::cmp::Reverse(rec.evidence_level));
+        let mut payload_buf = Vec::new();
+        let mut parsed_keys: BTreeMap<&str, ParsedKeyPair> = BTreeMap::new();
+        for rec in candidates {
             if verify_record_against_keys_cached(
                 rec,
                 &self.keys,
-                None,
+                Some(&mut parsed_keys),
                 &mut payload_buf,
                 self.registry_epoch,
                 RecordVerificationPolicy {
@@ -2418,16 +2478,12 @@ impl TrustedE6Registry {
                     check_expiry_at_current_epoch: true,
                 },
             )
-            .is_err()
+            .is_ok()
             {
-                continue;
-            }
-            best = Some(rec);
-            if rec.evidence_level == EvidenceLevel::E6 {
-                break;
+                return Ok(Some(rec));
             }
         }
-        Ok(best)
+        Ok(None)
     }
 }
 
@@ -2445,13 +2501,12 @@ fn validate_and_fingerprint_public_keys(
         ml_dsa_87_public_key_hex,
         "ml_dsa_87_public_key_hex",
     )?;
-    let ml_enc =
+    let _ml_enc =
         MlDsaEncodedVerifyingKey::<MlDsa87>::try_from(ml_bytes.as_slice()).map_err(|_| {
             RegistryError::InvalidPublicKey {
                 key_id: key_id.to_string(),
             }
         })?;
-    let _ml_vk = Box::new(MlDsaVerifyingKey::<MlDsa87>::decode(&ml_enc));
     Ok(compute_hybrid_key_fingerprint(&ed_bytes, &ml_bytes))
 }
 
@@ -2491,10 +2546,10 @@ fn verify_record_against_keys(
     )
 }
 
-fn verify_record_against_keys_cached(
+fn verify_record_against_keys_cached<'a>(
     record: &SignedEvidenceRecord,
-    keys: &BTreeMap<String, SigningKeyRecord>,
-    parsed_keys: Option<&BTreeMap<&str, ParsedKeyPair>>,
+    keys: &'a BTreeMap<String, SigningKeyRecord>,
+    parsed_keys: Option<&mut BTreeMap<&'a str, ParsedKeyPair>>,
     payload_buf: &mut Vec<u8>,
     current_registry_epoch: u64,
     policy: RecordVerificationPolicy,
@@ -2570,7 +2625,12 @@ fn verify_record_against_keys_cached(
 
     payload_buf.clear();
     record.write_canonical_signing_payload(payload_buf);
-    if let Some((ed_vk, ml_vk)) = parsed_keys.and_then(|m| m.get(record.signer_key_id.as_str())) {
+    if let Some(cache) = parsed_keys {
+        if !cache.contains_key(key.key_id.as_str()) {
+            let parsed = key.verifying_keys()?;
+            cache.insert(key.key_id.as_str(), parsed);
+        }
+        let (ed_vk, ml_vk) = &cache[key.key_id.as_str()];
         verify_with_parsed_keys(
             ed_vk,
             ml_vk,
@@ -2590,10 +2650,7 @@ fn verify_record_against_keys_cached(
     }
 }
 
-fn validate_key_record(
-    key: &SigningKeyRecord,
-    bundle_epoch: u64,
-) -> Result<ParsedKeyPair, RegistryError> {
+fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), RegistryError> {
     validate_identifier_field("key_id", &key.key_id)?;
     validate_identifier_field("owner_role", &key.owner_role)?;
     for prefix in &key.allowed_capability_prefixes {
@@ -2675,7 +2732,7 @@ fn validate_key_record(
             }
         }
     }
-    key.verifying_keys()
+    key.validate_public_key_material()
 }
 
 fn validate_key_transition(
@@ -6894,7 +6951,21 @@ mod tests {
             .status()
         {
             Ok(status) => status,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let env_truthy = |name: &str| {
+                    std::env::var(name).ok().is_some_and(|v| {
+                        let trimmed = v.trim();
+                        !trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("0")
+                            && !trimmed.eq_ignore_ascii_case("false")
+                    })
+                };
+                if env_truthy("CI") || env_truthy("UCC_REQUIRE_MKFIFO_TESTS") {
+                    panic!("mkfifo binary is required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}");
+                }
+                eprintln!("skipping FIFO test: mkfifo not found in PATH ({e})");
+                return;
+            }
             Err(e) => panic!("failed to invoke mkfifo: {e}"),
         };
         assert!(

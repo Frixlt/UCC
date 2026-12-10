@@ -314,11 +314,15 @@ private slots:
   void onServiceOwnerChanged( const QString &service, const QString &oldOwner, const QString &newOwner );
 
 private:
-  void connectToDaemon();          ///< (Re)create the interface and subscribe to D-Bus signals
+  void connectToDaemon();          ///< Track daemon availability and subscribe to D-Bus signals without Introspect
   void subscribeDbusSignals();     ///< Connect D-Bus signals (idempotent via m_dbusSignalsSubscribed)
+  QDBusConnection currentBus() const;
+  QDBusInterface *ensureInterface() const;
 
-  std::unique_ptr< QDBusInterface > m_interface;
+  mutable std::unique_ptr< QDBusInterface > m_interface;
   QDBusServiceWatcher *m_serviceWatcher = nullptr;
+  QString m_destination;
+  bool m_useSessionBus = false;
   bool m_connected = false;
   std::array< bool, 7 > m_dbusSignalsSubscribed = { false, false, false, false, false, false, false };
 

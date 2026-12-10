@@ -39,7 +39,7 @@ impl LiveUccdBackend {
     /// re-entry returns `None` (fail-closed) to prevent AB-BA deadlocks (`R10-W4-3`).
     /// Also returns `None` without running `op` when the domain is `Poisoned`, ownership is
     /// `Fenced`/`Revoking`, or the arbiter rejects/times out the admission.
-    fn run_arbited_write<T>(
+    pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,
@@ -2875,18 +2875,18 @@ impl UccdBackend for LiveUccdBackend {
             || remaining_budget.is_some()
             || request_json.contains("deadline_ms");
         let now_mono = needs_deadline_clock.then(|| self.clock.now());
-        let effective_remaining = match (deadline, remaining_budget) {
-            (Some(dl), Some(rem)) => {
-                let now = now_mono.unwrap();
-                Some(dl.saturating_duration_since(now).min(rem))
-            }
-            (Some(dl), None) => Some(dl.saturating_duration_since(now_mono.unwrap())),
-            (None, Some(rem)) => Some(rem),
-            (None, None) => None,
+        let effective_remaining = match (deadline, now_mono, remaining_budget) {
+            (Some(dl), Some(now), Some(rem)) => Some(dl.saturating_duration_since(now).min(rem)),
+            (Some(dl), Some(now), None) => Some(dl.saturating_duration_since(now)),
+            (_, _, Some(rem)) => Some(rem),
+            (_, _, None) => None,
         };
-        if deadline.is_some_and(|dl| now_mono.unwrap() >= dl)
-            || effective_remaining.is_some_and(|rem| rem.is_zero())
-        {
+        let deadline_expired = if let (Some(dl), Some(now)) = (deadline, now_mono) {
+            now >= dl
+        } else {
+            false
+        };
+        if deadline_expired || effective_remaining.is_some_and(|rem| rem.is_zero()) {
             let dto = ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id: 0,
@@ -3108,6 +3108,9 @@ impl UccdBackend for LiveUccdBackend {
                                     "failed clearing temporary profile on hardware",
                                 ))
                             }
+                        }
+                        M16HardwareDispatchReq::PersistDeferredBaseProfile(profile_id) => {
+                            self.persist_deferred_base_profile(&profile_id)
                         }
                         M16HardwareDispatchReq::DomainCommand(cmd) => {
                             self.dispatch_m16_domain_command(&cmd, caller)
@@ -3491,6 +3494,89 @@ impl LiveUccdBackend {
             "powersave" => ucc_config::PROFILE_ID_MAX_ENERGY_SAVE.to_string(),
             "balanced" | "office" => ucc_config::PROFILE_ID_OFFICE.to_string(),
             _ => trimmed.to_string(),
+        }
+    }
+
+    /// Validates and persists a deferred base profile (`SetActiveProfile`) into `state_map`
+    /// without touching hardware while an overriding `TempProfile` lease is active (`W12-06`).
+    fn persist_deferred_base_profile(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        use ucc_contracts::{ActionError, ActionErrorCode};
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon lifecycle or profile journal blocks deferred base profile persistence",
+            ));
+        }
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "profile_id must not be blank",
+            ));
+        }
+        let prof = {
+            let settings = self.read_rw(&self.settings);
+            settings.get_profile(trimmed).cloned()
+        };
+        let Some(prof) = prof else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("unknown profile_id: {trimmed}"),
+            ));
+        };
+        if let Err(err) = prof.validate() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("invalid profile {trimmed}: {err}"),
+            ));
+        }
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
+        let state_key = self
+            .current_decision_state_for(self.detect_physical_power_source())
+            .profile_state
+            .as_str()
+            .to_string();
+        let mut validation_err: Option<ActionError> = None;
+        let persisted = self.update_settings(|s| {
+            if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+                return None;
+            }
+            let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
+                validation_err = Some(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("unknown profile_id: {trimmed}"),
+                ));
+                return None;
+            };
+            if let Err(err) = live_prof.validate() {
+                validation_err = Some(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("invalid profile {trimmed}: {err}"),
+                ));
+                return None;
+            }
+            s.state_map.insert(state_key.clone(), live_prof.id.clone());
+            Some(live_prof.id)
+        });
+        if let Some(err) = validation_err {
+            return Err(err);
+        }
+        match persisted {
+            Some(persisted_id) if !self.facade.is_profile_journal_blocked() => {
+                Ok(serde_json::json!({ "profile_id": persisted_id }))
+            }
+            _ => Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "deferred base profile persistence failed or durability is uncertain",
+            )),
         }
     }
 

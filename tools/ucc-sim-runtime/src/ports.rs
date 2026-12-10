@@ -527,7 +527,19 @@ impl SimExecutionPorts {
         }
 
         let op_id = self.execution.next_op_id;
-        self.execution.next_op_id = self.execution.next_op_id.saturating_add(1);
+        let Some(next_id) = op_id.checked_add(1) else {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        };
+        if self.execution.pending_ops.contains_key(&op_id) {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        }
+        self.execution.next_op_id = next_id;
         Ok(PendingOp {
             op_id,
             command: cmd,

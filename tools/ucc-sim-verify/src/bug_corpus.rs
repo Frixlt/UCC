@@ -235,7 +235,9 @@ fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
     use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
 
     let (start_cand, candidate) = if inject_bug {
-        (10u8, 15u8)
+        // Keep start_cand in the valid 20..=95 range so production validators
+        // reject on end_percent = 15 (< 20), not short-circuiting on start_percent.
+        (20u8, 15u8)
     } else {
         (20u8, 80u8)
     };
@@ -289,6 +291,20 @@ fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
         if reg_val != rmw_val {
             return Err(format!(
                 "production 0x0743 write 0x{reg_val:02X} diverged from expected 0x{rmw_val:02X}"
+            ));
+        }
+        // Also verify cTGP-only preserves active Dynamic Boost (0x03 -> 0x07)
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, 0x03);
+        backend
+            .set_ctgp_offset_watts(15)
+            .map_err(|e| format!("production set_ctgp_offset_watts (DB active) failed: {e}"))?;
+        let active_val = transport.get_reg(ec_reg::CTGP_DB_CTRL).unwrap_or(0);
+        let expected_active = rmw_ctgp_only_0743(0x03, true);
+        validate_ctgp_only_0743(0x03, active_val)
+            .map_err(|e| format!("BUG-03 active-DB check failed: {e:?}"))?;
+        if active_val != expected_active {
+            return Err(format!(
+                "production 0x0743 active-DB write 0x{active_val:02X} != expected 0x{expected_active:02X}"
             ));
         }
         reg_val
@@ -585,9 +601,9 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::{validate_uwcc_open_flags, O_CLOEXEC_FLAG};
 
     const O_RDWR: u32 = 0x0002;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let prod_flags = ucc_hardware::UWCC_DEVICE_OPEN_FLAGS as u32;
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let prod_flags = O_RDWR | O_CLOEXEC_FLAG;
 
     let open_flags = if inject_bug {
@@ -818,7 +834,7 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
 /// BUG-14: Infinite retry loop in `Reconciler` on `CompensationConflict` (backed by `fsm_model::next_transitions` + `MAX_RECONCILE_ATTEMPTS`).
 fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<(), String> {
     use crate::fsm_model::{
-        next_transitions, FsmAction, FsmMutant, FsmState, TxPhase, MAX_RECONCILE_ATTEMPTS,
+        next_transitions, FsmAction, FsmMutant, FsmState, SafetyInvariant, TxPhase,
     };
 
     if !ucc_core::execution::WriteState::CompensationConflict.is_terminal() {
@@ -835,7 +851,6 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         FsmMutant::None
     };
 
-    let max_retries = usize::from(MAX_RECONCILE_ATTEMPTS);
     let mut retries = 0usize;
     let mut escalated_to_safe_auto = false;
 
@@ -848,6 +863,11 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         {
             retries += 1;
             state = *next;
+            if !SafetyInvariant::Inv6BoundedReconcileOnConflict.holds(&state) {
+                return Err(format!(
+                    "BUG-14 caught: Inv6 violated after {retries} retry(ies) on CompensationConflict"
+                ));
+            }
         } else if let Some((_, next)) = transitions
             .iter()
             .find(|(a, _)| *a == FsmAction::ReconcileEscalateSafeAuto)
@@ -862,9 +882,9 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         }
     }
 
-    if !escalated_to_safe_auto || retries > max_retries {
+    if !escalated_to_safe_auto || retries > 0 {
         return Err(format!(
-            "BUG-14 caught: Reconciler looped {retries} times (limit {max_retries}) on CompensationConflict without SafeAuto escalation"
+            "BUG-14 caught: Reconciler retried {retries} time(s) on CompensationConflict (must escalate immediately to SafeAuto)"
         ));
     }
     Ok(())
@@ -984,12 +1004,22 @@ fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), Str
     use ucc_core::clock::BootTimestamp;
 
     let lease_deadline = BootTimestamp::new([0x01; 16], 60_000_000_000); // 60s into boot #1
-    let observed_now = BootTimestamp::new(
-        if inject_bug { [0x01; 16] } else { [0x02; 16] },
-        5_000_000_000,
-    );
-    if !lease_deadline.is_expired_relative_to(observed_now) {
+    let observed_now = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2 (post-reboot)
+    let expired = if inject_bug {
+        // Buggy comparator ignoring boot_id across reboot:
+        observed_now.boot_ns >= lease_deadline.boot_ns
+    } else {
+        lease_deadline.is_expired_relative_to(observed_now)
+    };
+    if !expired {
         return Err("BUG-16 caught: BootTimestamp lease remained valid across reboot".to_string());
+    }
+    if !inject_bug {
+        // Fail-closed all-zero boot_id must also expire immediately.
+        let zero_now = BootTimestamp::new([0u8; 16], 5_000_000_000);
+        if !lease_deadline.is_expired_relative_to(zero_now) {
+            return Err("BUG-16: all-zero boot_id failed to expire closed".to_string());
+        }
     }
     Ok(())
 }
