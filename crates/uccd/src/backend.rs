@@ -1326,11 +1326,18 @@ impl LiveUccdBackend {
             self.clear_lightbar_recovery_if_matches(epoch, expected_commit_seq);
             return;
         }
-        if self.lightbar_commit_seq.load(Ordering::SeqCst) != expected_commit_seq {
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch
+            || self.lightbar_commit_seq.load(Ordering::SeqCst) != expected_commit_seq
+        {
             return;
         }
         {
             let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch
+                || self.lightbar_commit_seq.load(Ordering::SeqCst) != expected_commit_seq
+            {
+                return;
+            }
             *st = LightbarRecoveryState {
                 sleep_epoch: epoch,
                 commit_seq: expected_commit_seq,
@@ -3721,6 +3728,26 @@ impl LiveUccdBackend {
                             } else {
                                 self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                             }
+                        } else {
+                            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                        }
+                    } else if !self.is_ec_poisoned()
+                        && lc_after == ucc_contracts::LifecycleState::Starting
+                        && matches!(
+                            self.facade.arbiter().ownership(),
+                            ucc_contracts::OwnershipState::Revoking(_)
+                                | ucc_contracts::OwnershipState::Fenced(_)
+                        )
+                    {
+                        if !self.facade.is_manual_thermal_override_blocked()
+                            && safety_check
+                                != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                            && self.facade.try_mark_running(
+                                self.is_vendor_unsupported()
+                                    || self.startup_degraded.load(Ordering::SeqCst),
+                            )
+                        {
+                            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                         } else {
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }

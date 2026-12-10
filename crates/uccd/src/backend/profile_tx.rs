@@ -3576,7 +3576,11 @@ impl LiveUccdBackend {
                 || !lifecycle_allows()
                 || self.facade.is_profile_journal_blocked()
             {
-                self.lightbar_animating.store(false, Ordering::SeqCst);
+                if self.facade.state_store().load().observed.lifecycle
+                    != ucc_contracts::LifecycleState::Resuming
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                }
                 drop(lb);
                 return applied_profile_now;
             }
@@ -3605,7 +3609,8 @@ impl LiveUccdBackend {
                     || !lifecycle_allows()
                     || self.facade.is_profile_journal_blocked()
                 {
-                    *self.lock_mutex(&self.last_power_device_revision) = None;
+                    *self.lock_mutex(&self.last_power_device_revision) =
+                        prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
                     return applied_profile_now;
                 }
                 self.power_devices.apply(side_effect_mode.mode_name());
