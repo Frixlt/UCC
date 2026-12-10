@@ -86,13 +86,21 @@ def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], li
     env = os.environ.copy()
     candidates: list[pathlib.Path] = []
     if explicit:
-        candidates.append(pathlib.Path(explicit))
-    env_q = os.environ.get("QEMU_BIN")
-    if env_q:
-        candidates.append(pathlib.Path(env_q))
-    on_path = shutil.which("qemu-system-x86_64")
-    if on_path:
-        candidates.append(pathlib.Path(on_path))
+        cand = pathlib.Path(explicit)
+        if not (cand.is_file() and os.access(cand, os.X_OK)):
+            raise RuntimeError(f"explicit --qemu binary not found or not executable: {explicit}")
+        candidates.append(cand)
+    else:
+        env_q = os.environ.get("QEMU_BIN")
+        if env_q:
+            cand = pathlib.Path(env_q)
+            if not (cand.is_file() and os.access(cand, os.X_OK)):
+                raise RuntimeError(f"$QEMU_BIN binary not found or not executable: {env_q}")
+            candidates.append(cand)
+        else:
+            on_path = shutil.which("qemu-system-x86_64")
+            if on_path:
+                candidates.append(pathlib.Path(on_path))
 
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -683,6 +691,12 @@ def qmp_suspend_wakeup_watcher(
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(msg, dict):
+                        with state_lock:
+                            qmp_state["error"] = (
+                                f"QMP returned non-object JSON payload: {type(msg).__name__}"
+                            )
+                        return
                     if "error" in msg:
                         with state_lock:
                             qmp_state["error"] = f"QMP returned error response: {msg['error']}"
@@ -730,6 +744,8 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
     kver = args.kver
     if not KVER_RE.fullmatch(kver) or ".." in kver:
         raise ValueError(f"invalid kernel version string: {kver!r}")
+    if args.timeout <= 0:
+        raise ValueError(f"timeout must be > 0, got {args.timeout!r}")
     kdir = pathlib.Path(f"/usr/lib/modules/{kver}/build")
     vmlinuz = pathlib.Path(f"/usr/lib/modules/{kver}/vmlinuz")
     wmi_zst = pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst")
@@ -863,17 +879,9 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             args=(qmp_sock, qmp_stop, qmp_state, state_lock, qmp_connect_timeout),
             daemon=True,
         )
-        qmp_thread.start()
-
-        proc = subprocess.Popen(
-            qemu_cmd,
-            env=qemu_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-        )
+        qmp_started = False
+        proc: subprocess.Popen[str] | None = None
+        serial_thread: threading.Thread | None = None
         serial_lines: list[str] = []
         serial_bytes = 0
         serial_truncated = False
@@ -881,31 +889,44 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         saw_power_down = False
         done_seen_at: float | None = None
 
-        def _drain_serial() -> None:
-            nonlocal serial_bytes, serial_truncated, saw_init_done, saw_power_down, done_seen_at
-            assert proc.stdout is not None
-            while True:
-                ln = proc.stdout.readline(65536)
-                if not ln:
-                    break
-                with state_lock:
-                    if "===UWCC_DRIVER_VM_INIT_DONE:" in ln:
-                        saw_init_done = True
-                    if "reboot: Power down" in ln:
-                        saw_power_down = True
-                    if saw_init_done and saw_power_down and done_seen_at is None:
-                        done_seen_at = time.monotonic()
-                    ln_bytes = len(ln.encode("utf-8", errors="replace"))
-                    if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES:
-                        serial_lines.append(ln)
-                        serial_bytes += ln_bytes
-                    else:
-                        serial_truncated = True
-
-        serial_thread = threading.Thread(target=_drain_serial, daemon=True)
-        serial_thread.start()
-
         try:
+            qmp_thread.start()
+            qmp_started = True
+
+            proc = subprocess.Popen(
+                qemu_cmd,
+                env=qemu_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+
+            def _drain_serial() -> None:
+                nonlocal serial_bytes, serial_truncated, saw_init_done, saw_power_down, done_seen_at
+                assert proc is not None and proc.stdout is not None
+                while True:
+                    ln = proc.stdout.readline(65536)
+                    if not ln:
+                        break
+                    with state_lock:
+                        if "===UWCC_DRIVER_VM_INIT_DONE:" in ln:
+                            saw_init_done = True
+                        if "reboot: Power down" in ln:
+                            saw_power_down = True
+                        if saw_init_done and saw_power_down and done_seen_at is None:
+                            done_seen_at = time.monotonic()
+                        ln_bytes = len(ln.encode("utf-8", errors="replace"))
+                        if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES:
+                            serial_lines.append(ln)
+                            serial_bytes += ln_bytes
+                        else:
+                            serial_truncated = True
+
+            serial_thread = threading.Thread(target=_drain_serial, daemon=True)
+            serial_thread.start()
             deadline = time.monotonic() + float(args.timeout)
             while proc.poll() is None:
                 now = time.monotonic()
@@ -957,17 +978,21 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 time.sleep(0.1)
         finally:
-            if proc.poll() is None:
+            if proc is not None and proc.poll() is None:
                 proc.kill()
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
-            serial_thread.join(timeout=2.0)
-            if proc.stdout is not None and not serial_thread.is_alive():
+            if serial_thread is not None and serial_thread.is_alive():
+                serial_thread.join(timeout=2.0)
+            if proc is not None and proc.stdout is not None and (
+                serial_thread is None or not serial_thread.is_alive()
+            ):
                 proc.stdout.close()
             qmp_stop.set()
-            qmp_thread.join(timeout=2.0)
+            if qmp_started:
+                qmp_thread.join(timeout=2.0)
         with state_lock:
             if serial_truncated:
                 raise RuntimeError(

@@ -1898,7 +1898,7 @@ impl FourWayOracle {
                 // designates preserved bits that must not be modified (matching EC RMW specs
                 // such as `0x0727 BIT(7) PL4D`). Force-clear bits are enforced above.
                 let effective_preserved =
-                    preserved_mask | (w.forbidden_bits_mask & !rule.force_clear_mask);
+                    preserved_mask | (w.forbidden_bits_mask & !effective_force_clear);
                 if ((w.value ^ old_val) & effective_preserved) != 0 {
                     return InvariantOutcome::violation(
                         INV_HW_EC_REGISTER_WRITE_SAFETY,

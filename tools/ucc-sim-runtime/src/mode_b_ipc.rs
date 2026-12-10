@@ -596,6 +596,7 @@ fn handle_ipc_connection(
                 profile_id,
                 idem_key,
             }) => {
+                harness.clock.advance_boot(Duration::from_millis(1));
                 harness.clock.advance_awake(Duration::from_millis(1));
                 let corr =
                     ((worker_id as u64).wrapping_add(1) << 32) | (seq as u64).wrapping_add(1);
