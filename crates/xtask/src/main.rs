@@ -1716,6 +1716,71 @@ pub fn generate_sbom_json(
     ))
 }
 
+/// UCC-21: Generate a target-scoped CycloneDX SBOM bound to the actually staged
+/// runtime payload (`all_entries` with SHA-256 digests and `includes_gui`).
+/// Excludes offline dev/sim crates (`tools/Cargo.lock`) and out-of-tree DKMS
+/// kernel sources (`uwcc-rs`), and includes Qt6 GUI components strictly when
+/// `bin/ucc-gui` is present in the staged payload.
+pub fn generate_staged_sbom_json(
+    root: &Path,
+    app_version: &str,
+    staged_entries: &[BinaryDigest],
+    includes_gui: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let lock_raw = read_required_sbom_input(root, "Cargo.lock")?;
+    let (root_cmake_raw, gui_cmake_raw);
+    let cmake_sources: Vec<&str> = if includes_gui {
+        root_cmake_raw = read_required_sbom_input(root, "CMakeLists.txt")?;
+        gui_cmake_raw = read_required_sbom_input(root, "ucc-gui/CMakeLists.txt")?;
+        vec![root_cmake_raw.as_str(), gui_cmake_raw.as_str()]
+    } else {
+        Vec::new()
+    };
+    let base_rendered =
+        generate_sbom_json_with_contours(&lock_raw, None, &cmake_sources, None, app_version);
+    let mut doc: serde_json::Value = serde_json::from_str(&base_rendered)?;
+    let artifacts_scope = if includes_gui {
+        "rust-runtime+qt6-gui"
+    } else {
+        "rust-runtime-only"
+    };
+    if let Some(props) = doc
+        .pointer_mut("/metadata/component/properties")
+        .and_then(|v| v.as_array_mut())
+    {
+        props.push(serde_json::json!({
+            "name": "ucc:artifacts-scope",
+            "value": artifacts_scope
+        }));
+    }
+    if let Some(comps) = doc.get_mut("components").and_then(|v| v.as_array_mut()) {
+        for (rel, byte_len, digest) in staged_entries {
+            let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+            let mut purl = String::from("pkg:generic/ucc-staged/");
+            push_purl_percent_encoded(&mut purl, name);
+            purl.push('@');
+            push_purl_percent_encoded(&mut purl, app_version);
+            comps.push(serde_json::json!({
+                "type": "application",
+                "name": name,
+                "version": app_version,
+                "purl": purl,
+                "hashes": [
+                    {"alg": "SHA-256", "content": digest}
+                ],
+                "properties": [
+                    {"name": "ucc:scope", "value": "staged-runtime"},
+                    {"name": "ucc:staged-path", "value": rel},
+                    {"name": "ucc:bytes", "value": byte_len.to_string()}
+                ]
+            }));
+        }
+    }
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
 fn current_git_short_sha(root: &Path) -> String {
     let env_commit = std::env::var("UCC_BUILD_COMMIT").ok();
     current_git_short_sha_with_env(root, env_commit.as_deref())
@@ -1818,7 +1883,7 @@ fn stage_release_metadata(
         ));
     }
     manifest.push_str("  ]\n}\n");
-    let sbom = generate_sbom_json(root, &version)?;
+    let sbom = generate_staged_sbom_json(root, &version, &all_entries, includes_gui)?;
 
     let manifest_path = doc_dir.join("RELEASE_MANIFEST.json");
     let sbom_path = doc_dir.join("SBOM.json");
@@ -4336,5 +4401,61 @@ mod tests {
 
         let unclosed_call = "find_package(Qt6 COMPONENTS Core";
         assert!(parse_cmake_qt6_components(unclosed_call).is_empty());
+    }
+    #[test]
+    fn ucc21_staged_sbom_is_target_scoped_and_embeds_binary_digests() {
+        let root = repo_root();
+        let rust_only_entries: Vec<BinaryDigest> = vec![
+            ("bin/ucc".to_string(), 1024, "a".repeat(64)),
+            ("bin/uccd".to_string(), 2048, "b".repeat(64)),
+        ];
+        let rust_only_str =
+            generate_staged_sbom_json(&root, "1.2.0", &rust_only_entries, false).unwrap();
+        let rust_only: serde_json::Value = serde_json::from_str(&rust_only_str).unwrap();
+        let comps = rust_only["components"].as_array().unwrap();
+        assert!(
+            !comps.iter().any(|c| c["name"] == "uwcc-rs"),
+            "rust-runtime-only staged SBOM must not include kernel module uwcc-rs"
+        );
+        assert!(
+            !comps
+                .iter()
+                .any(|c| c["name"].as_str().is_some_and(|n| n.starts_with("Qt6::"))),
+            "rust-runtime-only staged SBOM must not include Qt6 components"
+        );
+        assert!(
+            !comps.iter().any(|c| {
+                c["properties"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p["name"] == "ucc:scope" && p["value"] == "tools-workspace")
+                })
+            }),
+            "staged runtime SBOM must exclude tools/Cargo.lock dev/sim crates"
+        );
+        let uccd_comp = comps
+            .iter()
+            .find(|c| c["name"] == "uccd" && c["type"] == "application")
+            .expect("staged uccd binary must be listed in SBOM");
+        assert_eq!(uccd_comp["hashes"][0]["alg"], "SHA-256");
+        assert_eq!(uccd_comp["hashes"][0]["content"], "b".repeat(64));
+
+        let mut gui_entries = rust_only_entries;
+        gui_entries.push(("bin/ucc-gui".to_string(), 4096, "c".repeat(64)));
+        let gui_str = generate_staged_sbom_json(&root, "1.2.0", &gui_entries, true).unwrap();
+        let gui_doc: serde_json::Value = serde_json::from_str(&gui_str).unwrap();
+        let gui_comps = gui_doc["components"].as_array().unwrap();
+        assert!(
+            gui_comps
+                .iter()
+                .any(|c| c["name"].as_str().is_some_and(|n| n.starts_with("Qt6::"))),
+            "rust-runtime+qt6-gui staged SBOM must include Qt6 components"
+        );
+        let gui_bin = gui_comps
+            .iter()
+            .find(|c| {
+                c["name"] == "ucc-gui" && c["type"] == "application" && c["hashes"].is_array()
+            })
+            .expect("staged ucc-gui binary must be listed in SBOM");
+        assert_eq!(gui_bin["hashes"][0]["content"], "c".repeat(64));
     }
 }

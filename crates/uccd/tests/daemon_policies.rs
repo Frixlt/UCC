@@ -1049,17 +1049,43 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "dispatch_m16_domain_command",
     ];
 
-    let is_gated = |mutator: &str| -> bool {
-        let fn_body = extract_fn_slice(impl_body, mutator).unwrap_or_else(|| {
+    let is_gated_in = |impl_src: &str, full_src: &str, mutator: &str| -> bool {
+        let fn_body = extract_fn_slice(impl_src, mutator).unwrap_or_else(|| {
             panic!("RC-1: mutator `{mutator}` not found in `impl UccdBackend for LiveUccdBackend`")
         });
         let directly_gated = fn_body.contains("check_mutation_gate");
         let delegated_impl_name = format!("{mutator}_impl");
         let delegated_gated = fn_body.contains(&format!("self.{delegated_impl_name}("))
-            && extract_fn_slice(&dbus_impl_src, &delegated_impl_name)
+            && extract_fn_slice(full_src, &delegated_impl_name)
                 .is_some_and(|impl_fn| impl_fn.contains("check_mutation_gate"));
         directly_gated || delegated_gated
     };
+    let is_gated = |mutator: &str| -> bool { is_gated_in(impl_body, &dbus_impl_src, mutator) };
+
+    // UCC-26 negative control: removing `check_mutation_gate` from a mutator (or delegating to
+    // an unguarded helper) MUST be rejected by the RC-1 guard.
+    let fake_unguarded = r#"
+    fn delete_custom_profile(&self, profile_id: &str) -> bool {
+        self.delete_custom_profile_without_lease_reconcile(profile_id).0
+    }
+    fn delete_custom_profile_without_lease_reconcile(&self, _id: &str) -> (bool, bool) {
+        (true, false)
+    }
+"#;
+    assert!(
+        !is_gated_in(fake_unguarded, fake_unguarded, "delete_custom_profile"),
+        "UCC-26 negative control: unguarded mutator must fail RC-1 gate check"
+    );
+    // UCC-26 deadlock-fix preservation: `delete_custom_profile` must keep separate delete &
+    // post-lock lease reconciliation stages (`delete_custom_profile_without_lease_reconcile`).
+    let delete_body = extract_fn_slice(impl_body, "delete_custom_profile")
+        .expect("delete_custom_profile must exist in LiveUccdBackend");
+    assert!(
+        delete_body.contains("check_mutation_gate")
+            && delete_body.contains("delete_custom_profile_without_lease_reconcile")
+            && delete_body.contains("reconcile_expired_temp_profile_leases"),
+        "UCC-26: delete_custom_profile must enforce check_mutation_gate while preserving split delete/reconcile stages"
+    );
 
     for &mutator in PROTECTED_MUTATORS {
         assert!(

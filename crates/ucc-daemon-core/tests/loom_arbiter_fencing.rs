@@ -435,3 +435,20 @@ fn loom_f02_in_flight_quiescence_vs_claim_ownership() {
         run_f02_in_flight_quiescence_vs_claim_ownership_scenario();
     }
 }
+
+/// UCC-22: Machine-readable execution mode classifier so CI logs and promotion gates
+/// unambiguously distinguish exhaustive Loom weak-memory exploration (`BOUNDED_LOOM`)
+/// from the offline `std::thread` stress fallback (`STD_THREAD_STRESS_FALLBACK`).
+const CONCURRENCY_MODEL_MODE: &str = if cfg!(loom) {
+    "BOUNDED_LOOM"
+} else {
+    "STD_THREAD_STRESS_FALLBACK"
+};
+
+#[test]
+fn ucc22_concurrency_model_mode_is_explicitly_classified() {
+    #[cfg(loom)]
+    assert_eq!(CONCURRENCY_MODEL_MODE, "BOUNDED_LOOM");
+    #[cfg(not(loom))]
+    assert_eq!(CONCURRENCY_MODEL_MODE, "STD_THREAD_STRESS_FALLBACK");
+}
