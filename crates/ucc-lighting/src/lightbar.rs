@@ -1914,7 +1914,7 @@ impl LightbarController {
                 .then_some(idle_color)
         });
         let has_logo = self.has_lid_logo;
-        if !has_logo && !self.lid_logo_probe_failed && self.config.lid_logo.is_none() {
+        if !has_logo && !self.lid_logo_probe_failed {
             self.pending_lid_logo_off = false;
         }
         let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();

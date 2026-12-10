@@ -353,17 +353,17 @@ impl ActionExecutor {
             let needs_fan = self.needs_temp_fan_reconcile(fan_expired, now_ns, now_boot);
             (needs_temp, needs_fan)
         };
-        let fan_res = if needs_fan {
-            self.reconcile_temp_fan_curves_io(true)
-        } else {
-            Ok(())
-        };
         let temp_res = if needs_temp {
             self.reconcile_temp_profile_io(true).map(|r| r.applied)
         } else {
             Ok(None)
         };
-        if fan_res.is_err() || temp_res.is_err() {
+        let fan_res = if needs_fan || self.needs_temp_fan_curves_reconcile() {
+            self.reconcile_temp_fan_curves_io(true)
+        } else {
+            Ok(())
+        };
+        if temp_res.is_err() || fan_res.is_err() {
             self.mark_reconcile_partial_degraded();
         }
         fan_res?;
@@ -455,6 +455,13 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         guard.0 = None;
         guard.1 = guard.1.wrapping_add(1);
+    }
+
+    pub(crate) fn applied_temp_fan_snapshot(&self) -> (Option<(u64, u64)>, u64) {
+        *self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective

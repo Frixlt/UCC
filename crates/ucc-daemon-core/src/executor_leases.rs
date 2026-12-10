@@ -64,6 +64,7 @@ impl ActionExecutor {
     #[allow(clippy::too_many_arguments)]
     fn finish_temp_profile_acquire(
         &self,
+        profile_io: Option<std::sync::MutexGuard<'_, ()>>,
         ctx: &DispatchContext,
         handle: &LeaseHandle,
         prev_snapshot: Option<LeaseSnapshot>,
@@ -73,6 +74,11 @@ impl ActionExecutor {
         profile_changed: bool,
         include_effective_in_data: bool,
     ) -> ActionOutcome {
+        let (pre_switch_applied_fan_key, pre_switch_clear_epoch) = if profile_changed {
+            self.applied_temp_fan_snapshot()
+        } else {
+            (None, 0)
+        };
         if profile_changed {
             let prev_unknown = self.snapshot_unknown_cursor();
             let io_res = if let Some(port) = self.hardware_port.as_ref() {
@@ -149,6 +155,15 @@ impl ActionExecutor {
                 Ok(_) => {}
             }
         }
+        drop(profile_io);
+        let fan_reconcile_degraded = if profile_changed {
+            self.reconcile_temp_fan_after_profile_switch(
+                pre_switch_applied_fan_key,
+                pre_switch_clear_epoch,
+            )
+        } else {
+            false
+        };
         let post_snap = self.state_store.load();
         let (final_rev, final_effective_id) = if !committed_profile && profile_changed {
             (
@@ -166,10 +181,11 @@ impl ActionExecutor {
         } else {
             json!({ "lease_id": handle.lease_id })
         };
-        let partial_degraded = !committed_profile
+        let partial_degraded = (!committed_profile
             && profile_changed
             && (reconcile_failed
-                || post_snap.transition_status == TransitionStatus::PartialDegraded);
+                || post_snap.transition_status == TransitionStatus::PartialDegraded))
+            || fan_reconcile_degraded;
         if profile_changed && (post_snap.applied.mode_reapply_pending || partial_degraded) {
             ActionOutcome::PartiallyApplied {
                 details: json!({
@@ -264,6 +280,7 @@ impl ActionExecutor {
         };
 
         self.finish_temp_profile_acquire(
+            Some(_profile_io),
             &ctx,
             &handle,
             prev_snapshot,
@@ -487,6 +504,7 @@ impl ActionExecutor {
                 String::new()
             };
             return self.finish_temp_profile_acquire(
+                _profile_io,
                 &ctx,
                 &handle,
                 prev_snapshot,

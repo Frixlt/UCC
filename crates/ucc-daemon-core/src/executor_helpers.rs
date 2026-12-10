@@ -579,6 +579,27 @@ impl ActionExecutor {
     /// applied lease key (since `SetActiveProfile` reset hardware fan curves), and immediately
     /// reconciles any remaining `SessionBound` or `Safety` `TempFanCurves` lease back onto
     /// hardware. Returns `true` when post-switch fan reconciliation degraded or failed.
+    pub(crate) fn profile_switch_outcome(
+        &self,
+        generation: u64,
+        data: serde_json::Value,
+        degraded: bool,
+    ) -> ActionOutcome {
+        let post_snap = self.state_store.load();
+        if post_snap.applied.mode_reapply_pending || degraded {
+            ActionOutcome::PartiallyApplied {
+                details: serde_json::json!({
+                    "generation": generation,
+                    "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
+                    "transition_status": post_snap.transition_status.as_str(),
+                    "data": data,
+                }),
+            }
+        } else {
+            ActionOutcome::Applied { generation, data }
+        }
+    }
+
     pub(crate) fn reconcile_temp_fan_after_profile_switch(
         &self,
         pre_switch_applied_key: Option<(u64, u64)>,
@@ -604,12 +625,11 @@ impl ActionExecutor {
             );
             (!revoked.is_empty(), remaining.is_some(), post_ns)
         };
-        let current_applied_key = self.applied_temp_fan_key();
-        let current_clear_epoch = self.applied_temp_fan_clear_epoch();
+        let (current_applied_key, current_clear_epoch) = self.applied_temp_fan_snapshot();
         let concurrent_fan_write = current_applied_key.is_some()
             && (current_applied_key != pre_switch_applied_key
                 || current_clear_epoch != pre_switch_clear_epoch);
-        if !concurrent_fan_write {
+        if !concurrent_fan_write || has_remaining_fan_lease {
             self.clear_applied_temp_fan_lease();
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
