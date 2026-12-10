@@ -1077,6 +1077,11 @@ impl UccdFacade {
                     now_ns,
                     now_boot,
                 );
+                let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                    &LeaseResource::TempFanCurves,
+                    now_ns,
+                    now_boot,
+                );
             }
             let active_lease_target = self
                 .lease_manager
