@@ -242,8 +242,10 @@ impl PowerEventDispatcher {
             .spawn(move || {
                 const PERIODIC_TICK_INTERVAL: std::time::Duration =
                     std::time::Duration::from_secs(1);
+                const POWER_FALLBACK_TICKS: u32 = 3;
                 let (lock, cvar) = &*worker_queue;
                 let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
+                let mut ticks_since_power_reconcile: u32 = 0;
                 loop {
                     let (sleep_task, power_changed, periodic_tick) = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,6 +292,7 @@ impl PowerEventDispatcher {
                             }
                         }
                         if power_changed {
+                            ticks_since_power_reconcile = 0;
                             worker_backend.notify_power_event();
                             if !worker_backend.is_shutting_down()
                                 && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
@@ -305,7 +308,18 @@ impl PowerEventDispatcher {
                             && !worker_backend.is_shutting_down()
                             && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
                         {
+                            ticks_since_power_reconcile =
+                                ticks_since_power_reconcile.saturating_add(1);
+                            let run_power_fallback = !power_changed
+                                && ticks_since_power_reconcile >= POWER_FALLBACK_TICKS;
+                            if run_power_fallback {
+                                ticks_since_power_reconcile = 0;
+                            }
                             if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                if run_power_fallback {
+                                    worker_backend.invalidate_power_supply_cache();
+                                    worker_backend.reconcile_power_state(false);
+                                }
                                 worker_backend.reconcile_expired_temp_profile_leases();
                                 let _ = worker_backend.tick_fans_once();
                             }
@@ -754,74 +768,121 @@ where
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
-    let stop = (Mutex::new(false), std::sync::Condvar::new());
-    std::thread::scope(|scope| {
-        let stop_ref = &stop;
-        let worker = std::thread::Builder::new()
-            .name("uccd-win-periodic".to_string())
-            .spawn_scoped(scope, move || {
-                const PERIODIC_TICK_INTERVAL: std::time::Duration =
-                    std::time::Duration::from_secs(1);
-                let (lock, cvar) = stop_ref;
-                let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
-                loop {
-                    {
-                        let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut now = std::time::Instant::now();
-                        while !*closed && now < next_tick {
-                            let wait_dur = next_tick.saturating_duration_since(now);
-                            let (guard, _) = cvar
-                                .wait_timeout(closed, wait_dur)
-                                .unwrap_or_else(|e| e.into_inner());
-                            closed = guard;
-                            now = std::time::Instant::now();
-                        }
-                        if *closed {
-                            break;
-                        }
-                        next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
-                    }
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if !backend.is_shutting_down()
-                            && !backend.cooler_suspending.load(Ordering::SeqCst)
-                        {
-                            if let Some(_g) = backend.enter_worker_hw_op() {
-                                backend.reconcile_expired_temp_profile_leases();
-                                let _ = backend.tick_fans_once();
-                            }
-                        }
-                    }));
-                    if res.is_err() {
-                        tracing::error!("Windows periodic worker caught panic");
-                    }
-                }
-            })
-            .ok();
+    run_named_pipe_server_body_with_readiness(server, backend, on_ready)
+}
 
-        struct PeriodicWorkerStopGuard<'a> {
-            stop: &'a (Mutex<bool>, std::sync::Condvar),
-            worker: Option<std::thread::ScopedJoinHandle<'a, ()>>,
-        }
-        impl Drop for PeriodicWorkerStopGuard<'_> {
-            fn drop(&mut self) {
+/// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] accepting `Arc<LiveUccdBackend>`
+/// that runs a non-scoped periodic maintenance worker (`uccd-win-periodic`) for console mode
+/// (`A2-R9-01`, `A2-R9-02`).
+///
+/// Shutdown ordering on exit (normal, error, or panic):
+/// 1. Signal the worker stop flag and wake its condvar.
+/// 2. Call `backend.begin_shutdown()` before waiting on the worker thread so in-flight hardware
+///    operations abort and EC fan handoff is guaranteed.
+/// 3. Join `uccd-win-periodic` with a bounded 2-second deadline (`join_thread_with_deadline`),
+///    followed by [`BackendShutdownGuard`] completing hardware handoff.
+pub fn run_named_pipe_server_lifecycle_arc_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: Arc<LiveUccdBackend>,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard {
+        backend: backend.as_ref(),
+    };
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let worker_stop = Arc::clone(&stop);
+    let worker_backend = Arc::clone(&backend);
+    let worker = std::thread::Builder::new()
+        .name("uccd-win-periodic".to_string())
+        .spawn(move || {
+            const PERIODIC_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+            const POWER_FALLBACK_TICKS: u32 = 3;
+            let (lock, cvar) = &*worker_stop;
+            let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
+            let mut ticks_since_power_reconcile: u32 = 0;
+            loop {
                 {
-                    let (lock, cvar) = self.stop;
                     let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *closed = true;
-                    cvar.notify_all();
+                    let mut now = std::time::Instant::now();
+                    while !*closed && now < next_tick {
+                        let wait_dur = next_tick.saturating_duration_since(now);
+                        let (guard, _) = cvar
+                            .wait_timeout(closed, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        closed = guard;
+                        now = std::time::Instant::now();
+                    }
+                    if *closed {
+                        break;
+                    }
+                    next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
                 }
-                if let Some(handle) = self.worker.take() {
-                    let _ = handle.join();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !worker_backend.is_shutting_down()
+                        && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        ticks_since_power_reconcile = ticks_since_power_reconcile.saturating_add(1);
+                        let run_power_fallback =
+                            ticks_since_power_reconcile >= POWER_FALLBACK_TICKS;
+                        if run_power_fallback {
+                            ticks_since_power_reconcile = 0;
+                        }
+                        if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                            if run_power_fallback {
+                                worker_backend.invalidate_power_supply_cache();
+                                worker_backend.reconcile_power_state(false);
+                            }
+                            worker_backend.reconcile_expired_temp_profile_leases();
+                            let _ = worker_backend.tick_fans_once();
+                        }
+                    }
+                }));
+                if res.is_err() {
+                    tracing::error!("Windows periodic worker caught panic");
                 }
             }
-        }
+        })
+        .ok();
 
-        let _periodic_guard = PeriodicWorkerStopGuard {
-            stop: &stop,
-            worker,
-        };
-        run_named_pipe_server_body_with_readiness(server, backend, on_ready)
-    })
+    struct PeriodicWorkerStopGuard {
+        stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        backend: Arc<LiveUccdBackend>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for PeriodicWorkerStopGuard {
+        fn drop(&mut self) {
+            {
+                let (lock, cvar) = &*self.stop;
+                let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *closed = true;
+                cvar.notify_all();
+            }
+            self.backend.begin_shutdown();
+            if let Some(handle) = self.worker.take() {
+                let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+                crate::backend::join_thread_with_deadline(
+                    "uccd-win-periodic",
+                    handle,
+                    deadline,
+                    self.backend.clock.as_ref(),
+                );
+            }
+        }
+    }
+
+    let _periodic_guard = PeriodicWorkerStopGuard {
+        stop,
+        backend: Arc::clone(&backend),
+        worker,
+    };
+    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), on_ready)
 }
 
 /// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active

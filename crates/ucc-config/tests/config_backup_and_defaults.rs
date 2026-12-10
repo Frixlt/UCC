@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod common;
+
 use ucc_config::{
     create_default_settings, system_config_path, SettingsManager, TccSettings, UccSettings,
 };
 
 #[test]
 fn legacy_config_path_is_preserved() {
+    let _env_lock = common::lock_env();
     #[cfg(not(windows))]
     {
         assert_eq!(
@@ -15,29 +18,8 @@ fn legacy_config_path_is_preserved() {
 
     #[cfg(windows)]
     {
-        struct EnvVarGuard {
-            key: &'static str,
-            prev: Option<std::ffi::OsString>,
-        }
-        impl EnvVarGuard {
-            fn set(key: &'static str, val: &std::path::Path) -> Self {
-                let prev = std::env::var_os(key);
-                std::env::set_var(key, val);
-                Self { key, prev }
-            }
-        }
-        impl Drop for EnvVarGuard {
-            fn drop(&mut self) {
-                if let Some(ref prev) = self.prev {
-                    std::env::set_var(self.key, prev);
-                } else {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
-        let _program_data = EnvVarGuard::set("PROGRAMDATA", dir.path());
+        let _program_data = common::EnvVarGuard::set("PROGRAMDATA", dir.path());
         let expected = dir.path().join("ucc-rusted").join("settings.json");
         assert_eq!(system_config_path(), expected);
         assert_eq!(
@@ -71,6 +53,7 @@ fn fresh_install_assignments_match_baseline_policy() {
 
 #[test]
 fn legacy_settings_writer_obeys_preview_guard() {
+    let _env_lock = common::lock_env();
     if std::env::var_os("UCC_TEST_PREVIEW_CHILD").is_none() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -112,6 +95,7 @@ fn ycbcr_legacy_object_array_is_not_rejected() {
 #[cfg(unix)]
 #[test]
 fn restore_from_backup_preserves_private_mode() {
+    let _env_lock = common::lock_env();
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let primary = dir.path().join("settings.json");

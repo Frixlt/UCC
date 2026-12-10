@@ -11,6 +11,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
@@ -424,21 +426,9 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
         .status()
         .is_ok_and(|s| s.success());
     if !unshare_ok {
-        let env_truthy = |name: &str| {
-            std::env::var(name).ok().is_some_and(|v| {
-                let trimmed = v.trim();
-                !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("0")
-                    && !trimmed.eq_ignore_ascii_case("false")
-            })
-        };
-        // Fail loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS=1`)
-        // or whenever `UCC_REQUIRE_USERNS_TESTS=1` is set; locally without either flag, skip safely.
-        let require_userns = env_truthy("UCC_REQUIRE_USERNS_TESTS")
-            || (env_truthy("CI") && !env_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"));
         assert!(
-            !require_userns,
-            "unshare -r -m failed (required under CI=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
+            !common::require_userns_tests(),
+            "unshare -r -m failed (required under CI/GITHUB_ACTIONS unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
         );
         eprintln!("skipping ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot: unshare -r -m unavailable");
         return;
@@ -749,8 +739,8 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     // always uses `XDG_RUNTIME_DIR` even under root or writable `/run`.
     let Some(mut cmd_dbg) = uccd_cmd_isolated_run_no_dbus(bin) else {
         assert!(
-            !env_is_truthy("CI"),
-            "/run isolation required for uccd --debug/--start PID lock tests under CI"
+            !common::require_run_isolation(),
+            "/run isolation required for uccd --debug/--start PID lock tests under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
         );
         eprintln!("skipping --debug/--start PID lock subcases: /run is not isolated");
         return;
@@ -803,16 +793,6 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         !combined_lock.contains("System D-Bus unavailable"),
         "expected PidLock failure before D-Bus init, got: {combined_lock}"
     );
-}
-
-#[cfg(unix)]
-fn env_is_truthy(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        let trimmed = v.trim();
-        !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case("0")
-            && !trimmed.eq_ignore_ascii_case("false")
-    })
 }
 
 #[cfg(unix)]
@@ -913,8 +893,8 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     // 1. Missing PID file -> exit 1.
     let Some(out_missing) = run_stop(tmp.path()) else {
         assert!(
-            !env_is_truthy("CI"),
-            "/run isolation required for uccd --stop PID tests under CI"
+            !common::require_run_isolation(),
+            "/run isolation required for uccd --stop PID tests under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
         );
         eprintln!(
             "skipping uccd_stop_pid_file_validation_and_stale_inode_cleanup: /run is not isolated"
@@ -983,8 +963,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     let bin = env!("CARGO_BIN_EXE_uccd");
     if uccd_cmd_isolated_run_dbus(bin, &daemon.address).is_none() {
         assert!(
-            !env_is_truthy("CI"),
-            "/run is writable and unshare isolation is unavailable under CI"
+            !common::require_run_isolation(),
+            "/run is writable and unshare isolation is unavailable under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
         );
         eprintln!(
             "skipping uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss: /run is writable without unshare isolation"
@@ -1099,14 +1079,6 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     }
 
     // --- Subcase C: private dbus-daemon killed while uccd is running (covers NameLost / bus loss) ---
-    let env_truthy = |name: &str| {
-        std::env::var(name).ok().is_some_and(|v| {
-            let trimmed = v.trim();
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("0")
-                && !trimmed.eq_ignore_ascii_case("false")
-        })
-    };
     match Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--print-address=1"])
         .stdout(Stdio::piped())
@@ -1166,16 +1138,16 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             } else {
                 drop(bus_child);
                 assert!(
-                !env_truthy("CI") && !env_truthy("UCC_REQUIRE_DBUS_TESTS"),
-                "Subcase C: dbus-daemon returned empty address under CI / UCC_REQUIRE_DBUS_TESTS=1"
-            );
+                    !common::require_dbus_tests(),
+                    "Subcase C: dbus-daemon returned empty address under CI/GITHUB_ACTIONS or UCC_REQUIRE_DBUS_TESTS"
+                );
                 eprintln!("skipping Subcase C: dbus-daemon returned empty address");
             }
         }
         Err(err) => {
             assert!(
-                !env_truthy("CI") && !env_truthy("UCC_REQUIRE_DBUS_TESTS"),
-                "Subcase C: dbus-daemon unavailable under CI / UCC_REQUIRE_DBUS_TESTS=1: {err}"
+                !common::require_dbus_tests(),
+                "Subcase C: dbus-daemon unavailable under CI/GITHUB_ACTIONS or UCC_REQUIRE_DBUS_TESTS: {err}"
             );
             eprintln!("skipping Subcase C: dbus-daemon unavailable ({err})");
         }
@@ -1355,11 +1327,12 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
         "DBUS_SERVICE_ALT must be released when predecessor cleanup fails"
     );
 
-    // 3. Failed entry was drained, so a clean restart now succeeds.
+    // 3. R2-UCCD-04: Failed predecessor entry stays latched (fail-closed) so a second
+    // restart attempt on the same bus name also fails instead of bypassing the barrier.
     let tmp3 = tempfile::tempdir().unwrap();
     let h3 = build_harness(tmp3.path(), None, LidPolicyConfig::default());
     let conn3 = daemon.connect().await;
-    let rt3 = DaemonRuntime::start_on_connection(
+    let err2 = DaemonRuntime::start_on_connection(
         conn3,
         DBUS_SERVICE,
         h3.backend.clone(),
@@ -1367,8 +1340,13 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
         false,
     )
     .await
-    .expect("clean restart after drained failure");
-    rt3.shutdown(Duration::from_secs(2)).await;
+    .err()
+    .expect("second startup must remain fail-closed while predecessor failure is latched");
+    assert!(
+        err2.to_string().contains("predecessor cleanup failed"),
+        "unexpected second error: {err2}"
+    );
+    uccd::orchestrator::clear_shutdown_registry_for_test(DBUS_SERVICE);
 }
 
 #[cfg(unix)]

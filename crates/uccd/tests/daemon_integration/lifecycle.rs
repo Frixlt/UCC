@@ -243,6 +243,27 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
         "failed start_on_connection leaked bus ownership"
     );
 
+    // R2-UCCD-04: failed predecessor cleanup stays latched fail-closed across repeated retries
+    // without spinning.
+    let (latched_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
+    let second_attempt = tokio::time::timeout(
+        Duration::from_millis(800),
+        DaemonRuntime::start_on_connection(
+            session_conn().await,
+            name,
+            latched_backend,
+            Arc::new(AllowAllAuthorizer),
+            false,
+        ),
+    )
+    .await
+    .expect("second retry hung on latched shutdown registry entry");
+    assert!(
+        second_attempt.is_err(),
+        "R2-UCCD-04: second retry must remain fail-closed while failed predecessor record is latched"
+    );
+
+    uccd::orchestrator::clear_shutdown_registry_for_test(name);
     let (retry_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let retry_rt = tokio::time::timeout(
         Duration::from_millis(800),
@@ -255,8 +276,8 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
         ),
     )
     .await
-    .expect("second retry hung on stale shutdown registry entry")
-    .expect("second retry should succeed cleanly after failed predecessor record cleared");
+    .expect("retry after explicit registry reset hung")
+    .expect("retry should succeed cleanly after failed predecessor record cleared");
     retry_rt.shutdown(Duration::from_secs(1)).await;
 }
 

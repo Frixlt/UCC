@@ -818,13 +818,28 @@ fn backend_activate_hardware_abort_points_and_journal_blocked_lightbar() {
         .unwrap();
         let backend = build_backend_with(tmp.path(), inner_p, hook_sysfs.clone(), build_lighting());
         let b_clone = Arc::clone(&backend);
+        let fn_lock_fired = Arc::new(AtomicBool::new(false));
+        let fn_lock_fired_c = Arc::clone(&fn_lock_fired);
         hook_sysfs.set_on_write_hook(
             tmp.path().join("sys/devices/platform/uniwill/fn_lock"),
             Some(Box::new(move || {
+                fn_lock_fired_c.store(true, Ordering::SeqCst);
                 b_clone.mark_suspending_immediate();
             })),
         );
         backend.activate_hardware();
+        assert!(
+            fn_lock_fired.load(Ordering::SeqCst),
+            "fn_lock write hook must fire during activate_hardware"
+        );
+        assert!(
+            backend.was_hardware_activated(),
+            "hardware_activated flag must be set before fn_lock abort checkpoint"
+        );
+        assert!(
+            !backend.is_lightbar_animating(),
+            "early abort after fn_lock must skip lightbar startup animation"
+        );
     }
 
     // 4. Abort right after sync_mode_button_ec_enable via set_mode_enable hook.
@@ -837,10 +852,25 @@ fn backend_activate_hardware_abort_points_and_journal_blocked_lightbar() {
         let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
         let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
         let b_clone = Arc::clone(&backend);
+        let mode_enable_fired = Arc::new(AtomicBool::new(false));
+        let mode_enable_fired_c = Arc::clone(&mode_enable_fired);
         *hook_p.on_set_mode_enable.lock().unwrap() = Some(Box::new(move || {
+            mode_enable_fired_c.store(true, Ordering::SeqCst);
             b_clone.mark_suspending_immediate();
         }));
         backend.activate_hardware();
+        assert!(
+            mode_enable_fired.load(Ordering::SeqCst),
+            "set_mode_enable hook must fire during activate_hardware"
+        );
+        assert!(
+            backend.was_hardware_activated(),
+            "hardware_activated flag must be set before sync_mode_button_ec_enable abort checkpoint"
+        );
+        assert!(
+            !backend.is_lightbar_animating(),
+            "early abort after sync_mode_button_ec_enable must skip lightbar startup animation"
+        );
     }
 
     // 5. Journal durability unknown during activate_hardware -> lightbar animating cleared and

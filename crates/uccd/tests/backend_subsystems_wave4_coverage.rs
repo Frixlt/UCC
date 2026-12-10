@@ -1333,18 +1333,35 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         // -> executes fallback run_direct_p0_triad_guarded(false) (lines 2894-2903, 3345)!
         backend.on_system_suspend();
         backend.facade().mark_resuming();
-        *hook_p.on_set_mode_enable.lock().unwrap() = Some(Arc::new(|| {
+        let mode_enable_calls = Arc::new(AtomicUsize::new(0));
+        let mode_enable_calls_c = Arc::clone(&mode_enable_calls);
+        *hook_p.on_set_mode_enable.lock().unwrap() = Some(Arc::new(move || {
+            mode_enable_calls_c.fetch_add(1, Ordering::SeqCst);
             Err(platform_io_err("injected mode_enable fail"))
         }));
         backend.on_system_suspend();
-        *hook_p.on_set_mode_enable.lock().unwrap() = None;
+        assert!(
+            mode_enable_calls.load(Ordering::SeqCst) >= 1,
+            "fallback P0 suspend handoff from Resuming must invoke set_mode_enable"
+        );
 
         // Poison EC then call emergency_ec_handoff -> hits run_direct_p0_triad_guarded early return (line 3329).
+        let calls_before_handoff = mode_enable_calls.load(Ordering::SeqCst);
         backend
             .facade()
             .arbiter()
             .mark_domain_poisoned(HardwareDomain::Ec);
-        backend.emergency_ec_handoff();
+        assert!(backend.emergency_ec_handoff_checked().is_ok());
+        *hook_p.on_set_mode_enable.lock().unwrap() = None;
+        assert_eq!(
+            mode_enable_calls.load(Ordering::SeqCst),
+            calls_before_handoff,
+            "poisoned EC emergency_ec_handoff must return early without invoking P0 EC writes"
+        );
+        assert!(
+            backend.facade().arbiter().domain_health(HardwareDomain::Ec)
+                == ucc_daemon_core::HardwareHealth::Poisoned
+        );
     }
 
     // Case B: Superseded on_system_resume_epoch during reset_deadman_lease() (lines 2937-2945, 2953-2955)
@@ -1467,7 +1484,22 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
             .arbiter()
             .mark_domain_poisoned(HardwareDomain::Ec);
         backend.sync_fan_state_from_ec();
-        let _ = backend.poll_telemetry_once();
+        assert!(
+            backend.facade().arbiter().domain_health(HardwareDomain::Ec)
+                == ucc_daemon_core::HardwareHealth::Poisoned,
+            "sync_fan_state_from_ec must preserve poisoned EC state"
+        );
+        let snap = backend.poll_telemetry_once();
+        assert!(
+            snap.timestamp_ms > 0,
+            "poll_telemetry_once must still return a valid timestamped snapshot when EC is poisoned"
+        );
+        let fan_cpu = backend.get_fan_data_cpu();
+        assert!(
+            fan_cpu.contains_key("temp") && fan_cpu.contains_key("speed"),
+            "fan data map must remain well-formed when EC is poisoned: {:?}",
+            fan_cpu.keys().collect::<Vec<_>>()
+        );
     }
 
     // Case E: WMI hotkey & mode_button journal-blocked gates (lines 1613, 1731, 1828, 1884).

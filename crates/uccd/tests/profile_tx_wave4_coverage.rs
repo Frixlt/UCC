@@ -1976,8 +1976,28 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
     // H. reconcile_power_state lightbar skipped when EC poisoned on already-applied state (line 3045).
     {
         let rig = build_rig(true);
+        let before_active: UccProfile =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
         poison_ec(&rig.backend);
         rig.backend.reconcile_power_state(false);
+        assert!(
+            rig.backend
+                .facade()
+                .arbiter()
+                .domain_health(ucc_daemon_core::HardwareDomain::Ec)
+                == ucc_daemon_core::HardwareHealth::Poisoned,
+            "EC domain must remain poisoned after reconcile_power_state"
+        );
+        let after_active: UccProfile =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(
+            after_active.id, before_active.id,
+            "poisoned EC reconcile must not alter active profile"
+        );
+        assert!(
+            !rig.backend.is_lightbar_animating(),
+            "lightbar animation must remain inactive when EC is poisoned"
+        );
     }
 
     // I. DurableProfileJournalGuard directory creation failure (lines 3713-3714).
@@ -1986,7 +2006,17 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
         // Place a regular file at `var` AFTER startup replay so creating `var/lib/ucc` fails with ENOTDIR.
         std::fs::write(rig._tmp.path().join("var"), b"blocker").unwrap();
         rig.backend.activate_hardware();
-        let _ = rig.backend.set_active_profile(PROFILE_ID_QUIET);
+        let applied = rig.backend.set_active_profile(PROFILE_ID_QUIET);
+        assert!(
+            !applied,
+            "set_active_profile must fail closed when durable journal directory cannot be created"
+        );
+        let active: UccProfile =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_ne!(
+            active.id, PROFILE_ID_QUIET,
+            "active profile must not switch to quiet when durable journal creation fails"
+        );
     }
 
     // J. DurableProfileJournalGuard auto-compaction when journal >= MAX_JOURNAL_BYTES / 2 (line 3660),

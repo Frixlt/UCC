@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(dead_code)]
+
+use std::process::{Command, Stdio};
+
+/// Returns `true` when an environment variable is set to a non-empty value
+/// other than `"0"` or `"false"` (case-insensitive, trimmed).
+pub fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Unified CI environment check (`CI` or `GITHUB_ACTIONS`).
+pub fn is_ci() -> bool {
+    env_is_truthy("CI") || env_is_truthy("GITHUB_ACTIONS")
+}
+
+/// Unified strict predicate for tests requiring non-root EUID.
+/// Never silently skips in CI (`CI` / `GITHUB_ACTIONS`) or when
+/// `UCC_REQUIRE_NON_ROOT_TESTS` is truthy.
+pub fn require_non_root_tests() -> bool {
+    is_ci() || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS")
+}
+
+/// Unified strict predicate for tests requiring `unshare -r -m` user/mount namespaces.
+/// Fails loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS`)
+/// or whenever `UCC_REQUIRE_USERNS_TESTS` is truthy.
+pub fn require_userns_tests() -> bool {
+    env_is_truthy("UCC_REQUIRE_USERNS_TESTS")
+        || (is_ci() && !env_is_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"))
+}
+
+/// Unified strict predicate for tests requiring a private D-Bus daemon.
+pub fn require_dbus_tests() -> bool {
+    is_ci() || env_is_truthy("UCC_REQUIRE_DBUS_TESTS")
+}
+
+/// Unified strict predicate for tests requiring `/run` isolation (e.g., under root).
+pub fn require_run_isolation() -> bool {
+    require_non_root_tests() || env_is_truthy("UCC_REQUIRE_USERNS_TESTS")
+}
+
+/// Probes whether `unshare -r -m` can mount a read-only `tmpfs` over `/run`.
+#[cfg(unix)]
+pub fn unshare_ro_run_supported() -> bool {
+    Command::new("unshare")
+        .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Builds a `Command` that executes `program` (optionally under `timeout <dur>`)
+/// with `/run` isolated so `uccd` never reads or writes host `/run/uccd.pid`.
+///
+/// - When running as non-root with non-writable `/run` and no host `/run/uccd.pid`,
+///   executes directly.
+/// - Otherwise uses `unshare -r -m` with a read-only `tmpfs` mounted over `/run`
+///   so `uccd` falls back to `$XDG_RUNTIME_DIR/uccd.pid`.
+/// - Returns `None` if `/run` cannot be isolated safely (e.g., root without userns).
+#[cfg(unix)]
+pub fn isolated_run_command(program: &str, timeout_dur: Option<&str>) -> Option<Command> {
+    use nix::unistd::{access, geteuid, AccessFlags};
+    let run_writable =
+        access("/run/ucc", AccessFlags::W_OK).is_ok() || access("/run", AccessFlags::W_OK).is_ok();
+    let host_pid_exists = std::path::Path::new("/run/uccd.pid").exists()
+        || std::path::Path::new("/run/ucc/uccd.pid").exists();
+
+    if !geteuid().is_root() && !run_writable && !host_pid_exists {
+        let mut cmd = if let Some(dur) = timeout_dur {
+            let mut c = Command::new("timeout");
+            c.args([dur, program]);
+            c
+        } else {
+            Command::new(program)
+        };
+        cmd.env_remove("UCC_ALLOW_SESSION_BUS");
+        return Some(cmd);
+    }
+
+    if unshare_ro_run_supported() {
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "-r",
+            "-m",
+            "sh",
+            "-c",
+            "mount -t tmpfs -o ro tmpfs /run && exec \"$@\"",
+            "--",
+        ]);
+        if let Some(dur) = timeout_dur {
+            cmd.args(["timeout", dur, program]);
+        } else {
+            cmd.arg(program);
+        }
+        cmd.env_remove("UCC_ALLOW_SESSION_BUS");
+        return Some(cmd);
+    }
+
+    None
+}

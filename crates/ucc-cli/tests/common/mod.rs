@@ -142,3 +142,25 @@ pub fn run_cli_on_bus_timeout(
         .output()
         .expect("failed to spawn ucc-cli binary under timeout")
 }
+
+/// Returns `true` when an environment variable is set to a non-empty value
+/// other than `"0"` or `"false"` (case-insensitive, trimmed).
+#[allow(dead_code)]
+pub fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Unified CI environment check (`CI` or `GITHUB_ACTIONS`).
+#[allow(dead_code)]
+pub fn is_ci() -> bool {
+    env_is_truthy("CI") || env_is_truthy("GITHUB_ACTIONS")
+}
+
+/// Unified strict predicate for tests requiring non-root EUID.
+#[allow(dead_code)]
+pub fn require_non_root_tests() -> bool {
+    is_ci() || env_is_truthy("UCC_REQUIRE_NON_ROOT_TESTS")
+}

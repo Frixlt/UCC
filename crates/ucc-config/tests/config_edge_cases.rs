@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
+mod common;
+
 use std::fs;
-use std::sync::Mutex;
 use ucc_config::{
     create_default_settings, is_valid_settings_content, user_config_path, write_atomic,
     ConfigError, ConfigManager, SettingsManager, UccSettings,
 };
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
 #[test]
 fn normal_load_validates_known_profile_bounds() {
+    let _env_lock = common::lock_env();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings");
     let doc =
@@ -52,6 +52,7 @@ fn single_pass_settings_deserialization_duplicate_keys_and_extra_fields() {
 
 #[test]
 fn concurrent_write_atomic_has_no_temp_name_race_or_leaks() {
+    let _env_lock = common::lock_env();
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("settings.json");
 
@@ -108,43 +109,20 @@ fn quarantine_validation_aligned_with_is_valid_settings_content() {
     assert!(!is_valid_settings_content(all_invalid));
 }
 
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, val: &std::path::Path) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, val);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        if let Some(ref prev) = self.prev {
-            std::env::set_var(self.key, prev);
-        } else {
-            std::env::remove_var(self.key);
-        }
-    }
-}
-
 #[test]
 fn user_settings_json_bak_recovery_when_primary_missing() {
-    let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = common::lock_env();
     let dir = tempfile::tempdir().unwrap();
 
     #[cfg(windows)]
     let (ucc_dir, _env_guard) = (
         dir.path().join("ucc-rusted"),
-        EnvVarGuard::set("APPDATA", dir.path()),
+        common::EnvVarGuard::set("APPDATA", dir.path()),
     );
     #[cfg(not(windows))]
     let (ucc_dir, _env_guard) = (
         dir.path().join("ucc"),
-        EnvVarGuard::set("XDG_CONFIG_HOME", dir.path()),
+        common::EnvVarGuard::set("XDG_CONFIG_HOME", dir.path()),
     );
 
     fs::create_dir_all(&ucc_dir).unwrap();
@@ -168,6 +146,7 @@ fn user_settings_json_bak_recovery_when_primary_missing() {
 
 #[test]
 fn legacy_settings_manager_rejects_oversized_files_and_falls_back() {
+    let _env_lock = common::lock_env();
     let dir = tempfile::tempdir().unwrap();
     let primary = dir.path().join("settings.json");
     let bak = dir.path().join("settings.json.bak");

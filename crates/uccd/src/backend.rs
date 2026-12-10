@@ -685,6 +685,8 @@ pub struct LiveUccdBackend {
     pub(super) client_mutated_keyboard_backlight: AtomicBool,
     pub(super) client_mutated_lightbar: AtomicBool,
     pub(super) client_mutated_power_devices: AtomicBool,
+    pub(super) client_mutated_fn_lock: AtomicBool,
+    pub(super) client_mutated_usb_sleep_charging: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
@@ -1074,6 +1076,8 @@ impl LiveUccdBackend {
             client_mutated_keyboard_backlight: AtomicBool::new(false),
             client_mutated_lightbar: AtomicBool::new(false),
             client_mutated_power_devices: AtomicBool::new(false),
+            client_mutated_fn_lock: AtomicBool::new(false),
+            client_mutated_usb_sleep_charging: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),
             in_flight_odm_baselines: Mutex::new(Vec::new()),
@@ -1509,6 +1513,7 @@ impl LiveUccdBackend {
                                     Some(())
                                 });
                             }
+                            self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
                             tracing::info!(
                                 fn_lock = live,
                                 "Synchronized fn_lock state from EC WMI 0x00B8"
@@ -1547,10 +1552,18 @@ impl LiveUccdBackend {
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
     pub(super) fn restore_usb_sleep_charging_from_settings(&self) {
+        self.restore_usb_sleep_charging_from_settings_inner(false);
+    }
+
+    fn restore_usb_sleep_charging_from_settings_inner(&self, skip_if_client_mutated: bool) {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || !self.platform.is_available()
+            || (skip_if_client_mutated
+                && self
+                    .client_mutated_usb_sleep_charging
+                    .load(Ordering::SeqCst))
         {
             return;
         }
@@ -1560,6 +1573,10 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
             || !self.facade.allows_resume_reconcile()
             || self.facade.is_profile_journal_blocked()
+            || (skip_if_client_mutated
+                && self
+                    .client_mutated_usb_sleep_charging
+                    .load(Ordering::SeqCst))
         {
             return;
         }
@@ -2084,6 +2101,26 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Atomically transitions a still-pending startup activation to degraded mode on timeout,
+    /// returning `true` if degraded mode was entered or `false` if activation had already
+    /// completed (`R2-UCCD-02`).
+    pub fn mark_startup_degraded_if_pending(&self) -> bool {
+        let (lock, cvar) = &*self.activation_wait;
+        let mut pending = self.lock_mutex(lock);
+        if !*pending && !self.hardware_activation_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.startup_degraded.store(true, Ordering::SeqCst);
+        self.facade.mark_running(true);
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            self.hardware_activation_pending
+                .store(false, Ordering::SeqCst);
+            *pending = false;
+            cvar.notify_all();
+        }
+        true
+    }
+
     /// Returns the daemon's current startup readiness state (`starting`, `degraded`, or `ready`).
     pub fn startup_state_label(&self) -> &'static str {
         if self.startup_degraded.load(Ordering::SeqCst)
@@ -2196,12 +2233,11 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview() {
             return None;
         }
-        // When `activate_hardware()` is actively running during daemon startup, briefly wait
-        // (without holding `in_flight_ops_wait`) for startup activation to finish rather than
-        // failing incoming client mutations with a silent `false` (`TA-04`).
-        if self.hardware_activation_pending.load(Ordering::SeqCst)
-            && self.hardware_activated.load(Ordering::SeqCst)
-        {
+        // When daemon startup activation is pending (including the window between acquiring the
+        // D-Bus name and entering `activate_hardware()`), briefly wait (without holding
+        // `in_flight_ops_wait`) for startup activation to finish or degrade rather than failing
+        // incoming client mutations with a silent `false` (`TA-04`, `R2-UCCD-03`).
+        if self.hardware_activation_pending.load(Ordering::SeqCst) {
             struct ActivationWaiterGuard<'a>(&'a AtomicUsize);
             impl Drop for ActivationWaiterGuard<'_> {
                 fn drop(&mut self) {
@@ -2414,10 +2450,15 @@ impl LiveUccdBackend {
                 self.prime_read_only();
             }
             if !should_abort() {
+                let (lock, cvar) = &*self.activation_wait;
+                let mut pending = self.lock_mutex(lock);
                 self.facade.mark_running(
                     self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
                 );
-                self.set_activation_pending(false);
+                self.hardware_activation_pending
+                    .store(false, Ordering::SeqCst);
+                *pending = false;
+                cvar.notify_all();
             }
             return;
         }
@@ -2449,8 +2490,8 @@ impl LiveUccdBackend {
             return;
         }
 
-        self.restore_fn_lock_from_settings();
-        self.restore_usb_sleep_charging_from_settings();
+        self.restore_fn_lock_from_settings_inner(true);
+        self.restore_usb_sleep_charging_from_settings_inner(true);
         if should_abort() {
             return;
         }
@@ -2559,6 +2600,8 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
+            let (lock, cvar) = &*self.activation_wait;
+            let mut pending = self.lock_mutex(lock);
             let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
             if start_degraded {
                 self.mark_startup_degraded(true);
@@ -2571,7 +2614,10 @@ impl LiveUccdBackend {
             {
                 self.mark_startup_degraded(false);
             }
-            self.set_activation_pending(false);
+            self.hardware_activation_pending
+                .store(false, Ordering::SeqCst);
+            *pending = false;
+            cvar.notify_all();
         }
         tracing::info!(
             prime_ms,
@@ -2663,15 +2709,29 @@ impl LiveUccdBackend {
                 Some((_, false)) => (true, false),
                 None => (false, false),
             };
-        if has_legacy_temp && self.facade.active_temp_profile_lease_target().is_none() {
+        let active_lease_target = self.facade.active_temp_profile_lease_target();
+        if has_legacy_temp && active_lease_target.is_none() {
             self.reconcile_temp_fan_curves_leases();
             return;
         }
+        let active_lease_hw_mismatch = if let Some(ref lease_target) = active_lease_target {
+            let resolved_lease_id = self.resolve_temp_profile_alias(lease_target);
+            let active_matches = self.read_rw(&self.active_profile).id == resolved_lease_id;
+            let temp_matches = matches!(
+                self.read_rw(&self.temp_profile_name).as_ref(),
+                Some((id, true)) if id == &resolved_lease_id
+            );
+            !active_matches || !temp_matches
+        } else {
+            false
+        };
         if let Some((target_id, base_id)) = self
             .facade
-            .pending_expired_temp_profile_target_lazy(lease_expired_cleanup, || {
-                self.base_profile_id_for_current_power_state()
-            })
+            .pending_expired_temp_profile_target_lazy_with_mismatch(
+                lease_expired_cleanup,
+                active_lease_hw_mismatch,
+                || self.base_profile_id_for_current_power_state(),
+            )
         {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
@@ -3497,9 +3557,14 @@ impl LiveUccdBackend {
     /// Restores persisted `settings.fnLockEnabled` via sysfs when present, falling back to
     /// `PlatformBackend::set_fn_lock`.
     pub(super) fn restore_fn_lock_from_settings(&self) {
+        self.restore_fn_lock_from_settings_inner(false);
+    }
+
+    fn restore_fn_lock_from_settings_inner(&self, skip_if_client_mutated: bool) {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
+            || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
             return;
         }
@@ -3509,6 +3574,7 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
             || !self.facade.allows_resume_reconcile()
             || self.facade.is_profile_journal_blocked()
+            || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
             return;
         }

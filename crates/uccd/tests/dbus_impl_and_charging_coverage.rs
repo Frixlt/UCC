@@ -2559,18 +2559,58 @@ fn charging_second_pass_clean_rollbacks_and_non_explicit_cfg_skips() {
         let backend =
             build_backend_with(tmp.path(), platform, fault_sysfs.clone(), build_lighting());
         backend.activate_hardware();
+        assert_eq!(
+            raw_sysfs
+                .get_file(prof_dir.join("charging_profile"))
+                .unwrap()
+                .trim(),
+            "balanced",
+            "unavailable persisted charging_profile must be skipped"
+        );
+        assert_eq!(
+            raw_sysfs
+                .get_file(prio_dir.join("charging_prio"))
+                .unwrap()
+                .trim(),
+            "charge_battery",
+            "unavailable persisted charging_priority must be skipped"
+        );
+
+        // Seed distinct thresholds so failed end-threshold write exercises rollback.
+        let start_path = tmp
+            .path()
+            .join("sys/class/power_supply/BAT0/charge_control_start_threshold");
+        let end_path = tmp
+            .path()
+            .join("sys/class/power_supply/BAT0/charge_control_end_threshold");
+        raw_sysfs.set_file(&start_path, "20");
+        raw_sysfs.set_file(&end_path, "95");
 
         // Trigger `apply_charging_settings_for_profile` failure -> rollback (`1704-1706`) via reconcile_power_state.
-        fault_sysfs.set_fail_writes_on(
-            tmp.path()
-                .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
-            true,
-        );
+        fault_sysfs.set_fail_writes_on(end_path.clone(), true);
         backend.reconcile_power_state(true);
-        fault_sysfs.set_fail_writes_on(
-            tmp.path()
-                .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
-            false,
+        assert_eq!(
+            raw_sysfs.get_file(&start_path).unwrap().trim(),
+            "40",
+            "failed end-threshold write must roll back start threshold to committed baseline (40)"
+        );
+        assert_eq!(
+            raw_sysfs.get_file(&end_path).unwrap().trim(),
+            "95",
+            "failed end-threshold write must preserve prior end threshold"
+        );
+
+        fault_sysfs.set_fail_writes_on(end_path.clone(), false);
+        backend.reconcile_power_state(true);
+        assert_eq!(
+            raw_sysfs.get_file(&start_path).unwrap().trim(),
+            "40",
+            "reconcile after clearing fault must apply persisted start threshold"
+        );
+        assert_eq!(
+            raw_sysfs.get_file(&end_path).unwrap().trim(),
+            "80",
+            "reconcile after clearing fault must apply persisted end threshold"
         );
     }
 }
@@ -2585,21 +2625,43 @@ fn dbus_second_pass_suspending_lightbar_errors_fnlock_rollback_and_aliases() {
         backend.activate_hardware();
         backend.mark_suspending_immediate();
 
-        let _ = backend.get_cpu_power_values_json();
-        let _ = backend.get_fan_data_cpu();
-        let _ = backend.get_fan_data_gpu1();
-        let _ = backend.get_fan_data_gpu2();
+        let power: Value =
+            serde_json::from_str(&backend.get_cpu_power_values_json()).expect("valid power JSON");
+        assert!(power.is_object(), "power JSON must be an object: {power}");
+        for (label, map) in [
+            ("cpu", backend.get_fan_data_cpu()),
+            ("gpu1", backend.get_fan_data_gpu1()),
+            ("gpu2", backend.get_fan_data_gpu2()),
+        ] {
+            assert!(
+                map.contains_key("temp") && map.contains_key("speed"),
+                "uncached suspending {label} fan data must include temp/speed keys: {:?}",
+                map.keys().collect::<Vec<_>>()
+            );
+        }
     }
     {
         let tmp = tempfile::tempdir().unwrap();
         let (backend, _, _, _) = build_standard_backend(tmp.path());
         backend.activate_hardware();
-        let _ = backend.tick_fans_once();
+        let snap = backend.tick_fans_once();
+        assert!(
+            !snap.temps_c.is_empty(),
+            "tick_fans_once must populate cached fan readings before suspend"
+        );
         backend.mark_suspending_immediate();
 
-        let _ = backend.get_fan_data_cpu();
-        let _ = backend.get_fan_data_gpu1();
-        let _ = backend.get_fan_data_gpu2();
+        for (label, map) in [
+            ("cpu", backend.get_fan_data_cpu()),
+            ("gpu1", backend.get_fan_data_gpu1()),
+            ("gpu2", backend.get_fan_data_gpu2()),
+        ] {
+            assert!(
+                map.contains_key("temp") && map.contains_key("speed"),
+                "cached suspending {label} fan data must include temp/speed keys: {:?}",
+                map.keys().collect::<Vec<_>>()
+            );
+        }
     }
 
     // 2. Lightbar write error paths (`trigger_lightbar_animation(false)` & `trigger_lightbar_notification(false)`).

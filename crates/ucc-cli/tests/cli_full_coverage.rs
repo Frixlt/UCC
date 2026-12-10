@@ -963,26 +963,46 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             assert_eq!(status.code(), Some(expected_code));
         }
 
-        // 6. Signal forwarding on `ucc-cli run --profile ... -- sleep 10` for SIGINT (with restore rejected -> line 1116) and SIGHUP
+        // 6. Signal forwarding on `ucc-cli run --profile ... -- <child>` for SIGINT (with restore rejected -> line 1116) and SIGHUP
         for (sig, expected_code, restore_ok) in [("INT", 130, false), ("HUP", 129, true)] {
+            state.set_profile_calls.lock().unwrap().clear();
             state.set_write_outcomes(vec![Ok(true), Ok(restore_ok)]);
-            let mut child = ChildGuard(
+            struct ReadyFileGuard(std::path::PathBuf);
+            impl Drop for ReadyFileGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let ready_file = std::env::temp_dir().join(format!(
+                "ucc_cli_run_ready_{}_{}_{}",
+                std::process::id(),
+                sig,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ready_guard = ReadyFileGuard(ready_file.clone());
+            let child = ChildGuard(
                 cli_command_on_bus(&daemon.address, &svc)
                     .args([
                         "run",
                         "--profile",
                         "__ucc_default_performance__",
                         "--",
-                        "sleep",
-                        "10",
+                        "sh",
+                        "-c",
+                        r#"printf ready > "$1" && exec sleep 10"#,
+                        "_",
+                        ready_file.to_str().expect("utf8 ready path"),
                     ])
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
                     .spawn()
                     .expect("spawn ucc-cli run"),
             );
-            for _ in 0..160 {
-                if !state.set_profile_calls.lock().unwrap().is_empty() {
+            for _ in 0..200 {
+                if !state.set_profile_calls.lock().unwrap().is_empty() && ready_file.exists() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -991,14 +1011,52 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 !state.set_profile_calls.lock().unwrap().is_empty(),
                 "timed out waiting for temporary profile switch before SIG{sig}"
             );
+            assert!(
+                ready_file.exists(),
+                "timed out waiting for child process readiness before SIG{sig}"
+            );
             let pid = child.0.id().to_string();
-            let ks = std::process::Command::new("kill")
+            let ks = tokio::process::Command::new("kill")
                 .args(["-s", sig, &pid])
                 .status()
+                .await
                 .expect("kill signal");
-            assert!(ks.success());
-            let status = child.0.wait().expect("wait run");
-            assert_eq!(status.code(), Some(expected_code));
+            assert!(ks.success(), "kill -s {sig} failed");
+
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+                .await
+                .expect("spawn_blocking wait_with_output panicked")
+                .expect("wait run output");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(expected_code),
+                "unexpected exit status on SIG{sig}: status={:?}, stderr={stderr}",
+                output.status
+            );
+            assert!(
+                !stderr.contains("panicked at"),
+                "ucc-cli run panicked on SIG{sig}: stderr={stderr}"
+            );
+            let calls = state.set_profile_calls.lock().unwrap().clone();
+            assert_eq!(
+                calls.len(),
+                2,
+                "ucc-cli run must perform temporary profile switch + restore on SIG{sig}, got calls={calls:?}, stderr={stderr}"
+            );
+            assert_eq!(calls[0], "__ucc_default_performance__");
+            assert_ne!(
+                calls[1], "__ucc_default_performance__",
+                "restore call must switch back to original profile, got calls={calls:?}"
+            );
+            if !restore_ok {
+                assert!(
+                    stderr.to_ascii_lowercase().contains("restore")
+                        || stderr.to_ascii_lowercase().contains("warning")
+                        || stderr.to_ascii_lowercase().contains("rejected"),
+                    "rejected restore on SIG{sig} must log a warning to stderr, got: {stderr:?}"
+                );
+            }
         }
     }
 }

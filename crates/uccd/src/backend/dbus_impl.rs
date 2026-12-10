@@ -1079,7 +1079,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || self.facade.active_temp_profile_lease_target().is_some()
+        {
             return false;
         }
         // Admission-only precheck: multi-phase `apply_profile_internal` uses optimistic
@@ -1095,6 +1097,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         for _ in 0..3 {
+            if self.facade.active_temp_profile_lease_target().is_some() {
+                return false;
+            }
             let prof = {
                 let settings = self.read_rw(&self.settings);
                 settings.get_profile(id).cloned()
@@ -1130,7 +1135,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || self.facade.active_temp_profile_lease_target().is_some()
+        {
             return false;
         }
         // Admission-only precheck: multi-phase `apply_profile_internal` allows concurrent
@@ -1151,6 +1158,9 @@ impl UccdBackend for LiveUccdBackend {
         let Ok(profile) = serde_json::from_str::<UccProfile>(profile_json) else {
             return false;
         };
+        if self.facade.active_temp_profile_lease_target().is_some() {
+            return false;
+        }
         let initial_state = self.get_power_state();
         match self.apply_profile_internal(
             &profile,
@@ -1194,20 +1204,44 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         self.run_legacy_fan_curves_mutation(|| self.set_fan_profile_cpu_impl(points_json))
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         self.run_legacy_fan_curves_mutation(|| self.set_fan_profile_dgpu_impl(points_json))
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         self.run_legacy_fan_curves_mutation(|| {
             self.apply_fan_profiles_legacy_impl(fan_profiles_json)
         })
     }
 
     fn revert_fan_profiles(&self) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl())
     }
 
@@ -1466,7 +1500,9 @@ impl UccdBackend for LiveUccdBackend {
                     return false;
                 }
                 let updates = [(key.clone(), prof.id.clone())];
-                if self.get_power_state() == key {
+                if self.get_power_state() == key
+                    && self.facade.active_temp_profile_lease_target().is_none()
+                {
                     match self.apply_profile_internal(
                         &prof,
                         true,
@@ -1588,9 +1624,16 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
                 let cur_state = self.get_power_state();
-                if let Some((_, active_prof)) =
-                    resolved_profiles.into_iter().find(|(k, _)| k == &cur_state)
+                let active_prof_for_hw = if self.facade.active_temp_profile_lease_target().is_none()
                 {
+                    resolved_profiles
+                        .into_iter()
+                        .find(|(k, _)| k == &cur_state)
+                        .map(|(_, p)| p)
+                } else {
+                    None
+                };
+                if let Some(active_prof) = active_prof_for_hw {
                     match self.apply_profile_internal(
                         &active_prof,
                         true,
@@ -2262,6 +2305,7 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 return Err("Failed to persist Fn-Lock status".to_string());
             }
+            self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
         } else {
             let prev_val = self.platform.read_fn_lock().ok();
             self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
@@ -2295,6 +2339,7 @@ impl UccdBackend for LiveUccdBackend {
                 }
                 return Err("Failed to persist Fn-Lock status".to_string());
             }
+            self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
         }
         if self.facade.is_profile_journal_blocked() {
             return Err("Fn-Lock settings durability uncertain".to_string());
@@ -3300,13 +3345,16 @@ impl LiveUccdBackend {
         } else {
             self.facade.allows_mutation()
         };
-        if !allowed {
+        if !allowed || (!from_lease && self.facade.active_temp_profile_lease_target().is_some()) {
             return false;
         }
         let exec = || -> bool {
             let Some(_op_guard) = self.enter_hardware_op() else {
                 return false;
             };
+            if !from_lease && self.facade.active_temp_profile_lease_target().is_some() {
+                return false;
+            }
             if profile_name.trim().is_empty() {
                 if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
                     return false;
@@ -3399,6 +3447,9 @@ impl LiveUccdBackend {
                 return self.reconcile_power_state_checked(true, allow_during_resume);
             }
             for _ in 0..3 {
+                if !from_lease && self.facade.active_temp_profile_lease_target().is_some() {
+                    return false;
+                }
                 let found = {
                     let settings = self.read_rw(&self.settings);
                     settings.get_profile(profile_name).cloned()
@@ -3500,7 +3551,7 @@ impl LiveUccdBackend {
                 self.notify_power_event();
             }
             let ok = {
-                let _disc_guard = if owner.starts_with(':') {
+                let _disc_guard = if owner != "local" {
                     let disconnected = self.lock_mutex(&self.disconnected_senders);
                     if disconnected.seen.contains_key(owner) {
                         return false;

@@ -85,6 +85,27 @@ mod unix_impl {
             .ok()
     }
 
+    fn join_pipe_reader_with_timeout(
+        handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+        timeout: Duration,
+    ) -> Vec<u8> {
+        let Some(handle) = handle else {
+            return Vec::new();
+        };
+        let deadline = ucc_hardware::traits::RealClock.now() + timeout;
+        let mut backoff_ms = 1u64;
+        while !handle.is_finished() {
+            let now = ucc_hardware::traits::RealClock.now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            let sleep_dur = Duration::from_millis(backoff_ms).min(deadline - now);
+            std::thread::sleep(sleep_dur);
+            backoff_ms = (backoff_ms * 2).min(10);
+        }
+        handle.join().unwrap_or_default()
+    }
+
     fn run_systemctl(verb: &str) -> Result<String, String> {
         let mut cmd = Command::new(systemctl_bin());
         cmd.arg(verb).arg("uccd.service");
@@ -110,12 +131,14 @@ mod unix_impl {
                     if ucc_hardware::traits::RealClock.now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        if let Some(h) = stdout_handle {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = stderr_handle {
-                            let _ = h.join();
-                        }
+                        let _ = join_pipe_reader_with_timeout(
+                            stdout_handle,
+                            Duration::from_millis(200),
+                        );
+                        let _ = join_pipe_reader_with_timeout(
+                            stderr_handle,
+                            Duration::from_millis(200),
+                        );
                         return Err("systemctl timed out".to_string());
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -123,23 +146,17 @@ mod unix_impl {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+                    let _ =
+                        join_pipe_reader_with_timeout(stdout_handle, Duration::from_millis(200));
+                    let _ =
+                        join_pipe_reader_with_timeout(stderr_handle, Duration::from_millis(200));
                     return Err(format!("systemctl wait failed: {e}"));
                 }
             }
         };
 
-        let stdout_bytes = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let stdout_bytes = join_pipe_reader_with_timeout(stdout_handle, Duration::from_secs(2));
+        let stderr_bytes = join_pipe_reader_with_timeout(stderr_handle, Duration::from_secs(2));
 
         if status.success() {
             return Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string());

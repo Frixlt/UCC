@@ -231,10 +231,24 @@ async fn owned_bus_name_without_api_is_not_connected_status() {
         .await
         .unwrap();
     let output = rust(&daemon, &["status", "--json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code().is_some(),
+        "CLI must exit cleanly rather than terminating via signal (e.g. SIGSEGV/SIGABRT): {output:?}"
+    );
     assert_ne!(
         output.status.code(),
         Some(124),
         "CLI exceeded the audit timeout"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "CLI panicked (exit 101): stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked at"),
+        "CLI panicked on owned bus name without API: stderr={stderr}"
     );
     if output.status.success() {
         let response: Value = serde_json::from_slice(&output.stdout)
@@ -243,6 +257,12 @@ async fn owned_bus_name_without_api_is_not_connected_status() {
             response["connected"].as_bool(),
             Some(false),
             "{output:?}, response={response:?}"
+        );
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stderr.trim().is_empty() || !stdout.trim().is_empty(),
+            "non-zero CLI exit must emit an error diagnostic: {output:?}"
         );
     }
 }

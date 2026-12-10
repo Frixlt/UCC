@@ -711,7 +711,11 @@ void MonitorTab::setupUI()
 
 void MonitorTab::setTimeWindow( int seconds )
 {
-  m_windowSeconds = std::clamp( seconds, 60, 1800 );
+  const int clamped = std::clamp( seconds, 60, 1800 );
+  if ( clamped == m_windowSeconds )
+    return;
+
+  m_windowSeconds = clamped;
   m_fetchOp.reset();
 
   // Update the main window status bar

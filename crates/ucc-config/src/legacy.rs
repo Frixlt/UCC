@@ -222,8 +222,13 @@ impl SettingsManager {
         if let Some(s) = parsed.get("chargingPriority").and_then(|v| v.as_str()) {
             settings.charging_priority = Some(s.to_string());
         }
-        if let Some(s) = parsed.get("chargeType").and_then(|v| v.as_str()) {
-            settings.charge_type = Some(s.to_string());
+        match parsed.get("chargeType") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => {
+                validate_legacy_charge_type(Some(s.as_str())).ok()?;
+                settings.charge_type = Some(s.to_string());
+            }
+            Some(_) => return None,
         }
         settings.charge_start_threshold =
             match parse_optional_i32_field(&parsed, "chargeStartThreshold").ok()? {
@@ -387,6 +392,7 @@ impl SettingsManager {
             serde_json::json!(settings.charging_priority),
         );
 
+        validate_legacy_charge_type(settings.charge_type.as_deref())?;
         if let Some(ref ct) = settings.charge_type {
             map.insert("chargeType".to_string(), serde_json::json!(ct));
         }
@@ -573,34 +579,165 @@ fn validate_legacy_manual_pump_voltage(
     }
 }
 
+fn validate_legacy_charge_type(charge_type: Option<&str>) -> Result<(), ConfigError> {
+    if let Some(ct) = charge_type {
+        if !ct.trim().is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy chargeType: {ct:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_legacy_manual_fan_speed(
+    context: &str,
+    v: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Number(n) => {
+            let Some(speed) = n.as_i64() else {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid {context}.manualFanSpeed: expected integer"
+                )));
+            };
+            if speed == -1 || (0..=100).contains(&speed) {
+                Ok(())
+            } else {
+                Err(ConfigError::Validation(format!(
+                    "Invalid {context}.manualFanSpeed={speed} (expected -1 or 0..=100)"
+                )))
+            }
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context}.manualFanSpeed: expected integer or null"
+        ))),
+    }
+}
+
+fn parse_legacy_curve_coord(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
+            .map(|f| f.round() as i64)
+    })
+}
+
 fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<(), ConfigError> {
     match v {
         serde_json::Value::Null => Ok(()),
         serde_json::Value::Array(arr) => {
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
             for entry in arr {
                 let Some(obj) = entry.as_object() else {
                     return Err(ConfigError::Validation(format!(
                         "Invalid {context} pump curve entry: expected JSON object"
                     )));
                 };
-                let Some(speed_val) = obj.get("speed") else {
+                let temp = obj
+                    .get("temp")
+                    .and_then(parse_legacy_curve_coord)
+                    .ok_or_else(|| {
+                        ConfigError::Validation(format!("Invalid {context} pump curve temp"))
+                    })?;
+                if !(0..=120).contains(&temp) {
                     return Err(ConfigError::Validation(format!(
-                        "Invalid {context} pump curve entry: missing speed in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}"
-                    )));
-                };
-                let speed_ok = speed_val
-                    .as_i64()
-                    .is_some_and(|i| (0..=MAX_SAFE_LEGACY_PUMP_TABLE_SPEED).contains(&i));
-                if !speed_ok {
-                    return Err(ConfigError::Validation(format!(
-                        "Invalid or forbidden {context} pump curve speed (must be integer in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}; V12 speed > 3 is forbidden)"
+                        "{context} pump curve temp {temp} out of range 0..=120"
                     )));
                 }
+                if let Some(ptemp) = prev_temp {
+                    if temp <= ptemp {
+                        return Err(ConfigError::Validation(format!(
+                            "{context} pump curve temps must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+
+                let Some(speed) = obj.get("speed").and_then(serde_json::Value::as_i64) else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} pump curve entry: missing integer speed in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}"
+                    )));
+                };
+                if !(0..=MAX_SAFE_LEGACY_PUMP_TABLE_SPEED).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid or forbidden {context} pump curve speed={speed} (must be integer in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}; V12 speed > 3 is forbidden)"
+                    )));
+                }
+                if let Some(pspd) = prev_speed {
+                    if speed < pspd {
+                        return Err(ConfigError::Validation(format!(
+                            "{context} pump curve speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
             }
             Ok(())
         }
         _ => Err(ConfigError::Validation(format!(
             "Invalid {context} pump curve: expected JSON array or null"
+        ))),
+    }
+}
+
+fn validate_legacy_fan_table(context: &str, v: &serde_json::Value) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Array(arr) => {
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} fan curve entry: expected JSON object"
+                    )));
+                };
+                let temp = obj
+                    .get("temp")
+                    .and_then(parse_legacy_curve_coord)
+                    .ok_or_else(|| {
+                        ConfigError::Validation(format!("Invalid {context} fan curve temp"))
+                    })?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "{context} fan curve temp {temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(ptemp) = prev_temp {
+                    if temp <= ptemp {
+                        return Err(ConfigError::Validation(format!(
+                            "{context} fan curve temps must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+
+                let Some(speed) = obj.get("speed").and_then(serde_json::Value::as_i64) else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} fan curve speed"
+                    )));
+                };
+                if !(0..=100).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "{context} fan curve speed {speed} out of range 0..=100"
+                    )));
+                }
+                if let Some(pspd) = prev_speed {
+                    if speed < pspd {
+                        return Err(ConfigError::Validation(format!(
+                            "{context} fan curve speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
+            }
+            Ok(())
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context} fan curve: expected JSON array or null"
         ))),
     }
 }
@@ -638,9 +775,24 @@ fn validate_legacy_fan_profile_pump_safety(
             if let Some(mv) = obj.get("manualPumpVoltage") {
                 validate_legacy_manual_pump_voltage(context, mv)?;
             }
+            if let Some(ms) = obj.get("manualFanSpeed") {
+                validate_legacy_manual_fan_speed(context, ms)?;
+            }
             for key in ["tablePump", "pump"] {
                 if let Some(tbl) = obj.get(key) {
                     validate_legacy_pump_table(&format!("{context}.{key}"), tbl)?;
+                }
+            }
+            for key in [
+                "tableCPU",
+                "cpu",
+                "tableGPU",
+                "gpu",
+                "tableWaterCoolerFan",
+                "waterCoolerFan",
+            ] {
+                if let Some(tbl) = obj.get(key) {
+                    validate_legacy_fan_table(&format!("{context}.{key}"), tbl)?;
                 }
             }
             if let Some(serde_json::Value::String(nested_json)) = obj.get("json") {
@@ -655,8 +807,19 @@ fn validate_legacy_fan_profile_pump_safety(
                 )?;
             }
             for (k, v) in obj {
-                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
-                    && (v.is_object() || v.is_array())
+                if !matches!(
+                    k.as_str(),
+                    "tablePump"
+                        | "pump"
+                        | "manualPumpVoltage"
+                        | "manualFanSpeed"
+                        | "tableCPU"
+                        | "cpu"
+                        | "tableGPU"
+                        | "gpu"
+                        | "tableWaterCoolerFan"
+                        | "waterCoolerFan"
+                ) && (v.is_object() || v.is_array())
                 {
                     validate_legacy_fan_profile_pump_safety(context, v, depth + 1)?;
                 }
@@ -774,5 +937,67 @@ mod tests {
                 "expected None for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn r4_p2_02_settings_manager_parity_validation_for_curves_manual_speed_and_charge_type() {
+        let mgr = SettingsManager::new("/nonexistent/settings");
+
+        // Invalid chargeType rejected on parse and serialize
+        assert!(mgr
+            .parse_settings_json(r#"{"chargeType": "BogusChargeMode"}"#)
+            .is_none());
+        assert!(mgr.parse_settings_json(r#"{"chargeType": 123}"#).is_none());
+        let s = TccSettings {
+            charge_type: Some("BogusChargeMode".to_string()),
+            ..TccSettings::default()
+        };
+        assert!(mgr.settings_to_json(&s).is_err());
+
+        // Valid chargeType accepted
+        let parsed_ct = mgr
+            .parse_settings_json(r#"{"chargeType": "Custom"}"#)
+            .expect("valid chargeType must parse");
+        assert_eq!(parsed_ct.charge_type.as_deref(), Some("Custom"));
+        assert!(mgr.settings_to_json(&parsed_ct).is_ok());
+
+        // Invalid tablePump temp bounds and non-monotonicity rejected
+        for bad in [
+            r#"{"customFanProfiles": {"p": {"json": {"tablePump": [{"temp": 150, "speed": 1}]}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"tablePump": [{"temp": 60, "speed": 1}, {"temp": 60, "speed": 2}]}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"tablePump": [{"temp": 40, "speed": 2}, {"temp": 60, "speed": 1}]}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"manualFanSpeed": 101}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"manualFanSpeed": -2}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"tableCPU": [{"temp": 40, "speed": 120}]}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"tableCPU": [{"temp": 70, "speed": 50}, {"temp": 60, "speed": 60}]}}}}"#,
+            r#"{"customFanProfiles": {"p": {"json": {"tableGPU": [{"temp": 40, "speed": 80}, {"temp": 60, "speed": 50}]}}}}"#,
+            r#"{"profiles": {"p1": {"id": "p1", "name": "P1", "fan": {"manualFanSpeed": 150}}}}"#,
+            r#"{"profiles": {"p1": {"id": "p1", "name": "P1", "fan": {"tableWaterCoolerFan": [{"temp": -5, "speed": 40}]}}}}"#,
+        ] {
+            assert!(
+                mgr.parse_settings_json(bad).is_none(),
+                "SettingsManager::parse_settings_json must reject: {bad}"
+            );
+        }
+
+        // Valid fan curves & manualFanSpeed accepted
+        let valid = r#"{
+            "customFanProfiles": {
+                "p": {
+                    "id": "p",
+                    "name": "Valid",
+                    "json": {
+                        "manualFanSpeed": -1,
+                        "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}],
+                        "tableGPU": [{"temp": 45, "speed": 35}, {"temp": 85, "speed": 100}],
+                        "tablePump": [{"temp": 40, "speed": 1}, {"temp": 70, "speed": 3}]
+                    }
+                }
+            }
+        }"#;
+        let parsed = mgr
+            .parse_settings_json(valid)
+            .expect("valid curves must parse");
+        assert!(mgr.settings_to_json(&parsed).is_ok());
     }
 }

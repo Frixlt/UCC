@@ -15,7 +15,7 @@ use crate::backend::UccdBackend;
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
     decode_frame_bounded, dispatch_json_rpc_with_identity_and_clock, encode_frame, CallerIdentity,
-    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
+    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, MAX_IPC_RESPONSE_BYTES, WINDOWS_NAMED_PIPE_PATH,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -660,42 +660,107 @@ struct WorkerPermit<'a> {
 
 impl WorkerPermit<'_> {
     fn classify(&mut self, caller: &CallerIdentity) -> Result<(), String> {
-        if !matches!(self.kind, PermitKind::Unidentified(_)) {
-            return Ok(());
-        }
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if caller.is_privileged {
-            let old = std::mem::replace(&mut self.kind, PermitKind::Privileged);
-            state.active_unidentified = state.active_unidentified.saturating_sub(1);
-            if let PermitKind::Unidentified(Some(pre_key)) = old {
-                decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
+        match &self.kind {
+            PermitKind::Unidentified(_) => {
+                if caller.is_privileged {
+                    let old = std::mem::replace(&mut self.kind, PermitKind::Privileged);
+                    state.active_unidentified = state.active_unidentified.saturating_sub(1);
+                    if let PermitKind::Unidentified(Some(pre_key)) = old {
+                        decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
+                    }
+                    self.pool.cvar.notify_all();
+                    return Ok(());
+                }
+                let key = client_quota_key(&caller.principal);
+                if state.active_unprivileged >= self.pool.max_unprivileged {
+                    return Err(format!(
+                        "unprivileged connection pool quota ({}/{}) exhausted",
+                        state.active_unprivileged, self.pool.max_unprivileged
+                    ));
+                }
+                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                if client_active >= self.pool.max_per_unprivileged_client {
+                    return Err(format!(
+                        "per-client connection quota ({}/{}) exhausted for {key}",
+                        client_active, self.pool.max_per_unprivileged_client
+                    ));
+                }
+                let old = std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key.clone()));
+                state.active_unidentified = state.active_unidentified.saturating_sub(1);
+                if let PermitKind::Unidentified(Some(pre_key)) = old {
+                    decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
+                }
+                state.active_unprivileged += 1;
+                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                self.pool.cvar.notify_all();
+                Ok(())
             }
-            self.pool.cvar.notify_all();
-            return Ok(());
+            PermitKind::Privileged => {
+                if caller.is_privileged {
+                    return Ok(());
+                }
+                // Downgrade from a pre-read privileged slot to an authoritative unprivileged
+                // identity: enforce both global unprivileged and per-client quotas fail-closed
+                // so an unprivileged thread token can never occupy a reserved privileged slot.
+                let key = client_quota_key(&caller.principal);
+                let unpriv_used = state
+                    .active_unprivileged
+                    .saturating_add(state.active_unidentified);
+                if unpriv_used >= self.pool.max_unprivileged {
+                    return Err(format!(
+                        "unprivileged connection pool quota ({unpriv_used}/{}) exhausted on privilege downgrade",
+                        self.pool.max_unprivileged
+                    ));
+                }
+                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                if client_active >= self.pool.max_per_unprivileged_client {
+                    return Err(format!(
+                        "per-client connection quota ({}/{}) exhausted for {key}",
+                        client_active, self.pool.max_per_unprivileged_client
+                    ));
+                }
+                self.kind = PermitKind::Unprivileged(key.clone());
+                state.active_unprivileged += 1;
+                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                self.pool.cvar.notify_all();
+                Ok(())
+            }
+            PermitKind::Unprivileged(old_key) => {
+                if caller.is_privileged {
+                    let old_key = old_key.clone();
+                    self.kind = PermitKind::Privileged;
+                    state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
+                    decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                    self.pool.cvar.notify_all();
+                    return Ok(());
+                }
+                let new_key = client_quota_key(&caller.principal);
+                if *old_key == new_key {
+                    return Ok(());
+                }
+                let client_active = state
+                    .unprivileged_by_client
+                    .get(&new_key)
+                    .copied()
+                    .unwrap_or(0);
+                if client_active >= self.pool.max_per_unprivileged_client {
+                    return Err(format!(
+                        "per-client connection quota ({}/{}) exhausted for {new_key}",
+                        client_active, self.pool.max_per_unprivileged_client
+                    ));
+                }
+                let old_key = old_key.clone();
+                decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                *state
+                    .unprivileged_by_client
+                    .entry(new_key.clone())
+                    .or_insert(0) += 1;
+                self.kind = PermitKind::Unprivileged(new_key);
+                self.pool.cvar.notify_all();
+                Ok(())
+            }
         }
-        let key = client_quota_key(&caller.principal);
-        if state.active_unprivileged >= self.pool.max_unprivileged {
-            return Err(format!(
-                "unprivileged connection pool quota ({}/{}) exhausted",
-                state.active_unprivileged, self.pool.max_unprivileged
-            ));
-        }
-        let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
-        if client_active >= self.pool.max_per_unprivileged_client {
-            return Err(format!(
-                "per-client connection quota ({}/{}) exhausted for {key}",
-                client_active, self.pool.max_per_unprivileged_client
-            ));
-        }
-        let old = std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key.clone()));
-        state.active_unidentified = state.active_unidentified.saturating_sub(1);
-        if let PermitKind::Unidentified(Some(pre_key)) = old {
-            decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
-        }
-        state.active_unprivileged += 1;
-        *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
-        self.pool.cvar.notify_all();
-        Ok(())
     }
 }
 
@@ -871,6 +936,7 @@ pub struct NamedPipeServer<T: NamedPipeTransport> {
     backend: Arc<dyn UccdBackend>,
     shutdown: Arc<AtomicBool>,
     max_frame_bytes: usize,
+    max_response_bytes: usize,
     max_workers: usize,
     privileged_reserved_workers: usize,
     max_connections_per_unprivileged_client: usize,
@@ -897,6 +963,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             backend,
             shutdown,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_response_bytes: MAX_IPC_RESPONSE_BYTES,
             max_workers: DEFAULT_MAX_PIPE_WORKERS,
             privileged_reserved_workers: DEFAULT_PRIVILEGED_RESERVED_WORKERS,
             max_connections_per_unprivileged_client:
@@ -1102,8 +1169,24 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                             IpcResponse::failure(0, format!("invalid IPC frame: {err}"))
                         }
                     };
-                    let wire = encode_frame(&resp)
+                    let mut wire = encode_frame(&resp)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+                    let payload_len = wire
+                        .strip_suffix("\r\n")
+                        .or_else(|| wire.strip_suffix('\n'))
+                        .unwrap_or(&wire)
+                        .len();
+                    if payload_len > self.max_response_bytes {
+                        let err_resp = IpcResponse::failure(
+                            resp.id,
+                            format!(
+                                "IPC response exceeds maximum size of {} bytes (got {payload_len} bytes)",
+                                self.max_response_bytes
+                            ),
+                        );
+                        wire = encode_frame(&err_resp)
+                            .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+                    }
                     let write_remaining = self
                         .connection_timeout
                         .saturating_sub(self.clock.elapsed_since(last_activity_at));
@@ -2877,6 +2960,7 @@ mod win32 {
     /// Win32 Named Pipe client backed by `CreateFileW` / `ReadFile` / `WriteFile`.
     pub struct Win32NamedPipeClient {
         handle: Win32Handle,
+        max_response_bytes: usize,
     }
 
     const FILE_TYPE_PIPE: u32 = 0x0003;
@@ -2923,7 +3007,10 @@ mod win32 {
                             pipe_path
                         )));
                     }
-                    return Ok(Self { handle });
+                    return Ok(Self {
+                        handle,
+                        max_response_bytes: MAX_IPC_RESPONSE_BYTES,
+                    });
                 }
                 last_err = unsafe { GetLastError() };
                 if last_err == ERROR_PIPE_BUSY && attempt < 4 {
@@ -2938,6 +3025,13 @@ mod win32 {
                 "CreateFileW failed for '{}' (Win32 error {last_err})",
                 pipe_path
             )))
+        }
+
+        /// Overrides the maximum response frame size accepted by this client (defaults to
+        /// [`MAX_IPC_RESPONSE_BYTES`]).
+        pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+            self.max_response_bytes = max_bytes.max(1);
+            self
         }
 
         /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] using
@@ -2969,7 +3063,7 @@ mod win32 {
                 as u32;
             let Some(raw_resp) = read_message_frame(
                 self.handle.as_raw(),
-                MAX_IPC_FRAME_BYTES,
+                self.max_response_bytes,
                 true,
                 None,
                 read_timeout_ms,
@@ -2978,7 +3072,7 @@ mod win32 {
             else {
                 return Err(NamedPipeError::Disconnected);
             };
-            decode_frame_bounded::<IpcResponse>(&raw_resp, MAX_IPC_FRAME_BYTES)
+            decode_frame_bounded::<IpcResponse>(&raw_resp, self.max_response_bytes)
                 .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))
         }
     }
@@ -2986,3 +3080,238 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedPipeTransport};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{decode_response_frame, IpcFrameError};
+
+    struct LargeMonitorBackend {
+        payload: Vec<u8>,
+    }
+
+    impl UccdBackend for LargeMonitorBackend {
+        fn get_monitor_data_since(&self, _since_timestamp_ms: i64) -> Vec<u8> {
+            self.payload.clone()
+        }
+    }
+
+    #[test]
+    fn r1_01_large_monitor_response_exceeds_request_limit_but_decodes_under_response_limit(
+    ) -> Result<(), String> {
+        // 100 KiB of binary monitor history expands to ~390 KiB as a JSON byte array,
+        // exceeding MAX_IPC_FRAME_BYTES (256 KiB) while staying well below MAX_IPC_RESPONSE_BYTES.
+        let payload = vec![123u8; 100 * 1024];
+        let backend = Arc::new(LargeMonitorBackend {
+            payload: payload.clone(),
+        });
+        let transport = MockNamedPipeTransport::default_secure();
+        let req = IpcRequest {
+            id: 77,
+            method: "GetMonitorDataSince".to_string(),
+            params: serde_json::json!({ "sinceTimestampMs": 0 }),
+        };
+        let encoded_req = encode_frame(&req).map_err(|e| format!("encode_frame failed: {e}"))?;
+        let responses_handle =
+            transport.enqueue_session(CallerIdentity::interactive("IU:alice"), vec![encoded_req]);
+
+        let server = NamedPipeServer::new(transport, backend);
+        let stats = server
+            .run_until_shutdown()
+            .map_err(|e| format!("server run failed: {e}"))?;
+        assert_eq!(stats.requests_served, 1);
+        assert_eq!(stats.rejected_frames, 0);
+
+        let raw_responses = responses_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(raw_responses.len(), 1);
+        let raw_resp = &raw_responses[0];
+        assert!(
+            raw_resp.len() > MAX_IPC_FRAME_BYTES,
+            "expected response ({} bytes) to exceed MAX_IPC_FRAME_BYTES ({MAX_IPC_FRAME_BYTES})",
+            raw_resp.len()
+        );
+        assert!(
+            raw_resp.len() < MAX_IPC_RESPONSE_BYTES,
+            "expected response ({} bytes) to fit within MAX_IPC_RESPONSE_BYTES ({MAX_IPC_RESPONSE_BYTES})",
+            raw_resp.len()
+        );
+
+        // Old request-sized bound rejects this response...
+        assert!(matches!(
+            parse_single_message_frame(raw_resp.as_bytes(), MAX_IPC_FRAME_BYTES),
+            Err(NamedPipeError::FrameTooLarge { .. })
+        ));
+        assert!(matches!(
+            decode_frame_bounded::<IpcResponse>(raw_resp, MAX_IPC_FRAME_BYTES),
+            Err(IpcFrameError::Oversized { .. })
+        ));
+
+        // ...while the dedicated response ceiling parses and decodes it cleanly.
+        let parsed = parse_single_message_frame(raw_resp.as_bytes(), MAX_IPC_RESPONSE_BYTES)
+            .map_err(|e| format!("parse_single_message_frame failed: {e}"))?;
+        let decoded = decode_response_frame(&parsed)
+            .map_err(|e| format!("decode_response_frame failed: {e}"))?;
+        assert!(decoded.ok);
+        assert_eq!(decoded.id, 77);
+        let arr_len = decoded
+            .result
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        assert_eq!(arr_len, Some(payload.len()));
+        Ok(())
+    }
+
+    #[test]
+    fn r1_01_server_still_rejects_oversized_request_and_caps_oversized_response(
+    ) -> Result<(), String> {
+        let backend = Arc::new(crate::backend::DefaultUccdBackend::new());
+        let transport = MockNamedPipeTransport::default_secure();
+        let pad = "x".repeat(MAX_IPC_FRAME_BYTES + 64);
+        let oversized_req = format!(
+            "{{\"id\":1,\"method\":\"GetDiagnosticsJSON\",\"params\":{{\"pad\":\"{pad}\"}}}}\n"
+        );
+        let responses_handle =
+            transport.enqueue_session(CallerIdentity::interactive("IU:bob"), vec![oversized_req]);
+
+        let server = NamedPipeServer::new(transport, backend);
+        let stats = server
+            .run_until_shutdown()
+            .map_err(|e| format!("server run failed: {e}"))?;
+        assert_eq!(stats.requests_served, 0);
+        assert_eq!(stats.rejected_frames, 1);
+        let raw_responses = responses_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(raw_responses.len(), 1);
+        let resp = decode_response_frame(&raw_responses[0])
+            .map_err(|e| format!("decode_response_frame failed: {e}"))?;
+        assert!(!resp.ok);
+        assert!(resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeds maximum size")));
+
+        // Verify response ceiling rejects frames strictly larger than MAX_IPC_RESPONSE_BYTES.
+        let huge = "a".repeat(MAX_IPC_RESPONSE_BYTES + 1);
+        assert!(matches!(
+            decode_response_frame(&huge),
+            Err(IpcFrameError::Oversized { max, .. }) if max == MAX_IPC_RESPONSE_BYTES
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn r1_02_worker_permit_downgrade_from_privileged_reaccounts_or_fails_closed(
+    ) -> Result<(), String> {
+        let clock = default_clock();
+        let shutdown = AtomicBool::new(false);
+        // max_workers=4, privileged_reserved=2 => max_unprivileged=2, max_per_client=1
+        let pool = BoundedWorkerPool::new(4, 2, 1);
+
+        let priv_caller = CallerIdentity::privileged("BA:admin");
+        let iu_alice = CallerIdentity::interactive("IU:alice");
+        let iu_bob = CallerIdentity::interactive("IU:bob");
+
+        // 1. Pre-read privileged permit downgraded to IU:alice succeeds when unprivileged quota has room,
+        //    and accounts against active_unprivileged + unprivileged_by_client.
+        let mut p1 = pool
+            .acquire_timeout(
+                Some(&priv_caller),
+                None,
+                Duration::from_millis(50),
+                clock.as_ref(),
+                &shutdown,
+            )
+            .ok_or_else(|| "failed to acquire privileged permit p1".to_string())?;
+        assert!(p1.classify(&iu_alice).is_ok());
+        assert!(matches!(p1.kind, PermitKind::Unprivileged(_)));
+        {
+            let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.active_total, 1);
+            assert_eq!(st.active_unprivileged, 1);
+            assert_eq!(st.unprivileged_by_client.get("IU:alice").copied(), Some(1));
+        }
+
+        // 2. Second pre-read privileged permit downgraded to the same IU:alice must fail closed
+        //    because max_per_unprivileged_client=1 is already exhausted for IU:alice.
+        let mut p2 = pool
+            .acquire_timeout(
+                Some(&priv_caller),
+                None,
+                Duration::from_millis(50),
+                clock.as_ref(),
+                &shutdown,
+            )
+            .ok_or_else(|| "failed to acquire privileged permit p2".to_string())?;
+        let err_per_client = p2.classify(&iu_alice);
+        assert!(err_per_client.is_err());
+        drop(p2);
+        {
+            let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.active_total, 1);
+            assert_eq!(st.active_unprivileged, 1);
+        }
+
+        // 3. Fill the second unprivileged slot with IU:bob.
+        let p_bob = pool
+            .acquire_timeout(
+                Some(&iu_bob),
+                None,
+                Duration::from_millis(50),
+                clock.as_ref(),
+                &shutdown,
+            )
+            .ok_or_else(|| "failed to acquire unprivileged permit p_bob".to_string())?;
+
+        // 4. Now max_unprivileged=2 is saturated. A pre-read privileged permit downgraded to IU:carol
+        //    must fail closed rather than occupying a reserved privileged slot.
+        let iu_carol = CallerIdentity::interactive("IU:carol");
+        let mut p3 = pool
+            .acquire_timeout(
+                Some(&priv_caller),
+                None,
+                Duration::from_millis(50),
+                clock.as_ref(),
+                &shutdown,
+            )
+            .ok_or_else(|| "failed to acquire privileged permit p3".to_string())?;
+        let err_pool_full = p3.classify(&iu_carol);
+        assert!(err_pool_full.is_err());
+        drop(p3);
+
+        // Both reserved privileged slots remain available for genuine privileged callers.
+        let p_priv1 = pool.acquire_timeout(
+            Some(&priv_caller),
+            None,
+            Duration::from_millis(50),
+            clock.as_ref(),
+            &shutdown,
+        );
+        let p_priv2 = pool.acquire_timeout(
+            Some(&priv_caller),
+            None,
+            Duration::from_millis(50),
+            clock.as_ref(),
+            &shutdown,
+        );
+        assert!(p_priv1.is_some());
+        assert!(p_priv2.is_some());
+
+        drop(p_priv1);
+        drop(p_priv2);
+        drop(p_bob);
+        drop(p1);
+
+        let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.active_total, 0);
+        assert_eq!(st.active_unprivileged, 0);
+        assert_eq!(st.active_unidentified, 0);
+        assert!(st.unprivileged_by_client.is_empty());
+        Ok(())
+    }
+}

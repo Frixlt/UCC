@@ -4,9 +4,10 @@
 //! uncovered branches in `error.rs`, `settings.rs`, `manager.rs`, `migration.rs`,
 //! and `persistence.rs` using `TempDir` (zero host I/O).
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -19,33 +20,6 @@ use ucc_config::migration::{
 };
 use ucc_config::persistence::write_atomic_with_gate;
 use ucc_config::settings::UccSettings;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvVarRestore {
-    key: &'static str,
-    prev: Option<String>,
-}
-
-impl EnvVarRestore {
-    fn set(key: &'static str, val: Option<&str>) -> Self {
-        let prev = std::env::var(key).ok();
-        match val {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
-        }
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarRestore {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
 
 #[test]
 fn config_error_is_durability_uncertain_classifies_variants() {
@@ -113,8 +87,8 @@ fn manager_validate_settings_rejects_invalid_custom_fan_pump_temp() {
 
 #[test]
 fn manager_save_with_gate_and_write_atomic_with_gate_commit_and_abort() {
-    let _guard = ENV_LOCK.lock().unwrap();
-    let _preview = EnvVarRestore::set("UCC_READ_ONLY_PREVIEW", None);
+    let _guard = common::lock_env();
+    let _preview = common::EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
 
     let dir = TempDir::new().expect("tempdir");
     let target = dir.path().join("settings.json");
@@ -152,13 +126,13 @@ fn manager_save_with_gate_and_write_atomic_with_gate_commit_and_abort() {
 
 #[test]
 fn manager_user_config_path_falls_back_to_home_when_xdg_unset_or_relative() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = common::lock_env();
     let dir = TempDir::new().expect("tempdir");
     let fake_home = dir.path().join("home_user");
     fs::create_dir_all(fake_home.join(".config/ucc")).expect("create fake ~/.config/ucc");
 
-    let _xdg = EnvVarRestore::set("XDG_CONFIG_HOME", Some("relative/xdg/path"));
-    let _home = EnvVarRestore::set("HOME", Some(fake_home.to_str().expect("utf8 path")));
+    let _xdg = common::EnvVarGuard::set("XDG_CONFIG_HOME", "relative/xdg/path");
+    let _home = common::EnvVarGuard::set("HOME", &fake_home);
 
     let resolved = user_config_path().expect("user_config_path should fall back to HOME");
     assert!(

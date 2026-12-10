@@ -779,10 +779,12 @@ fn run_windows_entrypoint(console_mode: bool) -> Result<(), Box<dyn std::error::
         |stop_flag, mark_ready| {
             let ready_error = std::sync::Mutex::new(None);
             let backend = Arc::new(LiveUccdBackend::new_production());
+            let stop_for_ready = Arc::clone(&stop_flag);
             let result =
                 run_windows_named_pipe_server_with_readiness(stop_flag, backend, true, || {
                     if let Err(err) = mark_ready() {
                         *ready_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        stop_for_ready.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
             if let Some(err) = ready_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -892,10 +894,8 @@ where
             &server, backend, on_ready,
         )?
     } else {
-        uccd::windows_service::run_named_pipe_server_lifecycle_with_readiness(
-            &server,
-            backend.as_ref(),
-            on_ready,
+        uccd::windows_service::run_named_pipe_server_lifecycle_arc_with_readiness(
+            &server, backend, on_ready,
         )?
     };
     Ok(stats)
