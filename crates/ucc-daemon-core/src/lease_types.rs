@@ -39,6 +39,7 @@ pub struct LeaseSnapshot {
     pub(crate) is_core: bool,
     pub(crate) kind: SnapshotKind,
     pub(crate) deadline: Option<OpDeadline>,
+    pub(crate) captured_power_epoch: u64,
 }
 
 impl LeaseSnapshot {
@@ -86,6 +87,10 @@ pub enum LeaseError {
     NotFound { lease_id: u64 },
     #[error("principal `{caller}` is not authorized to release lease {lease_id}")]
     NotOwner { caller: String, lease_id: u64 },
+    #[error("lease {lease_id} requires dual-clock boot renewal (OpDeadline::Boot cannot be renewed via awake-only renew)")]
+    BootClockRequired { lease_id: u64 },
+    #[error("invalid boot clock timestamp (all-zero boot_id) for Boot-axis lease operation")]
+    InvalidBootClock,
 }
 
 pub(crate) struct LeaseState {
@@ -105,6 +110,8 @@ pub(crate) struct LeaseState {
     pub(crate) revoked_sessions: HashMap<Arc<str>, (u64, u64)>,
     pub(crate) revoked_order: BTreeMap<u64, Arc<str>>,
     pub(crate) next_revoked_ticket: u64,
+    /// Monotonic counter incremented on every power-state revocation (`W10-06`).
+    pub(crate) power_state_revocation_epoch: u64,
 }
 
 impl Default for LeaseState {
@@ -121,6 +128,7 @@ impl Default for LeaseState {
             revoked_sessions: HashMap::new(),
             revoked_order: BTreeMap::new(),
             next_revoked_ticket: 1,
+            power_state_revocation_epoch: 0,
         }
     }
 }

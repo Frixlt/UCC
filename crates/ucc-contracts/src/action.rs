@@ -352,7 +352,7 @@ impl ActionPayload {
                     resource, payload, ..
                 } => match resource {
                     LeaseResource::TempFanCurves => {
-                        if fan_profile_value_requires_manage_hardware(payload, 0) {
+                        if temp_fan_curves_payload_requires_manage_hardware(payload) {
                             PrivilegeLevel::ManageHardware
                         } else {
                             PrivilegeLevel::Control
@@ -437,17 +437,10 @@ impl ActionPayload {
                 start_percent,
                 end_percent,
             } => {
-                if !(20..=95).contains(start_percent)
-                    || !(20..=100).contains(end_percent)
-                    || start_percent >= end_percent
-                {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        format!(
-                            "invalid charge thresholds: start={start_percent} (20..=95), end={end_percent} (20..=100), start < end required"
-                        ),
-                    ));
-                }
+                ucc_core::validate_charging_thresholds(Some(*start_percent), Some(*end_percent))
+                    .map_err(|e| {
+                        ActionError::non_retryable(ActionErrorCode::ValidationError, e.to_string())
+                    })?;
             }
             CoreCommand::SetModeButtonAction { action } => {
                 if !ucc_core::VALID_MODE_BUTTON_ACTIONS.contains(&action.as_str()) {
@@ -541,6 +534,28 @@ impl ActionPayload {
                         validate_identifier(s, "AcquireLease(TempProfile) payload.profile_id")?;
                     }
                 }
+                if *resource == LeaseResource::TempFanCurves {
+                    if let Some(fp_val) =
+                        payload.as_object().and_then(|m| m.get("fan_profiles_json"))
+                    {
+                        let Some(raw) = fp_val.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON string",
+                            ));
+                        };
+                        let parsed = parse_nested_json_str(
+                            raw,
+                            "AcquireLease(TempFanCurves) payload.fan_profiles_json",
+                        )?;
+                        if !(parsed.is_object() || parsed.is_array()) {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+                            ));
+                        }
+                    }
+                }
                 check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
             }
             CoreCommand::RegisterPowerRequest {
@@ -615,14 +630,9 @@ impl ActionPayload {
                 }
             }
             CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
-                if !(-50..=100).contains(offset_watts) {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        format!(
-                            "nvidia power offset {offset_watts}W out of allowed range -50..=100"
-                        ),
-                    ));
-                }
+                ucc_core::validate_nvidia_ctgp_offset(*offset_watts).map_err(|e| {
+                    ActionError::non_retryable(ActionErrorCode::ValidationError, e.to_string())
+                })?;
             }
             CoreCommand::ManagePluginReserved { .. } => {
                 return Err(ActionError::non_retryable(
@@ -661,6 +671,17 @@ impl ActionPayload {
                 ..
             } => {
                 validate_fan_profile_pump_safety(payload, 0)?;
+                if let Some(raw) = payload
+                    .as_object()
+                    .and_then(|m| m.get("fan_profiles_json"))
+                    .and_then(Value::as_str)
+                {
+                    let parsed = parse_nested_json_str(
+                        raw,
+                        "AcquireLease(TempFanCurves) payload.fan_profiles_json",
+                    )?;
+                    validate_fan_profile_pump_safety(&parsed, 0)?;
+                }
             }
             CoreCommand::AcquireLease {
                 resource: LeaseResource::TempProfile,
@@ -1364,10 +1385,9 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             {
                 return true;
             }
-            let wc_primary = obj.get("tableWaterCoolerFan");
-            let wc_alias = obj.get("waterCoolerFan");
-            if wc_primary.is_some_and(wc_fan_table_has_zero_speed)
-                || wc_alias.is_some_and(wc_fan_table_has_zero_speed)
+            if ["tableWaterCoolerFan", "waterCoolerFan", "water_cooler_fan"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed))
             {
                 return true;
             }
@@ -1390,6 +1410,7 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                         | "pump"
                         | "tableWaterCoolerFan"
                         | "waterCoolerFan"
+                        | "water_cooler_fan"
                         | "tableCPU"
                         | "cpu"
                         | "tableGPU"
@@ -1414,6 +1435,19 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
         }
         _ => true,
     }
+}
+
+fn temp_fan_curves_payload_requires_manage_hardware(payload: &Value) -> bool {
+    if fan_profile_value_requires_manage_hardware(payload, 0) {
+        return true;
+    }
+    if let Some(fp_val) = payload.as_object().and_then(|m| m.get("fan_profiles_json")) {
+        return match fp_val.as_str() {
+            Some(raw) => fan_profile_requires_manage_hardware(raw),
+            None => true,
+        };
+    }
+    false
 }
 
 /// Fail-closed check whether a raw JSON fan profile payload requires `ManageHardware`.

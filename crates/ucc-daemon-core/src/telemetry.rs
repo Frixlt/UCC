@@ -57,10 +57,7 @@ impl CapabilityRegistry {
         let cur = self.inner.load_full();
         let mut next = (*cur).clone();
         next.entries.insert(descriptor.id.0.clone(), descriptor);
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
+        next.generation = next.generation.saturating_add(1);
         let gen = next.generation;
         self.inner.store(Arc::new(next));
         gen
@@ -79,10 +76,7 @@ impl CapabilityRegistry {
                 reason: reason.into(),
             };
         }
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
+        next.generation = next.generation.saturating_add(1);
         let gen = next.generation;
         self.inner.store(Arc::new(next));
         Some(gen)
@@ -100,6 +94,9 @@ struct TelemetryBootClockState {
 
 impl TelemetryBootClockState {
     fn record_boot_timestamp(&mut self, boot_ts: BootTimestamp) {
+        if boot_ts.boot_id == [0u8; 16] {
+            return;
+        }
         self.last_boot_timestamp = Some(match self.last_boot_timestamp {
             Some(prev) if prev.boot_id == boot_ts.boot_id => {
                 BootTimestamp::new(boot_ts.boot_id, prev.boot_ns.max(boot_ts.boot_ns))
@@ -379,6 +376,7 @@ impl TelemetryStore {
                                     let boot_sensor_unsafe =
                                         |last: Option<BootTimestamp>| match last {
                                             Some(prev) if prev.boot_id == bts.boot_id => {
+                                                // Boot axis matches OpDeadline::Boot::is_expired (`>=`); Awake axis uses `>` per HA-06 D8.
                                                 bts.boot_ns.saturating_sub(prev.boot_ns)
                                                     >= SENSOR_WATCHDOG_TIMEOUT_NS
                                                     || tripped_boot.is_some_and(|tb| {
@@ -503,6 +501,7 @@ impl TelemetryStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .watchdog_boot_deadline;
+        // Boot axis matches OpDeadline::Boot::is_expired (`>=`); Awake axis uses `>` per HA-06 D8.
         dl.is_some_and(|d| {
             d.is_expired(
                 AwakeInstant::from_nanos(now_awake_ns),

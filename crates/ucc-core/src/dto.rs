@@ -1413,6 +1413,8 @@ mod tests {
         assert!(crate::fan::PumpVoltage::Off < crate::fan::PumpVoltage::V7);
         assert!(crate::fan::PumpVoltage::V7 < crate::fan::PumpVoltage::V8);
         assert!(crate::fan::PumpVoltage::V8 < crate::fan::PumpVoltage::V11);
-        assert!(crate::fan::PumpVoltage::V11 < crate::fan::PumpVoltage::V12);
+        #[allow(deprecated)]
+        let forbidden_v12 = crate::fan::PumpVoltage::V12;
+        assert!(crate::fan::PumpVoltage::V11 < forbidden_v12);
     }
 }

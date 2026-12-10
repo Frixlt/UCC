@@ -180,14 +180,19 @@ impl SysfsRoot {
     /// Creates a SysfsRoot rooted at a custom directory (test mode).
     pub fn custom(path: impl Into<PathBuf>) -> Self {
         let root_path = path.into();
-        let is_production = root_path == Path::new("/");
         let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+        let is_production = root_path == Path::new("/") || canonical_root == Path::new("/");
         Self {
             root_path,
             canonical_root,
             is_production,
             journal: SysfsWriteJournal::new(),
         }
+    }
+
+    /// Returns `true` when this sysfs root targets the host root filesystem (`/`).
+    pub fn is_production(&self) -> bool {
+        self.is_production
     }
 
     /// Returns the underlying base path of this sysfs root.
@@ -303,6 +308,16 @@ impl SysfsRoot {
                 return Err(SysfsError::UnsafePath(joined));
             }
         } else {
+            for anc in joined.ancestors() {
+                if anc == self.root_path {
+                    break;
+                }
+                if let Ok(meta) = fs::symlink_metadata(anc) {
+                    if meta.file_type().is_symlink() {
+                        return Err(SysfsError::UnsafePath(joined));
+                    }
+                }
+            }
             for anc in joined.ancestors().skip(1) {
                 if let Ok(canon_anc) = fs::canonicalize(anc) {
                     if !canon_anc.starts_with(&self.canonical_root) {
@@ -369,8 +384,12 @@ impl SysfsRoot {
                 const MAX_SYSFS_READ_BYTES: usize = 64 * 1024;
                 let mut bytes = Vec::with_capacity(512);
                 bytes.extend_from_slice(&buf[..n]);
-                file.take((MAX_SYSFS_READ_BYTES - n + 1) as u64)
-                    .read_to_end(&mut bytes)?;
+                crate::traits::read_to_end_bounded_eintr(
+                    &mut file,
+                    &mut bytes,
+                    MAX_SYSFS_READ_BYTES - n,
+                    crate::traits::DEFAULT_MAX_EINTR_RETRIES,
+                )?;
                 if bytes.len() > MAX_SYSFS_READ_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -408,7 +427,11 @@ impl SysfsRoot {
                 // with a shorter payload; real /sys and /proc virtual files must not be truncated.
                 let _ = file.set_len(0);
             }
-            file.write_all(data.as_bytes())?;
+            crate::traits::write_all_bounded_eintr(
+                &mut file,
+                data.as_bytes(),
+                crate::traits::DEFAULT_MAX_EINTR_RETRIES,
+            )?;
             file.flush()?;
             Ok(())
         })();
@@ -422,7 +445,14 @@ impl SysfsRoot {
         }
     }
 
-    /// Checks if a sysfs node exists without following terminal symlinks and verifies containment.
+    /// Checks if a sysfs node exists and verifies containment within the root.
+    ///
+    /// On Linux in production mode (`SysfsRoot::production()`), opens with `O_PATH` (allowing
+    /// kernel `/sys` class and bus symlinks such as `/sys/class/drm/card0`,
+    /// `/sys/class/hwmon/hwmon*`, and `/sys/bus/pci/devices/*`) and verifies the resolved target
+    /// stays within `/sys` or `/proc` via `verify_fd_within_root`. In sandbox/custom and
+    /// non-Linux modes, refuses terminal symlinks (`O_PATH | O_NOFOLLOW` + `S_IFLNK` check on
+    /// Linux).
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
         let Ok(p) = self.resolve_cow(path.as_ref()) else {
             return false;
@@ -432,15 +462,30 @@ impl SysfsRoot {
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = OpenOptions::new();
             opts.read(true);
-            opts.custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+            let flags = if self.is_production {
+                libc::O_PATH
+            } else {
+                libc::O_PATH | libc::O_NOFOLLOW
+            };
+            opts.custom_flags(flags);
             let Ok(file) = opts.open(p.as_ref()) else {
                 return false;
             };
+            if !self.is_production {
+                // On Linux, `O_PATH | O_NOFOLLOW` opens the symlink inode itself rather than failing
+                // with `ELOOP`, so verify via `fstat` that the descriptor is not a symlink.
+                // SAFETY: `libc::stat` is a plain C POD struct and `file.as_raw_fd()` is a valid open fd.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
+                if rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return false;
+                }
+            }
             self.verify_fd_within_root(file.as_raw_fd()).is_ok()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            std::fs::symlink_metadata(p.as_ref()).is_ok()
+            std::fs::symlink_metadata(p.as_ref()).is_ok_and(|m| !m.file_type().is_symlink())
         }
     }
 

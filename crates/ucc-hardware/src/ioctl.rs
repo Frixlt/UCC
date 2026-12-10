@@ -15,7 +15,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -265,6 +265,19 @@ impl TuxedoIoDevice {
                 path: path_buf.clone(),
                 source: e,
             })?;
+        let meta = file.metadata().map_err(|e| IoctlError::OpenDevice {
+            path: path_buf.clone(),
+            source: e,
+        })?;
+        if !meta.file_type().is_char_device() {
+            return Err(IoctlError::OpenDevice {
+                path: path_buf,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path is not a character device",
+                ),
+            });
+        }
         Ok(Self {
             file,
             path: path_buf,
@@ -471,8 +484,16 @@ impl TuxedoIoDevice {
     }
 
     /// Checks whether the character device file exists on the filesystem.
+    #[cfg(unix)]
     pub fn is_device_available(path: impl AsRef<Path>) -> bool {
-        std::fs::symlink_metadata(path.as_ref()).is_ok()
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path.as_ref()).is_ok_and(|m| m.file_type().is_char_device())
+    }
+
+    /// Non-Unix stub for [`Self::is_device_available`] (always returns `false`).
+    #[cfg(not(unix))]
+    pub fn is_device_available(_path: impl AsRef<Path>) -> bool {
+        false
     }
 
     // ========================================================================
@@ -819,4 +840,36 @@ pub fn read_uniwill_tdp_limits(
         ));
     }
     Ok((min, max))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rejects_non_char_device_and_accepts_char_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = dir.path().join("not_a_char_dev");
+        std::fs::write(&reg, b"data").expect("write regular file");
+
+        let err = match TuxedoIoDevice::open(&reg) {
+            Ok(_) => panic!("regular file must be rejected by TuxedoIoDevice::open"),
+            Err(e) => e,
+        };
+        match err {
+            IoctlError::OpenDevice { path, source } => {
+                assert_eq!(path, reg);
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(
+                    source.to_string().contains("not a character device"),
+                    "unexpected error message: {source}"
+                );
+            }
+            other => panic!("expected OpenDevice error, got {other:?}"),
+        }
+
+        let dev_null = TuxedoIoDevice::open("/dev/null")
+            .expect("/dev/null is a character device and must open cleanly");
+        assert_eq!(dev_null.path(), Path::new("/dev/null"));
+    }
 }

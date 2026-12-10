@@ -152,6 +152,7 @@ impl FanCurve {
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
+    #[deprecated(note = "V12 (0x01) is forbidden on production hardware; use SafePumpVoltage")]
     V12 = 0x01, // Reserved/forbidden on LCT coolers in production
     V7 = 0x02,
     V8 = 0x03,
@@ -416,12 +417,26 @@ where
     deserializer.deserialize_any(RoundedTempVisitor)
 }
 
+fn deserialize_safe_pump_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = u8::deserialize(deserializer)?;
+    if speed > 3 {
+        return Err(serde::de::Error::custom(format!(
+            "pump speed level {speed} exceeds safe maximum 3 (V12 is hardware-forbidden)"
+        )));
+    }
+    Ok(speed)
+}
+
 /// Single temperature/pump speed level coordinate point in a pump curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
     #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
+    #[serde(deserialize_with = "deserialize_safe_pump_speed")]
     pub speed: u8,
 }
 

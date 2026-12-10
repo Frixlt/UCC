@@ -493,6 +493,27 @@ mod win32 {
             h_module: *mut c_void,
             lp_proc_name: *const std::ffi::c_char,
         ) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct LibraryGuard(*mut c_void);
+
+    impl LibraryGuard {
+        fn disarm(mut self) {
+            self.0 = ptr::null_mut();
+        }
+    }
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid HMODULE returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
     }
 
     type FnGetNumPhysicalMonitors = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
@@ -546,6 +567,7 @@ mod win32 {
                 if hmod.is_null() {
                     return None;
                 }
+                let guard = LibraryGuard(hmod);
                 let p_num = unsafe {
                     GetProcAddress(hmod, c"GetNumberOfPhysicalMonitorsFromHMONITOR".as_ptr())
                 };
@@ -564,9 +586,10 @@ mod win32 {
                     return None;
                 }
                 // SAFETY: All pointers are non-null exports resolved from `System32\dxva2.dll`
-                // with exact Win32 `extern "system"` signatures.
-                unsafe {
-                    Some(Self {
+                // with exact Win32 `extern "system"` signatures. Keep the module resident for
+                // the lifetime of the static `OnceLock`.
+                let api = unsafe {
+                    Self {
                         get_num_physical_monitors: std::mem::transmute::<
                             *const c_void,
                             FnGetNumPhysicalMonitors,
@@ -587,8 +610,10 @@ mod win32 {
                             *const c_void,
                             FnSetMonitorBrightness,
                         >(p_set_b),
-                    })
-                }
+                    }
+                };
+                guard.disarm();
+                Some(api)
             })
             .as_ref()
         }

@@ -447,3 +447,206 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         Err(EdgeEmitError::Full)
     );
 }
+
+/// W1-08 (R3-02): Optimistic CAS (`expected_revision: Some(r)`) and concurrent non-CAS (`None`)
+/// mutations linearize cleanly via the `DispatchInFlight` barrier without holding `dispatch_lock`
+/// across blocking hardware I/O and without lost updates.
+#[test]
+fn w1_08_cas_vs_concurrent_non_cas_linearizes_without_lost_update() {
+    use std::sync::{Barrier, Mutex};
+    use std::time::Duration;
+
+    struct BarrierBrightnessPort {
+        cas_entered: Arc<Barrier>,
+        cas_release: Arc<Barrier>,
+        cas_in_io: Arc<AtomicBool>,
+        non_cas_interleaved: Arc<AtomicBool>,
+        non_cas_entered: Arc<Barrier>,
+        non_cas_release: Arc<Barrier>,
+        calls: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ActionHardwarePort for BarrierBrightnessPort {
+        fn set_display_brightness(&self, percent: u8) -> Result<(), ucc_contracts::ActionError> {
+            self.calls.lock().unwrap().push(percent);
+            if percent == 40 {
+                self.cas_in_io.store(true, Ordering::Release);
+                self.cas_entered.wait();
+                self.cas_release.wait();
+                self.cas_in_io.store(false, Ordering::Release);
+            } else if percent == 80 {
+                if self.cas_in_io.load(Ordering::Acquire) {
+                    self.non_cas_interleaved.store(true, Ordering::Release);
+                }
+            } else if percent == 60 {
+                self.non_cas_entered.wait();
+                self.non_cas_release.wait();
+            }
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(StateStore::default());
+    let leases = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let caps = Arc::new(CapabilityRegistry::default());
+    let events = Arc::new(EventBus::new());
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x44; 16],
+        10_000_000_000,
+        10_000_000_000,
+        1_700_000_000_000_000_000,
+    ));
+
+    let cas_entered = Arc::new(Barrier::new(2));
+    let cas_release = Arc::new(Barrier::new(2));
+    let cas_in_io = Arc::new(AtomicBool::new(false));
+    let non_cas_interleaved = Arc::new(AtomicBool::new(false));
+    let non_cas_entered = Arc::new(Barrier::new(2));
+    let non_cas_release = Arc::new(Barrier::new(2));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+
+    let port = Arc::new(BarrierBrightnessPort {
+        cas_entered: Arc::clone(&cas_entered),
+        cas_release: Arc::clone(&cas_release),
+        cas_in_io: Arc::clone(&cas_in_io),
+        non_cas_interleaved: Arc::clone(&non_cas_interleaved),
+        non_cas_entered: Arc::clone(&non_cas_entered),
+        non_cas_release: Arc::clone(&non_cas_release),
+        calls: Arc::clone(&calls),
+    });
+
+    let executor = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        leases,
+        arbiter,
+        caps,
+        events,
+        clock as Arc<dyn DeterministicClock>,
+        false,
+        port as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let make_brightness_env = |corr: u64, percent: u8, expected_revision: Option<u64>| {
+        let session = SessionIdentity::new(":1.99", 1, "uid:1000");
+        let auth = AuthContext {
+            principal: CallerPrincipal::unix_uid(1000, Some(":1.99".to_string())),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone3UserSession,
+        };
+        ActionEnvelope {
+            correlation_id: corr,
+            request: ActionRequest {
+                id: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }).action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: None,
+                expected_revision,
+                deadline_ms: Some(5_000),
+                payload: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }),
+                lease: None,
+            },
+            origin: ActionOrigin::Dbus {
+                sender: ":1.99".to_string(),
+                uid: 1000,
+            },
+            auth,
+            session: Some(session),
+        }
+    };
+
+    // Part 1: Thread A (CAS at rev0) pauses in mock hardware I/O; Thread B (non-CAS) starts
+    // concurrently and must wait until A completes so revisions linearize without lost updates.
+    let rev0 = store.load().published_revision;
+    let exec_a = Arc::clone(&executor);
+    let env_a = make_brightness_env(1, 40, Some(rev0));
+    let thr_a = std::thread::spawn(move || exec_a.execute(env_a));
+
+    cas_entered.wait();
+
+    // Competing CAS fails fast with StaleRevision while A is in flight.
+    let competing_cas = executor.execute(make_brightness_env(2, 45, Some(rev0)));
+    assert!(
+        matches!(
+            competing_cas.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "competing CAS must fail fast with StaleRevision, got {:?}",
+        competing_cas.outcome
+    );
+
+    // Spawn Thread B (non-CAS) while A is paused in hardware I/O.
+    let exec_b = Arc::clone(&executor);
+    let env_b = make_brightness_env(3, 80, None);
+    let thr_b = std::thread::spawn(move || exec_b.execute(env_b));
+
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![40],
+        "non-CAS Thread B must not interleave hardware I/O while CAS Thread A is in flight"
+    );
+
+    cas_release.wait();
+
+    let resp_a = thr_a.join().expect("join thread A");
+    let resp_b = thr_b.join().expect("join thread B");
+
+    let gen_a = match resp_a.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Thread A Applied, got {other:?}"),
+    };
+    let gen_b = match resp_b.outcome {
+        ActionOutcome::Applied { generation, .. } => generation,
+        other => panic!("expected Thread B Applied, got {other:?}"),
+    };
+    assert_eq!(gen_a, rev0 + 1);
+    assert_eq!(gen_b, gen_a + 1);
+    assert!(
+        !non_cas_interleaved.load(Ordering::Acquire),
+        "non-CAS must not overlap CAS hardware I/O"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec![40, 80]);
+    assert_eq!(
+        store.load().desired.display_brightness_overlay,
+        Some(80),
+        "final state must reflect Thread B without lost update"
+    );
+    assert_eq!(store.load().published_revision, gen_b);
+
+    // Part 2: Reverse direction — Thread D (non-CAS) paused in hardware I/O; Thread E (CAS at
+    // gen_b) waits for D to finish, re-checks published_revision, and returns StaleRevision.
+    let exec_d = Arc::clone(&executor);
+    let env_d = make_brightness_env(4, 60, None);
+    let thr_d = std::thread::spawn(move || exec_d.execute(env_d));
+
+    non_cas_entered.wait();
+
+    let exec_e = Arc::clone(&executor);
+    let env_e = make_brightness_env(5, 90, Some(gen_b));
+    let thr_e = std::thread::spawn(move || exec_e.execute(env_e));
+
+    std::thread::sleep(Duration::from_millis(30));
+    non_cas_release.wait();
+
+    let resp_d = thr_d.join().expect("join thread D");
+    let resp_e = thr_e.join().expect("join thread E");
+
+    assert!(matches!(
+        resp_d.outcome,
+        ActionOutcome::Applied { generation, .. } if generation == gen_b + 1
+    ));
+    assert!(
+        matches!(
+            resp_e.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "CAS arriving during in-flight non-CAS must re-check revision and return StaleRevision, got {:?}",
+        resp_e.outcome
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![40, 80, 60],
+        "rejected CAS must not perform hardware I/O"
+    );
+}

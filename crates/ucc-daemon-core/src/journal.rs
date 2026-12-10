@@ -89,7 +89,7 @@ impl TxJournal {
     pub fn new_with_boot_id(path: impl Into<PathBuf>, boot_id: [u8; 16]) -> Self {
         Self {
             path: path.into(),
-            boot_id: Some(boot_id),
+            boot_id: (boot_id != [0u8; 16]).then_some(boot_id),
             inject_enospc: AtomicBool::new(false),
             lock: Mutex::new(AppendScratch::default()),
         }
@@ -98,7 +98,7 @@ impl TxJournal {
     /// Attaches a 16-byte `boot_id` to this `TxJournal` instance (`F-05`).
     #[must_use]
     pub fn with_boot_id(mut self, boot_id: [u8; 16]) -> Self {
-        self.boot_id = Some(boot_id);
+        self.boot_id = (boot_id != [0u8; 16]).then_some(boot_id);
         self
     }
 
@@ -200,6 +200,24 @@ impl TxJournal {
     pub fn replay_and_recover(&self) -> io::Result<JournalReplayReport> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.replay_and_recover_locked()
+    }
+
+    /// Replays the journal and also returns the union of unresolved resource keys across all
+    /// unresolved transactions (`W5-15`).
+    pub(crate) fn replay_and_recover_with_resources(
+        &self,
+    ) -> io::Result<(JournalReplayReport, BTreeSet<String>)> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (report, unresolved_map, _) = self.replay_and_recover_with_unresolved_locked()?;
+        let mut resources: BTreeSet<String> = BTreeSet::new();
+        for (tx_id, res_set) in unresolved_map {
+            if res_set.is_empty() {
+                resources.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
+            } else {
+                resources.extend(res_set);
+            }
+        }
+        Ok((report, resources))
     }
 
     #[allow(clippy::type_complexity)]
@@ -373,7 +391,12 @@ impl TxJournal {
         let mut unresolved_current_boot_tx_ids = Vec::new();
         for &tx_id in &unresolved_tx_ids {
             let rec_boot = tx_boot_ids.get(&tx_id).copied();
-            if rec_boot == self.boot_id {
+            let is_current_boot = match (rec_boot, self.boot_id) {
+                (Some(r), Some(s)) => r != [0u8; 16] && s != [0u8; 16] && r == s,
+                (None, None) => true,
+                _ => false,
+            };
+            if is_current_boot {
                 unresolved_current_boot_tx_ids.push(tx_id);
             } else {
                 unresolved_prior_boot_tx_ids.push(tx_id);
@@ -651,6 +674,7 @@ impl TxJournal {
             let mut writer = BufWriter::new(tmp);
             let mut entry_buf = Vec::with_capacity(256);
             let mut line_buf = Vec::with_capacity(320);
+            let mut written_bytes: usize = 0;
             for (tx_id, entry) in &report.valid_entries {
                 let keep = retain.contains(tx_id)
                     || (retain_applied_only_tx == Some(*tx_id)
@@ -666,6 +690,15 @@ impl TxJournal {
                         &mut entry_buf,
                         &mut line_buf,
                     )?;
+                    written_bytes = written_bytes.saturating_add(line_buf.len());
+                    if written_bytes > MAX_JOURNAL_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "TxJournal compact output ({written_bytes} bytes) exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"
+                            ),
+                        ));
+                    }
                     writer.write_all(&line_buf)?;
                 }
             }
@@ -679,6 +712,15 @@ impl TxJournal {
                     &mut entry_buf,
                     &mut line_buf,
                 )?;
+                written_bytes = written_bytes.saturating_add(line_buf.len());
+                if written_bytes > MAX_JOURNAL_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "TxJournal compact output ({written_bytes} bytes) exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"
+                        ),
+                    ));
+                }
                 writer.write_all(&line_buf)?;
             }
             let tmp = writer

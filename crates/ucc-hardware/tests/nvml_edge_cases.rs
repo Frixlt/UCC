@@ -376,3 +376,283 @@ fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
         "must not call nvmlDeviceGetCount_v2 when another dGPU is suspended"
     );
 }
+
+static W1_11_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static W1_11_NVAPI_NOBUS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static W1_11_NVAPI_BUS_0A_SO: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn compile_w1_11_nvml(dir: &Path) -> PathBuf {
+    let cached_bytes = W1_11_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src_path = cache_dir.path().join("w1_11_nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let c_code = r#"
+#include <stdio.h>
+#include <string.h>
+
+unsigned int nvmlInit_v2(void) { return 0; }
+unsigned int nvmlShutdown(void) { return 0; }
+unsigned int nvmlDeviceGetCount_v2(unsigned int *count) { *count = 1; return 0; }
+unsigned int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) {
+    (void)idx; *dev = (void *)0x1; return 0;
+}
+unsigned int nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, void **dev) {
+    (void)pciBusId; *dev = (void *)0x1; return 0;
+}
+unsigned int nvmlDeviceGetName(void *dev, char *name, unsigned int len) {
+    (void)dev; snprintf(name, len, "MockGPU"); return 0;
+}
+unsigned int nvmlDeviceGetTemperature(void *dev, unsigned int sensor, unsigned int *temp) {
+    (void)dev; (void)sensor; *temp = 45; return 0;
+}
+unsigned int nvmlDeviceGetPowerUsage(void *dev, unsigned int *power) {
+    (void)dev; *power = 20000; return 0;
+}
+unsigned int nvmlDeviceGetPowerManagementLimitConstraints(void *dev, unsigned int *min_l, unsigned int *max_l) {
+    (void)dev; *min_l = 15000; *max_l = 150000; return 0;
+}
+unsigned int nvmlDeviceGetPowerManagementLimit(void *dev, unsigned int *limit) {
+    (void)dev; *limit = 100000; return 0;
+}
+unsigned int nvmlDeviceSetPowerManagementLimit(void *dev, unsigned int limit) {
+    (void)dev; (void)limit; return 0;
+}
+unsigned int nvmlDeviceGetEnforcedPowerLimit(void *dev, unsigned int *limit) {
+    (void)dev; *limit = 100000; return 0;
+}
+unsigned int nvmlDeviceGetMemoryInfo(void *dev, void *mem) {
+    (void)dev; memset(mem, 0, 24); return 0;
+}
+unsigned int nvmlDeviceGetUtilizationRates(void *dev, void *util) {
+    (void)dev; memset(util, 0, 8); return 0;
+}
+"#;
+        fs::write(&src_path, c_code).unwrap();
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile w1_11_nvml.c");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let so_path = dir.join("libnvidia-ml.so.1");
+    write_cached_so(&so_path, cached_bytes);
+    so_path
+}
+
+fn compile_w1_11_nvapi_nobus(dir: &Path) -> PathBuf {
+    let cached_bytes = W1_11_NVAPI_NOBUS_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src_path = cache_dir.path().join("w1_11_nvapi_nobus.c");
+        let so_path = cache_dir.path().join("mock_nvapi_nobus.so");
+        let c_code = r#"
+#include <stdint.h>
+typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
+static int fake_gpu;
+int32_t init_fn(void) { return 0; }
+int32_t unload_fn(void) { return 0; }
+int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
+int32_t volt_fn(void *h, NvApiVoltage *v) { (void)h; v->valueUv = 925000; return 0; }
+void *nvapi_QueryInterface(uint32_t id) {
+    if (id == 0x0150E828U) return (void *)init_fn;
+    if (id == 0xD22BDD7EU) return (void *)unload_fn;
+    if (id == 0xE5AC921FU) return (void *)enum_fn;
+    if (id == 0x465F9BCFU) return (void *)volt_fn;
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_code).unwrap();
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile w1_11_nvapi_nobus.c");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let so_path = dir.join("mock_nvapi_nobus.so");
+    write_cached_so(&so_path, cached_bytes);
+    so_path
+}
+
+fn compile_w1_11_nvapi_bus_0a(dir: &Path) -> PathBuf {
+    let cached_bytes = W1_11_NVAPI_BUS_0A_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src_path = cache_dir.path().join("w1_11_nvapi_bus_0a.c");
+        let so_path = cache_dir.path().join("mock_nvapi_bus_0a.so");
+        let c_code = r#"
+#include <stdint.h>
+typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
+static int fake_gpu;
+int32_t init_fn(void) { return 0; }
+int32_t unload_fn(void) { return 0; }
+int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
+int32_t bus_fn(void *h, uint32_t *v) { (void)h; *v = 0x0A; return 0; }
+int32_t slot_fn(void *h, uint32_t *v) { (void)h; *v = 0x00; return 0; }
+int32_t volt_fn(void *h, NvApiVoltage *v) { (void)h; v->valueUv = 910000; return 0; }
+void *nvapi_QueryInterface(uint32_t id) {
+    if (id == 0x0150E828U) return (void *)init_fn;
+    if (id == 0xD22BDD7EU) return (void *)unload_fn;
+    if (id == 0xE5AC921FU) return (void *)enum_fn;
+    if (id == 0x1BE0B8E5U) return (void *)bus_fn;
+    if (id == 0x2A0A350FU) return (void *)slot_fn;
+    if (id == 0x465F9BCFU) return (void *)volt_fn;
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_code).unwrap();
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile w1_11_nvapi_bus_0a.c");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let so_path = dir.join("mock_nvapi_bus_0a.so");
+    write_cached_so(&so_path, cached_bytes);
+    so_path
+}
+
+#[test]
+fn windows_probe_multi_gpu_init_disables_unverified_nvapi_fallback() {
+    use std::sync::Arc;
+    use ucc_hardware::nvml::{
+        GpuRuntimeStatus, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
+    };
+
+    struct DynamicWindowsProbe {
+        entries: Mutex<Vec<WindowsGpuPowerEntry>>,
+    }
+    impl WindowsD3ColdProbe for DynamicWindowsProbe {
+        fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+            Ok(self.entries.lock().unwrap().clone())
+        }
+    }
+
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let lib_dir = tempfile::tempdir().unwrap();
+    let nvml_so = compile_w1_11_nvml(lib_dir.path());
+    let nvapi_so = compile_w1_11_nvapi_nobus(lib_dir.path());
+
+    // Start with 2 active GPUs via Windows probe so initial_bdfs records multi-GPU topology.
+    let probe = Arc::new(DynamicWindowsProbe {
+        entries: Mutex::new(vec![
+            WindowsGpuPowerEntry {
+                bdf: "0000:01:00.0".to_string(),
+                status: GpuRuntimeStatus::Active,
+            },
+            WindowsGpuPowerEntry {
+                bdf: "0000:02:00.0".to_string(),
+                status: GpuRuntimeStatus::Active,
+            },
+        ]),
+    });
+    let guard = NvidiaPowerGuard::with_windows_probe(Arc::clone(&probe) as _);
+    let wrapper =
+        unsafe { NvmlWrapper::with_library_paths(guard, &nvml_so, Some(&nvapi_so)) }.unwrap();
+
+    // Even if only 1 GPU remains later, unverified NvAPI fallback must stay disabled.
+    *probe.entries.lock().unwrap() = vec![WindowsGpuPowerEntry {
+        bdf: "0000:01:00.0".to_string(),
+        status: GpuRuntimeStatus::Active,
+    }];
+    let snap = wrapper.get_telemetry_snapshot(0).unwrap();
+    assert_eq!(
+        snap.core_voltage_mv, None,
+        "multi-GPU Windows probe init must disable unverified NvAPI voltage fallback"
+    );
+}
+
+#[test]
+fn windows_probe_mixed_case_bdf_preserves_nvapi_voltage_binding() {
+    use std::sync::Arc;
+    use ucc_hardware::nvml::{
+        GpuRuntimeStatus, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
+    };
+
+    struct DynamicWindowsProbe {
+        entries: Mutex<Vec<WindowsGpuPowerEntry>>,
+    }
+    impl WindowsD3ColdProbe for DynamicWindowsProbe {
+        fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+            Ok(self.entries.lock().unwrap().clone())
+        }
+    }
+
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let lib_dir = tempfile::tempdir().unwrap();
+    let nvml_so = compile_w1_11_nvml(lib_dir.path());
+    let nvapi_bus_so = compile_w1_11_nvapi_bus_0a(lib_dir.path());
+    let nvapi_nobus_so = compile_w1_11_nvapi_nobus(lib_dir.path());
+
+    // 1. Bus/slot-verified NvAPI path: init with uppercase "0000:0A:00.0", query with lowercase "0000:0a:00.0".
+    let probe_bus = Arc::new(DynamicWindowsProbe {
+        entries: Mutex::new(vec![WindowsGpuPowerEntry {
+            bdf: "0000:0A:00.0".to_string(),
+            status: GpuRuntimeStatus::Active,
+        }]),
+    });
+    let wrapper_bus = unsafe {
+        NvmlWrapper::with_library_paths(
+            NvidiaPowerGuard::with_windows_probe(Arc::clone(&probe_bus) as _),
+            &nvml_so,
+            Some(&nvapi_bus_so),
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        wrapper_bus
+            .get_telemetry_snapshot(0)
+            .unwrap()
+            .core_voltage_mv,
+        Some(910)
+    );
+    *probe_bus.entries.lock().unwrap() = vec![WindowsGpuPowerEntry {
+        bdf: "0000:0a:00.0".to_string(),
+        status: GpuRuntimeStatus::Active,
+    }];
+    assert_eq!(
+        wrapper_bus
+            .get_telemetry_snapshot(0)
+            .unwrap()
+            .core_voltage_mv,
+        Some(910),
+        "mixed-case hex BDF must not poison verified bus/slot owner"
+    );
+
+    // 2. Unverified single-GPU NvAPI fallback: init with uppercase "0000:0A:00.0", query with lowercase "0000:0a:00.0".
+    let probe_nobus = Arc::new(DynamicWindowsProbe {
+        entries: Mutex::new(vec![WindowsGpuPowerEntry {
+            bdf: "0000:0A:00.0".to_string(),
+            status: GpuRuntimeStatus::Active,
+        }]),
+    });
+    let wrapper_nobus = unsafe {
+        NvmlWrapper::with_library_paths(
+            NvidiaPowerGuard::with_windows_probe(Arc::clone(&probe_nobus) as _),
+            &nvml_so,
+            Some(&nvapi_nobus_so),
+        )
+    }
+    .unwrap();
+    *probe_nobus.entries.lock().unwrap() = vec![WindowsGpuPowerEntry {
+        bdf: "0000:0a:00.0".to_string(),
+        status: GpuRuntimeStatus::Active,
+    }];
+    assert_eq!(
+        wrapper_nobus
+            .get_telemetry_snapshot(0)
+            .unwrap()
+            .core_voltage_mv,
+        Some(925),
+        "mixed-case hex BDF must not disable single-GPU unverified NvAPI binding"
+    );
+}

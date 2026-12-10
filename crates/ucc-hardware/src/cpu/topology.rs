@@ -34,12 +34,14 @@ pub struct CpuTopology {
     sysfs: SysfsRoot,
     is_production: bool,
     cache: HashMap<u32, CachedCoreInfo>,
+    #[cfg(test)]
+    force_unprobed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct CachedCoreInfo {
     core_type: String,
-    physical_core: u32,
+    physical_core: Option<u32>,
     siblings: String,
     probed: bool,
 }
@@ -65,6 +67,8 @@ impl CpuTopology {
             sysfs,
             is_production,
             cache: HashMap::new(),
+            #[cfg(test)]
+            force_unprobed: false,
         }
     }
 
@@ -86,12 +90,15 @@ impl CpuTopology {
         let mut result = Vec::new();
 
         // Read present cores (fallback to possible if present is unavailable)
-        let present_ids = self
-            .read_id_list("present")
-            .or_else(|| self.read_id_list("possible"))
-            .unwrap_or_default();
+        let (present_ids, from_possible) = match self.read_id_list("present") {
+            Some(ids) => (ids, false),
+            None => (self.read_id_list("possible").unwrap_or_default(), true),
+        };
 
         for id in present_ids {
+            if from_possible && !self.root_path.join(format!("cpu{id}")).is_dir() {
+                continue;
+            }
             let (hotplug, online) = match self.read_node(&format!("cpu{id}/online")) {
                 Ok(content) => (true, parse_bool_str(&content).unwrap_or(false)),
                 Err(SysfsError::NotFound(_)) => (false, true),
@@ -100,7 +107,7 @@ impl CpuTopology {
 
             let already_probed = self.cache.get(&id).is_some_and(|c| c.probed);
             let probed_type = if online && !already_probed {
-                Some(self.probe_core_type(id))
+                self.probe_core_type(id)
             } else {
                 None
             };
@@ -123,8 +130,16 @@ impl CpuTopology {
             let cached = self.cache.entry(id).or_default();
 
             if online {
-                cached.physical_core = core_id_val.unwrap_or(id);
-                cached.siblings = siblings_val.unwrap_or_else(|| id.to_string());
+                if let Some(cid) = core_id_val {
+                    cached.physical_core = Some(cid);
+                } else if cached.physical_core.is_none() {
+                    cached.physical_core = Some(id);
+                }
+                if let Some(sib) = siblings_val {
+                    cached.siblings = sib;
+                } else if cached.siblings.is_empty() {
+                    cached.siblings = id.to_string();
+                }
                 if let Some(t) = probed_type {
                     cached.core_type = t;
                     cached.probed = true;
@@ -137,12 +152,7 @@ impl CpuTopology {
                 cached.core_type.clone()
             };
 
-            let physical_core =
-                if cached.physical_core != 0 || cached.probed || !cached.core_type.is_empty() {
-                    cached.physical_core
-                } else {
-                    id
-                };
+            let physical_core = cached.physical_core.unwrap_or(id);
 
             let siblings = if cached.siblings.is_empty() {
                 id.to_string()
@@ -172,10 +182,15 @@ impl CpuTopology {
     /// Probe core type (P or E) for an online core using CPUID leaf 0x1A with an affinity guard.
     ///
     /// Never touches thread affinity or CPUID if running against a fake root path (fixtures).
-    fn probe_core_type(&self, id: u32) -> String {
+    /// Returns `None` on transient OS affinity errors so subsequent reads retry probing (`W10-09`).
+    fn probe_core_type(&self, id: u32) -> Option<String> {
+        #[cfg(test)]
+        if self.force_unprobed {
+            return None;
+        }
         // Safe guard: only probe real sysfs
         if self.root_path != Path::new("/sys/devices/system/cpu") {
-            return "unknown".to_string();
+            return Some("unknown".to_string());
         }
 
         probe_core_type_cpuid(id)
@@ -205,25 +220,25 @@ fn parse_bool_str(content: &str) -> Option<bool> {
 
 /// Probes core type (P or E) using CPUID leaf 0x1A while preserving thread affinity.
 #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-fn probe_core_type_cpuid(id: u32) -> String {
+fn probe_core_type_cpuid(id: u32) -> Option<String> {
     if id >= libc::CPU_SETSIZE as u32 {
-        return "unknown".to_string();
+        return Some("unknown".to_string());
     }
 
     unsafe {
         let mut original: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut original) != 0 {
-            return "unknown".to_string();
+            return None;
         }
         if !libc::CPU_ISSET(id as usize, &original) {
-            return "unknown".to_string();
+            return None;
         }
 
         let mut selected: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut selected);
         libc::CPU_SET(id as usize, &mut selected);
         if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &selected) != 0 {
-            return "unknown".to_string();
+            return None;
         }
 
         // RAII affinity guard ensuring original mask is restored even on early exit
@@ -268,14 +283,54 @@ fn probe_core_type_cpuid(id: u32) -> String {
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut check) != 0
             || !libc::CPU_EQUAL(&check, &original)
         {
-            return "unknown".to_string();
+            return None;
         }
 
-        core_type.to_string()
+        Some(core_type.to_string())
     }
 }
 
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
-fn probe_core_type_cpuid(_id: u32) -> String {
-    "unknown".to_string()
+fn probe_core_type_cpuid(_id: u32) -> Option<String> {
+    Some("unknown".to_string())
+}
+
+#[cfg(test)]
+mod w11_04_tests {
+    use super::*;
+
+    #[test]
+    fn w11_04_smt_sibling_of_physical_core_zero_preserves_core_id_when_unprobed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("present"), "0-1\n").unwrap();
+        std::fs::create_dir_all(root.join("cpu0/topology")).unwrap();
+        std::fs::write(root.join("cpu0/topology/core_id"), "0\n").unwrap();
+        std::fs::write(root.join("cpu0/topology/thread_siblings_list"), "0-1\n").unwrap();
+
+        std::fs::create_dir_all(root.join("cpu1/topology")).unwrap();
+        std::fs::write(root.join("cpu1/online"), "1\n").unwrap();
+        std::fs::write(root.join("cpu1/topology/core_id"), "0\n").unwrap();
+        std::fs::write(root.join("cpu1/topology/thread_siblings_list"), "0-1\n").unwrap();
+
+        let mut topo = CpuTopology::new(root);
+        topo.force_unprobed = true;
+        let infos = topo.read();
+        assert_eq!(infos.len(), 2);
+        assert!(
+            !topo.cache[&1].probed,
+            "cpu1 must remain unprobed when probe_core_type returns None"
+        );
+        assert!(
+            topo.cache[&1].core_type.is_empty(),
+            "cpu1 cached core_type must remain empty"
+        );
+        assert_eq!(infos[0].id, 0);
+        assert_eq!(infos[0].physical_core, 0);
+        assert_eq!(infos[1].id, 1);
+        assert_eq!(
+            infos[1].physical_core, 0,
+            "SMT sibling cpu1 of physical core 0 must report physical_core == 0 even when unprobed"
+        );
+    }
 }

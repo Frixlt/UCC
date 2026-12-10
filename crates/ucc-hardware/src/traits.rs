@@ -326,7 +326,7 @@ impl ScopedSysfs {
 
     fn normalize<'a>(&self, path: &'a Path) -> &'a Path {
         let root_path = self.root.root_path();
-        if root_path != Path::new("/") {
+        if !self.root.is_production() {
             if let Ok(rel) = path.strip_prefix(root_path) {
                 return rel;
             }
@@ -368,7 +368,7 @@ impl Sysfs for ScopedSysfs {
     }
 
     fn is_host_sysfs(&self) -> bool {
-        self.root.root_path() == Path::new("/")
+        self.root.is_production()
     }
 }
 
@@ -701,15 +701,73 @@ pub trait ProcessRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error>;
 }
 
+/// Default allowlist of trusted absolute executable paths for [`RealProcessRunner`],
+/// synchronized with `devices::controller`.
+pub const DEFAULT_TRUSTED_PROCESS_ALLOWLIST: &[&str] = &[
+    "/usr/bin/nvidia-smi",
+    "/usr/sbin/nvidia-smi",
+    "/bin/nvidia-smi",
+    "/run/current-system/sw/bin/nvidia-smi",
+    "/usr/bin/systemctl",
+    "/bin/systemctl",
+    "/run/current-system/sw/bin/systemctl",
+    "/usr/bin/iw",
+    "/usr/sbin/iw",
+    "/sbin/iw",
+    "/run/current-system/sw/bin/iw",
+    "/run/current-system/sw/sbin/iw",
+];
+
 /// Production implementation of `ProcessRunner` using `std::process::Command`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealProcessRunner;
+///
+/// Only absolute paths present in the configured allowlist are permitted; there is
+/// no open allow-all default.
+#[derive(Debug, Clone, Copy)]
+pub struct RealProcessRunner {
+    allowlist: &'static [&'static str],
+}
+
+impl Default for RealProcessRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealProcessRunner {
+    /// Creates a `RealProcessRunner` using [`DEFAULT_TRUSTED_PROCESS_ALLOWLIST`].
+    pub const fn new() -> Self {
+        Self {
+            allowlist: DEFAULT_TRUSTED_PROCESS_ALLOWLIST,
+        }
+    }
+
+    /// Creates a `RealProcessRunner` restricted to an explicit allowlist of trusted absolute paths.
+    pub const fn with_allowlist(allowlist: &'static [&'static str]) -> Self {
+        Self { allowlist }
+    }
+
+    fn validate_program(&self, program: &str) -> Result<(), std::io::Error> {
+        if !std::path::Path::new(program).is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("program path must be absolute: {program}"),
+            ));
+        }
+        if !self.allowlist.contains(&program) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("program path is not in trusted allowlist: {program}"),
+            ));
+        }
+        Ok(())
+    }
+}
 
 const REAL_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[cfg(not(unix))]
-fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let mut eintr_retries = 0usize;
@@ -730,25 +788,60 @@ fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
                 eintr_retries += 1;
                 continue;
             }
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
-    out
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn kill_child_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as libc::pid_t),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 fn terminate_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid as libc::pid_t),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-    }
+    kill_child_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn cleanup_child_tree_for_status(child: &mut std::process::Child, status_reaped: bool) {
+    if status_reaped {
+        kill_child_process_group(child.id());
+    } else {
+        terminate_child_tree(child);
+    }
+}
+
+#[cfg(unix)]
+fn handle_poll_result<F>(
+    poll_rc: libc::c_int,
+    last_os_error: F,
+    eintr_retries: &mut usize,
+    max_eintr_retries: usize,
+) -> std::io::Result<()>
+where
+    F: FnOnce() -> std::io::Error,
+{
+    if poll_rc >= 0 {
+        *eintr_retries = 0;
+        return Ok(());
+    }
+    let err = last_os_error();
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        *eintr_retries += 1;
+        if *eintr_retries <= max_eintr_retries {
+            return Ok(());
+        }
+    }
+    Err(err)
 }
 
 /// Default maximum consecutive `EINTR` retries across native OS I/O seams (`A1-RC-005`).
@@ -776,6 +869,57 @@ where
     ))
 }
 
+/// Reads from `reader` into `buf` up to `max_bytes.saturating_add(1)` bytes so callers can
+/// detect payloads exceeding `max_bytes`, retrying each individual `read()` call on
+/// `ErrorKind::Interrupted` at most `max_eintr_retries` times via [`retry_eintr_bounded`].
+///
+/// Returns the total number of bytes appended to `buf`.
+pub fn read_to_end_bounded_eintr<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    max_eintr_retries: usize,
+) -> std::io::Result<usize> {
+    let limit = max_bytes.saturating_add(1);
+    let mut total_read = 0usize;
+    let mut chunk = [0u8; 4096];
+    while total_read < limit {
+        let to_read = (limit - total_read).min(chunk.len());
+        let n = retry_eintr_bounded(max_eintr_retries, || reader.read(&mut chunk[..to_read]))?;
+        if n == 0 {
+            break;
+        }
+        let n = n.min(to_read);
+        buf.extend_from_slice(&chunk[..n]);
+        total_read += n;
+    }
+    Ok(total_read)
+}
+
+/// Writes the entire `data` slice to `writer`, retrying each individual `write()` call on
+/// `ErrorKind::Interrupted` at most `max_eintr_retries` times via [`retry_eintr_bounded`].
+///
+/// Returns `ErrorKind::WriteZero` if the underlying writer returns `Ok(0)` before all bytes
+/// are written.
+pub fn write_all_bounded_eintr<W: std::io::Write>(
+    writer: &mut W,
+    mut data: &[u8],
+    max_eintr_retries: usize,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let written = retry_eintr_bounded(max_eintr_retries, || writer.write(data))?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        let advance = written.min(data.len());
+        data = &data[advance..];
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
     // SAFETY: `fcntl(F_GETFL)` and `fcntl(F_SETFL)` operate on a valid pipe descriptor owned by
@@ -793,13 +937,23 @@ fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<u8>, cap: usize) {
+fn drain_nonblocking_pipe<R: std::io::Read>(
+    pipe: &mut Option<R>,
+    out: &mut Vec<u8>,
+    cap: usize,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    const MAX_CHUNKS_PER_DRAIN: usize = 64;
     let Some(reader) = pipe.as_mut() else {
-        return;
+        return Ok(());
     };
     let mut buf = [0u8; 4096];
     let mut eintr_retries = 0usize;
+    let mut chunks = 0usize;
     loop {
+        if chunks >= MAX_CHUNKS_PER_DRAIN || RealClock::monotonic_now() >= deadline {
+            break;
+        }
         match reader.read(&mut buf) {
             Ok(0) => {
                 *pipe = None;
@@ -807,6 +961,7 @@ fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<
             }
             Ok(n) => {
                 eintr_retries = 0;
+                chunks += 1;
                 if out.len() < cap {
                     let take = n.min(cap - out.len());
                     out.extend_from_slice(&buf[..take]);
@@ -820,12 +975,13 @@ fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(_) => {
+            Err(e) => {
                 *pipe = None;
-                break;
+                return Err(e);
             }
         }
     }
+    Ok(())
 }
 
 impl ProcessRunner for RealProcessRunner {
@@ -834,12 +990,7 @@ impl ProcessRunner for RealProcessRunner {
         use std::os::unix::io::AsRawFd;
         use std::os::unix::process::CommandExt;
 
-        if !std::path::Path::new(program).is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("program path must be absolute: {program}"),
-            ));
-        }
+        self.validate_program(program)?;
         let mut cmd = std::process::Command::new(program);
         cmd.env_clear()
             .args(args)
@@ -869,25 +1020,54 @@ impl ProcessRunner for RealProcessRunner {
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let mut status = None;
+        let mut wait_eintr_retries = 0usize;
+        let mut poll_eintr_retries = 0usize;
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
 
         loop {
-            drain_nonblocking_pipe(
+            if let Err(e) = drain_nonblocking_pipe(
                 &mut stdout_pipe,
                 &mut stdout_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
-            );
-            drain_nonblocking_pipe(
+                deadline,
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(e);
+            }
+            if let Err(e) = drain_nonblocking_pipe(
                 &mut stderr_pipe,
                 &mut stderr_bytes,
                 REAL_PROCESS_MAX_OUTPUT_BYTES,
-            );
+                deadline,
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(e);
+            }
 
+            let mut wait_interrupted = false;
             if status.is_none() {
                 match child.try_wait() {
-                    Ok(Some(st)) => status = Some(st),
-                    Ok(None) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Some(st)) => {
+                        wait_eintr_retries = 0;
+                        status = Some(st);
+                    }
+                    Ok(None) => {
+                        wait_eintr_retries = 0;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        wait_eintr_retries += 1;
+                        if wait_eintr_retries > DEFAULT_MAX_EINTR_RETRIES {
+                            drop(stdout_pipe);
+                            drop(stderr_pipe);
+                            terminate_child_tree(&mut child);
+                            return Err(e);
+                        }
+                        wait_interrupted = true;
+                    }
                     Err(e) => {
                         drop(stdout_pipe);
                         drop(stderr_pipe);
@@ -905,17 +1085,7 @@ impl ProcessRunner for RealProcessRunner {
             if now >= deadline {
                 drop(stdout_pipe);
                 drop(stderr_pipe);
-                if status.is_none() {
-                    terminate_child_tree(&mut child);
-                } else {
-                    let pid = child.id();
-                    if pid > 0 && pid <= i32::MAX as u32 {
-                        let _ = nix::sys::signal::killpg(
-                            nix::unistd::Pid::from_raw(pid as libc::pid_t),
-                            nix::sys::signal::Signal::SIGKILL,
-                        );
-                    }
-                }
+                cleanup_child_tree_for_status(&mut child, status.is_some());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -923,6 +1093,10 @@ impl ProcessRunner for RealProcessRunner {
                         REAL_PROCESS_TIMEOUT.as_secs()
                     ),
                 ));
+            }
+
+            if wait_interrupted {
+                continue;
             }
 
             let remaining_ms = (deadline - now).as_millis().min(20) as libc::c_int;
@@ -940,16 +1114,16 @@ impl ProcessRunner for RealProcessRunner {
             ];
             let poll_rc =
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, remaining_ms) };
-            if poll_rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    if status.is_none() {
-                        terminate_child_tree(&mut child);
-                    }
-                    return Err(err);
-                }
+            if let Err(err) = handle_poll_result(
+                poll_rc,
+                std::io::Error::last_os_error,
+                &mut poll_eintr_retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            ) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                cleanup_child_tree_for_status(&mut child, status.is_some());
+                return Err(err);
             }
         }
 
@@ -967,12 +1141,7 @@ impl ProcessRunner for RealProcessRunner {
 
     #[cfg(not(unix))]
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
-        if !std::path::Path::new(program).is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("program path must be absolute: {program}"),
-            ));
-        }
+        self.validate_program(program)?;
         let mut child = std::process::Command::new(program)
             .env_clear()
             .args(args)
@@ -995,21 +1164,41 @@ impl ProcessRunner for RealProcessRunner {
         }
 
         let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
+        let mut wait_eintr_retries = 0usize;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if RealClock::monotonic_now() >= deadline => {
-                    terminate_child_tree(&mut child);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "process timed out after {}s: {program}",
-                            REAL_PROCESS_TIMEOUT.as_secs()
-                        ),
-                    ));
+                Ok(None) => {
+                    wait_eintr_retries = 0;
+                    if RealClock::monotonic_now() >= deadline {
+                        terminate_child_tree(&mut child);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "process timed out after {}s: {program}",
+                                REAL_PROCESS_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    wait_eintr_retries += 1;
+                    if wait_eintr_retries > DEFAULT_MAX_EINTR_RETRIES {
+                        terminate_child_tree(&mut child);
+                        return Err(e);
+                    }
+                    if RealClock::monotonic_now() >= deadline {
+                        terminate_child_tree(&mut child);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "process timed out after {}s: {program}",
+                                REAL_PROCESS_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                }
                 Err(e) => {
                     terminate_child_tree(&mut child);
                     return Err(e);
@@ -1026,7 +1215,7 @@ impl ProcessRunner for RealProcessRunner {
                     REAL_PROCESS_TIMEOUT.as_secs()
                 ),
             )
-        })?;
+        })??;
         let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
         let stderr_bytes = stderr_rx.recv_timeout(rem).map_err(|_| {
             std::io::Error::new(
@@ -1036,7 +1225,7 @@ impl ProcessRunner for RealProcessRunner {
                     REAL_PROCESS_TIMEOUT.as_secs()
                 ),
             )
-        })?;
+        })??;
 
         Ok(ProcessOutput {
             status_code: status.code().unwrap_or(-1),
@@ -1594,5 +1783,299 @@ mod tests {
         assert_eq!(clock.awake_now(), u64::MAX);
         assert_eq!(clock.boot_time_ns(), u64::MAX);
         assert_ne!(fallback_incarnation_id(), [0u8; 16]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_poll_result_bounds_eintr_and_fails_fast_on_non_eintr() {
+        let mut retries = 0usize;
+
+        for _ in 0..DEFAULT_MAX_EINTR_RETRIES {
+            handle_poll_result(
+                -1,
+                || std::io::Error::from(std::io::ErrorKind::Interrupted),
+                &mut retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            )
+            .expect("EINTR within retry budget should retry");
+        }
+        assert_eq!(retries, DEFAULT_MAX_EINTR_RETRIES);
+
+        // A successful poll resets the consecutive EINTR counter.
+        handle_poll_result(
+            0,
+            || std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect("non-negative poll rc resets retries");
+        assert_eq!(retries, 0);
+
+        for _ in 0..DEFAULT_MAX_EINTR_RETRIES {
+            handle_poll_result(
+                -1,
+                || std::io::Error::from(std::io::ErrorKind::Interrupted),
+                &mut retries,
+                DEFAULT_MAX_EINTR_RETRIES,
+            )
+            .expect("EINTR within retry budget should retry");
+        }
+        let err = handle_poll_result(
+            -1,
+            || std::io::Error::from(std::io::ErrorKind::Interrupted),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect_err("exceeding EINTR budget must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+        // Non-EINTR errors fail immediately without consuming retry budget.
+        retries = 0;
+        let err = handle_poll_result(
+            -1,
+            || std::io::Error::from_raw_os_error(libc::EBADF),
+            &mut retries,
+            DEFAULT_MAX_EINTR_RETRIES,
+        )
+        .expect_err("non-EINTR error must fail immediately");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(retries, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_child_tree_for_status_kills_process_group_even_after_leader_reaped() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn process group leader");
+
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut pid_buf = String::new();
+        // Wait for the leader to exit while grandchild stays alive in the same process group.
+        let status = child.wait().expect("reap leader");
+        assert!(status.success());
+
+        stdout
+            .read_to_string(&mut pid_buf)
+            .expect("read grandchild pid from leader stdout");
+        let grandchild_pid: libc::pid_t = pid_buf
+            .trim()
+            .parse()
+            .expect("shell must print grandchild pid");
+        let gc = nix::unistd::Pid::from_raw(grandchild_pid);
+
+        // Verify grandchild is alive before cleanup.
+        assert!(
+            nix::sys::signal::kill(gc, None).is_ok(),
+            "grandchild should still be alive after leader exited"
+        );
+
+        cleanup_child_tree_for_status(&mut child, true);
+
+        let deadline = RealClock::monotonic_now() + Duration::from_secs(2);
+        let terminated = loop {
+            match nix::sys::signal::kill(gc, None) {
+                Err(nix::errno::Errno::ESRCH) => break true,
+                _ => {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(stat) =
+                        std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"))
+                    {
+                        if stat
+                            .rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            == Some("Z")
+                        {
+                            break true;
+                        }
+                    }
+                }
+            }
+            if RealClock::monotonic_now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            terminated,
+            "cleanup_child_tree_for_status must kill process group even when leader was already reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_nonblocking_pipe_respects_chunk_limit_and_deadline() {
+        struct InfiniteReader {
+            reads: usize,
+        }
+        impl std::io::Read for InfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+
+        let mut pipe = Some(InfiniteReader { reads: 0 });
+        let mut out = Vec::new();
+        let future_deadline = RealClock::monotonic_now() + Duration::from_secs(30);
+        drain_nonblocking_pipe(&mut pipe, &mut out, 8192, future_deadline)
+            .expect("chunk cap stop must return Ok");
+        assert!(
+            pipe.is_some(),
+            "pipe must remain open when chunk cap is hit"
+        );
+        assert_eq!(out.len(), 8192, "output must stay capped at cap");
+        assert_eq!(
+            pipe.as_ref().unwrap().reads,
+            64,
+            "drain_nonblocking_pipe must stop after MAX_CHUNKS_PER_DRAIN reads"
+        );
+
+        let mut expired_pipe = Some(InfiniteReader { reads: 0 });
+        let mut expired_out = Vec::new();
+        let expired_deadline = RealClock::monotonic_now();
+        drain_nonblocking_pipe(&mut expired_pipe, &mut expired_out, 8192, expired_deadline)
+            .expect("deadline stop must return Ok");
+        assert!(expired_pipe.is_some());
+        assert!(expired_out.is_empty());
+        assert_eq!(
+            expired_pipe.as_ref().unwrap().reads,
+            0,
+            "drain_nonblocking_pipe must stop immediately when deadline is reached"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w5_10_drain_nonblocking_pipe_fails_closed_on_read_error_and_eintr_exhaustion() {
+        struct ErrorReader {
+            kind: std::io::ErrorKind,
+            reads: usize,
+        }
+        impl std::io::Read for ErrorReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                Err(std::io::Error::new(self.kind, "simulated read failure"))
+            }
+        }
+
+        let deadline = RealClock::monotonic_now() + Duration::from_secs(30);
+
+        // Non-WouldBlock I/O error must clear pipe and propagate Err.
+        let mut io_err_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::BrokenPipe,
+            reads: 0,
+        });
+        let mut out = Vec::new();
+        let err = drain_nonblocking_pipe(&mut io_err_pipe, &mut out, 8192, deadline)
+            .expect_err("non-WouldBlock read error must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(io_err_pipe.is_none());
+
+        // Exhausting DEFAULT_MAX_EINTR_RETRIES consecutive EINTR errors must clear pipe and return Interrupted.
+        let mut eintr_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::Interrupted,
+            reads: 0,
+        });
+        let err = drain_nonblocking_pipe(&mut eintr_pipe, &mut out, 8192, deadline)
+            .expect_err("exhausted EINTR retries must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(eintr_pipe.is_none());
+
+        // WouldBlock must keep pipe open and return Ok(()).
+        let mut wb_pipe = Some(ErrorReader {
+            kind: std::io::ErrorKind::WouldBlock,
+            reads: 0,
+        });
+        drain_nonblocking_pipe(&mut wb_pipe, &mut out, 8192, deadline)
+            .expect("WouldBlock must not fail");
+        assert!(wb_pipe.is_some());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn w5_10_read_bounded_stream_propagates_read_error_and_eintr_exhaustion() {
+        struct ErrorReader {
+            kind: std::io::ErrorKind,
+        }
+        impl std::io::Read for ErrorReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.kind, "simulated read failure"))
+            }
+        }
+
+        let err = read_bounded_stream(
+            ErrorReader {
+                kind: std::io::ErrorKind::BrokenPipe,
+            },
+            1024,
+        )
+        .expect_err("read error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let err = read_bounded_stream(
+            ErrorReader {
+                kind: std::io::ErrorKind::Interrupted,
+            },
+            1024,
+        )
+        .expect_err("EINTR exhaustion must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w5_11_scoped_sysfs_detects_canonical_host_root_aliases() {
+        let alias = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom("/."));
+        assert!(
+            alias.is_host_sysfs(),
+            "ScopedSysfs rooted at '/.' must be treated as host sysfs"
+        );
+        let double_slash = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom("//"));
+        assert!(
+            double_slash.is_host_sysfs(),
+            "ScopedSysfs rooted at '//' must be treated as host sysfs"
+        );
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root_link = tmp.path().join("host_root_link");
+        std::os::unix::fs::symlink("/", &root_link).expect("symlink to /");
+        let symlink_root = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom(&root_link));
+        assert!(
+            symlink_root.is_host_sysfs(),
+            "ScopedSysfs over symlink to '/' must be treated as host sysfs"
+        );
+        assert_eq!(
+            symlink_root.normalize(Path::new("/sys")),
+            Path::new("/sys"),
+            "ScopedSysfs over symlink to '/' must preserve leading '/' on /sys"
+        );
+        assert_eq!(
+            symlink_root.normalize(Path::new("/proc/uptime")),
+            Path::new("/proc/uptime"),
+            "ScopedSysfs over symlink to '/' must preserve leading '/' on /proc"
+        );
+        if let Err(err) = symlink_root.read_dir(Path::new("/sys")) {
+            assert_ne!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "ScopedSysfs over symlink to '/' must not reject /sys with UnsafePath/PermissionDenied: {err}"
+            );
+        }
+        if Path::new("/sys").exists() {
+            assert!(
+                symlink_root.exists(Path::new("/sys")),
+                "ScopedSysfs over symlink to '/' must resolve /sys"
+            );
+        }
     }
 }

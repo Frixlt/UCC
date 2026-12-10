@@ -432,6 +432,7 @@ fn windows_hid_unframe_edge_cases_empty_single_and_nonzero_id() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "touches live Windows HID host devices"]
 fn open_best_lighting_transport_windows_smoke() {
     use ucc_lighting::open_best_lighting_transport;
 
@@ -439,6 +440,17 @@ fn open_best_lighting_transport_windows_smoke() {
         let transport = open_best_lighting_transport(prefer_hidraw);
         let _ = transport.detect_keyboard().expect("detect_keyboard smoke");
         let _ = transport.detect_lightbar().expect("detect_lightbar smoke");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn open_best_lighting_transport_windows_constructs_without_host_io() {
+    use ucc_lighting::open_best_lighting_transport;
+
+    for prefer_hidraw in [true, false] {
+        let transport: Arc<dyn LightingTransport> = open_best_lighting_transport(prefer_hidraw);
+        assert_eq!(Arc::strong_count(&transport), 1);
     }
 }
 
