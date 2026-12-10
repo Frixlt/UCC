@@ -19,8 +19,6 @@ pub(super) struct NvmlPowerCache {
 }
 
 impl LiveUccdBackend {
-    /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
-    /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     /// Lazily retries `NvmlWrapper::new` (`UCC-14`) after startup deferred initialization due
     /// to `NvmlError::GpuSuspended` (D3cold). Because `NvmlWrapper::new` runs
     /// `check_pre_load_power_guard` before loading `libnvidia-ml.so`, retrying while the GPU is
@@ -113,6 +111,8 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
+    /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
         if let Some(nvml) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
@@ -397,7 +397,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return false;

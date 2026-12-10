@@ -833,7 +833,7 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
             || self.facade.is_profile_journal_blocked()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
         {
             return;
         }
@@ -844,7 +844,7 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
             || self.facade.is_profile_journal_blocked()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
         {
             self.set_lightbar_animating(false);
             return;
@@ -1310,7 +1310,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return false;
@@ -1333,7 +1333,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
             {
                 return false;
             }
@@ -1395,7 +1395,7 @@ impl LiveUccdBackend {
                 if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && self.facade.allows_mutation()
+                    && self.allows_runtime_mutation()
                 {
                     if let Some(ref snap) = prev_kb {
                         let (rb_ok, rb_blanked) = self.apply_keyboard_rollback_locked(
@@ -1442,7 +1442,7 @@ impl LiveUccdBackend {
                 if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
-                    && self.facade.allows_mutation()
+                    && self.allows_runtime_mutation()
                 {
                     lb.keyboard_changed();
                 }
@@ -1593,7 +1593,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
             {
                 lb.keyboard_changed();
             }
@@ -1716,7 +1716,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
                 return false;
@@ -1770,7 +1770,7 @@ impl LiveUccdBackend {
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
-                    && self.facade.allows_mutation()
+                    && self.allows_runtime_mutation()
                 {
                     let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                     let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
@@ -2064,7 +2064,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !self.facade.allows_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
             return false;
         }
         if json_str.len() > 1024 * 1024 {
@@ -2107,7 +2107,7 @@ impl LiveUccdBackend {
         if !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
-            && self.facade.allows_mutation()
+            && self.allows_runtime_mutation()
             && !self.facade.is_profile_journal_blocked()
             && self.power_devices.revision() == committed_pd_rev
         {
@@ -2124,7 +2124,7 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && !self.facade.is_profile_journal_blocked()
                 && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
                 && self.power_devices.revision() == committed_pd_rev
@@ -2157,7 +2157,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !self.facade.allows_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
             return false;
         }
         let scanned = self.power_devices.scan();

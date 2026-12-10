@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::UNIX_EPOCH;
 
@@ -189,6 +189,7 @@ pub struct PlatformP0SafetyPort {
     skip_hardware: bool,
     has_fan_control: bool,
     ran_fans_auto: AtomicBool,
+    ran_p0_port: AtomicBool,
     panicked: AtomicBool,
 }
 
@@ -204,6 +205,7 @@ impl PlatformP0SafetyPort {
             skip_hardware,
             has_fan_control,
             ran_fans_auto: AtomicBool::new(false),
+            ran_p0_port: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
         }
     }
@@ -211,6 +213,11 @@ impl PlatformP0SafetyPort {
     #[must_use]
     pub fn ran_fans_auto(&self) -> bool {
         self.ran_fans_auto.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn ran_p0_port(&self) -> bool {
+        self.ran_p0_port.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -239,6 +246,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
         if self.skip_hardware {
             return Ok(());
         }
+        self.ran_p0_port.store(true, Ordering::Release);
         self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)))
     }
 
@@ -246,6 +254,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
         if self.skip_hardware {
             return Ok(());
         }
+        self.ran_p0_port.store(true, Ordering::Release);
         self.run_guarded(true, || self.platform.set_mode_enable(enable))
     }
 
@@ -254,6 +263,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             self.ran_fans_auto.store(true, Ordering::Release);
             return Ok(());
         }
+        self.ran_p0_port.store(true, Ordering::Release);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.platform.set_fans_auto()
         })) {
@@ -360,8 +370,7 @@ struct FacadeAtomics {
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
-    dbus_watcher_state: AtomicU8,
-    dbus_watcher_epoch: AtomicU64,
+    dbus_watcher_state_epoch: AtomicU64,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -482,8 +491,9 @@ impl UccdFacade {
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
-                dbus_watcher_state: AtomicU8::new(DbusWatcherState::Unattached as u8),
-                dbus_watcher_epoch: AtomicU64::new(0),
+                dbus_watcher_state_epoch: AtomicU64::new(u64::from(
+                    DbusWatcherState::Unattached as u8,
+                )),
             },
         }
     }
@@ -592,44 +602,51 @@ impl UccdFacade {
         }
     }
 
-    /// Updates the D-Bus `NameOwnerChanged` watcher state (`UCC-27`, `R7`).
+    /// Updates the D-Bus `NameOwnerChanged` watcher state atomically with its monotonic
+    /// transition epoch (`UCC-27`, `R7`, `R4-P3`).
     pub fn set_dbus_watcher_state(&self, state: DbusWatcherState) {
-        let prev = self
-            .atomics
-            .dbus_watcher_state
-            .swap(state as u8, Ordering::SeqCst);
-        if prev != state as u8
-            || matches!(
-                state,
-                DbusWatcherState::Degraded | DbusWatcherState::Healthy
-            )
-        {
-            self.atomics
-                .dbus_watcher_epoch
-                .fetch_add(1, Ordering::SeqCst);
+        let next_state = u64::from(state as u8);
+        let mut packed = self.atomics.dbus_watcher_state_epoch.load(Ordering::SeqCst);
+        loop {
+            let prev_state = packed & 0b11;
+            let prev_epoch = packed >> 2;
+            let bump_epoch = prev_state != next_state
+                || matches!(
+                    state,
+                    DbusWatcherState::Degraded | DbusWatcherState::Healthy
+                );
+            let next_epoch = if bump_epoch {
+                prev_epoch.wrapping_add(1)
+            } else {
+                prev_epoch
+            };
+            let next_packed = (next_epoch << 2) | next_state;
+            match self.atomics.dbus_watcher_state_epoch.compare_exchange_weak(
+                packed,
+                next_packed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(cur) => packed = cur,
+            }
         }
     }
 
-    /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
+    /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`, `R4-P3`).
     #[must_use]
     pub fn dbus_watcher_state(&self) -> DbusWatcherState {
-        DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::Acquire))
+        let packed = self.atomics.dbus_watcher_state_epoch.load(Ordering::SeqCst);
+        DbusWatcherState::from_u8((packed & 0b11) as u8)
     }
 
-    /// Returns the current D-Bus watcher state paired with its monotonic transition epoch (`R7`).
+    /// Returns the current D-Bus watcher state paired with its monotonic transition epoch (`R7`, `R4-P3`).
     #[must_use]
     pub fn dbus_watcher_state_and_epoch(&self) -> (DbusWatcherState, u64) {
-        let epoch = self.atomics.dbus_watcher_epoch.load(Ordering::SeqCst);
-        let state =
-            DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::SeqCst));
-        let epoch_after = self.atomics.dbus_watcher_epoch.load(Ordering::SeqCst);
-        if epoch_after != epoch {
-            let state_after =
-                DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::SeqCst));
-            (state_after, epoch_after)
-        } else {
-            (state, epoch)
-        }
+        let packed = self.atomics.dbus_watcher_state_epoch.load(Ordering::SeqCst);
+        let state = DbusWatcherState::from_u8((packed & 0b11) as u8);
+        let epoch = packed >> 2;
+        (state, epoch)
     }
 
     /// Returns `Some(epoch)` when D-Bus `SessionBound` leases may be admitted (`Healthy` or
@@ -1576,22 +1593,31 @@ impl UccdFacade {
     }
 
     /// Attempts to transition `Starting -> Running` and claim hardware ownership,
-    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`, `R6-P1`).
+    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`, `R6-P1`, `R4-P2`).
     ///
-    /// `Resuming -> Running` is strictly rejected here and must use [`Self::try_mark_running_from_resume`].
+    /// Only `Starting -> Running` is admitted here; `Resuming -> Running` must use
+    /// [`Self::try_mark_running_from_resume`], and all other lifecycle states are rejected.
     pub fn try_mark_running(&self, degraded: bool) -> bool {
-        if self.state_store.load().observed.lifecycle == ucc_contracts::LifecycleState::Resuming {
-            tracing::warn!(
-                "UccdFacade::try_mark_running rejected Resuming -> Running transition; use try_mark_running_from_resume"
-            );
+        let lc = self.state_store.load().observed.lifecycle;
+        if lc != ucc_contracts::LifecycleState::Starting {
+            if lc == ucc_contracts::LifecycleState::Resuming {
+                tracing::warn!(
+                    "UccdFacade::try_mark_running rejected Resuming -> Running transition; use try_mark_running_from_resume"
+                );
+            } else {
+                tracing::debug!(
+                    ?lc,
+                    "UccdFacade::try_mark_running rejected non-Starting -> Running transition"
+                );
+            }
             return false;
         }
         self.try_mark_running_with(degraded, "mark_running", || {
-            if self.state_store.load().observed.lifecycle == ucc_contracts::LifecycleState::Resuming
-            {
+            let lc = self.state_store.load().observed.lifecycle;
+            if lc != ucc_contracts::LifecycleState::Starting {
                 return Err(
                     ucc_daemon_core::lifecycle::LifecycleError::InvalidTransition {
-                        from: ucc_contracts::LifecycleState::Resuming,
+                        from: lc,
                         to: ucc_contracts::LifecycleState::Running,
                     },
                 );
@@ -1756,7 +1782,7 @@ impl UccdFacade {
         &self,
         platform: Arc<dyn PlatformBackend>,
         skip_hardware: bool,
-    ) -> (ucc_daemon_core::lifecycle::P0TriadReport, bool, bool) {
+    ) -> (ucc_daemon_core::lifecycle::P0TriadReport, bool, bool, bool) {
         let has_fan_control = platform.capabilities().device.fan_control;
         let port = Arc::new(PlatformP0SafetyPort::new(
             platform,
@@ -1765,6 +1791,7 @@ impl UccdFacade {
         ));
         let report = self.lifecycle.shutdown(Arc::clone(&port));
         let ran_fans_auto = port.ran_fans_auto();
+        let ran_p0_port = port.ran_p0_port();
         let panicked = port.panicked();
         if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) {
             tracing::warn!(
@@ -1775,7 +1802,7 @@ impl UccdFacade {
                 "P0 shutdown handoff completed in degraded state"
             );
         }
-        (report, ran_fans_auto, panicked)
+        (report, ran_fans_auto, ran_p0_port, panicked)
     }
 
     /// Returns a reference to the underlying `StateStore`.
