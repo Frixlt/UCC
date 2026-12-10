@@ -679,3 +679,191 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
         );
     }
 }
+
+struct M16LeaseMockBackend {
+    actions: Mutex<Vec<ucc_contracts::ActionRequest>>,
+    legacy_temp_calls: Mutex<Vec<String>>,
+    expire_before_release: std::sync::atomic::AtomicBool,
+}
+
+impl M16LeaseMockBackend {
+    fn new() -> Self {
+        Self {
+            actions: Mutex::new(Vec::new()),
+            legacy_temp_calls: Mutex::new(Vec::new()),
+            expire_before_release: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl UccdBackend for M16LeaseMockBackend {
+    fn get_active_profile_json(&self) -> String {
+        serde_json::json!({ "id": "office", "name": "Office" }).to_string()
+    }
+
+    fn set_temp_profile(&self, profile_name: &str) -> bool {
+        self.legacy_temp_calls
+            .lock()
+            .unwrap()
+            .push(profile_name.to_string());
+        true
+    }
+
+    fn execute_action_json(
+        &self,
+        request_json: &str,
+        _caller: &str,
+        _uid: Option<u32>,
+        _granted: ucc_contracts::PrivilegeLevel,
+        _is_named_pipe: bool,
+    ) -> String {
+        let req: ucc_contracts::ActionRequest =
+            serde_json::from_str(request_json).expect("valid ActionRequest JSON");
+        let outcome = match &req.payload {
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile {
+                ..
+            }) => ucc_contracts::ActionOutcome::Applied {
+                generation: 1,
+                data: serde_json::json!({ "lease_id": 77u64 }),
+            },
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease {
+                lease_id,
+            }) => {
+                if self
+                    .expire_before_release
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    ucc_contracts::ActionOutcome::Rejected(
+                        ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::ValidationError,
+                            format!("lease {lease_id} not found"),
+                        ),
+                    )
+                } else {
+                    ucc_contracts::ActionOutcome::Applied {
+                        generation: 2,
+                        data: serde_json::Value::Null,
+                    }
+                }
+            }
+            other => {
+                ucc_contracts::ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::ValidationError,
+                    format!("unexpected payload: {other:?}"),
+                ))
+            }
+        };
+        self.actions.lock().unwrap().push(req);
+        serde_json::to_string(&ucc_contracts::ExecuteActionResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            correlation_id: 1,
+            outcome,
+        })
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(M16LeaseMockBackend::new());
+    let bus_name = unique_service_name("r6_2_m16_lease");
+    let _conn = connect_on_bus(&daemon.address, &bus_name).await;
+    register_uccd_service(&_conn, Arc::clone(&backend), Arc::new(AllowAllAuthorizer))
+        .await
+        .expect("register mock M16 uccd service");
+
+    // 1. `profile set --for 100ms` acquires SessionBound lease with ttl_ms=100 and releases by lease_id.
+    let out = run_cli_on_bus_timeout(
+        &daemon.address,
+        &bus_name,
+        "10s",
+        &["--json", "profile", "set", "performance", "--for", "100ms"],
+    );
+    assert!(
+        out.status.success(),
+        "profile set --for via M16 must succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(backend.legacy_temp_calls.lock().unwrap().is_empty());
+    {
+        let actions = backend.actions.lock().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            actions[0].payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile {
+                ref profile_id
+            }) if profile_id == "performance"
+        ));
+        assert_eq!(
+            actions[0].lease,
+            Some(ucc_contracts::LeaseSpec {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ttl_ms: Some(100),
+            })
+        );
+        assert!(matches!(
+            actions[1].payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease {
+                lease_id: 77
+            })
+        ));
+    }
+
+    // 2. If server-side TTL already expired before ReleaseLease, `profile set --for` still succeeds.
+    backend.actions.lock().unwrap().clear();
+    backend
+        .expire_before_release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_expired = run_cli_on_bus_timeout(
+        &daemon.address,
+        &bus_name,
+        "10s",
+        &["--json", "profile", "set", "performance", "--for", "50ms"],
+    );
+    assert!(
+        out_expired.status.success(),
+        "already-expired TTL lease must be tolerated: stderr={}",
+        String::from_utf8_lossy(&out_expired.stderr)
+    );
+
+    // 3. `run --profile` acquires SessionBound lease without TTL and releases by lease_id.
+    #[cfg(unix)]
+    {
+        backend.actions.lock().unwrap().clear();
+        backend
+            .expire_before_release
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let run_ok = run_cli_on_bus_timeout(
+            &daemon.address,
+            &bus_name,
+            "10s",
+            &[
+                "run",
+                "--profile",
+                "performance",
+                "--",
+                "sh",
+                "-c",
+                "exit 0",
+            ],
+        );
+        assert_eq!(run_ok.status.code(), Some(0));
+        assert!(backend.legacy_temp_calls.lock().unwrap().is_empty());
+        let actions = backend.actions.lock().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(
+            actions[0].lease,
+            Some(ucc_contracts::LeaseSpec {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ttl_ms: None,
+            })
+        );
+        assert!(matches!(
+            actions[1].payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease {
+                lease_id: 77
+            })
+        ));
+    }
+}

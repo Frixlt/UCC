@@ -2290,3 +2290,36 @@ fn w10_facade_revoke_temp_profile_leases_uses_dual_clock() {
     );
     assert!(facade.active_temp_profile_lease_target().is_none());
 }
+
+#[test]
+fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
+    use ucc_daemon_core::TransitionStatus;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+
+    // Simulate startup degradation (e.g., startup hardware activation timed out) and a
+    // PartialDegraded transition status before suspend.
+    backend.facade().mark_running(true);
+    backend.mark_startup_degraded(true);
+    backend.facade().state_store().commit_transition(|st| {
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    // Suspend and resume WITHOUT full power/profile reconciliation (`on_system_resume()`
+    // calls `on_system_resume_epoch_inner(..., reconcile_power = false)`).
+    let epoch = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch);
+    backend.on_system_resume();
+
+    // Startup degradation must remain active because resume did not perform full
+    // reconciliation, so `sync_committed_base_profile` must NOT prematurely promote
+    // PartialDegraded -> Converged.
+    backend
+        .facade()
+        .sync_committed_base_profile("office", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "startup_degraded must continue blocking PartialDegraded -> Converged after resume"
+    );
+}

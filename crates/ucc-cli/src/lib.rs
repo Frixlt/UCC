@@ -7,6 +7,8 @@ pub mod cli;
 pub mod client;
 pub mod commands;
 pub mod format;
+#[cfg(windows)]
+pub mod win_ipc;
 
 use crate::cli::{Cli, Commands};
 use crate::client::CliClient;

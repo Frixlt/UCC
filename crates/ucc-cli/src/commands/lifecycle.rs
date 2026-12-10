@@ -834,7 +834,8 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
-    let mut active_client: Option<CliClient> = None;
+    let mut active_client: Option<(CliClient, crate::client::TempProfileLeaseHandle, String)> =
+        None;
 
     if let Some(target_profile) = args.profile.as_deref() {
         if target_profile.trim().is_empty() {
@@ -848,13 +849,14 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             Ok(c) => c,
             Err(code) => return code,
         };
-        if let Err(code) = client
-            .run_write_rpc_quiet(client.proxy().set_temp_profile(target_profile), json_mode)
+        let lease_handle = match client
+            .acquire_temp_profile_lease(target_profile, None, json_mode)
             .await
         {
-            return code;
-        }
-        active_client = Some(client);
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        active_client = Some((client, lease_handle, target_profile.to_string()));
     }
 
     #[cfg(unix)]
@@ -885,23 +887,12 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             _ = std::future::ready(()) => None,
         };
         if let Some(sig_code) = pending_sig_code {
-            if let Some(client) = active_client.as_ref() {
-                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
+            if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+                if let Err((_, msg)) = client
+                    .release_temp_profile_lease(lease_handle, profile_id)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        crate::format::write_stderr_line(
-                            "Warning: daemon rejected reverting temporary profile",
-                        );
-                    }
-                    Err(restore_err) => {
-                        let (_, msg) = crate::client::classify_rpc_error(
-                            &restore_err,
-                            "Failed to revert temporary profile",
-                        );
-                        crate::format::write_stderr_line(&format!("Warning: {msg}"));
-                    }
+                    crate::format::write_stderr_line(&format!("Warning: {msg}"));
                 }
             }
             return sig_code;
@@ -914,21 +905,12 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     {
         Ok(c) => c,
         Err(err) => {
-            if let Some(client) = active_client.as_ref() {
-                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
+            if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+                if let Err((_, msg)) = client
+                    .release_temp_profile_lease(lease_handle, profile_id)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        crate::format::write_stderr_line(
-                            "Warning: daemon rejected reverting temporary profile",
-                        );
-                    }
-                    Err(restore_err) => {
-                        crate::format::write_stderr_line(&format!(
-                            "Warning: failed to revert temporary profile: {restore_err}"
-                        ));
-                    }
+                    crate::format::write_stderr_line(&format!("Warning: {msg}"));
                 }
             }
             return err_json(
@@ -1021,19 +1003,12 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     };
 
     let mut restore_failure: Option<(i32, String)> = None;
-    if let Some(client) = active_client.as_ref() {
-        match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile("")).await {
-            Ok(true) => {}
-            Ok(false) => {
-                restore_failure =
-                    Some((1, "Daemon rejected reverting temporary profile".to_string()));
-            }
-            Err(err) => {
-                restore_failure = Some(crate::client::classify_rpc_error(
-                    &err,
-                    "Failed to revert temporary profile",
-                ));
-            }
+    if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+        if let Err(err) = client
+            .release_temp_profile_lease(lease_handle, profile_id)
+            .await
+        {
+            restore_failure = Some(err);
         }
     }
 

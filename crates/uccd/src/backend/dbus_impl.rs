@@ -3536,6 +3536,9 @@ impl LiveUccdBackend {
                 format!("invalid profile {trimmed}: {err}"),
             ));
         }
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
         let state_key = self
             .current_decision_state_for(self.detect_physical_power_source())
             .profile_state

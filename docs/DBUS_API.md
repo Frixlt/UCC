@@ -558,7 +558,7 @@
 - Протокол: построчные UTF-8 JSON-RPC фреймы (`\n`-delimited):
   - Запрос: `IpcRequest { "id": u64, "method": String, "params": Value }`
   - Ответ: `IpcResponse { "id": u64, "ok": bool, "result"?: Value, "error"?: String }`
-- Ограничение фрейма: `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`). Декодер `decode_frame_bounded` работает fail-closed (отклоняет пустые, невалидные и превышающие лимит фреймы, после чего сервер закрывает соединение).
+- Ограничение фрейма: `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
 - Ограничение коротких идентификаторов: `MAX_IPC_IDENTIFIER_BYTES = 64` байта.
 - Классификация доступа (`required_access_level` -> `IpcAccessLevel::{Read, Control, ManageHardware}`) полностью зеркалирует `AuthAction` из D-Bus, включая динамическую эскалацию и строгий запрет `FORBIDDEN_PUMP_VOLTAGE_CODE = 1` (`V12`). Неизвестные имена методов возвращают `None` и отклоняются.
 

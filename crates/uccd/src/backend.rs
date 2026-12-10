@@ -2530,6 +2530,7 @@ impl LiveUccdBackend {
             self.set_activation_pending(false);
             self.facade.mark_running(false);
             if applied_profile && !self.is_vendor_unsupported() {
+                self.mark_startup_degraded(false);
                 let _ = self.facade.mark_reconciled();
             }
         }
@@ -2960,7 +2961,7 @@ impl LiveUccdBackend {
                         ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
                     };
                 let _ = self.facade.try_mark_running_from_resume(
-                    self.is_vendor_unsupported(),
+                    self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
                     safety_check,
                     true,
                 );
@@ -3157,7 +3158,8 @@ impl LiveUccdBackend {
                             ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
                         };
                     let marked_running = self.facade.try_mark_running_from_resume(
-                        self.is_vendor_unsupported(),
+                        self.is_vendor_unsupported()
+                            || self.startup_degraded.load(Ordering::SeqCst),
                         safety_check,
                         true,
                     );
@@ -3205,6 +3207,7 @@ impl LiveUccdBackend {
                 return;
             }
             if applied_profile && !self.is_vendor_unsupported() {
+                self.mark_startup_degraded(false);
                 let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);

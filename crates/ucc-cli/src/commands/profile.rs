@@ -298,8 +298,8 @@ pub async fn run_profile(
                 let mut sighup =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
-                client
-                    .run_write_rpc_quiet(client.proxy().set_temp_profile(id), json_mode)
+                let lease_handle = client
+                    .acquire_temp_profile_lease(id, Some(*dur), json_mode)
                     .await?;
 
                 #[cfg(unix)]
@@ -335,30 +335,16 @@ pub async fn run_profile(
                     _ = tokio::signal::ctrl_c() => Some(130),
                 };
 
-                // Clear ephemeral temp profile (`SetTempProfile("")`) so the daemon reconciles
-                // back to the power-state profile without mutating persistent `stateMap`.
-                match crate::client::with_write_rpc_timeout(client.proxy().set_temp_profile(""))
-                    .await
+                // Release our specific SessionBound TempProfile lease (or clear legacy temp profile)
+                // so the daemon reconciles back without mutating persistent `stateMap`.
+                if let Err((rpc_code, msg)) =
+                    client.release_temp_profile_lease(&lease_handle, id).await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(err_json(
-                            &format!("Daemon rejected reverting temporary profile '{id}'"),
-                            json_mode,
-                            interrupted_code.unwrap_or(1),
-                        ));
-                    }
-                    Err(err) => {
-                        let (rpc_code, msg) = crate::client::classify_rpc_error(
-                            &err,
-                            &format!("Failed to revert temporary profile '{id}'"),
-                        );
-                        return Err(err_json(
-                            &msg,
-                            json_mode,
-                            interrupted_code.unwrap_or(rpc_code),
-                        ));
-                    }
+                    return Err(err_json(
+                        &msg,
+                        json_mode,
+                        interrupted_code.unwrap_or(rpc_code),
+                    ));
                 }
                 if let Some(sig_code) = interrupted_code {
                     return Err(err_json(

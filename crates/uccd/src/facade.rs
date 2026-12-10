@@ -899,6 +899,8 @@ impl UccdFacade {
                 snap.transition_status,
                 TransitionStatus::PartialDegraded | TransitionStatus::Unknown
             )
+            && !(snap.transition_status == TransitionStatus::Unknown
+                && snap.unknown_outcome_epoch > 0)
             && self.can_converge_status_preconditions(
                 snap.observed.lifecycle,
                 snap.observed.thermal_safety,
