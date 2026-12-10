@@ -3738,7 +3738,7 @@ impl LiveUccdBackend {
             }
             if self.facade.state_store().load().observed.lifecycle
                 == ucc_contracts::LifecycleState::Running
-                && self.has_pending_lightbar_recovery()
+                && (self.has_pending_lightbar_recovery() || self.is_lightbar_animating())
             {
                 self.wake_lightbar_worker();
             }

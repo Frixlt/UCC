@@ -1419,7 +1419,7 @@ impl LiveUccdBackend {
                         self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 } else {
-                    if !self.is_vendor_unsupported()
+                    if prev_kb.is_some()
                         && !ucc_config::is_read_only_preview()
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
