@@ -1,7 +1,7 @@
 # High-Assurance Simulation & Hardware Verification Report (Wave HA — Agent 3)
 
 - **Repository**: `Frixlt/UCC`
-- **Branch**: `polish/v1.2.1-agent3` (merged with `origin/polish/1.2.0` @ `dd5630f2`)
+- **Branch**: `polish/v1.2.1-agent3` (synced with `origin/polish/1.2.0` @ `754ff1f5`)
 - **Agent Scope**: Agent 3 (`tools/ucc-sim-runtime/**`, `tools/ucc-sim-cal/**`, `tools/ucc-sim-periph/**`, `tools/ucc-sim-verify/**`, `tools/ucc-safety-contract/**`, `tools/ucc-cleanroom-sim/**`, `tools/ucc-spec-gen/**`, `tools/cleanroom-stubs/**`, `tools/driver-in-vm/**`, `kernel/uwcc-rs/**`, `specs/hardware/**`, `docs/hardware/N133MRO62_GEN.md`, `docs/architecture/HIGH_ASSURANCE_SIMULATION_REPORT.md`)
 - **Engineering Rigor Standard**: Oriented toward DO-178C DAL A / DO-333 / DO-330 / ARP4754B / ARP4761A / IEC 61508 SIL 4 engineering practices (**explicitly no claim of formal certification or third-party qualification**).
 - **Evidence Integrity Rule**: Every verification claim below is backed by direct test execution, measured benchmarks, or explicit `BLOCKED` / `UNVERIFIED` classification where container/hardware prerequisites (QEMU, KVM, kernel headers, HIL, Kani, Syzkaller, 7-day real canary) are absent.
