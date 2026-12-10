@@ -579,6 +579,7 @@ pub fn read_sysfs_hidraw_interface_number(
 struct KeyboardHidState {
     cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
     cached_enum_epoch: u64,
+    ever_detected: bool,
     cached_kind: Option<IteKeyboardKind>,
     cached_colors: Vec<RgbColor>,
     cached_brightness: Option<u32>,
@@ -588,6 +589,7 @@ struct KeyboardHidState {
 struct LightbarHidState {
     cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
     cached_enum_epoch: u64,
+    ever_detected: bool,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
     lightbar_7001_zone3_powered: bool,
@@ -602,6 +604,7 @@ trait HidDeviceCacheState {
     const PRODUCT_IDS: &'static [u16];
     fn cached_dev(&self) -> Option<&Option<Arc<HidDeviceInfo>>>;
     fn cached_enum_epoch(&self) -> u64;
+    fn ever_detected(&self) -> bool;
     fn set_cached_dev(
         &mut self,
         dev: Option<Arc<HidDeviceInfo>>,
@@ -622,12 +625,19 @@ impl HidDeviceCacheState for KeyboardHidState {
         self.cached_enum_epoch
     }
 
+    fn ever_detected(&self) -> bool {
+        self.ever_detected
+    }
+
     fn set_cached_dev(
         &mut self,
         dev: Option<Arc<HidDeviceInfo>>,
         enum_epoch: u64,
         transport: &UniwillHidTransport,
     ) {
+        if dev.is_some() {
+            self.ever_detected = true;
+        }
         self.cached_kind = dev
             .as_deref()
             .map(|d| transport.classify_keyboard_device(d));
@@ -653,12 +663,19 @@ impl HidDeviceCacheState for LightbarHidState {
         self.cached_enum_epoch
     }
 
+    fn ever_detected(&self) -> bool {
+        self.ever_detected
+    }
+
     fn set_cached_dev(
         &mut self,
         dev: Option<Arc<HidDeviceInfo>>,
         enum_epoch: u64,
         _transport: &UniwillHidTransport,
     ) {
+        if dev.is_some() {
+            self.ever_detected = true;
+        }
         self.cached_dev = Some(dev);
         self.cached_enum_epoch = enum_epoch;
     }
@@ -940,12 +957,13 @@ impl UniwillHidTransport {
         if !same_device {
             state.invalidate();
         }
-        if was_present && fresh.is_none() {
+        if (was_present || state.ever_detected()) && fresh.is_none() {
             // A previously present device disappeared in another subsystem's
             // enumeration (e.g., transient USB bus reset/re-enumeration). Leave
             // the cache invalidated (`None`) rather than latching a negative
             // cache (`Some(None)`) so subsequent writes re-enumerate once it
             // returns.
+            state.invalidate();
             return;
         }
         state.set_cached_dev(fresh, snap_epoch, self);
@@ -961,6 +979,14 @@ impl UniwillHidTransport {
         }
         let (dev, new_epoch) = self.find_device(S::PRODUCT_IDS)?;
         let dev = dev.map(Arc::new);
+        if dev.is_none() && state.ever_detected() {
+            // A previously detected device is momentarily absent (e.g., USB bus
+            // reset/re-enumeration). Keep the cache invalidated (`None`) instead
+            // of latching `Some(None)` so subsequent writes/guard releases can
+            // recover once the device returns.
+            state.invalidate();
+            return Ok(None);
+        }
         state.set_cached_dev(dev.clone(), new_epoch, self);
         Ok(dev)
     }
@@ -1548,12 +1574,15 @@ impl LightingTransport for UniwillHidTransport {
         state.invalidate();
         let (dev, new_epoch) = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?;
         let dev = dev.map(Arc::new);
-        state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
+            if !state.ever_detected() {
+                state.set_cached_dev(None, new_epoch, self);
+            }
             state.cached_colors.clear();
             state.cached_brightness = None;
             return Ok(None);
         };
+        state.set_cached_dev(Some(Arc::clone(&dev)), new_epoch, self);
         if prev_path.as_deref() != Some(dev.path.as_str()) || prev_kind != state.cached_kind {
             state.cached_colors.clear();
             state.cached_brightness = None;
@@ -1724,12 +1753,15 @@ impl LightingTransport for UniwillHidTransport {
         state.invalidate();
         let (dev, new_epoch) = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?;
         let dev = dev.map(Arc::new);
-        state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
+            if !state.ever_detected() {
+                state.set_cached_dev(None, new_epoch, self);
+            }
             state.cached_brightness = None;
             state.lid_logo_active = false;
             return Ok(None);
         };
+        state.set_cached_dev(Some(Arc::clone(&dev)), new_epoch, self);
         if prev_identity
             .as_ref()
             .is_none_or(|(p, pid)| p != &dev.path || *pid != dev.product_id)
@@ -2303,5 +2335,57 @@ mod tests {
         hid.set_devices(vec![kb, lb]);
         transport.write_keyboard_brightness(180).unwrap();
         assert_eq!(transport.read_keyboard_brightness().unwrap(), Some(180));
+    }
+
+    #[test]
+    fn w25_01_controller_apply_states_and_multiple_writes_during_usb_reset_recover() {
+        use crate::keyboard::KeyboardBacklightController;
+        use ucc_core::led::KeyboardBacklightState;
+
+        let kb_v1 = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_IDS[0],
+            path: "/dev/hidraw0".to_string(),
+        };
+        let kb_v2 = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_IDS[0],
+            path: "/dev/hidraw1".to_string(),
+        };
+        let hid = Arc::new(DynamicHidTransport::new(vec![kb_v1]));
+        let transport = Arc::new(UniwillHidTransport::new(hid.clone()));
+        let mut ctrl = KeyboardBacklightController::new(transport.clone());
+
+        assert!(!ctrl.init().unwrap().is_empty());
+        let states = vec![KeyboardBacklightState {
+            brightness: 120,
+            red: 10,
+            green: 20,
+            blue: 30,
+        }];
+        ctrl.apply_states(&states).unwrap();
+
+        // Simulate transient USB disconnect: write fails with Io, device is absent when
+        // with_cached_device_retry retries, when BufferInputGuard::release() calls
+        // set_keyboard_buffer_input(false), AND when a second write arrives before re-enum.
+        hid.set_fail_writes(true);
+        hid.set_devices(vec![]);
+        assert!(ctrl.apply_states(&states).is_err());
+        assert!(matches!(
+            transport.write_keyboard_brightness(150),
+            Err(LightingError::Unavailable)
+        ));
+
+        // Keyboard re-enumerates at /dev/hidraw1: controller must recover without re-init().
+        hid.set_fail_writes(false);
+        hid.set_devices(vec![kb_v2]);
+        let next_states = vec![KeyboardBacklightState {
+            brightness: 200,
+            red: 40,
+            green: 50,
+            blue: 60,
+        }];
+        ctrl.apply_states(&next_states).unwrap();
+        assert_eq!(transport.read_keyboard_brightness().unwrap(), Some(200));
     }
 }
