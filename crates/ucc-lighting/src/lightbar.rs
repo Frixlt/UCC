@@ -818,8 +818,10 @@ impl LightbarController {
             return Err(e);
         }
         self.pending_lid_logo_off = false;
-        self.last_ok = true;
-        self.last_error.clear();
+        if !self.pending_front_off {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
         Ok(())
     }
 
@@ -1125,8 +1127,10 @@ impl LightbarController {
                         self.last_written_brightness = None;
                         self.last_written_color = None;
                     }
-                    self.last_ok = true;
-                    self.last_error.clear();
+                    if !self.pending_front_off {
+                        self.last_ok = true;
+                        self.last_error.clear();
+                    }
                 } else {
                     self.pending_lid_logo_off = false;
                 }
@@ -1206,8 +1210,10 @@ impl LightbarController {
         self.lid_logo_animating = true;
         self.lid_logo_anim_started = Some(self.clock.now());
         self.lid_logo_consecutive_anim_errors = 0;
-        self.last_ok = true;
-        self.last_error.clear();
+        if !self.pending_front_off {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
         Ok(true)
     }
 
@@ -1384,7 +1390,7 @@ impl LightbarController {
                     if on && self.lid_logo_last_written_color != Some(rgb) {
                         match self.write_lid_logo_raw(true, rgb, br) {
                             Ok(()) => {
-                                if !front_failed {
+                                if !front_failed && !self.pending_front_off {
                                     self.last_ok = true;
                                     self.last_error.clear();
                                 }
@@ -1431,8 +1437,9 @@ impl LightbarController {
 
         self.active_animation = prof.mode;
         self.base_color = self.resolve_color();
-        if !(self.lid_logo_probe_failed
-            && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+        if !self.pending_front_off
+            && !(self.lid_logo_probe_failed
+                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
         {
             self.last_ok = true;
             self.last_error.clear();
