@@ -714,8 +714,10 @@ impl LightbarController {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
-                            self.last_ok = true;
-                            self.last_error.clear();
+                            if !self.pending_front_off {
+                                self.last_ok = true;
+                                self.last_error.clear();
+                            }
                         }
                         Err(e) => {
                             self.has_lid_logo = false;
@@ -727,8 +729,10 @@ impl LightbarController {
                 } else {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
-                    self.last_ok = true;
-                    self.last_error.clear();
+                    if !self.pending_front_off {
+                        self.last_ok = true;
+                        self.last_error.clear();
+                    }
                 }
                 self.caps = caps;
             }
@@ -971,8 +975,10 @@ impl LightbarController {
             }
         }
         self.pending_lid_logo_off = false;
-        self.last_ok = true;
-        self.last_error.clear();
+        if !self.pending_front_off {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
         Ok(())
     }
 
@@ -1787,8 +1793,9 @@ impl LightbarController {
         if let Some(err) = first_err {
             return Err(err);
         }
-        if !(self.lid_logo_probe_failed
-            && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+        if !self.pending_front_off
+            && !(self.lid_logo_probe_failed
+                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
         {
             self.last_ok = true;
             self.last_error.clear();
