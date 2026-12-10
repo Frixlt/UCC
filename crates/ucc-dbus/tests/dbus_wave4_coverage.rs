@@ -18,7 +18,9 @@
 
 use serde_json::json;
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +29,7 @@ use ucc_contracts::{
     ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
     ExecuteActionResponseDto, PrivilegeLevel, CONTRACT_VERSION,
 };
+#[cfg(unix)]
 use ucc_dbus::auth::{AuthAction, Authorizer, PolkitAuthorizer, TrackingAuthorizer};
 use ucc_dbus::named_pipe::{
     NamedPipeConnection, NamedPipeError, NamedPipeServer, NamedPipeTransport, PipeAclPolicy,
@@ -34,19 +37,22 @@ use ucc_dbus::named_pipe::{
 };
 use ucc_dbus::{
     dispatch_json_rpc_authorized, dispatch_json_rpc_with_identity, CallerIdentity,
-    DefaultUccdBackend, IpcRequest, MonotonicClock, UccdBackend, UccdInterface, UccdProxy,
-    DBUS_PATH, MAX_JSON_PAYLOAD_BYTES,
+    DefaultUccdBackend, IpcRequest, UccdBackend, MAX_JSON_PAYLOAD_BYTES,
 };
+#[cfg(unix)]
+use ucc_dbus::{MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
 
 // ---------------------------------------------------------------------------
 // Shared test helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: Child,
     address: String,
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let mut child = Command::new("dbus-daemon")
@@ -84,17 +90,20 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         self.kill_and_wait();
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone)]
 struct BlockingGate {
     state: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl BlockingGate {
     fn new() -> Self {
         Self {
@@ -119,12 +128,14 @@ impl BlockingGate {
     }
 }
 
+#[cfg(unix)]
 struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl ScriptedClock {
     fn new(offsets: Vec<Duration>) -> Self {
         assert!(!offsets.is_empty(), "ScriptedClock requires >= 1 offset");
@@ -136,6 +147,7 @@ impl ScriptedClock {
     }
 }
 
+#[cfg(unix)]
 impl MonotonicClock for ScriptedClock {
     fn now(&self) -> Instant {
         let guard = self.offsets.lock().unwrap();
@@ -148,12 +160,14 @@ impl MonotonicClock for ScriptedClock {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Wave4Backend {
     calls: Mutex<Vec<String>>,
     last_granted_privilege: Mutex<Option<PrivilegeLevel>>,
     misc_blocker: Option<(Arc<AtomicUsize>, usize, BlockingGate, BlockingGate)>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl Wave4Backend {
     fn new() -> Self {
         Self {
@@ -274,11 +288,13 @@ impl UccdBackend for Wave4Backend {
 /// Authorizer that optionally SIGSTOPs a private dbus-daemon on a triggered call
 /// right before returning `true`, enabling deterministic testing of post-auth
 /// D-Bus daemon timeouts (liveness & UID lookup).
+#[cfg(unix)]
 struct StopDaemonOnAuthAuthorizer {
     daemon_pid: u32,
     arm: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 impl Authorizer for StopDaemonOnAuthAuthorizer {
     fn check_auth<'a>(
         &'a self,
@@ -471,6 +487,7 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
 // 2. Direct D-Bus methods & `ExecuteActionJSON` profile privilege escalation
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -655,6 +672,7 @@ async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
 //    timeouts, and closed-transport `PolkitAuthorizer` UID proxy error
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_auth() {
     // Subtest A: Contend `OffloadLane::Misc` with a blocking `SetSensorDataCollectionStatus(false)`,

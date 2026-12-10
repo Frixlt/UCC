@@ -2258,14 +2258,14 @@ mod win32 {
                 frame,
                 true,
                 Some(self.shutdown_event.as_raw()),
-                self.io_timeout_ms,
+                self.io_timeout_ms.min(SERVER_IO_TIMEOUT_MS),
                 &crate::clock::RealDbusClock,
             )
         }
 
         fn set_io_timeout(&mut self, timeout: Duration) {
             let ms = u32::try_from(timeout.as_millis().max(1)).unwrap_or(u32::MAX - 1);
-            self.io_timeout_ms = ms.min(SERVER_IO_TIMEOUT_MS);
+            self.io_timeout_ms = ms;
         }
     }
 

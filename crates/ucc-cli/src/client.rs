@@ -656,10 +656,7 @@ pub struct CliClient {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TempProfileLeaseHandle {
     /// M16 `SessionBound` lease acquired via `ExecuteActionJSON` (with optional server TTL).
-    Lease {
-        lease_id: Option<u64>,
-        has_ttl: bool,
-    },
+    Lease { lease_id: Option<u64> },
     /// Legacy `SetTempProfile` fallback when talking to a pre-M16 daemon.
     Legacy,
 }
@@ -923,10 +920,7 @@ impl CliClient {
                 match resp.outcome {
                     ucc_contracts::ActionOutcome::Applied { data, .. } => {
                         let lease_id = data.get("lease_id").and_then(Value::as_u64);
-                        Ok(TempProfileLeaseHandle::Lease {
-                            lease_id,
-                            has_ttl: ttl_ms.is_some(),
-                        })
+                        Ok(TempProfileLeaseHandle::Lease { lease_id })
                     }
                     ucc_contracts::ActionOutcome::PartiallyApplied { details } => {
                         let lease_id = details
@@ -934,10 +928,7 @@ impl CliClient {
                             .and_then(|d| d.get("lease_id"))
                             .and_then(Value::as_u64)
                             .or_else(|| details.get("lease_id").and_then(Value::as_u64));
-                        Ok(TempProfileLeaseHandle::Lease {
-                            lease_id,
-                            has_ttl: ttl_ms.is_some(),
-                        })
+                        Ok(TempProfileLeaseHandle::Lease { lease_id })
                     }
                     ucc_contracts::ActionOutcome::Rejected(err)
                         if err.code == ucc_contracts::ActionErrorCode::UnsupportedInVersion =>
@@ -987,7 +978,6 @@ impl CliClient {
         match handle {
             TempProfileLeaseHandle::Lease {
                 lease_id: Some(lease_id),
-                has_ttl,
             } => {
                 let req = ucc_contracts::ActionRequest {
                     id: ucc_contracts::ActionId::new("core.lease.release"),
@@ -1015,13 +1005,14 @@ impl CliClient {
                                 (1, format!("Malformed ExecuteActionJSON response: {err}"))
                             })?;
                         match resp.outcome {
-                            ucc_contracts::ActionOutcome::Applied { .. } => Ok(()),
+                            ucc_contracts::ActionOutcome::Applied { .. }
+                            | ucc_contracts::ActionOutcome::PartiallyApplied { .. } => Ok(()),
                             ucc_contracts::ActionOutcome::Rejected(err)
-                                if *has_ttl
-                                    && err.code == ucc_contracts::ActionErrorCode::ValidationError
+                                if err.code == ucc_contracts::ActionErrorCode::ValidationError
                                     && err.message.to_ascii_lowercase().contains("not found") =>
                             {
-                                // Server-side TTL already expired cleanly before explicit release.
+                                // Server-side TTL or power-state-change revocation already ended
+                                // this lease cleanly before explicit release.
                                 Ok(())
                             }
                             ucc_contracts::ActionOutcome::Rejected(err) => Err((

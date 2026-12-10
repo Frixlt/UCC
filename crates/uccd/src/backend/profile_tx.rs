@@ -2740,6 +2740,7 @@ impl LiveUccdBackend {
         self.lock_mutex(&self.lid_controller)
             .update_power_source(self.clock.now(), ac_online);
 
+        let _ = self.expire_due_power_requests();
         let policy_state_dec = self.current_decision_state_for(phys_src);
         let state_str = policy_state_dec.profile_state.as_str();
         let effective_mode = policy_state_dec.effective;
@@ -3344,6 +3345,7 @@ impl LiveUccdBackend {
                 {
                     return false;
                 }
+                let _ = self.expire_due_power_requests();
                 let decision = self.current_decision();
                 let apply_state = decision.profile_state.as_str().to_string();
                 let (fallback_profile, fallback_from_settings) = {
@@ -3522,6 +3524,7 @@ impl LiveUccdBackend {
                         *temp = None;
                     }
                 }
+                let _ = self.expire_due_power_requests();
                 if self.base_profile_id_for_current_power_state()
                     != self.facade.state_store().load().desired.base_profile_id
                 {
