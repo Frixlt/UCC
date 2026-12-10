@@ -1026,12 +1026,17 @@ fn resume_windows_process_threads(pid: u32) -> Result<(), std::io::Error> {
                 if !th.is_null() {
                     // SAFETY: `th` is a valid thread handle with THREAD_SUSPEND_RESUME.
                     let prev_count = unsafe { ResumeThread(th) };
+                    let resume_err = if prev_count == u32::MAX {
+                        Some(std::io::Error::last_os_error())
+                    } else {
+                        None
+                    };
                     // SAFETY: Closing our owned thread handle.
                     unsafe { CloseHandle(th) };
                     if prev_count != u32::MAX {
                         resumed_any = true;
                     } else if first_err.is_none() {
-                        first_err = Some(std::io::Error::last_os_error());
+                        first_err = resume_err;
                     }
                 } else if first_err.is_none() {
                     first_err = Some(std::io::Error::last_os_error());
@@ -1417,12 +1422,14 @@ impl ProcessRunner for RealProcessRunner {
         #[cfg(windows)]
         let mut win_job = {
             let job = WinJobGuard::create_and_assign(&mut child)?;
-            if let Err(err) = resume_windows_process_threads(child.id()) {
-                if let Some(j) = job {
-                    j.terminate_and_close();
+            if job.is_some() {
+                if let Err(err) = resume_windows_process_threads(child.id()) {
+                    if let Some(j) = job {
+                        j.terminate_and_close();
+                    }
+                    terminate_child_tree(&mut child);
+                    return Err(err);
                 }
-                terminate_child_tree(&mut child);
-                return Err(err);
             }
             job
         };

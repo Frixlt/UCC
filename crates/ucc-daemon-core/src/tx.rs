@@ -49,7 +49,7 @@ impl ProfileTxEngine {
                     let mut replay_owned_epoch = 0u64;
                     if !report.unresolved_tx_ids.is_empty() {
                         state_store.commit_transition(|st| {
-                            let claim = !st.has_latched_unknown();
+                            let claim = !st.has_latched_unknown() && !st.applied.durability_unknown;
                             st.applied.mode_reapply_pending = true;
                             st.applied.durability_unknown = true;
                             st.mark_unknown_outcome();
@@ -261,7 +261,9 @@ impl ProfileTxEngine {
         if let Err(io_err) = batch_res {
             let mut pending = false;
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.durability_unknown = true;
+                self.claim_durability_unknown_if_latched(st, prev_dur);
                 pending = st.applied.mode_reapply_pending;
             });
             return TxExecutionReport {
@@ -381,6 +383,7 @@ impl ProfileTxEngine {
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
             let mut effective_dur_unknown = journal_write_degraded;
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.mode_reapply_pending = true;
                 st.applied.durability_unknown |= journal_write_degraded;
                 effective_dur_unknown = st.applied.durability_unknown;
@@ -388,7 +391,7 @@ impl ProfileTxEngine {
                     st.observed
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
-                self.mark_tx_unknown_outcome(st);
+                self.mark_tx_unknown_outcome(st, prev_dur);
             });
             return TxExecutionReport {
                 tx_id,
@@ -540,9 +543,10 @@ impl ProfileTxEngine {
             PersistOutcome::RecoveryRequired { reason } => {
                 self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
                 self.state_store.commit_transition(|st| {
+                    let prev_dur = st.applied.durability_unknown;
                     st.applied.mode_reapply_pending = true;
                     st.applied.durability_unknown = true;
-                    self.mark_tx_unknown_outcome(st);
+                    self.mark_tx_unknown_outcome(st, prev_dur);
                 });
                 TxExecutionReport {
                     tx_id,
@@ -754,6 +758,7 @@ impl ProfileTxEngine {
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         self.state_store.commit_transition(|st| {
+            let prev_dur = st.applied.durability_unknown;
             st.applied.mode_reapply_pending |= mode_reapply_pending;
             st.applied.durability_unknown |= journal_write_degraded;
             for dom in &degraded_domains {
@@ -765,8 +770,9 @@ impl ProfileTxEngine {
                     .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
             }
             match outcome {
-                TxOutcome::Unknown => self.mark_tx_unknown_outcome(st),
+                TxOutcome::Unknown => self.mark_tx_unknown_outcome(st, prev_dur),
                 TxOutcome::PartiallyApplied => {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
                     if matches!(
                         *st.transition_status,
                         TransitionStatus::Converged | TransitionStatus::InProgress
@@ -775,6 +781,7 @@ impl ProfileTxEngine {
                     }
                 }
                 TxOutcome::RolledBack | TxOutcome::Committed => {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
                     let thermal_unhealthy = matches!(
                         st.observed.thermal_safety,
                         crate::state::ThermalSafetyState::SensorInvalid

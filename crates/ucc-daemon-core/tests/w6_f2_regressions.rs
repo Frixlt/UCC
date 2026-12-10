@@ -2485,3 +2485,156 @@ fn w16_02_dispatch_set_active_profile_promotes_persist_outcome_unknown() {
         resp.outcome
     );
 }
+
+#[test]
+fn w17_01_restore_snapshot_preserves_valid_prev_lease_when_failed_upsert_expired() {
+    let mgr = LeaseManager::default();
+    let boot_id = [0x17; 16];
+    let t0_awake = 1_000_000_000u64;
+    let t0_boot = BootTimestamp {
+        boot_id,
+        boot_ns: 1_000_000_000,
+    };
+
+    // Acquire long-lived Lease A (60s TTL).
+    let (lease_a, prev_a) = mgr
+        .acquire_with_previous(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: admin_auth().principal,
+                session: None,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: false,
+                is_active_console: true,
+                payload: json!({ "profile_id": "profile_a" }),
+            },
+            t0_awake,
+        )
+        .expect("acquire lease A");
+    assert!(prev_a.is_none());
+
+    // Upsert short-TTL Lease B (10ms TTL) replacing Lease A.
+    let (_lease_b, snap_a) = mgr
+        .acquire_with_previous(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: admin_auth().principal,
+                session: None,
+                ttl_ms: Some(10),
+                revoke_on_power_state_change: false,
+                is_active_console: true,
+                payload: json!({ "profile_id": "profile_b" }),
+            },
+            t0_awake + 1_000_000,
+        )
+        .expect("upsert lease B");
+    let snap_a = snap_a.expect("upsert must return snapshot of Lease A");
+
+    // Hardware I/O takes 25ms (> Lease B's 10ms TTL) and fails; caller rolls back Lease A.
+    let t_post_io_awake = t0_awake + 26_000_000;
+    let t_post_io_boot = BootTimestamp {
+        boot_id,
+        boot_ns: t0_boot.boot_ns + 26_000_000,
+    };
+    mgr.restore_snapshot_at_dual(snap_a, t_post_io_awake, t_post_io_boot);
+
+    let eff = mgr
+        .effective_lease_dual(&LeaseResource::TempProfile, t_post_io_awake, t_post_io_boot)
+        .expect("valid Lease A must be restored even after short-TTL Lease B expired during I/O");
+    assert_eq!(eff.lease_id, lease_a.lease_id);
+    assert_eq!(eff.payload, json!({ "profile_id": "profile_a" }));
+}
+
+#[test]
+fn w17_02_03_tx_owned_unknown_epoch_claims_phase2_and_never_hijacks_external_durability() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{HardwareDomain, StateSnapshot};
+
+    struct NoopAppliedStep;
+    impl TxStep for NoopAppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w17_noop")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    // W17-03: External durability_unknown=true with TransitionStatus::Converged must NOT be hijacked
+    // by a subsequent ProfileTxEngine unknown-outcome path and then cleared on a durable commit.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("tx.jsonl")));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    store.commit_transition(|st| {
+        st.applied.durability_unknown = true;
+        *st.transition_status = ucc_daemon_core::state::TransitionStatus::Converged;
+    });
+    let engine = ProfileTxEngine::new(Arc::clone(&store), journal);
+
+    let res_rec = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::RecoveryRequired {
+            reason: "simulated recovery required".to_string(),
+        },
+    );
+    assert!(matches!(res_rec.outcome, TxOutcome::Unknown));
+
+    let res_ok = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res_ok.outcome, TxOutcome::Committed));
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine must not hijack and clear externally latched durability_unknown"
+    );
+}

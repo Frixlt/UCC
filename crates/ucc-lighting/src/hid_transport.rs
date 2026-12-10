@@ -889,21 +889,21 @@ impl UniwillHidTransport {
             .map(|(_, d)| d)
     }
 
-    fn find_device(&self, product_ids: &[u16]) -> Result<Option<HidDeviceInfo>, LightingError> {
+    fn find_device(
+        &self,
+        product_ids: &[u16],
+    ) -> Result<(Option<HidDeviceInfo>, u64), LightingError> {
+        // Serialize re-enumeration under `last_enumeration` so concurrent keyboard/lightbar
+        // enumerations cannot commit snapshots out of order relative to transport `known_ids`.
+        let mut last = self
+            .last_enumeration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let enumerated = self.hid.enumerate_devices()?;
         let best = self.select_device_from_list(&enumerated, product_ids);
-        // Any re-enumeration refreshes underlying transport `known_ids` and evicts open FDs;
-        // publish the snapshot + new `enum_epoch` so the peer subsystem adopts any changed path
-        // without triggering a redundant ping-pong re-enumeration.
-        {
-            let mut last = self
-                .last_enumeration
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let epoch = self.enum_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            *last = (epoch, enumerated);
-        }
-        Ok(best)
+        let epoch = self.enum_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *last = (epoch, enumerated);
+        Ok((best, epoch))
     }
 
     fn sync_from_latest_enumeration<S: HidDeviceCacheState>(&self, state: &mut S) {
@@ -950,8 +950,8 @@ impl UniwillHidTransport {
         if let Some(cached) = state.cached_dev() {
             return Ok(cached.clone());
         }
-        let dev = self.find_device(S::PRODUCT_IDS)?.map(Arc::new);
-        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        let (dev, new_epoch) = self.find_device(S::PRODUCT_IDS)?;
+        let dev = dev.map(Arc::new);
         state.set_cached_dev(dev.clone(), new_epoch, self);
         Ok(dev)
     }
@@ -976,7 +976,8 @@ impl UniwillHidTransport {
                     if !was_cached {
                         return Err(first_err);
                     }
-                    let Some(fresh) = self.find_device(S::PRODUCT_IDS)? else {
+                    let (fresh_opt, new_epoch) = self.find_device(S::PRODUCT_IDS)?;
+                    let Some(fresh) = fresh_opt else {
                         state.invalidate();
                         return Err(first_err);
                     };
@@ -985,7 +986,6 @@ impl UniwillHidTransport {
                     }
                     let fresh = Arc::new(fresh);
                     state.invalidate();
-                    let new_epoch = self.enum_epoch.load(Ordering::Acquire);
                     state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
                     let retry_res = op(state, &fresh);
                     if retry_res.is_err() {
@@ -1048,8 +1048,11 @@ impl UniwillHidTransport {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let retry_dev = match self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS) {
-                    Ok(Some(fresh)) if fresh.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE => {
+                    Ok((Some(fresh), new_epoch))
+                        if fresh.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE =>
+                    {
                         state.cached_dev = Some(Some(Arc::new(fresh.clone())));
+                        state.cached_enum_epoch = new_epoch;
                         fresh
                     }
                     _ => dev.clone(),
@@ -1525,8 +1528,8 @@ impl LightingTransport for UniwillHidTransport {
             .map(|d| d.path.clone());
         let prev_kind = state.cached_kind;
         state.invalidate();
-        let dev = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?.map(Arc::new);
-        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        let (dev, new_epoch) = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?;
+        let dev = dev.map(Arc::new);
         state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
             state.cached_colors.clear();
@@ -1701,8 +1704,8 @@ impl LightingTransport for UniwillHidTransport {
             .and_then(|opt| opt.as_ref())
             .map(|d| (d.path.clone(), d.product_id));
         state.invalidate();
-        let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?.map(Arc::new);
-        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        let (dev, new_epoch) = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?;
+        let dev = dev.map(Arc::new);
         state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
             state.cached_brightness = None;

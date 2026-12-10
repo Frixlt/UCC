@@ -52,10 +52,22 @@ impl ProfileTxEngine {
         }
     }
 
-    pub(super) fn mark_tx_unknown_outcome(&self, st: &mut crate::state::StateTransition<'_>) {
+    fn can_claim_unknown_ownership(
+        &self,
+        st: &crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) -> bool {
         let cur_owned = self.owned_unknown_epoch.load(Ordering::Acquire);
-        let claim =
-            !st.has_latched_unknown() || (cur_owned > 0 && st.unknown_outcome_epoch() == cur_owned);
+        let has_preexisting_unknown = st.has_latched_unknown() || prev_durability_unknown;
+        !has_preexisting_unknown || (cur_owned > 0 && st.unknown_outcome_epoch() == cur_owned)
+    }
+
+    pub(super) fn mark_tx_unknown_outcome(
+        &self,
+        st: &mut crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) {
+        let claim = self.can_claim_unknown_ownership(st, prev_durability_unknown);
         st.mark_unknown_outcome();
         if claim {
             self.owned_unknown_epoch.store(
@@ -64,6 +76,25 @@ impl ProfileTxEngine {
             );
         } else {
             self.owned_unknown_epoch.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn claim_durability_unknown_if_latched(
+        &self,
+        st: &crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) {
+        if !prev_durability_unknown && st.applied.durability_unknown {
+            // StateStore::commit_transition will advance unknown_outcome_epoch by +1 on false->true.
+            let claim = self.can_claim_unknown_ownership(st, prev_durability_unknown);
+            if claim {
+                self.owned_unknown_epoch.store(
+                    st.unknown_outcome_epoch().saturating_add(1),
+                    Ordering::Release,
+                );
+            } else {
+                self.owned_unknown_epoch.store(0, Ordering::Release);
+            }
         }
     }
 
@@ -123,7 +154,7 @@ impl ProfileTxEngine {
             let prev_durability_unknown = st.applied.durability_unknown;
             if force_durability_unknown {
                 st.applied.durability_unknown = true;
-                self.mark_tx_unknown_outcome(st);
+                self.mark_tx_unknown_outcome(st, prev_durability_unknown);
             } else if any_hw_applied
                 && is_newest_desired
                 && is_newest_committed
@@ -131,24 +162,10 @@ impl ProfileTxEngine {
                 && (!prev_durability_unknown || own_unknown_reconciled)
             {
                 st.applied.durability_unknown = degraded;
+                self.claim_durability_unknown_if_latched(st, prev_durability_unknown);
             } else {
                 st.applied.durability_unknown |= degraded;
-            }
-            if !force_durability_unknown
-                && !prev_durability_unknown
-                && st.applied.durability_unknown
-            {
-                // StateStore::commit_transition will advance unknown_outcome_epoch by +1 on false->true.
-                let claim = !st.has_latched_unknown()
-                    || (tx_owned_epoch > 0 && st.unknown_outcome_epoch() == tx_owned_epoch);
-                if claim {
-                    self.owned_unknown_epoch.store(
-                        st.unknown_outcome_epoch().saturating_add(1),
-                        Ordering::Release,
-                    );
-                } else {
-                    self.owned_unknown_epoch.store(0, Ordering::Release);
-                }
+                self.claim_durability_unknown_if_latched(st, prev_durability_unknown);
             }
             pending = st.applied.mode_reapply_pending;
             dur_unknown = st.applied.durability_unknown;
@@ -281,6 +298,7 @@ impl ProfileTxEngine {
             || !prior_unknown_domains.is_empty()
         {
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.durability_unknown |= journal_write_degraded;
                 if mode_reapply_pending {
                     st.applied.mode_reapply_pending = true;
@@ -296,14 +314,17 @@ impl ProfileTxEngine {
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
                 if outcome == TxOutcome::Unknown {
-                    self.mark_tx_unknown_outcome(st);
-                } else if any_mutated
-                    && matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    )
-                {
-                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    self.mark_tx_unknown_outcome(st, prev_dur);
+                } else {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
+                    if any_mutated
+                        && matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        )
+                    {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
                 }
                 effective_dur_unknown = st.applied.durability_unknown;
                 effective_pending = st.applied.mode_reapply_pending;
@@ -448,6 +469,7 @@ impl ProfileTxEngine {
             || !prior_unknown_domains.is_empty()
         {
             self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
                 st.applied.durability_unknown |= journal_write_degraded;
                 if mode_reapply_pending {
                     st.applied.mode_reapply_pending = true;
@@ -469,16 +491,17 @@ impl ProfileTxEngine {
                             HardwareHealth::Unknown,
                         );
                     }
-                    self.mark_tx_unknown_outcome(st);
-                } else if (prior_comp_failure
-                    || has_reconcile_work
-                    || prior_uncompensated_superseded)
-                    && matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    )
-                {
-                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    self.mark_tx_unknown_outcome(st, prev_dur);
+                } else {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
+                    if (prior_comp_failure || has_reconcile_work || prior_uncompensated_superseded)
+                        && matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        )
+                    {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
                 }
                 effective_dur_unknown = st.applied.durability_unknown;
                 effective_pending = st.applied.mode_reapply_pending;

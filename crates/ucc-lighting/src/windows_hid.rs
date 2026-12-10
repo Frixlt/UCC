@@ -1090,6 +1090,8 @@ mod win_hid_ffi {
             }
 
             *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
+            // Re-evict any handle opened concurrently against stale pre-enumeration `known_ids`.
+            self.open_handles.clear();
             Ok(records)
         }
 

@@ -546,7 +546,7 @@ impl HidrawDeviceTransport {
         if let Some(exp_up) = expected_usage_page {
             let mut desc_size: i32 = 0;
             let mut sz_attempt = 0usize;
-            let got_size = loop {
+            loop {
                 // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor.
                 let ret = unsafe {
                     libc::ioctl(
@@ -556,7 +556,7 @@ impl HidrawDeviceTransport {
                     )
                 };
                 if ret >= 0 {
-                    break true;
+                    break;
                 }
                 let err = std::io::Error::last_os_error();
                 if (err.kind() == std::io::ErrorKind::Interrupted
@@ -566,48 +566,50 @@ impl HidrawDeviceTransport {
                     sz_attempt += 1;
                     continue;
                 }
-                break false;
+                return Err(LightingError::Io(err));
+            }
+            if desc_size <= 0 || (desc_size as usize) > 4096 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("HID report descriptor size out of range on {path}: {desc_size}"),
+                )));
+            }
+            let mut rdesc = HidrawReportDescriptor {
+                size: desc_size as u32,
+                value: [0u8; 4096],
             };
-            if got_size && desc_size > 0 && (desc_size as usize) <= 4096 {
-                let mut rdesc = HidrawReportDescriptor {
-                    size: desc_size as u32,
-                    value: [0u8; 4096],
+            let mut rd_attempt = 0usize;
+            loop {
+                // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
+                let ret = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        HIDIOCGRDESC as libc::Ioctl,
+                        &mut rdesc as *mut HidrawReportDescriptor,
+                    )
                 };
-                let mut rd_attempt = 0usize;
-                let got_desc = loop {
-                    // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
-                    let ret = unsafe {
-                        libc::ioctl(
-                            file.as_raw_fd(),
-                            HIDIOCGRDESC as libc::Ioctl,
-                            &mut rdesc as *mut HidrawReportDescriptor,
-                        )
-                    };
-                    if ret >= 0 {
-                        break true;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if (err.kind() == std::io::ErrorKind::Interrupted
-                        || err.raw_os_error() == Some(libc::EINTR))
-                        && rd_attempt < MAX_IOCTL_EINTR_RETRIES
-                    {
-                        rd_attempt += 1;
-                        continue;
-                    }
-                    break false;
-                };
-                if got_desc {
-                    let len = (rdesc.size as usize).min(4096);
-                    let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
-                    if actual_up != Some(exp_up) {
-                        return Err(LightingError::Io(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!(
-                                "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
-                            ),
-                        )));
-                    }
+                if ret >= 0 {
+                    break;
                 }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && rd_attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    rd_attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            }
+            let len = (rdesc.size as usize).min(4096);
+            let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
+            if actual_up != Some(exp_up) {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
+                    ),
+                )));
             }
         }
         Ok(file)
@@ -639,10 +641,13 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             Ok(iter) => iter,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 #[cfg(target_os = "linux")]
-                self.known_ids
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
+                {
+                    self.known_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.open_files.clear();
+                }
                 return Ok(Vec::new());
             }
             Err(err) => return Err(LightingError::Io(err)),
@@ -692,6 +697,8 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         #[cfg(target_os = "linux")]
         {
             *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
+            // Re-evict any handle opened concurrently against stale pre-enumeration `known_ids`.
+            self.open_files.clear();
         }
         Ok(devices)
     }

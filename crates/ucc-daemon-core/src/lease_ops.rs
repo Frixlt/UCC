@@ -500,13 +500,13 @@ impl LeaseManager {
             return;
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_expired_opt_locked_dual(&mut st, now_awake_ns, now_boot);
         let lease_id = snapshot.handle.lease_id;
         if !st
             .leases
             .get(&lease_id)
             .is_some_and(|cur| cur.acquired_seq == replaced_by_seq)
         {
+            Self::prune_expired_opt_locked_dual(&mut st, now_awake_ns, now_boot);
             return;
         }
         if Self::is_snapshot_expired(&snapshot, now_awake_ns, now_boot)
@@ -518,6 +518,7 @@ impl LeaseManager {
             st.core_lease_ids.remove(&lease_id);
             st.lease_deadlines.remove(&lease_id);
             Self::finish_removal(&mut st, true);
+            Self::prune_expired_opt_locked_dual(&mut st, now_awake_ns, now_boot);
             return;
         }
         if let Some(exp) = snapshot.handle.expires_at_awake_ns {
@@ -538,6 +539,7 @@ impl LeaseManager {
         }
         st.leases.insert(lease_id, snapshot.handle);
         st.generation = st.generation.saturating_add(1);
+        Self::prune_expired_opt_locked_dual(&mut st, now_awake_ns, now_boot);
     }
 
     fn is_snapshot_expired(
