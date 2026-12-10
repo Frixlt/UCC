@@ -78,15 +78,39 @@ impl Drop for DbusDaemonGuard {
     }
 }
 
-fn create_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) {
+struct PidGuard(PathBuf);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.0) {
+            if let Ok(raw) = text.trim().parse::<i32>() {
+                if raw > 1 {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(raw),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[must_use]
+fn create_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) -> PidGuard {
     fs::write(feed_path, "").expect("init monitor feed");
+    let pid_file = bin_dir.join("dbus-monitor.pid");
     let script = bin_dir.join("dbus-monitor");
     fs::write(
         &script,
-        format!("#!/bin/sh\nexec tail -n 0 -f \"{}\"\n", feed_path.display()),
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -n 0 -f \"{}\"\n",
+            pid_file.display(),
+            feed_path.display()
+        ),
     )
     .expect("write fake dbus-monitor");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod dbus-monitor");
+    PidGuard(pid_file)
 }
 
 fn append_external_notify_event(feed_path: &Path, serial: u32) {
@@ -342,7 +366,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     let dbus = DbusDaemonGuard::spawn();
     let tmp = TempDirGuard::new("ucc_sa_wave3_lb");
     let feed_path = tmp.path().join("dbus_monitor.feed");
-    create_fake_dbus_monitor(tmp.path(), &feed_path);
+    let _monitor_guard = create_fake_dbus_monitor(tmp.path(), &feed_path);
 
     let notif_state = Arc::new(StdMutex::new(MockNotifState {
         inhibited: true,
@@ -420,6 +444,10 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lightbar_settings_calls > 0,
+        "timed out waiting for initial GetLightbarSettingsJSON seed call"
+    );
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 1. Uncached path + DND inhibited (lines 2739-2740, 2743-2744).
@@ -457,6 +485,10 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
+        "timed out waiting for failing GetLightbarSettingsJSON call"
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // 3. Uncached path + UnknownMethod + legacy TriggerLightbarAnimation failure (line 2767).
@@ -487,6 +519,10 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lb_notify_calls > notify_before,
+        "timed out waiting for TriggerLightbarNotification Ok(true) call"
+    );
 
     // 5. Write RPC timeout on TriggerLightbarNotification (line 864).
     {
@@ -501,6 +537,10 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lb_notify_calls > notify_before,
+        "timed out waiting for TriggerLightbarNotification SleepTimeout call"
+    );
     // Wait past UCC_DBUS_WRITE_TIMEOUT_MS (200ms) so timeout fires.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -618,6 +658,10 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
     {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().profile_calls > prof_before,
+        "timed out waiting for profile refresh after ProfileChanged"
+    );
 
     // Now mark all 4 state endpoints as failing and emit invalid/empty signals so dirty flags
     // are set and state_tick hits the Err arms (lines 2358, 2381, 2393, 2405).
@@ -736,6 +780,10 @@ async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
     while upower_state.lock().unwrap().reads == 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    assert!(
+        upower_state.lock().unwrap().reads > 0,
+        "timed out waiting for initial UPower lid probe"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let upower_iface = upower_conn
@@ -791,6 +839,12 @@ async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        login1_state.lock().unwrap().reads > reads_before,
+        "timed out waiting for login1 late-activation lid read (reads={}, before={})",
+        login1_state.lock().unwrap().reads,
+        reads_before
+    );
 
     let status = terminate_agent(&mut agent).await;
     assert!(status.success(), "agent should exit cleanly on SIGTERM");

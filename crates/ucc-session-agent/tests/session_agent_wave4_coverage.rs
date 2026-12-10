@@ -101,15 +101,39 @@ printf '%s\n' "$*" >> "{log}"
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod hyprctl");
 }
 
-fn write_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) {
+struct PidGuard(PathBuf);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.0) {
+            if let Ok(raw) = text.trim().parse::<i32>() {
+                if raw > 1 {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(raw),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[must_use]
+fn write_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) -> PidGuard {
     fs::write(feed_path, "").expect("init monitor feed");
+    let pid_file = bin_dir.join("dbus-monitor.pid");
     let script = bin_dir.join("dbus-monitor");
     fs::write(
         &script,
-        format!("#!/bin/sh\nexec tail -n 0 -f \"{}\"\n", feed_path.display()),
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -n 0 -f \"{}\"\n",
+            pid_file.display(),
+            feed_path.display()
+        ),
     )
     .expect("write fake dbus-monitor");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod dbus-monitor");
+    PidGuard(pid_file)
 }
 
 fn append_external_notify_event(feed_path: &Path, serial: u32) {
@@ -559,7 +583,7 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
     fs::create_dir_all(&runtime_dir).unwrap();
     fs::create_dir_all(&drm_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
-    write_fake_dbus_monitor(&bin_dir, &feed_path);
+    let _monitor_guard = write_fake_dbus_monitor(&bin_dir, &feed_path);
 
     let notif_state = Arc::new(StdMutex::new(MockNotifState::default()));
     let _notif_conn = zbus::connection::Builder::address(bus.address.as_str())

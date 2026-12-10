@@ -379,6 +379,8 @@ struct HookPlatformBackend {
     perf_profile_calls: AtomicUsize,
     win_lock_calls: AtomicUsize,
     mode_enable_mode: Mutex<SimpleFailMode>,
+    mode_enable_calls: AtomicUsize,
+    fans_auto_calls: AtomicUsize,
     webcam_mode: Mutex<SimpleFailMode>,
     webcam_calls: AtomicUsize,
     fn_lock_mode: Mutex<SimpleFailMode>,
@@ -404,6 +406,8 @@ impl HookPlatformBackend {
             perf_profile_calls: AtomicUsize::new(0),
             win_lock_calls: AtomicUsize::new(0),
             mode_enable_mode: Mutex::new(SimpleFailMode::Normal),
+            mode_enable_calls: AtomicUsize::new(0),
+            fans_auto_calls: AtomicUsize::new(0),
             webcam_mode: Mutex::new(SimpleFailMode::Normal),
             webcam_calls: AtomicUsize::new(0),
             fn_lock_mode: Mutex::new(SimpleFailMode::Normal),
@@ -448,6 +452,7 @@ impl PlatformBackend for HookPlatformBackend {
         self.inner.set_fan_speed_percent(fan_idx, percent)
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        self.fans_auto_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.set_fans_auto()
     }
     fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
@@ -473,6 +478,7 @@ impl PlatformBackend for HookPlatformBackend {
         self.inner.set_perf_profile(profile_code)
     }
     fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+        self.mode_enable_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(hook) = self.on_set_mode_enable.lock().unwrap().take() {
             hook();
         }
@@ -888,7 +894,8 @@ fn backend_base_profile_fallback_and_power_change_lease_reconciliation() {
 #[test]
 fn backend_suspend_resume_epochs_startup_fallback_lid_closed_and_emergency_handoff() {
     // 1. Startup-phase suspend (before activate_hardware) with set_mode_enable failing ->
-    //    executes run_direct_p0_triad_guarded(false) fallback and logs degraded warning.
+    //    rejects stale epoch without EC writes, then active suspend executes
+    //    run_direct_p0_triad_guarded(false) fallback.
     {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = Arc::new(MockSysfs::new());
@@ -897,25 +904,60 @@ fn backend_suspend_resume_epochs_startup_fallback_lid_closed_and_emergency_hando
         seed_platform_defaults(&inner_p);
         let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
         *hook_p.mode_enable_mode.lock().unwrap() = SimpleFailMode::IoError;
-        let backend = build_backend_with(tmp.path(), hook_p, sysfs, build_lighting());
+        let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
 
         let stale_epoch = backend.begin_sleep_epoch();
         let _newer_epoch = backend.begin_sleep_epoch();
-        // Stale epoch early return in on_system_suspend_epoch.
+        // Stale epoch early return in on_system_suspend_epoch must perform zero EC handoff calls.
         backend.on_system_suspend_epoch(stale_epoch);
-        // Active startup-phase suspend triggers fallback P0 triad.
+        assert_eq!(
+            hook_p.mode_enable_calls.load(Ordering::SeqCst),
+            0,
+            "stale suspend epoch must not invoke set_mode_enable"
+        );
+        assert_eq!(
+            hook_p.fans_auto_calls.load(Ordering::SeqCst),
+            0,
+            "stale suspend epoch must not invoke set_fans_auto"
+        );
+
+        // Active startup-phase suspend triggers fallback P0 triad (mode_enable fails, fans_auto still runs).
         backend.on_system_suspend();
+        assert!(
+            hook_p.mode_enable_calls.load(Ordering::SeqCst) >= 1,
+            "startup-phase fallback suspend must attempt set_mode_enable"
+        );
+        assert!(
+            hook_p.fans_auto_calls.load(Ordering::SeqCst) >= 1,
+            "startup-phase fallback suspend must still call set_fans_auto when mode_enable fails"
+        );
     }
 
-    // 2. Resume with stale epoch while lifecycle is Resuming -> release_resuming_if_superseded().
+    // 2. Suspend/resume lifecycle transitions & stale resume epoch rejection.
     {
         let tmp = tempfile::tempdir().unwrap();
         let (backend, _, _, _) = build_standard_backend(tmp.path());
         backend.activate_hardware();
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Running
+        );
+
         let ep1 = backend.begin_sleep_epoch();
         backend.on_system_suspend_epoch(ep1);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Suspended,
+            "on_system_suspend_epoch must transition lifecycle to Suspended"
+        );
+
         let ep2 = backend.begin_sleep_epoch();
         backend.on_system_resume_epoch(ep2);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Running,
+            "on_system_resume_epoch must transition lifecycle back to Running"
+        );
 
         // Set lifecycle to Resuming (with cooler_suspending == false) and invoke with a stale epoch.
         backend.facade().state_store().commit_transition(|st| {
@@ -924,10 +966,16 @@ fn backend_suspend_resume_epochs_startup_fallback_lid_closed_and_emergency_hando
         let stale = backend.begin_sleep_epoch();
         let _newer = backend.begin_sleep_epoch();
         backend.on_system_resume_epoch(stale);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Resuming,
+            "stale resume epoch must return early without mutating lifecycle"
+        );
     }
 
-    // 3. Resume while lid is closed -> keyboard_resume_pending = true; plus resume when
-    //    sleep_epoch changes mid-resume via set_mode_enable hook.
+    // 3. Resume while lid is closed -> defers keyboard resume while returning to Running;
+    //    plus resume when sleep_epoch changes mid-resume via set_mode_enable hook ->
+    //    release_resuming_if_superseded() restores Running.
     {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = Arc::new(MockSysfs::new());
@@ -940,42 +988,123 @@ fn backend_suspend_resume_epochs_startup_fallback_lid_closed_and_emergency_hando
 
         // Mark lid closed so is_lid_closed() returns true during resume.
         assert!(backend.on_lid_state_changed(true));
+        assert!(backend.is_lid_closed(), "lid must be marked closed");
 
         let ep = backend.begin_sleep_epoch();
         backend.on_system_suspend_epoch(ep);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Suspended
+        );
         backend.on_system_resume_epoch(ep);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Running,
+            "resume with lid closed must still complete lifecycle transition to Running"
+        );
+        assert!(
+            backend.is_lid_closed(),
+            "lid must remain closed after resume"
+        );
 
-        // Now advance sleep_epoch mid-resume inside set_mode_enable hook.
+        // Now advance sleep_epoch mid-resume inside set_perf_profile hook (invoked during
+        // resume profile reconciliation) so `release_resuming_if_superseded()` executes.
         let ep2 = backend.begin_sleep_epoch();
         backend.on_system_suspend_epoch(ep2);
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Suspended
+        );
         let b_clone = Arc::clone(&backend);
-        *hook_p.on_set_mode_enable.lock().unwrap() = Some(Box::new(move || {
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_clone = Arc::clone(&hook_fired);
+        *hook_p.on_set_perf_profile.lock().unwrap() = Some(Box::new(move || {
+            hook_fired_clone.store(true, Ordering::SeqCst);
             let _ = b_clone.begin_sleep_epoch();
         }));
         backend.on_system_resume_epoch(ep2);
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "set_perf_profile hook must have fired mid-resume to supersede epoch"
+        );
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            LifecycleState::Running,
+            "superseded mid-resume epoch must not leave lifecycle stuck in Resuming"
+        );
     }
 
     // 4. Emergency EC handoff when lifecycle is ALREADY ShuttingDown (normal & EC-poisoned).
     {
         let tmp = tempfile::tempdir().unwrap();
-        let (backend, _, _, _) = build_standard_backend(tmp.path());
+        let sysfs = Arc::new(MockSysfs::new());
+        seed_basic_sysfs(tmp.path(), &sysfs);
+        let inner_p = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        seed_platform_defaults(&inner_p);
+        let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
+        let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
         backend.activate_hardware();
+        let fans_before = hook_p.fans_auto_calls.load(Ordering::SeqCst);
+        let mode_before = hook_p.mode_enable_calls.load(Ordering::SeqCst);
         backend.facade().state_store().commit_transition(|st| {
             st.observed.lifecycle = LifecycleState::ShuttingDown;
         });
-        backend.emergency_ec_handoff();
+        assert!(
+            backend.emergency_ec_handoff_checked().is_ok(),
+            "normal emergency EC handoff in ShuttingDown must succeed"
+        );
+        assert!(
+            backend.is_shutting_down(),
+            "emergency EC handoff must mark backend shutting_down"
+        );
+        assert!(
+            hook_p.fans_auto_calls.load(Ordering::SeqCst) > fans_before,
+            "healthy emergency EC handoff must execute set_fans_auto"
+        );
+        assert!(
+            hook_p.mode_enable_calls.load(Ordering::SeqCst) > mode_before,
+            "healthy emergency EC handoff must execute set_mode_enable(false)"
+        );
     }
     {
         let tmp = tempfile::tempdir().unwrap();
-        let (backend, _, _, _) = build_standard_backend(tmp.path());
+        let sysfs = Arc::new(MockSysfs::new());
+        seed_basic_sysfs(tmp.path(), &sysfs);
+        let inner_p = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        seed_platform_defaults(&inner_p);
+        let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
+        let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
         backend
             .facade()
             .arbiter()
             .mark_domain_poisoned(HardwareDomain::Ec);
+        assert_eq!(
+            backend.facade().arbiter().domain_health(HardwareDomain::Ec),
+            ucc_daemon_core::state::HardwareHealth::Poisoned
+        );
+        let fans_before = hook_p.fans_auto_calls.load(Ordering::SeqCst);
+        let mode_before = hook_p.mode_enable_calls.load(Ordering::SeqCst);
         backend.facade().state_store().commit_transition(|st| {
             st.observed.lifecycle = LifecycleState::ShuttingDown;
         });
-        backend.emergency_ec_handoff();
+        assert!(
+            backend.emergency_ec_handoff_checked().is_ok(),
+            "EC-poisoned emergency EC handoff must return Ok without panicking"
+        );
+        assert!(
+            backend.is_shutting_down(),
+            "EC-poisoned emergency EC handoff must still mark backend shutting_down"
+        );
+        assert_eq!(
+            hook_p.fans_auto_calls.load(Ordering::SeqCst),
+            fans_before,
+            "EC-poisoned emergency handoff must skip set_fans_auto"
+        );
+        assert_eq!(
+            hook_p.mode_enable_calls.load(Ordering::SeqCst),
+            mode_before,
+            "EC-poisoned emergency handoff must skip set_mode_enable"
+        );
     }
 }
 

@@ -222,7 +222,9 @@ impl UccdBackend for BlockingWebcamBackend {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                    tokio::time::timeout(Duration::from_secs(3), notified)
+                        .await
+                        .expect("BlockingWebcamBackend gate must be released before timeout");
                 }
             }
         });
@@ -355,7 +357,9 @@ impl MockTimeoutPolkitAuthority {
         let notified = self.cancel_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let _ = tokio::time::timeout(Duration::from_secs(10), notified).await;
+        tokio::time::timeout(Duration::from_secs(10), notified)
+            .await
+            .expect("MockTimeoutPolkitAuthority must receive cancel notification before timeout");
         (false, false, HashMap::new())
     }
 
@@ -454,7 +458,9 @@ impl MockUidQuotaPolkitAuthority {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+                    tokio::time::timeout(Duration::from_secs(5), notified)
+                        .await
+                        .expect("MockUidQuotaPolkitAuthority gate must be released before timeout");
                 }
             }
             self.control_in_flight.fetch_sub(1, Ordering::SeqCst);

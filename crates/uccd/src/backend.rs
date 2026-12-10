@@ -682,6 +682,9 @@ pub struct LiveUccdBackend {
     pub(super) sleep_state_pending_clear: AtomicBool,
     pub(super) lightbar_resume_pending: AtomicBool,
     pub(super) keyboard_resume_pending: AtomicBool,
+    pub(super) client_mutated_keyboard_backlight: AtomicBool,
+    pub(super) client_mutated_lightbar: AtomicBool,
+    pub(super) client_mutated_power_devices: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
@@ -1068,6 +1071,9 @@ impl LiveUccdBackend {
             sleep_state_pending_clear: AtomicBool::new(false),
             lightbar_resume_pending: AtomicBool::new(false),
             keyboard_resume_pending: AtomicBool::new(false),
+            client_mutated_keyboard_backlight: AtomicBool::new(false),
+            client_mutated_lightbar: AtomicBool::new(false),
+            client_mutated_power_devices: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),
             in_flight_odm_baselines: Mutex::new(Vec::new()),
@@ -2443,14 +2449,6 @@ impl LiveUccdBackend {
             return;
         }
 
-        let (kb_states, lb_val, pd_val) = {
-            let s = self.read_rw(&self.settings);
-            (
-                s.keyboard_backlight_states.clone(),
-                s.lightbar.clone(),
-                s.power_devices.clone(),
-            )
-        };
         self.restore_fn_lock_from_settings();
         self.restore_usb_sleep_charging_from_settings();
         if should_abort() {
@@ -2459,16 +2457,26 @@ impl LiveUccdBackend {
 
         let kbd_started = self.clock.now();
         {
+            let kb_states = self
+                .read_rw(&self.settings)
+                .keyboard_backlight_states
+                .clone();
             let mut kb = self.lock_mutex(&self.keyboard_ctrl);
             let _ = kb.init();
-            if let Some(ref states) = kb_states {
-                if !states.is_empty()
-                    && kb.is_available()
-                    && !should_abort()
-                    && !self.is_ec_poisoned()
-                    && !self.facade.is_profile_journal_blocked()
-                {
-                    let _ = kb.apply_states(states);
+            if !self
+                .client_mutated_keyboard_backlight
+                .load(Ordering::SeqCst)
+                && self.kb_direct_commit_seq.load(Ordering::SeqCst) == 0
+            {
+                if let Some(ref states) = kb_states {
+                    if !states.is_empty()
+                        && kb.is_available()
+                        && !should_abort()
+                        && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
+                    {
+                        let _ = kb.apply_states(states);
+                    }
                 }
             }
             if !should_abort() && kb.current_states().is_empty() {
@@ -2481,17 +2489,27 @@ impl LiveUccdBackend {
         }
 
         let lightbar_started = self.clock.now();
-        if let Some(ref lb_cfg) = lb_val {
-            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
-                self.lightbar_animating.store(false, Ordering::SeqCst);
-                return;
-            }
-            if self.is_ec_poisoned() || self.facade.is_profile_journal_blocked() {
-                self.lightbar_animating.store(false, Ordering::SeqCst);
-            } else {
-                let _ = lb.configure(lb_cfg);
-                self.set_lightbar_animating(lb.is_animating());
+        if !self.client_mutated_lightbar.load(Ordering::SeqCst)
+            && self.lightbar_commit_seq.load(Ordering::SeqCst) == 0
+        {
+            let lb_val = self.read_rw(&self.settings).lightbar.clone();
+            if let Some(ref lb_cfg) = lb_val {
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if self.client_mutated_lightbar.load(Ordering::SeqCst)
+                    || self.lightbar_commit_seq.load(Ordering::SeqCst) > 0
+                {
+                    // Client already mutated lightbar after activation_pending cleared.
+                } else if self.is_ec_poisoned() || self.facade.is_profile_journal_blocked() {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                } else {
+                    let _ = lb.configure(lb_cfg);
+                    self.set_lightbar_animating(lb.is_animating());
+                }
             }
         }
         let lightbar_ms = self.clock.elapsed_since(lightbar_started).as_millis();
@@ -2500,9 +2518,14 @@ impl LiveUccdBackend {
         }
 
         let wakeup_started = self.clock.now();
-        if !self.facade.is_profile_journal_blocked() {
+        if !self.facade.is_profile_journal_blocked()
+            && !self.client_mutated_power_devices.load(Ordering::SeqCst)
+        {
+            let pd_val = self.read_rw(&self.settings).power_devices.clone();
             if let Some(ref pd) = pd_val {
-                self.apply_wakeup_policy_from_settings(pd);
+                if !self.client_mutated_power_devices.load(Ordering::SeqCst) {
+                    self.apply_wakeup_policy_from_settings(pd);
+                }
             }
         }
         let wakeup_ms = self.clock.elapsed_since(wakeup_started).as_millis();

@@ -330,9 +330,29 @@ pub async fn run_profile(
                     }
                 };
                 #[cfg(not(unix))]
-                let interrupted_code = tokio::select! {
-                    _ = tokio::time::sleep(*dur) => None,
-                    _ = tokio::signal::ctrl_c() => Some(130),
+                let interrupted_code = {
+                    let sleep = tokio::time::sleep(*dur);
+                    tokio::pin!(sleep);
+                    let mut keepalive =
+                        tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
+                    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Consume the immediate first tick so the first keepalive fires after 120s.
+                    keepalive.tick().await;
+                    let mut keepalive_active = true;
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break None,
+                            _ = tokio::signal::ctrl_c() => break Some(130),
+                            _ = keepalive.tick(), if keepalive_active => {
+                                if let Err(err) = client.keepalive_session_lease().await {
+                                    keepalive_active = false;
+                                    crate::format::write_stderr_line(&format!(
+                                        "Warning: temporary profile lease for '{id}' may have been revoked early (daemon connection lost during keepalive: {err})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 };
 
                 // Release our specific SessionBound TempProfile lease (or clear legacy temp profile)

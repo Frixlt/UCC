@@ -72,6 +72,8 @@ struct ConfigurablePlatform {
     deadman_gen: AtomicU64,
     deadman_proof_count: AtomicU64,
     fail_wmi_poll: AtomicBool,
+    wmi_events_drained: AtomicU64,
+    wmi_poll_errors: AtomicU64,
     fail_set_fans_auto: AtomicBool,
     fail_set_pwup: AtomicBool,
     fail_set_mode_enable: AtomicBool,
@@ -95,6 +97,8 @@ impl ConfigurablePlatform {
             deadman_gen: AtomicU64::new(0),
             deadman_proof_count: AtomicU64::new(0),
             fail_wmi_poll: AtomicBool::new(false),
+            wmi_events_drained: AtomicU64::new(0),
+            wmi_poll_errors: AtomicU64::new(0),
             fail_set_fans_auto: AtomicBool::new(false),
             fail_set_pwup: AtomicBool::new(false),
             fail_set_mode_enable: AtomicBool::new(false),
@@ -255,9 +259,14 @@ impl PlatformBackend for ConfigurablePlatform {
 
     fn poll_wmi_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
         if self.fail_wmi_poll.load(Ordering::SeqCst) {
+            self.wmi_poll_errors.fetch_add(1, Ordering::SeqCst);
             return Err(injected_io_err("injected wmi poll failure"));
         }
-        self.inner.poll_wmi_event()
+        let res = self.inner.poll_wmi_event()?;
+        if res.is_some() {
+            self.wmi_events_drained.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(res)
     }
 
     fn read_mux_state(&self) -> Result<MuxState, PlatformError> {
@@ -873,11 +882,65 @@ fn nvml_cache_d3cold_and_ec_poisoned_guards() {
     );
 
     h.backend.activate_hardware();
-    let _snap = h.backend.poll_telemetry_once();
+    let snap = h.backend.poll_telemetry_once();
+    assert!(
+        snap.timestamp_ms > 0,
+        "telemetry snapshot must carry a valid timestamp"
+    );
+    assert!(
+        snap.dgpu.as_ref().is_none_or(|d| d.temp_c.is_none()
+            && d.power_w.is_none()
+            && d.default_power_limit_w.is_none()),
+        "D3cold-suspended NVIDIA dGPU must not report awake telemetry/power limits: {:?}",
+        snap.dgpu
+    );
+    assert_ne!(
+        h.backend
+            .facade()
+            .arbiter()
+            .domain_health(ucc_daemon_core::HardwareDomain::Ec),
+        ucc_daemon_core::state::HardwareHealth::Poisoned,
+        "EC domain must start healthy before poisoning"
+    );
 
-    // Mark journal blocked and poll again to exercise nvml_cache early-exit guards.
+    // Poison HardwareDomain::Ec and mark journal blocked, then poll again to verify
+    // nvml_cache early-exit guards and mutation rejection.
+    h.backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+    assert_eq!(
+        h.backend
+            .facade()
+            .arbiter()
+            .domain_health(ucc_daemon_core::HardwareDomain::Ec),
+        ucc_daemon_core::state::HardwareHealth::Poisoned,
+        "HardwareDomain::Ec must be marked poisoned"
+    );
     h.backend.facade().mark_journal_durability_unknown();
-    let _snap2 = h.backend.poll_telemetry_once();
+    assert!(
+        h.backend.facade().is_profile_journal_blocked(),
+        "marking journal durability unknown must block profile journal"
+    );
+
+    let snap2 = h.backend.poll_telemetry_once();
+    assert!(
+        snap2.timestamp_ms >= snap.timestamp_ms,
+        "second telemetry poll must not regress timestamp ({} < {})",
+        snap2.timestamp_ms,
+        snap.timestamp_ms
+    );
+    assert!(
+        snap2.dgpu.as_ref().is_none_or(|d| d.temp_c.is_none()
+            && d.power_w.is_none()
+            && d.default_power_limit_w.is_none()),
+        "D3cold-suspended dGPU must remain guarded after EC poison + journal block: {:?}",
+        snap2.dgpu
+    );
+    assert!(
+        !h.backend.set_nvidia_power_offset(5),
+        "NVIDIA power offset writes must be rejected when EC is poisoned / journal blocked"
+    );
 }
 
 // ===========================================================================
@@ -1353,6 +1416,10 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
         });
     }
 
+    h.backend.activate_hardware();
+    let obs_conn = daemon.connect().await;
+    let dbus_proxy = zbus::fdo::DBusProxy::new(&obs_conn).await.unwrap();
+
     let runtime = DaemonRuntime::start_on_connection(
         conn,
         DBUS_SERVICE,
@@ -1363,21 +1430,89 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     .await
     .expect("start_on_connection with DBUS_SERVICE");
 
-    // Wake power worker explicitly so it runs the non-timeout branch.
-    h.backend.notify_power_event();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Verify both primary and alias well-known bus names are owned by the orchestrator.
+    let primary_wb: zbus::names::WellKnownName<'_> = DBUS_SERVICE.try_into().unwrap();
+    let alt_wb: zbus::names::WellKnownName<'_> = DBUS_SERVICE_ALT.try_into().unwrap();
+    assert!(
+        dbus_proxy
+            .name_has_owner(primary_wb.clone().into())
+            .await
+            .unwrap(),
+        "orchestrator must own primary bus name {DBUS_SERVICE}"
+    );
+    assert!(
+        dbus_proxy
+            .name_has_owner(alt_wb.clone().into())
+            .await
+            .unwrap(),
+        "orchestrator must own alias bus name {DBUS_SERVICE_ALT}"
+    );
 
-    // Trigger WMI poll error logging path.
+    // Wait for WMI worker to drain all 20 pre-queued WMI events.
+    let wmi_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.platform.wmi_events_drained.load(Ordering::SeqCst) < 20
+        && tokio::time::Instant::now() < wmi_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.platform.wmi_events_drained.load(Ordering::SeqCst) >= 20,
+        "WMI worker must drain all 20 pre-queued WMI events, drained={}",
+        h.platform.wmi_events_drained.load(Ordering::SeqCst)
+    );
+
+    // Flip AC online -> 0 and wake power worker explicitly so it runs the non-timeout branch.
+    h.sysfs
+        .set_file(tmp.path().join("sys/class/power_supply/AC/online"), "0");
+    h.sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/type"),
+        "Battery",
+    );
+    h.sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/status"),
+        "Discharging",
+    );
+    h.backend.notify_power_event();
+    let pwr_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.backend.get_power_state() != "power_bat" && tokio::time::Instant::now() < pwr_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.backend.get_power_state(),
+        "power_bat",
+        "power worker must reconcile AC->battery transition after notify_power_event()"
+    );
+
+    // Trigger WMI poll error logging path and verify the worker actually observed the error.
     h.platform.fail_wmi_poll.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let err_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.platform.wmi_poll_errors.load(Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < err_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.platform.wmi_poll_errors.load(Ordering::SeqCst) >= 1,
+        "WMI worker must exercise poll error path when fail_wmi_poll is enabled"
+    );
     h.platform.fail_wmi_poll.store(false, Ordering::SeqCst);
 
     // Clean shutdown releases both DBUS_SERVICE and DBUS_SERVICE_ALT and stops all workers.
     runtime.shutdown(Duration::from_secs(3)).await;
     assert!(h.backend.is_shutting_down());
+    assert!(
+        !dbus_proxy.name_has_owner(primary_wb.into()).await.unwrap(),
+        "shutdown must release primary bus name {DBUS_SERVICE}"
+    );
+    assert!(
+        !dbus_proxy.name_has_owner(alt_wb.into()).await.unwrap(),
+        "shutdown must release alias bus name {DBUS_SERVICE_ALT}"
+    );
 }
 
-struct MockLogin1;
+struct MockLogin1 {
+    inhibit_calls: Arc<AtomicU64>,
+}
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogin1 {
@@ -1394,6 +1529,7 @@ impl MockLogin1 {
         _why: &str,
         _mode: &str,
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
         let (r, _w) = nix::unistd::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         Ok(zbus::zvariant::OwnedFd::from(r))
     }
@@ -1429,10 +1565,27 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
         .await
         .expect("acquire alt name");
 
+    h.backend.activate_hardware();
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Running
+    );
+
+    let inhibit_calls = Arc::new(AtomicU64::new(0));
     // Export mock login1 and UPower on the same private session bus!
     holder_conn
         .object_server()
-        .at("/org/freedesktop/login1", MockLogin1)
+        .at(
+            "/org/freedesktop/login1",
+            MockLogin1 {
+                inhibit_calls: Arc::clone(&inhibit_calls),
+            },
+        )
         .await
         .unwrap();
     holder_conn
@@ -1461,10 +1614,35 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     .await
     .expect("start_on_connection with mock login1/UPower");
 
-    // Give login1/UPower watcher a moment to subscribe to signals.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Verify primary name is owned by daemon while alias remains owned by holder_conn.
+    let dbus_proxy = zbus::fdo::DBusProxy::new(&holder_conn).await.unwrap();
+    let primary_owner = dbus_proxy
+        .get_name_owner(DBUS_SERVICE.try_into().unwrap())
+        .await
+        .expect("primary bus name must have an owner");
+    let alt_owner = dbus_proxy
+        .get_name_owner(DBUS_SERVICE_ALT.try_into().unwrap())
+        .await
+        .expect("alias bus name must still be owned by holder");
+    assert_ne!(
+        primary_owner.as_str(),
+        alt_owner.as_str(),
+        "already-owned alias must remain with holder_conn while daemon owns primary name"
+    );
 
-    // Emit PrepareForSleep(true) and PrepareForSleep(false) on mock login1.
+    // Wait for login1 watcher to acquire sleep inhibitor and subscribe to PrepareForSleep.
+    let inhibit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while inhibit_calls.load(Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < inhibit_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        inhibit_calls.load(Ordering::SeqCst) >= 1,
+        "login1 watcher must acquire delay inhibitor before PrepareForSleep"
+    );
+
+    // Emit PrepareForSleep(true) and verify backend transitions to Suspended.
     let login_iface = holder_conn
         .object_server()
         .interface::<_, MockLogin1>("/org/freedesktop/login1")
@@ -1473,14 +1651,71 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     MockLogin1::prepare_for_sleep(login_iface.signal_emitter(), true)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let susp_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h
+        .backend
+        .facade()
+        .state_store()
+        .snapshot()
+        .observed
+        .lifecycle
+        != LifecycleState::Suspended
+        && tokio::time::Instant::now() < susp_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Suspended,
+        "PrepareForSleep(true) must transition backend lifecycle to Suspended"
+    );
+
+    // Emit PrepareForSleep(false) and verify backend resumes back to Running.
     MockLogin1::prepare_for_sleep(login_iface.signal_emitter(), false)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h
+        .backend
+        .facade()
+        .state_store()
+        .snapshot()
+        .observed
+        .lifecycle
+        != LifecycleState::Running
+        && tokio::time::Instant::now() < resume_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Running,
+        "PrepareForSleep(false) must transition backend lifecycle back to Running"
+    );
 
-    // Emit PropertiesChanged on mock UPower with "OnBattery" invalidated to exercise
-    // `has_invalidated_property` and `backend.notify_power_event()`.
+    // Switch sysfs to battery and emit PropertiesChanged on mock UPower with "OnBattery"
+    // invalidated to verify `has_invalidated_property` triggers `backend.notify_power_event()`.
+    assert_eq!(h.backend.get_power_state(), "power_ac");
+    h.sysfs
+        .set_file(tmp.path().join("sys/class/power_supply/AC/online"), "0");
+    h.sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/type"),
+        "Battery",
+    );
+    h.sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/status"),
+        "Discharging",
+    );
     let changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
     let invalidated: Vec<&str> = vec!["OnBattery"];
     holder_conn
@@ -1493,9 +1728,18 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pwr_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.backend.get_power_state() != "power_bat" && tokio::time::Instant::now() < pwr_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.backend.get_power_state(),
+        "power_bat",
+        "UPower PropertiesChanged(OnBattery invalidated) must wake power worker and reconcile power_bat"
+    );
 
     runtime.shutdown(Duration::from_secs(3)).await;
+    assert!(h.backend.is_shutting_down());
     let _ = holder_conn.release_name("org.freedesktop.login1").await;
     let _ = holder_conn.release_name("org.freedesktop.UPower").await;
     let _ = holder_conn.release_name(DBUS_SERVICE_ALT).await;

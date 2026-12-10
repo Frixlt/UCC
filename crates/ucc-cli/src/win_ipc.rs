@@ -148,11 +148,38 @@ impl Win32IpcProxy {
         }
     }
 
+    /// Sends a lightweight `GetPowerState` read RPC strictly over the active Named Pipe
+    /// connection without creating a new connection (`R1-01`), refreshing `last_activity_at`
+    /// on `NamedPipeServer`. Returns `Err` if the active session connection was closed or broke.
+    pub async fn keepalive_active_connection(&self) -> zbus::Result<()> {
+        let _ = self
+            .call_raw_with_timeout_and_reconnect(
+                "GetPowerState",
+                json!([]),
+                READ_IPC_TIMEOUT_MS,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn call_raw_with_timeout(
         &self,
         method: &'static str,
         params: Value,
         timeout_ms: u32,
+    ) -> zbus::Result<Value> {
+        let allow_reconnect_retry = allow_reconnect_retry_for_call(method, &params);
+        self.call_raw_with_timeout_and_reconnect(method, params, timeout_ms, allow_reconnect_retry)
+            .await
+    }
+
+    async fn call_raw_with_timeout_and_reconnect(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout_ms: u32,
+        allow_reconnect_retry: bool,
     ) -> zbus::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = IpcRequest {
@@ -164,7 +191,6 @@ impl Win32IpcProxy {
             + std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
         let client = Arc::clone(&self.client);
         let pipe_path = self.pipe_path.clone();
-        let allow_reconnect_retry = allow_reconnect_retry_for_call(method, &req.params);
         let resp = tokio::task::spawn_blocking(move || {
             let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
             if deadline
@@ -175,7 +201,7 @@ impl Win32IpcProxy {
                     "RPC call deadline exceeded".to_string(),
                 ));
             }
-            if guard.is_none() {
+            if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
                     if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
                         *guard = Some(reconnected);

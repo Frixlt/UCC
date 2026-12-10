@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use tempfile::TempDir;
 #[cfg(unix)]
-use ucc_config::{cleanup_temp_files, ConfigError};
+use ucc_config::cleanup_temp_files;
+use ucc_config::ConfigError;
 use ucc_config::{
     convert_mechrevo_tcc, create_default_settings, merge_tcc, write_atomic, ConfigManager,
     ExperimentalSettings, OfflineUserData, SettingsManager, TccFanPoint, TccFanPreset, UccSettings,
@@ -701,4 +702,113 @@ fn r2_1_legacy_and_merge_tcc_accept_minus_one_charge_threshold_sentinel() {
         res.is_ok(),
         "merge_tcc must accept legacy -1 charge threshold sentinel, got {res:?}"
     );
+}
+
+#[test]
+fn conf02_merge_tcc_runs_final_validate_settings_on_global_keys() {
+    let presets = BTreeMap::new();
+    let empty_profiles = json!([]);
+
+    let invalid_cases = [
+        (
+            "invalid stateMap key",
+            json!({"stateMap": {"power_invalid": "p1"}}),
+        ),
+        (
+            "empty stateMap profile id",
+            json!({"stateMap": {"power_ac": "   "}}),
+        ),
+        (
+            "invalid chargeType",
+            json!({"chargeType": "HyperTurboCharge"}),
+        ),
+        (
+            "invalid platformBackend",
+            json!({"platformBackend": "unknown_backend"}),
+        ),
+        (
+            "zero monitorHistoryHorizonSeconds",
+            json!({"monitorHistoryHorizonSeconds": 0}),
+        ),
+        (
+            "non-object waterCoolerLed",
+            json!({"waterCoolerLed": "blue"}),
+        ),
+        (
+            "out-of-range waterCoolerLed channel",
+            json!({"waterCoolerLed": {"red": 256, "green": 0, "blue": 0, "ledMode": 0}}),
+        ),
+        (
+            "invalid waterCoolerLed mode",
+            json!({"waterCoolerLed": {"red": 10, "green": 20, "blue": 30, "ledMode": 9}}),
+        ),
+    ];
+
+    for (label, bad_settings) in invalid_cases {
+        let res = merge_tcc(&bad_settings, &json!({}), &empty_profiles, &presets);
+        assert!(
+            matches!(res, Err(ConfigError::Validation(_))),
+            "merge_tcc must reject {label} in settings with ConfigError::Validation, got {res:?}"
+        );
+
+        let res_tcc = merge_tcc(&json!({}), &bad_settings, &empty_profiles, &presets);
+        assert!(
+            matches!(res_tcc, Err(ConfigError::Validation(_))),
+            "merge_tcc must reject {label} in tcc_settings with ConfigError::Validation, got {res_tcc:?}"
+        );
+    }
+}
+
+#[test]
+fn conf03_curve_temp_float_bounds_checked_before_rounding() {
+    let presets = BTreeMap::new();
+
+    for bad_temp in [-0.4_f64, 120.4_f64] {
+        // Check merge_tcc (import.rs)
+        let import_settings = json!({
+            "customFanProfiles": {
+                "bad-pump": {
+                    "id": "bad-pump",
+                    "name": "Bad Pump",
+                    "json": {
+                        "tablePump": [
+                            {"temp": bad_temp, "speed": 1}
+                        ]
+                    }
+                }
+            }
+        });
+        let res_import = merge_tcc(&import_settings, &json!({}), &json!([]), &presets);
+        assert!(
+            matches!(res_import, Err(ConfigError::Validation(_))),
+            "merge_tcc must reject float temp {bad_temp} before rounding, got {res_import:?}"
+        );
+
+        // Check ConfigManager::validate_settings (manager.rs)
+        let parsed: UccSettings = serde_json::from_value(import_settings).expect("deserialize");
+        let res_mgr = ConfigManager::validate_settings(&parsed);
+        assert!(
+            matches!(res_mgr, Err(ConfigError::Validation(_))),
+            "validate_settings must reject float temp {bad_temp} before rounding, got {res_mgr:?}"
+        );
+    }
+
+    // Boundary floats 0.0 and 120.0 remain valid in both paths.
+    let valid_settings = json!({
+        "customFanProfiles": {
+            "ok-pump": {
+                "id": "ok-pump",
+                "name": "Valid Pump",
+                "json": {
+                    "tablePump": [
+                        {"temp": 0.0, "speed": 0},
+                        {"temp": 120.0, "speed": 3}
+                    ]
+                }
+            }
+        }
+    });
+    assert!(merge_tcc(&valid_settings, &json!({}), &json!([]), &presets).is_ok());
+    let parsed_valid: UccSettings = serde_json::from_value(valid_settings).expect("deserialize");
+    assert!(ConfigManager::validate_settings(&parsed_valid).is_ok());
 }

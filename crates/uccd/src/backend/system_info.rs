@@ -564,18 +564,24 @@ impl LiveUccdBackend {
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
+                const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
+                let reader = child.stdout.take().and_then(|stdout| {
+                    std::thread::Builder::new()
+                        .name("modinfo-read".into())
+                        .spawn(move || {
+                            let mut buf = Vec::new();
+                            let mut limited = std::io::Read::take(stdout, MAX_MODINFO_STDOUT_BYTES);
+                            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+                            buf
+                        })
+                        .ok()
+                });
                 let deadline = self.clock.now() + MODINFO_TIMEOUT;
+                let mut exit_status = None;
                 loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
-                            if let Ok(output) = child.wait_with_output() {
-                                if output.status.success() {
-                                    result = String::from_utf8(output.stdout)
-                                        .ok()
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-                                }
-                            }
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
                             break;
                         }
                         Ok(None) => {
@@ -591,6 +597,15 @@ impl LiveUccdBackend {
                             let _ = child.wait();
                             break;
                         }
+                    }
+                }
+                let stdout_bytes = reader.and_then(|handle| handle.join().ok());
+                if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
+                    if status.success() {
+                        result = String::from_utf8(bytes)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                     }
                 }
             }

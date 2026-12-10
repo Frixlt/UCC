@@ -1098,20 +1098,25 @@ impl LiveUccdBackend {
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
+                const MAX_PRIME_SELECT_STDOUT_BYTES: u64 = 64 * 1024;
+                let reader = child.stdout.take().and_then(|stdout| {
+                    std::thread::Builder::new()
+                        .name("prime-select-read".into())
+                        .spawn(move || {
+                            let mut buf = Vec::new();
+                            let mut limited =
+                                std::io::Read::take(stdout, MAX_PRIME_SELECT_STDOUT_BYTES);
+                            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+                            buf
+                        })
+                        .ok()
+                });
                 let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
+                let mut exit_status = None;
                 loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
-                            if let Ok(output) = child.wait_with_output() {
-                                if output.status.success() {
-                                    let stdout = String::from_utf8_lossy(&output.stdout);
-                                    if let Some(mapped) = Self::map_prime_token(&stdout) {
-                                        *self.lock_mutex(&self.prime_state_cache) =
-                                            Some((self.clock.now(), mapped.clone()));
-                                        return mapped;
-                                    }
-                                }
-                            }
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
                             break;
                         }
                         Ok(None) => {
@@ -1126,6 +1131,17 @@ impl LiveUccdBackend {
                             let _ = child.kill();
                             let _ = child.wait();
                             break;
+                        }
+                    }
+                }
+                let stdout_bytes = reader.and_then(|handle| handle.join().ok());
+                if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
+                    if status.success() {
+                        let stdout = String::from_utf8_lossy(&bytes);
+                        if let Some(mapped) = Self::map_prime_token(&stdout) {
+                            *self.lock_mutex(&self.prime_state_cache) =
+                                Some((self.clock.now(), mapped.clone()));
+                            return mapped;
                         }
                     }
                 }

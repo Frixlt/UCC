@@ -29,16 +29,17 @@ thread_local! {
 }
 
 impl LiveUccdBackend {
-    /// Executes a synchronous hardware mutation under `HardwareArbiter::execute_sync` so
-    /// `in_flight` tracking and `PhysicalConflictSet` bus serialization (`Ec` / `HidLighting` /
-    /// `SysfsDevice`) are enforced across concurrent writers without requiring `op` to be
-    /// `'static` (`R10-1`, `F-01`).
+    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`
+    /// as a non-blocking admission gate (`OwnershipState`, `HardwareHealth::Poisoned`,
+    /// `StaleEpoch`, `P0` latch, and `PhysicalConflictSet` bus quiescence) without holding the
+    /// arbiter slot in `TASK_STARTED` across software locks (`hw_reconcile_lock`,
+    /// `cooler_controller`) or slow BLE I/O (`R10-A2-01`).
     ///
-    /// Same-domain re-entry on the same thread executes directly under the already-held
-    /// arbiter lease (after checking domain health and mutation admission); cross-domain
-    /// re-entry returns `None` (fail-closed) to prevent AB-BA deadlocks (`R10-W4-3`).
-    /// Also returns `None` without running `op` when the domain is `Poisoned`, ownership is
-    /// `Fenced`/`Revoking`, or the arbiter rejects/times out the admission.
+    /// Because `op` runs only after `execute_sync` returns `Ok(true)`, an arbiter rejection or
+    /// `TimedOut` never executes `op` in the background and never discards a completed mutation's
+    /// result. Same-domain re-entry on the same thread executes directly after checking domain
+    /// health and mutation admission; cross-domain re-entry returns `None` (fail-closed) to
+    /// prevent AB-BA deadlocks (`R10-W4-3`).
     pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
@@ -73,56 +74,16 @@ impl LiveUccdBackend {
             return self.facade.allows_mutation().then(op);
         }
 
-        std::thread::scope(|scope| {
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let arbiter = self.facade.arbiter();
-            let handle = match std::thread::Builder::new()
-                .name(format!("uccd-arb-{}", domain.as_str()))
-                .spawn_scoped(scope, move || {
-                    arbiter.execute_sync(
-                        domain,
-                        priority,
-                        None,
-                        ARBITER_WRITE_TIMEOUT,
-                        move |token| {
-                            if token.is_cancelled() {
-                                return false;
-                            }
-                            if ready_tx.send(()).is_err() {
-                                return false;
-                            }
-                            done_rx.recv().is_ok()
-                        },
-                    )
-                }) {
-                Ok(h) => h,
-                Err(_) => return None,
-            };
-
-            if ready_rx.recv().is_err() {
-                let _ = handle.join();
-                return None;
-            }
-
-            struct ArbiterReleaseGuard(Option<std::sync::mpsc::SyncSender<()>>);
-            impl Drop for ArbiterReleaseGuard {
-                fn drop(&mut self) {
-                    if let Some(tx) = self.0.take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-
-            let release_guard = ArbiterReleaseGuard(Some(done_tx));
-            let out = op();
-            drop(release_guard);
-
-            match handle.join() {
-                Ok(Ok(true)) => Some(out),
-                _ => None,
-            }
-        })
+        match self.facade.arbiter().execute_sync(
+            domain,
+            priority,
+            None,
+            ARBITER_WRITE_TIMEOUT,
+            |token| !token.is_cancelled(),
+        ) {
+            Ok(true) => self.facade.allows_mutation().then(op),
+            _ => None,
+        }
     }
 
     /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
@@ -876,12 +837,18 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(
-            HardwareDomain::SysfsCpu,
-            ArbiterPriority::P2Interactive,
-            || self.set_power_device_settings_json_impl(json_str),
-        )
-        .unwrap_or(false)
+        let ok = self
+            .run_arbited_write(
+                HardwareDomain::SysfsCpu,
+                ArbiterPriority::P2Interactive,
+                || self.set_power_device_settings_json_impl(json_str),
+            )
+            .unwrap_or(false);
+        if ok {
+            self.client_mutated_power_devices
+                .store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn scan_power_devices(&self) -> bool {
@@ -913,12 +880,17 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(
-            HardwareDomain::HidLighting,
-            ArbiterPriority::P2Interactive,
-            || self.set_lightbar_settings_json_impl(json_str),
-        )
-        .unwrap_or(false)
+        let ok = self
+            .run_arbited_write(
+                HardwareDomain::HidLighting,
+                ArbiterPriority::P2Interactive,
+                || self.set_lightbar_settings_json_impl(json_str),
+            )
+            .unwrap_or(false);
+        if ok {
+            self.client_mutated_lightbar.store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
@@ -1740,12 +1712,18 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(
-            HardwareDomain::HidLighting,
-            ArbiterPriority::P2Interactive,
-            || self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json),
-        )
-        .unwrap_or(false)
+        let ok = self
+            .run_arbited_write(
+                HardwareDomain::HidLighting,
+                ArbiterPriority::P2Interactive,
+                || self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json),
+            )
+            .unwrap_or(false);
+        if ok {
+            self.client_mutated_keyboard_backlight
+                .store(true, Ordering::SeqCst);
+        }
+        ok
     }
 
     fn get_custom_keyboard_profiles_json(&self) -> String {
@@ -3684,6 +3662,25 @@ impl LiveUccdBackend {
         .unwrap_or((false, false))
     }
 
+    fn is_profile_core_command(cmd: &ucc_contracts::CoreCommand) -> bool {
+        use ucc_contracts::{CoreCommand, LeaseResource};
+        matches!(
+            cmd,
+            CoreCommand::SetActiveProfile { .. }
+                | CoreCommand::ApplyProfile { .. }
+                | CoreCommand::SetTempProfile { .. }
+                | CoreCommand::ClearTempProfile
+                | CoreCommand::AddCustomProfile { .. }
+                | CoreCommand::SaveCustomProfile { .. }
+                | CoreCommand::UpdateCustomProfile { .. }
+                | CoreCommand::DeleteCustomProfile { .. }
+                | CoreCommand::AcquireLease {
+                    resource: LeaseResource::TempProfile,
+                    ..
+                }
+        )
+    }
+
     fn dispatch_m16_domain_command(
         &self,
         cmd: &ucc_contracts::CoreCommand,
@@ -3692,7 +3689,8 @@ impl LiveUccdBackend {
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
 
-        if self.facade.is_profile_journal_blocked() {
+        let is_profile_cmd = Self::is_profile_core_command(cmd);
+        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "profile journal recovery blocks mutations until reconciled",
@@ -3882,7 +3880,7 @@ impl LiveUccdBackend {
             }
         }?;
 
-        if self.facade.is_profile_journal_blocked() {
+        if is_profile_cmd && self.facade.is_profile_journal_blocked() {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "settings durability uncertain",

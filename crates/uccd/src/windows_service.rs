@@ -241,28 +241,38 @@ impl PowerEventDispatcher {
             .name("uccd-win-power".to_string())
             .spawn(move || {
                 const PERIODIC_TICK_INTERVAL: std::time::Duration =
-                    std::time::Duration::from_secs(3);
+                    std::time::Duration::from_secs(1);
                 let (lock, cvar) = &*worker_queue;
+                let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
                 loop {
                     let (sleep_task, power_changed, periodic_tick) = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut timed_out = false;
-                        if !state.closed && state.sleep.is_none() && !state.power_status_changed {
-                            let (guard, wait_res) = cvar
-                                .wait_timeout(state, PERIODIC_TICK_INTERVAL)
+                        let mut now = std::time::Instant::now();
+                        while !state.closed
+                            && state.sleep.is_none()
+                            && !state.power_status_changed
+                            && now < next_tick
+                        {
+                            let wait_dur = next_tick.saturating_duration_since(now);
+                            let (guard, _) = cvar
+                                .wait_timeout(state, wait_dur)
                                 .unwrap_or_else(|e| e.into_inner());
                             state = guard;
-                            timed_out = wait_res.timed_out();
+                            now = std::time::Instant::now();
                         }
                         if state.closed {
                             break;
                         }
                         let sleep_task = state.sleep.take();
                         let power_changed = std::mem::take(&mut state.power_status_changed);
-                        if sleep_task.is_none() && !power_changed && !timed_out {
+                        let periodic_tick = now >= next_tick;
+                        if periodic_tick {
+                            next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
+                        }
+                        if sleep_task.is_none() && !power_changed && !periodic_tick {
                             continue;
                         }
-                        (sleep_task, power_changed, timed_out)
+                        (sleep_task, power_changed, periodic_tick)
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if let Some(task) = sleep_task {
@@ -744,7 +754,74 @@ where
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
-    run_named_pipe_server_body_with_readiness(server, backend, on_ready)
+    let stop = (Mutex::new(false), std::sync::Condvar::new());
+    std::thread::scope(|scope| {
+        let stop_ref = &stop;
+        let worker = std::thread::Builder::new()
+            .name("uccd-win-periodic".to_string())
+            .spawn_scoped(scope, move || {
+                const PERIODIC_TICK_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_secs(1);
+                let (lock, cvar) = stop_ref;
+                let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
+                loop {
+                    {
+                        let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut now = std::time::Instant::now();
+                        while !*closed && now < next_tick {
+                            let wait_dur = next_tick.saturating_duration_since(now);
+                            let (guard, _) = cvar
+                                .wait_timeout(closed, wait_dur)
+                                .unwrap_or_else(|e| e.into_inner());
+                            closed = guard;
+                            now = std::time::Instant::now();
+                        }
+                        if *closed {
+                            break;
+                        }
+                        next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
+                    }
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !backend.is_shutting_down()
+                            && !backend.cooler_suspending.load(Ordering::SeqCst)
+                        {
+                            if let Some(_g) = backend.enter_worker_hw_op() {
+                                backend.reconcile_expired_temp_profile_leases();
+                                let _ = backend.tick_fans_once();
+                            }
+                        }
+                    }));
+                    if res.is_err() {
+                        tracing::error!("Windows periodic worker caught panic");
+                    }
+                }
+            })
+            .ok();
+
+        struct PeriodicWorkerStopGuard<'a> {
+            stop: &'a (Mutex<bool>, std::sync::Condvar),
+            worker: Option<std::thread::ScopedJoinHandle<'a, ()>>,
+        }
+        impl Drop for PeriodicWorkerStopGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let (lock, cvar) = self.stop;
+                    let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *closed = true;
+                    cvar.notify_all();
+                }
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let _periodic_guard = PeriodicWorkerStopGuard {
+            stop: &stop,
+            worker,
+        };
+        run_named_pipe_server_body_with_readiness(server, backend, on_ready)
+    })
 }
 
 /// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active

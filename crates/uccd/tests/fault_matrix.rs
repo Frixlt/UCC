@@ -345,10 +345,15 @@ impl Authorizer for SlowControlAuthorizer {
         let release = Arc::clone(&self.release);
         Box::pin(async move {
             if matches!(action, AuthAction::Control | AuthAction::ManageHardware) {
+                let notified = release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 delayed.store(true, Ordering::SeqCst);
                 // Hold until explicitly released by the test (with a generous safety timeout)
                 // so concurrent read completion ordering is proven deterministically without CI jitter.
-                let _ = tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
+                tokio::time::timeout(Duration::from_secs(5), notified)
+                    .await
+                    .expect("SlowControlAuthorizer release barrier timed out");
             }
             true
         })

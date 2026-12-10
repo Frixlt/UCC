@@ -8,8 +8,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Maximum duration accepted by `--for` (30 days).
-pub const MAX_PROFILE_DURATION_SECS: u64 = 30 * 86_400;
+/// Maximum duration accepted by `--for` (24 hours, aligned with `ucc_contracts::MAX_LEASE_TTL_MS`).
+pub const MAX_PROFILE_DURATION_SECS: u64 = ucc_contracts::MAX_LEASE_TTL_MS / 1_000;
 
 /// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
 pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
@@ -29,7 +29,7 @@ pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
         }
         if secs > MAX_PROFILE_DURATION_SECS {
             return Err(format!(
-                "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+                "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (24 hours)"
             ));
         }
         return Ok(Duration::from_secs(secs));
@@ -73,7 +73,7 @@ pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let max_ms = u128::from(MAX_PROFILE_DURATION_SECS) * 1_000;
     if total_ms > max_ms {
         return Err(format!(
-            "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+            "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (24 hours)"
         ));
     }
     let secs = (total_ms / 1_000) as u64;

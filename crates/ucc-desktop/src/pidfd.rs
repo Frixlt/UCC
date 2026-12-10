@@ -27,6 +27,13 @@ struct OpenTarget {
     done: bool,
 }
 
+const MAX_TERMINATION_TIMEOUT: Duration = Duration::from_secs(3600);
+
+fn safe_deadline(now: Instant, timeout: Duration) -> Instant {
+    now.checked_add(timeout.min(MAX_TERMINATION_TIMEOUT))
+        .unwrap_or(now)
+}
+
 pub struct ProcessTerminator {
     reader: SessionReader,
     escalation: Duration,
@@ -43,8 +50,8 @@ impl ProcessTerminator {
     }
 
     pub fn with_timeouts(mut self, escalation: Duration, deadline: Duration) -> Self {
-        self.escalation = escalation;
-        self.deadline = deadline;
+        self.escalation = escalation.min(MAX_TERMINATION_TIMEOUT);
+        self.deadline = deadline.min(MAX_TERMINATION_TIMEOUT);
         self
     }
 
@@ -181,7 +188,7 @@ impl ProcessTerminator {
             return report;
         }
 
-        let term_deadline = Instant::now() + self.escalation;
+        let term_deadline = safe_deadline(Instant::now(), self.escalation);
         while Instant::now() < term_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {
@@ -217,7 +224,7 @@ impl ProcessTerminator {
             }
         }
 
-        let kill_deadline = Instant::now() + self.deadline;
+        let kill_deadline = safe_deadline(Instant::now(), self.deadline);
         while Instant::now() < kill_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {
@@ -305,5 +312,74 @@ mod tests {
         assert_eq!(report.terminated, 0);
         assert_eq!(report.killed, 0);
         assert_eq!(report.errors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn desk01_with_timeouts_duration_max_never_panics() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let _preview_guard = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
+
+        let now = Instant::now();
+        let deadline = safe_deadline(now, Duration::MAX);
+        assert!(deadline >= now);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "ucc_pidfd_max_timeout_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let proc_dir = tmp_root.join("proc");
+        std::fs::create_dir_all(&proc_dir).expect("create mock proc");
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = i64::from(child.id());
+
+        let child_proc = proc_dir.join(child_pid.to_string());
+        std::fs::create_dir_all(child_proc.join("fd")).expect("create mock fd dir");
+        let stat_line = format!(
+            "{child_pid} (sleep) S {}",
+            (0..22)
+                .map(|i| if i == 18 { "777777" } else { "0" })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        std::fs::write(child_proc.join("stat"), stat_line).expect("write stat");
+        std::os::unix::fs::symlink("/dev/nvidiactl", child_proc.join("fd/3"))
+            .expect("symlink nvidia");
+
+        let paths = SessionPaths {
+            supplies: tmp_root.join("supplies"),
+            pci: tmp_root.join("pci"),
+            proc: proc_dir,
+            nvidia_prefix: "/dev/nvidia".to_string(),
+        };
+        let terminator = ProcessTerminator::new(paths).with_timeouts(Duration::MAX, Duration::MAX);
+        assert!(terminator.escalation <= MAX_TERMINATION_TIMEOUT);
+        assert!(terminator.deadline <= MAX_TERMINATION_TIMEOUT);
+
+        let report = terminator
+            .terminate(&[TerminationTarget {
+                pid: child_pid,
+                start_time: 777777,
+            }])
+            .await;
+
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        assert_eq!(report.terminated, 1);
+        assert_eq!(report.killed, 0);
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
     }
 }

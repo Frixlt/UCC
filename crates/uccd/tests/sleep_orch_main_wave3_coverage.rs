@@ -432,12 +432,13 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
                     && !trimmed.eq_ignore_ascii_case("false")
             })
         };
-        // Note: stock Ubuntu 24.04 CI runners restrict unprivileged userns via
-        // `kernel.apparmor_restrict_unprivileged_userns=1`, so strict failure is gated on
-        // explicit `UCC_REQUIRE_USERNS_TESTS=1` rather than generic `CI=1`.
+        // Fail loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS=1`)
+        // or whenever `UCC_REQUIRE_USERNS_TESTS=1` is set; locally without either flag, skip safely.
+        let require_userns = env_truthy("UCC_REQUIRE_USERNS_TESTS")
+            || (env_truthy("CI") && !env_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"));
         assert!(
-            !env_truthy("UCC_REQUIRE_USERNS_TESTS"),
-            "unshare -r -m failed under UCC_REQUIRE_USERNS_TESTS=1"
+            !require_userns,
+            "unshare -r -m failed (required under CI=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
         );
         eprintln!("skipping ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot: unshare -r -m unavailable");
         return;

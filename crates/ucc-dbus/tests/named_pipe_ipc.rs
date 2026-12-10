@@ -1410,3 +1410,286 @@ fn r10_a2_001_rejects_multi_frame_message_and_enforces_integrity_and_session_pol
     )
     .is_err());
 }
+
+#[test]
+fn r1_01_periodic_keepalive_keeps_connection_alive_past_3x_idle_timeout() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use ucc_dbus::named_pipe::{NamedPipeConnection, NamedPipeError, DEFAULT_CONNECTION_TIMEOUT};
+    use ucc_dbus::{MonotonicClock, UccdBackend};
+
+    assert_eq!(DEFAULT_CONNECTION_TIMEOUT, Duration::from_secs(300));
+
+    struct StepClock {
+        base: Instant,
+        elapsed_ms: AtomicU64,
+    }
+
+    impl StepClock {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                elapsed_ms: AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.elapsed_ms
+                .fetch_add(delta.as_millis() as u64, Ordering::SeqCst);
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    impl MonotonicClock for StepClock {
+        fn now(&self) -> Instant {
+            self.base + self.elapsed()
+        }
+    }
+
+    struct DisconnectTrackingBackend {
+        disconnected: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl UccdBackend for DisconnectTrackingBackend {
+        fn on_client_disconnected(&self, client_id: &str) {
+            self.disconnected
+                .lock()
+                .unwrap()
+                .push(client_id.to_string());
+        }
+    }
+
+    struct KeepalivePipeConn {
+        caller: CallerIdentity,
+        clock: Arc<StepClock>,
+        keepalive_interval: Duration,
+        remaining_frames: usize,
+        next_id: u64,
+        disconnected: Arc<Mutex<Vec<String>>>,
+        responses: Arc<Mutex<Vec<String>>>,
+        disconnect_seen_during_session: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl NamedPipeConnection for KeepalivePipeConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            Ok(self.caller.clone())
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            if self.remaining_frames == 0 {
+                // Explicit client close after > 3 * connection_timeout.
+                return Ok(None);
+            }
+            // Advance clock by < connection_timeout (120s < 300s) before each keepalive frame.
+            // First frame arrives immediately (within first_frame_timeout).
+            if self.next_id > 1 {
+                self.clock.advance(self.keepalive_interval);
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.remaining_frames -= 1;
+            let frame = encode_frame(&IpcRequest {
+                id,
+                method: "GetPowerState".to_string(),
+                params: json!([]),
+            })
+            .unwrap();
+            Ok(Some(frame))
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            if !self.disconnected.lock().unwrap().is_empty() {
+                self.disconnect_seen_during_session
+                    .store(true, Ordering::SeqCst);
+            }
+            self.responses.lock().unwrap().push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    let clock = Arc::new(StepClock::new());
+    let disconnected = Arc::new(Mutex::new(Vec::new()));
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    let disconnect_seen_during_session = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let principal = "IU:sid:S-1-5-21-keepalive:pid:4242:conn:1";
+
+    let backend = Arc::new(DisconnectTrackingBackend {
+        disconnected: Arc::clone(&disconnected),
+    });
+    let connection_timeout = DEFAULT_CONNECTION_TIMEOUT; // 300s
+    let keepalive_interval = Duration::from_secs(120);
+    struct KeepaliveTransport(PipeAclPolicy);
+    impl ucc_dbus::named_pipe::NamedPipeTransport for KeepaliveTransport {
+        type Connection = KeepalivePipeConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let server = NamedPipeServer::new(KeepaliveTransport(PipeAclPolicy::default_policy()), backend)
+        .with_clock(clock.clone());
+
+    // 10 frames -> 9 intervals * 120s = 1080s (> 3 * 300s = 900s).
+    let mut conn = KeepalivePipeConn {
+        caller: CallerIdentity::interactive(principal),
+        clock: Arc::clone(&clock),
+        keepalive_interval,
+        remaining_frames: 10,
+        next_id: 1,
+        disconnected: Arc::clone(&disconnected),
+        responses: Arc::clone(&responses),
+        disconnect_seen_during_session: Arc::clone(&disconnect_seen_during_session),
+    };
+
+    let (served, rejected) = server
+        .serve_connection(&mut conn)
+        .expect("keepalive connection must survive > 3 * connection_timeout");
+    assert_eq!(served, 10, "all 10 keepalive read frames must be served");
+    assert_eq!(rejected, 0);
+    assert!(
+        clock.elapsed() > connection_timeout * 3,
+        "elapsed {:?} must exceed 3 * connection_timeout ({:?})",
+        clock.elapsed(),
+        connection_timeout * 3
+    );
+    assert!(
+        !disconnect_seen_during_session.load(Ordering::SeqCst),
+        "on_client_disconnected must NOT fire while periodic keepalives are arriving"
+    );
+    let resps = responses.lock().unwrap();
+    assert_eq!(resps.len(), 10);
+    for (idx, raw) in resps.iter().enumerate() {
+        let resp: IpcResponse = decode_frame_bounded(raw, MAX_IPC_FRAME_BYTES).unwrap();
+        assert!(
+            resp.ok,
+            "keepalive response {} must succeed: {resp:?}",
+            idx + 1
+        );
+    }
+    // Only after explicit close (Ok(None)) should on_client_disconnected fire once.
+    let disc = disconnected.lock().unwrap();
+    assert_eq!(disc.as_slice(), &[principal.to_string()]);
+}
+
+#[test]
+fn r1_02_transient_accept_error_retries_and_serves_valid_connection() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use ucc_dbus::named_pipe::{NamedPipeError, NamedPipeTransport, PipeAclError};
+
+    // 1. Verify fatal vs transient classification.
+    assert!(NamedPipeError::InvalidAcl(PipeAclError::MissingProtectedDacl).is_fatal_accept_error());
+    assert!(NamedPipeError::Shutdown.is_fatal_accept_error());
+    assert!(!NamedPipeError::Io("transient broken pipe".into()).is_fatal_accept_error());
+    assert!(!NamedPipeError::Disconnected.is_fatal_accept_error());
+
+    // 2. Mock transport returning one transient Io error followed by a valid connection.
+    struct FlakyAcceptTransport {
+        acl: PipeAclPolicy,
+        outcomes:
+            Mutex<VecDeque<Result<Option<ucc_dbus::MockNamedPipeConnection>, NamedPipeError>>>,
+        accept_calls: AtomicUsize,
+    }
+
+    impl NamedPipeTransport for FlakyAcceptTransport {
+        type Connection = ucc_dbus::MockNamedPipeConnection;
+
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.acl
+        }
+
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept_calls.fetch_add(1, Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(None))
+        }
+
+        fn accept_with_shutdown(
+            &self,
+            _shutdown: &AtomicBool,
+        ) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept()
+        }
+    }
+
+    let req_frame = encode_frame(&IpcRequest {
+        id: 7,
+        method: "GetDeviceName".to_string(),
+        params: json!([]),
+    })
+    .unwrap();
+    let (valid_conn, out) = ucc_dbus::MockNamedPipeConnection::new(
+        CallerIdentity::interactive("IU:sid:S-1-5-21-retry:pid:101:conn:1"),
+        vec![req_frame],
+    );
+
+    let transport = FlakyAcceptTransport {
+        acl: PipeAclPolicy::default_policy(),
+        outcomes: Mutex::new(VecDeque::from([
+            Err(NamedPipeError::Io(
+                "ConnectNamedPipe failed (Win32 error 109)".to_string(),
+            )),
+            Ok(Some(valid_conn)),
+            Ok(None),
+        ])),
+        accept_calls: AtomicUsize::new(0),
+    };
+
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    let stats = server
+        .run_until_shutdown()
+        .expect("server must survive a transient accept error and serve the next connection");
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(stats.requests_served, 1);
+    assert_eq!(stats.rejected_frames, 0);
+    assert_eq!(server.transport().accept_calls.load(Ordering::SeqCst), 3);
+
+    let frames = out.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    let resp: IpcResponse = decode_frame_bounded(&frames[0], MAX_IPC_FRAME_BYTES).unwrap();
+    assert!(
+        resp.ok,
+        "valid connection after transient accept error must succeed"
+    );
+    assert_eq!(resp.id, 7);
+
+    // 3. Fatal accept error (InvalidAcl) stops the server immediately without retrying.
+    let fatal_transport = FlakyAcceptTransport {
+        acl: PipeAclPolicy::default_policy(),
+        outcomes: Mutex::new(VecDeque::from([
+            Err(NamedPipeError::InvalidAcl(
+                PipeAclError::MissingProtectedDacl,
+            )),
+            Ok(None),
+        ])),
+        accept_calls: AtomicUsize::new(0),
+    };
+    let fatal_server = NamedPipeServer::new(fatal_transport, Arc::new(DefaultUccdBackend::new()));
+    let err = fatal_server
+        .run_until_shutdown()
+        .expect_err("fatal accept error must terminate server");
+    assert!(matches!(err, NamedPipeError::InvalidAcl(_)));
+    assert_eq!(
+        fatal_server.transport().accept_calls.load(Ordering::SeqCst),
+        1,
+        "fatal accept error must not retry"
+    );
+}
