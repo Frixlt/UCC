@@ -13,13 +13,17 @@
 
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use ucc_contracts::{
     ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
-    ExecuteActionResponseDto, LeaseResource, LeaseScope, CONTRACT_VERSION,
+    ExecuteActionResponseDto, CONTRACT_VERSION,
 };
+#[cfg(unix)]
+use ucc_contracts::{LeaseResource, LeaseScope};
 use ucc_dbus::{
     decode_frame, dispatch_json_rpc_with_identity, dispatch_json_rpc_with_identity_and_clock,
     encode_frame, required_access_level, CallerIdentity, DefaultUccdBackend, IpcAccessLevel,

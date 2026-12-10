@@ -168,6 +168,10 @@ impl UccdBackend for RichMockBackend {
         fail_on == 0 || n != fail_on
     }
 
+    fn set_temp_profile(&self, profile_name: &str) -> bool {
+        self.set_active_profile(profile_name)
+    }
+
     fn get_fan_profile_names(&self) -> String {
         self.fan_profile_names_json.lock().unwrap().clone()
     }
@@ -401,9 +405,9 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
     assert!(!out.status.success());
     backend.fail_set_profile_on_call.store(0, Ordering::SeqCst);
 
-    // profile set --for when active profile has empty id or is empty
+    // profile set --for succeeds via temp profile clear even when active profile has empty id or is empty
     *backend.active_profile_json.lock().unwrap() = json!({"id": ""}).to_string();
-    assert!(!run_cli_on_bus(
+    assert!(run_cli_on_bus(
         &daemon.address,
         &svc,
         &[
@@ -417,7 +421,7 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
     .status
     .success());
     *backend.active_profile_json.lock().unwrap() = "".to_string();
-    assert!(!run_cli_on_bus(
+    assert!(run_cli_on_bus(
         &daemon.address,
         &svc,
         &[
@@ -736,14 +740,16 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
         assert_eq!(exit.code(), Some(143));
         let calls = backend.set_profile_calls.lock().unwrap().clone();
         assert!(
-            calls.iter().any(|c| c == "__ucc_default_office__"),
+            calls
+                .iter()
+                .any(|c| c.is_empty() || c == "__ucc_default_office__"),
             "expected previous profile restore after SIGTERM; calls={calls:?}"
         );
     }
 
-    // 2. run --profile when active profile is missing or has empty id
+    // 2. run --profile succeeds via temp profile clear even when active profile is missing or has empty id
     *backend.active_profile_json.lock().unwrap() = "".to_string();
-    assert!(!run_cli_on_bus(
+    assert!(run_cli_on_bus(
         &daemon.address,
         &svc_ok,
         &[
@@ -757,7 +763,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     .status
     .success());
     *backend.active_profile_json.lock().unwrap() = json!({"id": ""}).to_string();
-    assert!(!run_cli_on_bus(
+    assert!(run_cli_on_bus(
         &daemon.address,
         &svc_ok,
         &[

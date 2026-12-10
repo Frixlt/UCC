@@ -26,7 +26,10 @@ use common::{cli_command_on_bus, run_cli_on_bus, unique_service_name, PrivateDbu
 use serde_json::json;
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -164,6 +167,11 @@ impl Wave4Mock {
         Ok(true)
     }
 
+    #[zbus(name = "SetTempProfile")]
+    async fn set_temp_profile(&self, profile_name: &str) -> zbus::fdo::Result<bool> {
+        self.set_active_profile(profile_name).await
+    }
+
     #[zbus(name = "SetChargeThresholds")]
     fn set_charge_thresholds(&self, _start: i32, _end: i32) -> zbus::fdo::Result<bool> {
         Ok(true)
@@ -214,7 +222,10 @@ async fn cli_duration_missing_digits_and_non_utf8_arg_handling() {
     }
 
     // Hits `lib.rs:152` when an argument is non-UTF-8 `OsString` (`a.to_str()` is `None`)
+    #[cfg(unix)]
     let non_utf8 = OsString::from_vec(vec![b'-', 0xff]);
+    #[cfg(windows)]
+    let non_utf8 = OsString::from_wide(&[u16::from(b'-'), 0xD800]);
     let code = ucc_cli::run_cli(vec![
         OsString::from("ucc-cli"),
         non_utf8,
@@ -502,10 +513,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec![
-            "__ucc_default_performance__".to_string(),
-            "__ucc_default_office__".to_string()
-        ]
+        vec!["__ucc_default_performance__".to_string(), String::new()]
     );
 
     // 2. Pre-spawn SIGHUP during `run --profile`: exits 129 and restores previous profile (`lifecycle.rs:945`)
@@ -540,10 +548,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec![
-            "__ucc_default_performance__".to_string(),
-            "__ucc_default_office__".to_string()
-        ]
+        vec!["__ucc_default_performance__".to_string(), String::new()]
     );
 
     // 3. Post-spawn SIGINT forwarded to wrapped child (`lifecycle.rs:1061`) -> exit 130
