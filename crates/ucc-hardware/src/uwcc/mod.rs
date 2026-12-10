@@ -730,25 +730,12 @@ impl UwccBackend {
         }
     }
 
-    fn ensure_deadman_claimed(&self) -> Result<u64, PlatformError> {
+    fn claim_fan_owner_with_retry(&self) -> Result<u64, PlatformError> {
         const RETRY_BACKOFF_MS: [u64; 10] = [10, 20, 30, 50, 50, 50, 50, 50, 100, 100];
-
-        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
-            if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) != 0 {
-                return Err(PlatformError::Unsupported(
-                    "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
-                ));
-            }
-            return Ok(0);
-        }
-        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-        if lease.claimed {
-            return Ok(lease.owner_generation);
-        }
         let mut attempt = 0usize;
-        let issued_gen = loop {
+        loop {
             match self.transport.claim_fan_owner(0) {
-                Ok(gen) => break gen,
+                Ok(gen) => return Ok(gen),
                 Err(err)
                     if attempt < RETRY_BACKOFF_MS.len()
                         && Self::is_deadman_claim_retryable(&err) =>
@@ -765,7 +752,23 @@ impl UwccBackend {
                 }
                 Err(err) => return Err(err),
             }
-        };
+        }
+    }
+
+    fn ensure_deadman_claimed(&self) -> Result<u64, PlatformError> {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) != 0 {
+                return Err(PlatformError::Unsupported(
+                    "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
+                ));
+            }
+            return Ok(0);
+        }
+        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.claimed {
+            return Ok(lease.owner_generation);
+        }
+        let issued_gen = self.claim_fan_owner_with_retry()?;
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;
@@ -1305,7 +1308,7 @@ impl UwccBackend {
                         // claim_fan_owner(0) that the kernel would reject with -EBUSY.
                         lease.owner_generation
                     } else {
-                        match self.transport.claim_fan_owner(0) {
+                        match self.claim_fan_owner_with_retry() {
                             Ok(issued_gen) => {
                                 lease.claimed = true;
                                 lease.owner_generation = issued_gen;

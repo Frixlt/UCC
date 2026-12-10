@@ -573,6 +573,72 @@ impl ActionExecutor {
         }
     }
 
+    /// Post-`SetActiveProfile` `TempFanCurves` synchronization (`W13-R1`):
+    /// acquires `fan_curves_io_lock` strictly after `profile_io_lock` has been dropped,
+    /// revokes `ProfileBound` `TempFanCurves` leases under `dispatch_lock`, clears the cached
+    /// applied lease key (since `SetActiveProfile` reset hardware fan curves), and immediately
+    /// reconciles any remaining `SessionBound` or `Safety` `TempFanCurves` lease back onto
+    /// hardware. Returns `true` when post-switch fan reconciliation degraded or failed.
+    pub(crate) fn reconcile_temp_fan_after_profile_switch(
+        &self,
+        pre_switch_applied_key: Option<(u64, u64)>,
+        pre_switch_clear_epoch: u64,
+    ) -> bool {
+        let _fan_io = self
+            .fan_curves_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (revoked_any, has_remaining_fan_lease, post_ns) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let post_ns = self.clock.awake_now().as_nanos();
+            let post_boot = self.clock.boot_now();
+            let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                &LeaseResource::TempFanCurves,
+                post_ns,
+                post_boot,
+            );
+            let remaining = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempFanCurves,
+                post_ns,
+                post_boot,
+            );
+            (!revoked.is_empty(), remaining.is_some(), post_ns)
+        };
+        let current_applied_key = self.applied_temp_fan_key();
+        let current_clear_epoch = self.applied_temp_fan_clear_epoch();
+        let concurrent_fan_write = current_applied_key.is_some()
+            && (current_applied_key != pre_switch_applied_key
+                || current_clear_epoch != pre_switch_clear_epoch);
+        if !concurrent_fan_write {
+            self.clear_applied_temp_fan_lease();
+        }
+        let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
+        let degraded = if has_remaining_fan_lease || concurrent_fan_write {
+            match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write) {
+                Ok(degraded) => degraded,
+                Err(_) => {
+                    self.mark_reconcile_partial_degraded();
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        if !degraded
+            && revoked_any
+            && self.state_store.load().desired.revisions.cooling_gen == cooling_gen_before
+        {
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                st.desired.revisions.cooling_gen =
+                    st.desired.revisions.cooling_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+            });
+            self.event_bus.notify_stream(rev);
+        }
+        degraded
+    }
+
     /// W6-09: Serializes direct `ApplyFanProfiles` / `RevertFanProfiles` under
     /// `fan_curves_io_lock`, rejects mutations while any `TempFanCurves` lease is active, and
     /// clears `applied_temp_fan_lease` on success so reconciliation cannot drift.

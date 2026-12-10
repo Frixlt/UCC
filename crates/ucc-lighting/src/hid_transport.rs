@@ -1017,7 +1017,10 @@ impl UniwillHidTransport {
                         state.invalidate();
                         return Err(first_err);
                     };
-                    if fresh.path == dev.path {
+                    if fresh.path == dev.path
+                        && fresh.vendor_id == dev.vendor_id
+                        && fresh.product_id == dev.product_id
+                    {
                         return Err(first_err);
                     }
                     let fresh = Arc::new(fresh);

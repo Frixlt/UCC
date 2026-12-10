@@ -1144,7 +1144,12 @@ impl UccdBackend for LiveUccdBackend {
                 // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
                 // profile switch that reconciled cleanly to the newer committed profile returns
                 // true rather than surfacing a spurious error to clients.
-                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
+                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
+                    if self.facade.needs_temp_fan_curves_reconcile() {
+                        self.notify_power_event();
+                    }
+                    return true;
+                }
                 ApplyOutcome::StaleRevision => continue,
                 ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }
@@ -1342,6 +1347,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn delete_custom_profile(&self, profile_id: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         let (deleted, reconcile_leases) =
             self.delete_custom_profile_without_lease_reconcile(profile_id);
         if reconcile_leases && !self.write_aborted_by_shutdown() {

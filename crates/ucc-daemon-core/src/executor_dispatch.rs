@@ -759,6 +759,8 @@ impl ActionExecutor {
         let cmd = CoreCommand::SetActiveProfile {
             profile_id: profile_id.clone(),
         };
+        let pre_switch_applied_fan_key = self.applied_temp_fan_key();
+        let pre_switch_clear_epoch = self.applied_temp_fan_clear_epoch();
         let prev_unknown = self.snapshot_unknown_cursor();
         match port.execute_domain_command(
             &cmd,
@@ -769,12 +771,17 @@ impl ActionExecutor {
         ) {
             Ok(data) => {
                 self.set_base_profile_id_inner(profile_id);
+                drop(_profile_io);
+                let fan_reconcile_degraded = self.reconcile_temp_fan_after_profile_switch(
+                    pre_switch_applied_fan_key,
+                    pre_switch_clear_epoch,
+                );
                 let post_snap = self.state_store.load();
-                if post_snap.applied.mode_reapply_pending {
+                if post_snap.applied.mode_reapply_pending || fan_reconcile_degraded {
                     ActionOutcome::PartiallyApplied {
                         details: json!({
                             "generation": post_snap.published_revision,
-                            "mode_reapply_pending": true,
+                            "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
                             "transition_status": post_snap.transition_status.as_str(),
                             "data": data,
                         }),

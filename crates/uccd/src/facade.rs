@@ -1085,17 +1085,21 @@ impl UccdFacade {
                     return Err(());
                 }
             }
+            let mut revoked_fan_leases = false;
             if revoke_profile_bound_leases {
                 let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
                     &LeaseResource::TempProfile,
                     now_ns,
                     now_boot,
                 );
-                let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
-                    &LeaseResource::TempFanCurves,
-                    now_ns,
-                    now_boot,
-                );
+                revoked_fan_leases = !self
+                    .lease_manager
+                    .revoke_profile_bound_with_snapshots_dual(
+                        &LeaseResource::TempFanCurves,
+                        now_ns,
+                        now_boot,
+                    )
+                    .is_empty();
             }
             let active_lease_target = self
                 .lease_manager
@@ -1137,6 +1141,7 @@ impl UccdFacade {
                 && !pending_changed
                 && !status_changed
                 && !committed_changed
+                && !revoked_fan_leases
             {
                 return Err(());
             }
@@ -1159,20 +1164,30 @@ impl UccdFacade {
                 }
             }
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            if revoked_fan_leases {
+                st.desired.revisions.cooling_gen =
+                    st.desired.revisions.cooling_gen.saturating_add(1);
+            }
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
             Ok(active_changed.then(|| profile_id.to_string()))
         });
-        let emitted = if let Ok((rev, _, Some(applied_profile_id))) = commit_res {
-            self.event_bus.emit_state(SystemEvent::ProfileApplied {
-                profile_id: applied_profile_id,
-                keyboard_profile_id: String::new(),
-                fan_profile_id: String::new(),
-                generation: rev,
-            });
-            true
-        } else {
-            false
+        let emitted = match commit_res {
+            Ok((rev, _, Some(applied_profile_id))) => {
+                self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                    profile_id: applied_profile_id,
+                    keyboard_profile_id: String::new(),
+                    fan_profile_id: String::new(),
+                    generation: rev,
+                });
+                self.event_bus.notify_stream(rev);
+                true
+            }
+            Ok((rev, _, None)) => {
+                self.event_bus.notify_stream(rev);
+                false
+            }
+            Err(_) => false,
         };
         (!rejected_stale_epoch, emitted)
     }
