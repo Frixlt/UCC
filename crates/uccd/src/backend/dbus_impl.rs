@@ -1342,6 +1342,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn delete_custom_profile(&self, profile_id: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         let (deleted, reconcile_leases) =
             self.delete_custom_profile_without_lease_reconcile(profile_id);
         if reconcile_leases && !self.write_aborted_by_shutdown() {

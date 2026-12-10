@@ -592,11 +592,10 @@ fn is_idempotent_lease_release_request(params: &Value) -> bool {
     if parsed.get("id").and_then(Value::as_str) == Some("core.lease.release") {
         return true;
     }
-    parsed
-        .get("payload")
-        .and_then(|p| p.get("Core"))
-        .and_then(|c| c.get("ReleaseLease"))
-        .is_some()
+    parsed.get("payload").is_some_and(|p| {
+        p.get("kind").and_then(Value::as_str) == Some("core")
+            && p.get("command").and_then(Value::as_str) == Some("release_lease")
+    })
 }
 
 fn allow_reconnect_retry_for_call(method: &str, params: &Value) -> bool {
@@ -669,13 +668,19 @@ mod tests {
         assert!(allow_reconnect_retry_for_call(
             "ExecuteActionJSON",
             &json!({
-                "requestJson": r#"{"id":"core.lease.release","payload":{"Core":{"ReleaseLease":{"lease_id":"l1"}}}}"#
+                "requestJson": r#"{"id":"core.lease.release","payload":{"kind":"core","command":"release_lease","lease_id":1}}"#
+            })
+        ));
+        assert!(allow_reconnect_retry_for_call(
+            "ExecuteActionJSON",
+            &json!({
+                "requestJson": r#"{"id":"custom.alias","payload":{"kind":"core","command":"release_lease","lease_id":1}}"#
             })
         ));
         assert!(!allow_reconnect_retry_for_call(
             "ExecuteActionJSON",
             &json!({
-                "requestJson": r#"{"id":"core.profile.set_active","payload":{"Core":{"SetActiveProfile":{"profile_id":"Balanced"}}}}"#
+                "requestJson": r#"{"id":"core.profile.set_active","payload":{"kind":"core","command":"set_active_profile","profile_id":"Balanced"}}"#
             })
         ));
         assert!(!allow_reconnect_retry_for_call(
