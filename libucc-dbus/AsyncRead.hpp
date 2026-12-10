@@ -13,6 +13,7 @@
 #include <QPointer>
 #include <QStringList>
 #include <QVariantMap>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -35,6 +36,7 @@ struct PendingAsyncRead {
 struct AsyncReadScheduler {
   std::deque<PendingAsyncRead> queue;
   qsizetype inFlight = 0;
+  std::uint64_t generation = 0;
   bool pumping = false;
 
   static AsyncReadScheduler &instance()
@@ -43,13 +45,30 @@ struct AsyncReadScheduler {
     return scheduler;
   }
 
+  static void deliverNullopt(PendingAsyncRead req)
+  {
+    if ((req.hasConsumer && !req.consumer) || !req.ready) return;
+    QObject *ctx = req.hasConsumer ? req.consumer.data() : QCoreApplication::instance();
+    if (ctx && !QCoreApplication::closingDown()) {
+      QMetaObject::invokeMethod(
+        ctx,
+        [ready = std::move(req.ready), guard = req.consumer, hasConsumer = req.hasConsumer]() {
+          if (hasConsumer && !guard) return;
+          ready(std::nullopt);
+        },
+        Qt::QueuedConnection);
+    } else {
+      req.ready(std::nullopt);
+    }
+  }
+
   void cancelQueued()
   {
+    ++generation;
     std::deque<PendingAsyncRead> cancelled;
     cancelled.swap(queue);
     for (auto &req : cancelled) {
-      if (req.hasConsumer && !req.consumer) continue;
-      if (req.ready) req.ready(std::nullopt);
+      deliverNullopt(std::move(req));
     }
   }
 
@@ -62,15 +81,16 @@ struct AsyncReadScheduler {
         ++it;
       }
     }
+    std::deque<PendingAsyncRead> droppedItems;
     while (queue.size() >= kMaxQueuedAsyncReads) {
-      PendingAsyncRead dropped = std::move(queue.front());
+      droppedItems.push_back(std::move(queue.front()));
       queue.pop_front();
-      if ((!dropped.hasConsumer || dropped.consumer) && dropped.ready) {
-        dropped.ready(std::nullopt);
-      }
     }
     queue.push_back(std::move(req));
     pump();
+    for (auto &dropped : droppedItems) {
+      deliverNullopt(std::move(dropped));
+    }
   }
 
   void releaseSlotAndPump()
@@ -173,6 +193,7 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
     QStringList methods;
     qsizetype nextIndex = 0;
     qsizetype remaining = 0;
+    std::uint64_t generation = 0;
     bool hasConsumer = false;
     QPointer<QObject> guard;
     std::function<void(QVariantMap)> ready;
@@ -180,11 +201,17 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
     void launchNext(const std::shared_ptr<BatchState> &self)
     {
       if (hasConsumer && !guard) return;
+      if (detail::AsyncReadScheduler::instance().generation != generation) return;
       if (nextIndex >= methods.size()) return;
       const QString method = methods.at(nextIndex++);
       readUccdAsync(guard.data(), method, {}, [self, method](std::optional<QVariant> value) {
         if (self->hasConsumer && !self->guard) return;
         if (value) self->values.insert(method, *value);
+        if (detail::AsyncReadScheduler::instance().generation != self->generation) {
+          const qsizetype unlaunched = self->methods.size() - self->nextIndex;
+          self->nextIndex = self->methods.size();
+          self->remaining -= unlaunched;
+        }
         if (--self->remaining == 0) {
           if (self->ready) self->ready(self->values);
           return;
@@ -196,6 +223,7 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
   auto state = std::make_shared<BatchState>();
   state->methods = methods;
   state->remaining = methods.size();
+  state->generation = detail::AsyncReadScheduler::instance().generation;
   state->hasConsumer = (consumer != nullptr);
   state->guard = QPointer<QObject>(consumer);
   state->ready = std::move(ready);

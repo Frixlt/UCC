@@ -147,30 +147,38 @@ impl Win32IpcProxy {
             method: method.to_string(),
             params,
         };
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
         let client = Arc::clone(&self.client);
         let resp = tokio::task::spawn_blocking(move || {
             let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(zbus::Error::Failure(
+                    "RPC call deadline exceeded".to_string(),
+                ));
+            }
+            let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
             let Some(pipe) = guard.as_mut() else {
-                return Err(NamedPipeError::Disconnected);
+                return Err(map_named_pipe_error(NamedPipeError::Disconnected));
             };
-            match pipe.call_with_timeout(&req, timeout_ms) {
+            match pipe.call_with_timeout(&req, remaining_ms) {
                 Ok(resp) if resp.id == id => Ok(resp),
                 Ok(resp) => {
                     *guard = None;
-                    Err(NamedPipeError::InvalidFrame(format!(
+                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(format!(
                         "mismatched IPC response id (expected {id}, got {})",
                         resp.id
-                    )))
+                    ))))
                 }
                 Err(err) => {
                     *guard = None;
-                    Err(err)
+                    Err(map_named_pipe_error(err))
                 }
             }
         })
         .await
-        .map_err(|err| zbus::Error::Failure(format!("IPC worker task failed: {err}")))?
-        .map_err(map_named_pipe_error)?;
+        .map_err(|err| zbus::Error::Failure(format!("IPC worker task failed: {err}")))??;
 
         if resp.ok {
             Ok(resp.result.unwrap_or(Value::Null))

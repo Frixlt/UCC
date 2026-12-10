@@ -396,10 +396,10 @@ void UccdClient::onServiceUnregistered( const QString &service )
 {
   Q_UNUSED( service )
   qWarning() << "[UccdClient] uccd disappeared from the system bus";
-  detail::AsyncReadScheduler::instance().cancelQueued();
   m_connected = false;
   m_destination.clear();
   m_interface.reset();
+  detail::AsyncReadScheduler::instance().cancelQueued();
   emit connectionStatusChanged( false );
 }
 
