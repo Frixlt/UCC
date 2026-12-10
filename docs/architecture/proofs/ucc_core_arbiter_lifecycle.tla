@@ -165,11 +165,11 @@ EngageP0Fence(target) ==
        >>
 
 \* ClaimOwnership (arbiter.rs:claim_ownership, F-02):
-\* Transitions Free | Fenced | Revoking -> Claimed, refusing if Ec is poisoned, shutting down,
-\* or any domain in Domains has in_flight=TRUE or non-empty queues.
+\* Transitions Free | Fenced | Revoking | Claimed -> Claimed, refusing if Ec is poisoned,
+\* shutting down, or any domain in Domains has in_flight=TRUE or non-empty queues.
 ClaimOwnership ==
     /\ ~shutting_down
-    /\ ownership \in {"Free", "Fenced", "Revoking"}
+    /\ ownership \in {"Free", "Fenced", "Revoking", "Claimed"}
     /\ ~poisoned["Ec"]
     /\ \A d \in Domains : ~in_flight[d] /\ DomainQueueEmpty(d)
     /\ epoch < MaxEpoch
@@ -185,7 +185,7 @@ ClaimOwnership ==
 \* ReleaseOwnership (arbiter.rs:release_ownership): transitions ownership to Free or Fenced.
 ReleaseOwnership(target) ==
     /\ target \in {"Free", "Fenced"}
-    /\ ownership \in {"Revoking", "Fenced"}
+    /\ ownership \in {"Free", "Claimed", "Revoking", "Fenced"}
     /\ IF poisoned["Ec"] THEN
           /\ ownership' = "Fenced"
           /\ p0_latch' = TRUE
@@ -204,8 +204,6 @@ ReleaseOwnership(target) ==
 \* Mark domain poisoned (arbiter.rs:mark_domain_poisoned):
 \* Drains domain queues and adjusts p0_pending; if Ec is poisoned, atomically fences ownership.
 MarkDomainPoisoned(d) ==
-    /\ ~shutting_down
-    /\ ~poisoned[d]
     /\ (d = "Ec" => epoch < MaxEpoch)
     /\ poisoned' = [poisoned EXCEPT ![d] = TRUE]
     /\ p0_pending' = [p0_pending EXCEPT ![d] = @ - QueuedP0Count(d)]
@@ -277,7 +275,7 @@ WorkerDequeueNonP0(d) ==
                 running_epoch, p0_pending, handoff_slot, q_p0, enqueued_total
              >>
 
-\* Step 2 (Bus Lock + Fence Check): Mirrors execute_sync_inner closure (arbiter.rs:533-578).
+\* Step 2 (Bus Lock + Fence Check): Mirrors execute_sync_inner closure (arbiter.rs:605-670).
 \* Acquires PhysicalConflictSet bus lock, then validates poisoned, shutting_down, epoch,
 \* ownership, p0_latch, and p0_pending[d] (for non-P0).
 WorkerAcquireBusAndCheckFence(d) ==
