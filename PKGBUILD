@@ -127,7 +127,7 @@ build() {
   cmake_jobs=$(_cmake_build_jobs)
   (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF \
     -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON
   cmake --build "$srcdir/build" --parallel "$cmake_jobs"

@@ -1909,5 +1909,57 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             self.assertIn("expected regular file", stderr_buf.getvalue())
 
 
+    def test_spdx_header_regex_rejects_empty_comment_closing_token(self) -> None:
+        self.assertIsNone(
+            badge_stats.SPDX_HEADER_RE.search("/* SPDX-License-Identifier: */")
+        )
+        self.assertIsNone(
+            badge_stats.SPDX_HEADER_RE.search("/* SPDX-License-Identifier: () */")
+        )
+        self.assertIsNone(
+            badge_stats.SPDX_HEADER_RE.search("# SPDX-License-Identifier:   ")
+        )
+        self.assertIsNotNone(
+            badge_stats.SPDX_HEADER_RE.search(
+                "// SPDX-License-Identifier: (GPL-3.0-or-later OR MIT)"
+            )
+        )
+        self.assertIsNotNone(
+            badge_stats.SPDX_HEADER_RE.search("// SPDX-License-Identifier: GPL-3.0-or-later")
+        )
+        self.assertIsNotNone(
+            badge_stats.SPDX_HEADER_RE.search(
+                "/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */"
+            )
+        )
+
+    def test_resolve_commit_sha_timeout_reports_timeout_not_missing_git(self) -> None:
+        with unittest.mock.patch(
+            "badge_stats.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                badge_stats._resolve_commit_sha("/tmp/fake-repo", "abcdef1")
+        msg = str(ctx.exception)
+        self.assertIn("timed out", msg)
+        self.assertNotIn("git executable not found", msg)
+
+    def test_resolve_commit_sha_passes_safe_directory(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="a" * 40 + "\n", stderr=""
+            )
+
+        with unittest.mock.patch("badge_stats.subprocess.run", side_effect=fake_run):
+            resolved = badge_stats._resolve_commit_sha("/tmp/fake-repo", "aaaaaaa")
+        self.assertEqual(resolved, "a" * 40)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("-c", captured[0])
+        self.assertIn("safe.directory=/tmp/fake-repo", captured[0])
+
+
 if __name__ == "__main__":
     unittest.main()

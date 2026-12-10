@@ -292,6 +292,7 @@ run_build_only() {
   fi
 
   WORK_DIR="$(mktemp -d /tmp/ucc-arch-build.XXXXXX)"
+  WORK_DIR="$(readlink -f "$WORK_DIR")"
   mkdir -p \
     "${WORK_DIR}/ucc-rusted" \
     "${WORK_DIR}/pkgs/ucc-rusted" \
@@ -715,7 +716,7 @@ verify_pacman_db_contents() {
     echo "ERROR: ucc-rusted.db.tar.gz is not a valid gzip tar archive" >&2
     exit 1
   fi
-  desc_list_raw="$(grep '/desc$' <<<"$db_tar_listing" || true)"
+  desc_list_raw="$(grep -E '/desc$' <<<"$db_tar_listing" || true)"
   if [[ -n "$desc_list_raw" ]]; then
     mapfile -t desc_entries <<<"$desc_list_raw"
   fi
@@ -723,12 +724,18 @@ verify_pacman_db_contents() {
     echo "ERROR: expected exactly 2 package entries in ucc-rusted.db.tar.gz, found ${#desc_entries[@]}" >&2
     exit 1
   fi
+  for entry in "${desc_entries[@]}"; do
+    if [[ ! "$entry" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*/desc$ ]]; then
+      echo "ERROR: unexpected desc entry path '${entry}' in ucc-rusted.db.tar.gz" >&2
+      exit 1
+    fi
+  done
 
   if ! files_tar_listing="$(tar -tzf ucc-rusted.files.tar.gz)"; then
     echo "ERROR: ucc-rusted.files.tar.gz is not a valid gzip tar archive" >&2
     exit 1
   fi
-  files_desc_raw="$(grep '/desc$' <<<"$files_tar_listing" || true)"
+  files_desc_raw="$(grep -E '/desc$' <<<"$files_tar_listing" || true)"
   if [[ -n "$files_desc_raw" ]]; then
     mapfile -t files_desc_entries <<<"$files_desc_raw"
   fi
@@ -740,7 +747,7 @@ verify_pacman_db_contents() {
     echo "ERROR: ucc-rusted.files.tar.gz desc entries do not match ucc-rusted.db.tar.gz" >&2
     exit 1
   fi
-  files_list_raw="$(grep '/files$' <<<"$files_tar_listing" || true)"
+  files_list_raw="$(grep -E '/files$' <<<"$files_tar_listing" || true)"
   if [[ -n "$files_list_raw" ]]; then
     mapfile -t files_list_entries <<<"$files_list_raw"
   fi
@@ -749,10 +756,34 @@ verify_pacman_db_contents() {
     exit 1
   fi
 
+  _extract_unique_desc_field() {
+    local content="$1"
+    local field="$2"
+    awk -v target="%${field}%" '
+      /^%[A-Z0-9_]+%$/ {
+        seen[$0]++
+        if (seen[$0] > 1) { err = 1; exit 3 }
+        if ($0 == target) {
+          if (getline val <= 0 || val == "" || val ~ /^%[A-Z0-9_]+%$/) { err = 1; exit 4 }
+          out = val
+        }
+      }
+      END {
+        if (!err && out != "") { print out }
+      }
+    ' <<<"$content"
+  }
+
   for entry in "${desc_entries[@]}"; do
-    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz -- "$entry")"
-    db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$desc_content")"
-    db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$desc_content")"
+    desc_content="$(tar --no-wildcards -xOzf ucc-rusted.db.tar.gz -- "$entry")"
+    if ! db_file="$(_extract_unique_desc_field "$desc_content" "FILENAME")"; then
+      echo "ERROR: malformed or duplicate section header in db entry '${entry}'" >&2
+      exit 1
+    fi
+    if ! db_sha="$(_extract_unique_desc_field "$desc_content" "SHA256SUM")"; then
+      echo "ERROR: malformed or duplicate section header in db entry '${entry}'" >&2
+      exit 1
+    fi
     if [[ -z "$db_file" || -z "$db_sha" ]]; then
       echo "ERROR: missing %FILENAME% or %SHA256SUM% in db entry '${entry}'" >&2
       exit 1
@@ -766,7 +797,10 @@ verify_pacman_db_contents() {
       echo "ERROR: duplicate %FILENAME% '${db_file}' in ucc-rusted.db.tar.gz" >&2
       exit 1
     fi
-    db_pgpsig="$(awk '$0=="%PGPSIG%"{getline; print; exit}' <<<"$desc_content")"
+    if ! db_pgpsig="$(_extract_unique_desc_field "$desc_content" "PGPSIG")"; then
+      echo "ERROR: malformed or duplicate %PGPSIG% section in db entry '${entry}'" >&2
+      exit 1
+    fi
     if [[ -n "$db_pgpsig" ]]; then
       if [[ ! -s "${db_file}.sig" ]]; then
         echo "ERROR: db entry '${entry}' (${db_file}) contains %PGPSIG% but '${db_file}.sig' is missing" >&2
@@ -779,9 +813,15 @@ verify_pacman_db_contents() {
       fi
     fi
 
-    files_desc_content="$(tar -xOzf ucc-rusted.files.tar.gz -- "$entry")"
-    files_db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$files_desc_content")"
-    files_db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$files_desc_content")"
+    files_desc_content="$(tar --no-wildcards -xOzf ucc-rusted.files.tar.gz -- "$entry")"
+    if ! files_db_file="$(_extract_unique_desc_field "$files_desc_content" "FILENAME")"; then
+      echo "ERROR: malformed or duplicate section header in files db entry '${entry}'" >&2
+      exit 1
+    fi
+    if ! files_db_sha="$(_extract_unique_desc_field "$files_desc_content" "SHA256SUM")"; then
+      echo "ERROR: malformed or duplicate section header in files db entry '${entry}'" >&2
+      exit 1
+    fi
     if [[ "$files_db_file" != "$db_file" || "$files_db_sha" != "$db_sha" ]]; then
       echo "ERROR: files db entry '${entry}' (%FILENAME%='${files_db_file}', %SHA256SUM%='${files_db_sha}') does not match ucc-rusted.db.tar.gz ('${db_file}', '${db_sha}')" >&2
       exit 1
@@ -792,7 +832,7 @@ verify_pacman_db_contents() {
       echo "ERROR: missing '${files_entry}' in ucc-rusted.files.tar.gz" >&2
       exit 1
     fi
-    files_entry_content="$(tar -xOzf ucc-rusted.files.tar.gz -- "$files_entry")"
+    files_entry_content="$(tar --no-wildcards -xOzf ucc-rusted.files.tar.gz -- "$files_entry")"
     if [[ -z "$files_entry_content" ]]; then
       echo "ERROR: empty '${files_entry}' in ucc-rusted.files.tar.gz" >&2
       exit 1

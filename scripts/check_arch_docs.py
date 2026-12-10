@@ -249,7 +249,6 @@ _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
 )
-_ASL_KEYWORD_ASCII_RE = re.compile(rb"definitionblock|operationregion", re.IGNORECASE)
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
 ACPI_MAX_PLAUSIBLE_TABLE_LEN = 16 * 1024 * 1024  # 16 MiB
@@ -1100,6 +1099,7 @@ def _clean_git_env() -> dict[str, str]:
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -1124,11 +1124,23 @@ def _get_git_head_revision(repo_root: Path) -> str | None:
     return None
 
 
-def _verify_git_head_revision(repo_root: Path, revision: str, cache: dict[str, bool]) -> bool:
+_GIT_HEAD_CACHE_KEY: object = object()
+
+
+def _get_git_head_revision_cached(
+    repo_root: Path, cache: dict[object, object]
+) -> str | None:
+    if _GIT_HEAD_CACHE_KEY not in cache:
+        cache[_GIT_HEAD_CACHE_KEY] = _get_git_head_revision(repo_root)
+    val = cache[_GIT_HEAD_CACHE_KEY]
+    return val if isinstance(val, str) else None
+
+
+def _verify_git_head_revision(repo_root: Path, revision: str, cache: dict[object, object]) -> bool:
     """Verify exact equality with `git rev-parse HEAD` (fail-closed; no silent ancestor fallback)."""
     if revision in cache:
-        return cache[revision]
-    head_sha = _get_git_head_revision(repo_root)
+        return bool(cache[revision])
+    head_sha = _get_git_head_revision_cached(repo_root, cache)
     ok = head_sha is not None and revision == head_sha
     cache[revision] = ok
     return ok
@@ -1230,7 +1242,7 @@ def _verify_signed_evidence_record(
     anchors: dict[str, dict],
     expected_revision: str | None,
     has_git: bool,
-    git_cache: dict[str, bool],
+    git_cache: dict[object, object],
     pqc_verifier_bin: Path | None = None,
     artifact_sha_cache: dict[Path, str] | None = None,
     verify_revision: bool = True,
@@ -1304,7 +1316,7 @@ def _verify_signed_evidence_record(
         elif has_git:
             rev_ok = _verify_git_head_revision(repo_root, ev_sha, git_cache)
             if not rev_ok and not from_evidence_dir:
-                head_sha = _get_git_head_revision(repo_root)
+                head_sha = _get_git_head_revision_cached(repo_root, git_cache)
                 if head_sha is not None:
                     rev_ok = _verify_git_evidence_only_ancestor(
                         repo_root, ev_sha, head_sha, git_ancestor_cache
@@ -1442,7 +1454,7 @@ def check_release_evidence_gate(
     anchors_errors: list[str] = []
     anchors_loaded = False
     has_git = repo_root is not None and (repo_root / ".git").exists()
-    git_cache: dict[str, bool] = {}
+    git_cache: dict[object, object] = {}
     git_ancestor_cache: dict[tuple[str, str], bool] = {}
     artifact_sha_cache: dict[Path, str] = {}
 
@@ -2422,9 +2434,12 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
     """Strip NUL bytes (UTF-16LE/BE), ASCII-lowercase, and return (raw_lower, comment_stripped_lower)."""
     if has_nul is None:
         has_nul = b"\x00" in data
-    if not has_nul and _ASL_KEYWORD_ASCII_RE.search(data) is None:
-        return b"", b""
-    asl_raw = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
+    if not has_nul:
+        asl_raw = data.lower()
+        if b"definitionblock" not in asl_raw and b"operationregion" not in asl_raw:
+            return b"", b""
+    else:
+        asl_raw = data.translate(_ASCII_LOWER_TABLE, b"\x00")
     if (b"definitionblock" in asl_raw or b"operationregion" in asl_raw) and (
         b"/*" in asl_raw or b"//" in asl_raw
     ):
@@ -3627,9 +3642,21 @@ def check_firmware_leak_guard(
             )
             continue
 
+        max_read_bytes = 16 * 1024 * 1024
         try:
             with open(full_path, "rb") as fh:
-                data = fh.read()
+                st = os.fstat(fh.fileno())
+                if st.st_size > max_read_bytes:
+                    errors.append(
+                        f"Leak-Guard (B5): tracked file exceeds {max_read_bytes} byte scan limit ({st.st_size} bytes): `{rel_posix}`."
+                    )
+                    continue
+                data = fh.read(max_read_bytes + 1)
+                if len(data) > max_read_bytes:
+                    errors.append(
+                        f"Leak-Guard (B5): tracked file grew past {max_read_bytes} byte scan limit during read: `{rel_posix}`."
+                    )
+                    continue
         except OSError as exc:
             errors.append(
                 f"Leak-Guard (B5): unable to read tracked file `{rel_posix}` ({exc})."

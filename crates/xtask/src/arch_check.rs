@@ -387,6 +387,12 @@ stderr: {}",
     })?;
 
     let inventory = parse_workspace_inventory_json(&json)?;
+    validate_workspace_inventory(&inventory)?;
+
+    Ok(inventory)
+}
+
+pub(crate) fn validate_workspace_inventory(inventory: &WorkspaceInventory) -> Result<(), String> {
     check_existing_ancestors_no_symlinks(&inventory.workspace_root, "workspace_root")?;
     if !check_dir_not_symlink(&inventory.workspace_root)? {
         return Err(format!(
@@ -435,8 +441,7 @@ stderr: {}",
             }
         }
     }
-
-    Ok(inventory)
+    Ok(())
 }
 
 fn validate_workspace_member_path(
@@ -533,7 +538,39 @@ pub fn run_semantic_clippy_check(
     extra_args: &[&str],
     target_dir: &Path,
 ) -> Result<(), String> {
-    let _inventory = load_workspace_inventory(manifest_path)?;
+    run_semantic_clippy_check_impl(manifest_path, clippy_conf_dir, extra_args, target_dir, None)
+}
+
+pub(crate) fn run_semantic_clippy_check_with_preloaded_inventory(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    inventory: &WorkspaceInventory,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    run_semantic_clippy_check_impl(
+        manifest_path,
+        clippy_conf_dir,
+        extra_args,
+        target_dir,
+        Some(inventory),
+    )
+}
+
+fn run_semantic_clippy_check_impl(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+    preloaded_inventory: Option<&WorkspaceInventory>,
+) -> Result<(), String> {
+    check_existing_ancestors_no_symlinks(manifest_path, "manifest_path")?;
+    if !check_file_not_symlink(manifest_path)? {
+        return Err(format!(
+            "manifest path does not exist or is not a file: {}",
+            manifest_path.display()
+        ));
+    }
     check_existing_ancestors_no_symlinks(clippy_conf_dir, "clippy_conf_dir")?;
     if !check_dir_not_symlink(clippy_conf_dir)? {
         return Err(format!(
@@ -578,6 +615,40 @@ pub fn run_semantic_clippy_check(
                 target_dir.display()
             ));
         }
+    }
+    if let Some(inventory) = preloaded_inventory {
+        validate_workspace_inventory(inventory)?;
+        if inventory.packages.is_empty() {
+            return Err(format!(
+                "preloaded workspace inventory for {} has no packages",
+                manifest_path.display()
+            ));
+        }
+        let manifest_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let expected_root = fs::canonicalize(manifest_dir).map_err(|err| {
+            format!(
+                "failed to canonicalize manifest directory {}: {err}",
+                manifest_dir.display()
+            )
+        })?;
+        let actual_root = fs::canonicalize(&inventory.workspace_root).map_err(|err| {
+            format!(
+                "failed to canonicalize preloaded workspace_root {}: {err}",
+                inventory.workspace_root.display()
+            )
+        })?;
+        if actual_root != expected_root {
+            return Err(format!(
+                "preloaded workspace inventory root {} does not match manifest directory {}",
+                actual_root.display(),
+                expected_root.display()
+            ));
+        }
+    } else {
+        let _inventory = load_workspace_inventory(manifest_path)?;
     }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
@@ -734,8 +805,11 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(file) {
+        match crate::read_regular_to_string_nofollow(file) {
             Ok(content) => {
+                if !content.contains("0o") && !content.contains("0O") {
+                    continue;
+                }
                 let cleaned = preprocess_rust_source(&content, true, true);
                 for (idx, line) in cleaned.lines().enumerate() {
                     if line_contains_hardcoded_o_nofollow_octal(line) {
@@ -890,7 +964,7 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(path) {
+        match crate::read_regular_to_string_nofollow(path) {
             Ok(content) => {
                 let preprocessed = if content.contains("type") || content.contains("use") {
                     let p = preprocess_rust_source(&content, true, true);
@@ -940,7 +1014,24 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     }
 }
 
+const MAX_DIR_DEPTH: usize = 64;
+const MAX_CFG_DEPTH: usize = 64;
+
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_prod_rs_files_inner(dir, 0, out)
+}
+
+fn collect_prod_rs_files_inner(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -959,7 +1050,7 @@ fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
             return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if ft.is_dir() {
-            collect_prod_rs_files(&path, out)?;
+            collect_prod_rs_files_inner(&path, depth + 1, out)?;
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -1054,17 +1145,28 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 }
 
 fn is_cfg_pred_test_only(pred: &str) -> bool {
+    is_cfg_pred_test_only_inner(pred, 0)
+}
+
+fn is_cfg_pred_test_only_inner(pred: &str, depth: usize) -> bool {
+    if depth > MAX_CFG_DEPTH {
+        // Fail closed: deeply nested cfg predicates are never treated as test-only.
+        return false;
+    }
     if pred == "test" {
         return true;
     }
     if let Some(inner) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
         return split_top_level_args(inner)
             .into_iter()
-            .any(is_cfg_pred_test_only);
+            .any(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     if let Some(inner) = pred.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
         let args = split_top_level_args(inner);
-        return !args.is_empty() && args.into_iter().all(is_cfg_pred_test_only);
+        return !args.is_empty()
+            && args
+                .into_iter()
+                .all(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     // Never treat `not(...)` or unknown predicates as test-only.
     false
@@ -1152,8 +1254,8 @@ fn split_top_level_generic_args(s: &str) -> Vec<&str> {
             continue;
         }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => angle = angle.saturating_sub(1),
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => angle = angle.saturating_sub(1),
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
@@ -1196,8 +1298,8 @@ fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
             continue;
         }
         match bytes[i] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     close = Some(i);
@@ -1240,8 +1342,10 @@ fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
                         continue;
                     }
                     match pbytes[k] {
-                        b'<' if p_brace == 0 => p_angle += 1,
-                        b'>' if p_brace == 0 => p_angle = p_angle.saturating_sub(1),
+                        b'<' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => p_angle += 1,
+                        b'>' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => {
+                            p_angle = p_angle.saturating_sub(1)
+                        }
                         b'(' => p_paren += 1,
                         b')' => p_paren = p_paren.saturating_sub(1),
                         b'[' => p_bracket += 1,
@@ -1279,8 +1383,8 @@ fn find_matching_angle(bytes: &[u8], open_pos: usize) -> Option<usize> {
             continue;
         }
         match bytes[j] {
-            b'<' if brace == 0 => angle += 1,
-            b'>' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 angle -= 1;
                 if angle == 0 {
                     return Some(j);
@@ -1679,9 +1783,10 @@ fn collect_instant_alias_info(
     let bytes = preprocessed.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let has_type = preprocessed.contains("type");
     let mut brace_depth = 0usize;
-    let mut pending_impl_target: Option<(usize, String)> = None;
-    let mut active_impl_targets: Vec<(usize, String)> = Vec::new();
+    let mut pending_impl_target: Option<(usize, &str)> = None;
+    let mut active_impl_targets: Vec<(usize, &str)> = Vec::new();
 
     while i < len {
         if bytes[i] == b'{' {
@@ -1718,9 +1823,9 @@ fn collect_instant_alias_info(
             if prev_is_ident {
                 continue;
             }
-            if ident == "impl" && pending_impl_target.is_none() {
+            if has_type && ident == "impl" && pending_impl_target.is_none() {
                 if let Some((target, brace_idx)) = extract_impl_header_target(bytes, end) {
-                    pending_impl_target = Some((brace_idx, target.to_string()));
+                    pending_impl_target = Some((brace_idx, target));
                 }
                 continue;
             }
@@ -1742,8 +1847,10 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' if brace == 0 => angle += 1,
-                        b'>' if brace == 0 => angle = angle.saturating_sub(1),
+                        b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+                        b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                            angle = angle.saturating_sub(1)
+                        }
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
                         b'[' => bracket += 1,
@@ -1778,8 +1885,10 @@ fn collect_instant_alias_info(
                         continue;
                     }
                     match b {
-                        b'<' if r_brace == 0 => r_angle += 1,
-                        b'>' if r_brace == 0 => r_angle = r_angle.saturating_sub(1),
+                        b'<' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => r_angle += 1,
+                        b'>' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => {
+                            r_angle = r_angle.saturating_sub(1)
+                        }
                         b'(' => r_paren += 1,
                         b')' => r_paren = r_paren.saturating_sub(1),
                         b'[' => r_bracket += 1,
@@ -1797,8 +1906,7 @@ fn collect_instant_alias_info(
                 if let Some(semi) = semi_pos {
                     if alias_name != "_" {
                         let rhs = preprocessed[rhs_start..semi].trim();
-                        let active_impl_target =
-                            active_impl_targets.last().map(|(_, t)| t.as_str());
+                        let active_impl_target = active_impl_targets.last().map(|(_, t)| *t);
                         record_type_alias_rhs(
                             alias_name,
                             &type_params,
@@ -1998,7 +2106,7 @@ fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, 
             continue;
         }
         match bytes[j] {
-            b'<' if brace == 0 => {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => {
                 if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
                     j += 2;
                 } else {
@@ -2006,7 +2114,7 @@ fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, 
                     j += 1;
                 }
             }
-            b'>' if brace == 0 => {
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
                 if angle > 0 {
                     angle -= 1;
                     j += 1;
@@ -2763,7 +2871,7 @@ fn parse_workspace_exclude_from_toml(content: &str) -> Vec<String> {
     parse_workspace_array_from_toml(content, "exclude")
 }
 
-fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -2849,6 +2957,31 @@ pub(crate) fn expand_workspace_member_pattern(
     segments: &[&str],
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    let mut collapsed: Vec<&str> = Vec::with_capacity(segments.len());
+    for &seg in segments {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == "**" && collapsed.last().copied() == Some("**") {
+            continue;
+        }
+        collapsed.push(seg);
+    }
+    expand_workspace_member_pattern_inner(base, &collapsed, 0, out)
+}
+
+fn expand_workspace_member_pattern_inner(
+    base: &Path,
+    segments: &[&str],
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            base.display()
+        ));
+    }
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
             let manifest = base.join("Cargo.toml");
@@ -2860,10 +2993,8 @@ pub(crate) fn expand_workspace_member_pattern(
     }
     let seg = segments[0];
     let rest = &segments[1..];
-    if seg.is_empty() || seg == "." {
-        expand_workspace_member_pattern(base, rest, out)?;
-    } else if seg == "**" {
-        expand_workspace_member_pattern(base, rest, out)?;
+    if seg == "**" {
+        expand_workspace_member_pattern_inner(base, rest, depth, out)?;
         let entries = match fs::read_dir(base) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2886,7 +3017,7 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         subdirs.sort();
         for subdir in subdirs {
-            expand_workspace_member_pattern(&subdir, segments, out)?;
+            expand_workspace_member_pattern_inner(&subdir, segments, depth + 1, out)?;
         }
     } else if seg.contains('*') || seg.contains('?') {
         let entries = match fs::read_dir(base) {
@@ -2908,7 +3039,7 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         subdirs.sort();
         for subdir in subdirs {
-            expand_workspace_member_pattern(&subdir, rest, out)?;
+            expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, out)?;
         }
     } else {
         if seg == ".git" {
@@ -2916,21 +3047,28 @@ pub(crate) fn expand_workspace_member_pattern(
         }
         let next = base.join(seg);
         if check_dir_not_symlink(&next)? {
-            expand_workspace_member_pattern(&next, rest, out)?;
+            expand_workspace_member_pattern_inner(&next, rest, depth + 1, out)?;
         }
     }
     Ok(())
 }
 
 fn collect_tools_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    collect_tools_manifest_dirs_inner(dir, dir, out)
+    collect_tools_manifest_dirs_inner(dir, dir, 0, out)
 }
 
 fn collect_tools_manifest_dirs_inner(
     tools_root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     let entries =
         fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -2954,7 +3092,7 @@ fn collect_tools_manifest_dirs_inner(
         if check_file_not_symlink(&manifest)? {
             out.push(path.clone());
         }
-        collect_tools_manifest_dirs_inner(tools_root, &path, out)?;
+        collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
     }
     Ok(())
 }
@@ -3040,7 +3178,7 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
             ));
         }
         Ok(m) if m.is_file() => {
-            let ws_content = fs::read_to_string(&tools_manifest)
+            let ws_content = crate::read_regular_to_string_nofollow(&tools_manifest)
                 .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
             for member in parse_workspace_members_from_toml(&ws_content) {
                 let normalized = member.replace('\\', "/");
@@ -3073,7 +3211,7 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
     let mut names = Vec::new();
     for dir in dirs {
         let manifest_path = dir.join("Cargo.toml");
-        let content = fs::read_to_string(&manifest_path)
+        let content = crate::read_regular_to_string_nofollow(&manifest_path)
             .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
         let mut section: Vec<String> = Vec::new();
         for_each_toml_statement(&content, |_, stmt| {
@@ -3155,7 +3293,7 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
             error: Some(err),
         };
     }
-    let content = match fs::read_to_string(&lock_path) {
+    let content = match crate::read_regular_to_string_nofollow(&lock_path) {
         Ok(c) => c,
         Err(err) => {
             return SimDepsLockReport {
@@ -3361,59 +3499,64 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 
     // 3. specs/perf-baseline-v1.0.json presence, schema validity, and strict count parity (F-54)
     let spec_valid = match check_path_no_symlinks(repo_root, PERF_BASELINE_SPEC_REL_PATH) {
-        Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&spec_path) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(json) => {
-                    let mut schema_errors = validate_perf_baseline_schema(&json);
-                    if let Some(counts) = json.get("workspace_counts").and_then(Value::as_object) {
-                        if let Some(spec_crates) =
-                            counts.get("workspace_crates").and_then(Value::as_u64)
+        Ok(Some(meta)) if meta.is_file() => {
+            match crate::read_regular_to_string_nofollow(&spec_path) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(json) => {
+                        let mut schema_errors = validate_perf_baseline_schema(&json);
+                        if let Some(counts) =
+                            json.get("workspace_counts").and_then(Value::as_object)
                         {
-                            if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
-                                schema_errors.push(format!(
+                            if let Some(spec_crates) =
+                                counts.get("workspace_crates").and_then(Value::as_u64)
+                            {
+                                if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.workspace_crates` ({spec_crates}) != actual workspace crates ({workspace_crates})"
                                 ));
+                                }
                             }
-                        }
-                        if let Some(spec_manifests) =
-                            counts.get("versioned_manifests").and_then(Value::as_u64)
-                        {
-                            if spec_manifests != versioned_manifests as u64 {
-                                schema_errors.push(format!(
+                            if let Some(spec_manifests) =
+                                counts.get("versioned_manifests").and_then(Value::as_u64)
+                            {
+                                if spec_manifests != versioned_manifests as u64 {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.versioned_manifests` ({spec_manifests}) != actual versioned manifests ({versioned_manifests})"
                                 ));
+                                }
                             }
-                        }
-                        if let Some(crates_table) = counts.get("crates").and_then(Value::as_object)
-                        {
-                            if workspace_crates > 0 && crates_table.len() != workspace_crates {
-                                schema_errors.push(format!(
+                            if let Some(crates_table) =
+                                counts.get("crates").and_then(Value::as_object)
+                            {
+                                if workspace_crates > 0 && crates_table.len() != workspace_crates {
+                                    schema_errors.push(format!(
                                     "Baseline mismatch: `workspace_counts.crates` has {} entries, expected {workspace_crates}",
                                     crates_table.len()
                                 ));
+                                }
                             }
                         }
+                        let ok = schema_errors.is_empty();
+                        errors.append(&mut schema_errors);
+                        ok
                     }
-                    let ok = schema_errors.is_empty();
-                    errors.append(&mut schema_errors);
-                    ok
-                }
+                    Err(err) => {
+                        errors.push(format!(
+                            "Invalid JSON in {}: {err}",
+                            PERF_BASELINE_SPEC_REL_PATH
+                        ));
+                        false
+                    }
+                },
                 Err(err) => {
                     errors.push(format!(
-                        "Invalid JSON in {}: {err}",
+                        "Missing or unreadable {}: {err}",
                         PERF_BASELINE_SPEC_REL_PATH
                     ));
                     false
                 }
-            },
-            Err(err) => {
-                errors.push(format!(
-                    "Missing or unreadable {}: {err}",
-                    PERF_BASELINE_SPEC_REL_PATH
-                ));
-                false
             }
-        },
+        }
         Ok(_) => {
             errors.push(format!(
                 "Missing or unreadable {}: not a regular file",
@@ -3445,9 +3588,12 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
             cargo_toml_path.display()
         ));
     }
-    let raw = fs::read_to_string(cargo_toml_path)
+    let raw = crate::read_regular_to_string_nofollow(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
-    let ws_root = cargo_toml_path.parent().unwrap_or_else(|| Path::new("."));
+    let ws_root = cargo_toml_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut dirs = Vec::new();
     for member in parse_workspace_members_from_toml(&raw) {
         let normalized = member.replace('\\', "/");
@@ -3682,7 +3828,15 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                                 ("tests", &mut sum_tests),
                             ] {
                                 match entry_obj.get(field).and_then(Value::as_u64) {
-                                    Some(v) => *acc = acc.saturating_add(v),
+                                    Some(v) => match acc.checked_add(v) {
+                                        Some(sum) => *acc = sum,
+                                        None => {
+                                            errors.push(format!(
+                                                "Numeric overflow accumulating `workspace_counts.crates.{crate_name}.{field}`"
+                                            ));
+                                            all_entries_valid = false;
+                                        }
+                                    },
                                     None => {
                                         errors.push(format!(
                                             "Missing or invalid numeric field `workspace_counts.crates.{crate_name}.{field}`"
@@ -3793,7 +3947,7 @@ fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyCo
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(content) = fs::read_to_string(&file) else {
+        let Ok(content) = crate::read_regular_to_string_nofollow(&file) else {
             return None;
         };
         let (prod, prod_masked) = preprocess_rust_source_pair(&content, true);
@@ -3809,18 +3963,32 @@ fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyCo
 
 /// Runs all 4 fail-closed Phase 2 CI gates against `repo_root`.
 pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
-    let preloaded_contract_src = preload_safety_contract_src(repo_root);
-    let safety_contract_isolation = check_safety_contract_isolation_with_preloaded(
-        repo_root,
-        preloaded_contract_src.as_deref(),
-    );
-    let safety_contract_citations = check_safety_contract_citations_with_preloaded(
-        repo_root,
-        preloaded_contract_src.as_deref(),
-    );
-    let validation_gen_zero_diff = check_validation_gen_zero_diff(repo_root);
-    let kernel_validation_bounds =
-        check_kernel_validation_bounds_with_preloaded(repo_root, preloaded_contract_src.as_deref());
+    let (
+        safety_contract_isolation,
+        safety_contract_citations,
+        validation_gen_zero_diff,
+        kernel_validation_bounds,
+    ) = std::thread::scope(|s| {
+        let gen_handle = s.spawn(|| check_validation_gen_zero_diff(repo_root));
+        let preloaded_contract_src = preload_safety_contract_src(repo_root);
+        let isolation = check_safety_contract_isolation_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let citations = check_safety_contract_citations_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let bounds = check_kernel_validation_bounds_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let gen = match gen_handle.join() {
+            Ok(report) => report,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (isolation, citations, gen, bounds)
+    });
     let passed = safety_contract_isolation.passed
         && safety_contract_citations.passed
         && validation_gen_zero_diff.passed
@@ -3842,6 +4010,21 @@ pub(crate) fn collect_all_rs_files(
     skip_dir: Option<&Path>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    collect_all_rs_files_inner(dir, skip_dir, 0, out)
+}
+
+fn collect_all_rs_files_inner(
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -3863,7 +4046,7 @@ pub(crate) fn collect_all_rs_files(
             if skip_dir.is_some_and(|skip| path == skip) {
                 continue;
             }
-            collect_all_rs_files(&path, skip_dir, out)?;
+            collect_all_rs_files_inner(&path, skip_dir, depth + 1, out)?;
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -4474,6 +4657,7 @@ fn preprocess_rust_source_impl(
     emit_unmasked: bool,
     emit_masked: bool,
 ) -> (String, String) {
+    let strip_cfg_test = strip_cfg_test && content.contains("cfg") && content.contains("test");
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut out_unmasked = emit_unmasked.then(|| Vec::with_capacity(len));
@@ -4499,6 +4683,7 @@ fn preprocess_rust_source_impl(
     let mut pending_in_pipe = false;
     let mut pending_semi_terminated = false;
     let mut pending_item_kw = PendingItemKw::Unknown;
+    let mut in_where_clause = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
     let mut cfg_test_is_inner = false;
@@ -4996,6 +5181,7 @@ fn preprocess_rust_source_impl(
                         pending_cfg_test = false;
                         pending_semi_terminated = false;
                         pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
                         in_cfg_test = true;
                         cfg_test_is_inner = true;
                         if brace_depth == 0 {
@@ -5014,6 +5200,7 @@ fn preprocess_rust_source_impl(
                         pending_in_pipe = in_pipe_params;
                         pending_semi_terminated = false;
                         pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
                     }
                     push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
                 } else if !needs_norm {
@@ -5064,433 +5251,465 @@ fn preprocess_rust_source_impl(
         }
 
         let b = bytes[i];
-        let prev_two_code_bytes = last_two_code_bytes;
-        if !b.is_ascii_whitespace() {
-            last_two_code_bytes = (last_two_code_bytes.1, b);
-        }
-        if strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_item_kw == PendingItemKw::Unknown
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-            && angle_depth == pending_angle
-            && is_ident_start(b)
-            && !(i > 0 && is_ident_continue(bytes[i - 1]))
-            && !(i > 0 && bytes[i - 1] == b'\'')
-        {
-            if let Some((kw, kw_end)) = read_ident(bytes, i) {
-                let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
-                if !is_raw && matches!(kw, "pub" | "unsafe") {
-                    // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
-                } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
-                    pending_item_kw = PendingItemKw::SemiInit;
-                } else {
-                    pending_item_kw = PendingItemKw::Other;
-                }
+        if strip_cfg_test {
+            let prev_two_code_bytes = last_two_code_bytes;
+            if !b.is_ascii_whitespace() {
+                last_two_code_bytes = (last_two_code_bytes.1, b);
             }
-        }
-        if b == b'='
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_item_kw == PendingItemKw::SemiInit
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-            && angle_depth == pending_angle
-            && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
-            && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
-        {
-            pending_semi_terminated = true;
-        }
-
-        if b == b'{' {
             if strip_cfg_test
                 && pending_cfg_test
                 && !in_cfg_test
-                && !pending_semi_terminated
                 && brace_depth == pending_depth
                 && paren_depth == pending_paren
                 && bracket_depth_code == pending_bracket
                 && angle_depth == pending_angle
+                && is_ident_start(b)
+                && !(i > 0 && is_ident_continue(bytes[i - 1]))
+                && !(i > 0 && bytes[i - 1] == b'\'')
+                && !(i > 0 && bytes[i - 1] == b'#')
             {
-                in_cfg_test = true;
-                cfg_test_depth = brace_depth;
-                pending_cfg_test = false;
-                pending_item_kw = PendingItemKw::Unknown;
-            }
-            scope_stack.push((angle_depth, in_pipe_params));
-            angle_depth = 0;
-            in_pipe_params = false;
-            brace_depth = brace_depth.saturating_add(1);
-            push_byte_both(
-                &mut out_unmasked,
-                &mut out_masked,
-                if strip_cfg_test && (in_cfg_test || pending_cfg_test) {
-                    b' '
-                } else {
-                    b
-                },
-            );
-            i += 1;
-            continue;
-        }
-
-        if b == b'}' {
-            let was_in_cfg = strip_cfg_test
-                && (in_cfg_test || (pending_cfg_test && brace_depth > pending_depth));
-            if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
-                pending_cfg_test = false;
-                pending_semi_terminated = false;
-                pending_item_kw = PendingItemKw::Unknown;
-            }
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
-            } else {
-                angle_depth = 0;
-                in_pipe_params = false;
-            }
-            brace_depth = brace_depth.saturating_sub(1);
-            let mut preserve_closing_brace = false;
-            if strip_cfg_test && in_cfg_test && !cfg_test_until_eof && brace_depth <= cfg_test_depth
-            {
-                in_cfg_test = false;
-                if cfg_test_is_inner {
-                    cfg_test_is_inner = false;
-                    preserve_closing_brace = true;
-                } else {
-                    let mut la = i + 1;
-                    while la < len {
-                        if bytes[la].is_ascii_whitespace() || bytes[la] == 0x0B || bytes[la] == 0x0C
-                        {
-                            la += 1;
-                        } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'/' {
-                            la += 2;
-                            while la < len && bytes[la] != b'\n' {
-                                la += 1;
-                            }
-                        } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
-                            la += 2;
-                            let mut cdepth = 1usize;
-                            while la < len && cdepth > 0 {
-                                if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
-                                    cdepth += 1;
-                                    la += 2;
-                                } else if la + 1 < len && bytes[la] == b'*' && bytes[la + 1] == b'/'
-                                {
-                                    cdepth -= 1;
-                                    la += 2;
-                                } else {
-                                    la += 1;
-                                }
-                            }
-                        } else {
-                            break;
-                        }
+                if let Some((kw, kw_end)) = read_ident(bytes, i) {
+                    let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
+                    if !is_raw && kw == "where" {
+                        in_where_clause = true;
                     }
-                    let next_is_else = la + 4 <= len
-                        && &bytes[la..la + 4] == b"else"
-                        && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
-                    if next_is_else {
-                        pending_cfg_test = true;
-                        pending_depth = brace_depth;
-                        pending_paren = paren_depth;
-                        pending_bracket = bracket_depth_code;
-                        pending_angle = angle_depth;
-                        pending_in_pipe = in_pipe_params;
-                        pending_semi_terminated = false;
-                        pending_item_kw = PendingItemKw::Unknown;
+                    if pending_item_kw == PendingItemKw::Unknown {
+                        if !is_raw && matches!(kw, "pub" | "unsafe") {
+                            // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
+                        } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
+                            pending_item_kw = PendingItemKw::SemiInit;
+                        } else {
+                            pending_item_kw = PendingItemKw::Other;
+                        }
                     }
                 }
             }
-            push_byte_both(
-                &mut out_unmasked,
-                &mut out_masked,
-                if was_in_cfg && !preserve_closing_brace {
-                    b' '
-                } else {
-                    b
-                },
-            );
-            i += 1;
-            continue;
-        }
-
-        if b == b')'
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            pending_semi_terminated = false;
-            pending_item_kw = PendingItemKw::Unknown;
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
+            if b == b'='
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_item_kw == PendingItemKw::SemiInit
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+                && angle_depth == pending_angle
+                && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+            {
+                pending_semi_terminated = true;
             }
-            paren_depth = paren_depth.saturating_sub(1);
-            push_byte_both(&mut out_unmasked, &mut out_masked, b);
-            i += 1;
-            continue;
-        }
-        if b == b']'
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            pending_semi_terminated = false;
-            pending_item_kw = PendingItemKw::Unknown;
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
-            }
-            bracket_depth_code = bracket_depth_code.saturating_sub(1);
-            push_byte_both(&mut out_unmasked, &mut out_masked, b);
-            i += 1;
-            continue;
-        }
 
-        let is_cmp_or_shift_lt = b == b'<'
-            && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
-                || (i > 0 && bytes[i - 1] == b'<'));
-        let is_fat_arrow_gt = b == b'>' && i > 0 && bytes[i - 1] == b'=';
-        let is_non_generic_gt = b == b'>'
-            && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
-                || (angle_depth == 0
-                    && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
-                        || (i > 0 && bytes[i - 1] == b'>'))));
-        let is_single_pipe = b == b'|'
-            && !(i > 0 && bytes[i - 1] == b'|')
-            && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
-        let pipe_starts_closure =
-            is_single_pipe && !in_pipe_params && has_matching_closure_pipe_params(bytes, i) && {
-                let ref_out: &[u8] = out_masked
-                    .as_deref()
-                    .or(out_unmasked.as_deref())
-                    .unwrap_or(&[]);
-                let mut p = ref_out.len();
-                while p > 0 && ref_out[p - 1].is_ascii_whitespace() {
-                    p -= 1;
+            if b == b'{' {
+                if strip_cfg_test
+                    && pending_cfg_test
+                    && !in_cfg_test
+                    && !pending_semi_terminated
+                    && brace_depth == pending_depth
+                    && paren_depth == pending_paren
+                    && bracket_depth_code == pending_bracket
+                    && angle_depth == pending_angle
+                {
+                    in_cfg_test = true;
+                    cfg_test_depth = brace_depth;
+                    pending_cfg_test = false;
+                    pending_item_kw = PendingItemKw::Unknown;
+                    in_where_clause = false;
                 }
-                if p == 0 {
-                    true
-                } else {
-                    let prev = ref_out[p - 1];
-                    let closed_attr = if prev == b']' {
-                        let mut k = p - 1;
-                        let mut depth = 1usize;
-                        while k > 0 && depth > 0 {
-                            k -= 1;
-                            match ref_out[k] {
-                                b']' => depth += 1,
-                                b'[' => depth -= 1,
-                                _ => {}
-                            }
-                        }
-                        if depth == 0 {
-                            let mut q = k;
-                            while q > 0 && ref_out[q - 1].is_ascii_whitespace() {
-                                q -= 1;
-                            }
-                            q > 0 && ref_out[q - 1] == b'#'
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    closed_attr
-                        || matches!(
-                            prev,
-                            b'=' | b'('
-                                | b'['
-                                | b'{'
-                                | b'}'
-                                | b','
-                                | b';'
-                                | b'>'
-                                | b':'
-                                | b'&'
-                                | b'.'
-                        )
-                        || [
-                            "move", "return", "break", "async", "static", "mut", "match", "if",
-                            "while", "for", "in", "loop", "else", "yield",
-                        ]
-                        .iter()
-                        .any(|kw| {
-                            let kw_bytes = kw.as_bytes();
-                            ref_out[..p].ends_with(kw_bytes)
-                                && !prev_bytes_char_is_ident_continue(ref_out, p - kw_bytes.len())
-                        })
-                }
-            };
-
-        if b == b'>'
-            && !is_non_generic_gt
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_angle > 0
-            && angle_depth == pending_angle
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            pending_semi_terminated = false;
-            pending_item_kw = PendingItemKw::Unknown;
-            angle_depth = angle_depth.saturating_sub(1);
-            push_byte_both(&mut out_unmasked, &mut out_masked, b);
-            i += 1;
-            continue;
-        }
-        if is_single_pipe
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_in_pipe
-            && in_pipe_params
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            pending_semi_terminated = false;
-            pending_item_kw = PendingItemKw::Unknown;
-            in_pipe_params = false;
-            push_byte_both(&mut out_unmasked, &mut out_masked, b);
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'(' => {
                 scope_stack.push((angle_depth, in_pipe_params));
                 angle_depth = 0;
                 in_pipe_params = false;
-                paren_depth = paren_depth.saturating_add(1);
+                brace_depth = brace_depth.saturating_add(1);
+                push_byte_both(
+                    &mut out_unmasked,
+                    &mut out_masked,
+                    if strip_cfg_test && (in_cfg_test || pending_cfg_test) {
+                        b' '
+                    } else {
+                        b
+                    },
+                );
+                i += 1;
+                continue;
             }
-            b')' => {
+
+            if b == b'}' {
+                let was_in_cfg = strip_cfg_test
+                    && (in_cfg_test || (pending_cfg_test && brace_depth > pending_depth));
+                if strip_cfg_test
+                    && pending_cfg_test
+                    && !in_cfg_test
+                    && brace_depth == pending_depth
+                {
+                    pending_cfg_test = false;
+                    pending_semi_terminated = false;
+                    pending_item_kw = PendingItemKw::Unknown;
+                    in_where_clause = false;
+                }
+                if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                    angle_depth = prev_angle;
+                    in_pipe_params = prev_pipe;
+                } else {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                let mut preserve_closing_brace = false;
+                if strip_cfg_test
+                    && in_cfg_test
+                    && !cfg_test_until_eof
+                    && brace_depth <= cfg_test_depth
+                {
+                    in_cfg_test = false;
+                    if cfg_test_is_inner {
+                        cfg_test_is_inner = false;
+                        preserve_closing_brace = true;
+                    } else {
+                        let mut la = i + 1;
+                        while la < len {
+                            if bytes[la].is_ascii_whitespace()
+                                || bytes[la] == 0x0B
+                                || bytes[la] == 0x0C
+                            {
+                                la += 1;
+                            } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'/' {
+                                la += 2;
+                                while la < len && bytes[la] != b'\n' {
+                                    la += 1;
+                                }
+                            } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                                la += 2;
+                                let mut cdepth = 1usize;
+                                while la < len && cdepth > 0 {
+                                    if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                                        cdepth += 1;
+                                        la += 2;
+                                    } else if la + 1 < len
+                                        && bytes[la] == b'*'
+                                        && bytes[la + 1] == b'/'
+                                    {
+                                        cdepth -= 1;
+                                        la += 2;
+                                    } else {
+                                        la += 1;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        let next_is_else = la + 4 <= len
+                            && &bytes[la..la + 4] == b"else"
+                            && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
+                        if next_is_else {
+                            pending_cfg_test = true;
+                            pending_depth = brace_depth;
+                            pending_paren = paren_depth;
+                            pending_bracket = bracket_depth_code;
+                            pending_angle = angle_depth;
+                            pending_in_pipe = in_pipe_params;
+                            pending_semi_terminated = false;
+                            pending_item_kw = PendingItemKw::Unknown;
+                            in_where_clause = false;
+                        }
+                    }
+                }
+                push_byte_both(
+                    &mut out_unmasked,
+                    &mut out_masked,
+                    if was_in_cfg && !preserve_closing_brace {
+                        b' '
+                    } else {
+                        b
+                    },
+                );
+                i += 1;
+                continue;
+            }
+
+            if b == b')'
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
                 if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                     angle_depth = prev_angle;
                     in_pipe_params = prev_pipe;
                 }
                 paren_depth = paren_depth.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
             }
-            b'[' => {
-                scope_stack.push((angle_depth, in_pipe_params));
-                angle_depth = 0;
-                in_pipe_params = false;
-                bracket_depth_code = bracket_depth_code.saturating_add(1);
-            }
-            b']' => {
+            if b == b']'
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
                 if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                     angle_depth = prev_angle;
                     in_pipe_params = prev_pipe;
                 }
                 bracket_depth_code = bracket_depth_code.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
             }
-            b'<' if !is_cmp_or_shift_lt && {
-                let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
-                let ref_out: &[u8] = out_masked
-                    .as_deref()
-                    .or(out_unmasked.as_deref())
-                    .unwrap_or(&[]);
-                let lookbehind = if masked { &bytes[..i] } else { ref_out };
-                let is_decl_generic = prev_tokens_open_decl_generics(lookbehind);
-                let in_expr_context =
-                    !is_decl_generic && (in_call_or_array_expr || brace_depth > 0);
-                let is_turbofish = prev_two_code_bytes == (b':', b':');
-                let prev = prev_two_code_bytes.1;
-                let prev_is_expr_value = prev.is_ascii_alphanumeric()
-                    || prev == b'_'
-                    || prev >= 0x80
-                    || matches!(prev, b')' | b']' | b'"' | b'\'');
-                (!in_expr_context
-                    || is_decl_generic
-                    || angle_depth > 0
-                    || is_turbofish
-                    || !prev_is_expr_value)
-                    && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
-            } =>
-            {
-                angle_depth = angle_depth.saturating_add(1);
-            }
-            b'>' if is_fat_arrow_gt => {
-                angle_depth = 0;
-                in_pipe_params = false;
-                if pending_cfg_test
-                    && brace_depth == pending_depth
-                    && paren_depth == pending_paren
-                    && bracket_depth_code == pending_bracket
-                {
-                    pending_angle = 0;
-                }
-            }
-            b'>' if !is_non_generic_gt => {
-                angle_depth = angle_depth.saturating_sub(1);
-                if pending_cfg_test
-                    && brace_depth == pending_depth
-                    && paren_depth == pending_paren
-                    && bracket_depth_code == pending_bracket
-                    && pending_angle > angle_depth
-                {
-                    pending_angle = angle_depth;
-                }
-            }
-            b'|' if is_single_pipe => {
-                if in_pipe_params {
-                    in_pipe_params = false;
-                } else if pipe_starts_closure {
-                    in_pipe_params = true;
-                }
-            }
-            b';' => {
-                angle_depth = 0;
-                in_pipe_params = false;
-                if pending_cfg_test
-                    && brace_depth == pending_depth
-                    && paren_depth == pending_paren
-                    && bracket_depth_code == pending_bracket
-                {
-                    pending_angle = 0;
-                }
-            }
-            _ => {}
-        }
 
-        let comma_can_terminate = b == b','
-            && angle_depth <= pending_angle
-            && (pending_depth > 0
-                || pending_paren > 0
-                || pending_bracket > 0
-                || pending_angle > 0
-                || pending_in_pipe);
-        if (b == b';' || comma_can_terminate)
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            pending_semi_terminated = false;
-            pending_item_kw = PendingItemKw::Unknown;
-            push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
-            i += 1;
-            continue;
+            let is_cmp_or_shift_lt = b == b'<'
+                && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
+                    || (i > 0 && bytes[i - 1] == b'<'));
+            let is_fat_arrow_gt = b == b'>' && i > 0 && bytes[i - 1] == b'=';
+            let is_non_generic_gt = b == b'>'
+                && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
+                    || (angle_depth == 0
+                        && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                            || (i > 0 && bytes[i - 1] == b'>'))));
+            let is_single_pipe = b == b'|'
+                && !(i > 0 && bytes[i - 1] == b'|')
+                && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
+            let pipe_starts_closure = is_single_pipe
+                && !in_pipe_params
+                && has_matching_closure_pipe_params(bytes, i)
+                && {
+                    let ref_out: &[u8] = out_masked
+                        .as_deref()
+                        .or(out_unmasked.as_deref())
+                        .unwrap_or(&[]);
+                    let mut p = ref_out.len();
+                    while p > 0 && ref_out[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    if p == 0 {
+                        true
+                    } else {
+                        let prev = ref_out[p - 1];
+                        let closed_attr = if prev == b']' {
+                            let mut k = p - 1;
+                            let mut depth = 1usize;
+                            while k > 0 && depth > 0 {
+                                k -= 1;
+                                match ref_out[k] {
+                                    b']' => depth += 1,
+                                    b'[' => depth -= 1,
+                                    _ => {}
+                                }
+                            }
+                            if depth == 0 {
+                                let mut q = k;
+                                while q > 0 && ref_out[q - 1].is_ascii_whitespace() {
+                                    q -= 1;
+                                }
+                                q > 0 && ref_out[q - 1] == b'#'
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        closed_attr
+                            || matches!(
+                                prev,
+                                b'=' | b'('
+                                    | b'['
+                                    | b'{'
+                                    | b'}'
+                                    | b','
+                                    | b';'
+                                    | b'>'
+                                    | b':'
+                                    | b'&'
+                                    | b'.'
+                            )
+                            || [
+                                "move", "return", "break", "async", "static", "mut", "match", "if",
+                                "while", "for", "in", "loop", "else", "yield",
+                            ]
+                            .iter()
+                            .any(|kw| {
+                                let kw_bytes = kw.as_bytes();
+                                ref_out[..p].ends_with(kw_bytes)
+                                    && !prev_bytes_char_is_ident_continue(
+                                        ref_out,
+                                        p - kw_bytes.len(),
+                                    )
+                            })
+                    }
+                };
+
+            if b == b'>'
+                && !is_non_generic_gt
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_angle > 0
+                && angle_depth == pending_angle
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                angle_depth = angle_depth.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
+            }
+            if is_single_pipe
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_in_pipe
+                && in_pipe_params
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                in_pipe_params = false;
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'(' => {
+                    scope_stack.push((angle_depth, in_pipe_params));
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    paren_depth = paren_depth.saturating_add(1);
+                }
+                b')' => {
+                    if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                        angle_depth = prev_angle;
+                        in_pipe_params = prev_pipe;
+                    }
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                b'[' => {
+                    scope_stack.push((angle_depth, in_pipe_params));
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    bracket_depth_code = bracket_depth_code.saturating_add(1);
+                }
+                b']' => {
+                    if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                        angle_depth = prev_angle;
+                        in_pipe_params = prev_pipe;
+                    }
+                    bracket_depth_code = bracket_depth_code.saturating_sub(1);
+                }
+                b'<' if !is_cmp_or_shift_lt && {
+                    let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
+                    let ref_out: &[u8] = out_masked
+                        .as_deref()
+                        .or(out_unmasked.as_deref())
+                        .unwrap_or(&[]);
+                    let lookbehind = if masked { &bytes[..i] } else { ref_out };
+                    let is_decl_generic = prev_tokens_open_decl_generics(lookbehind);
+                    let in_expr_context =
+                        !is_decl_generic && (in_call_or_array_expr || brace_depth > 0);
+                    let is_turbofish = prev_two_code_bytes == (b':', b':');
+                    let prev = prev_two_code_bytes.1;
+                    let prev_is_expr_value = prev.is_ascii_alphanumeric()
+                        || prev == b'_'
+                        || prev >= 0x80
+                        || matches!(prev, b')' | b']' | b'"' | b'\'');
+                    (!in_expr_context
+                        || is_decl_generic
+                        || angle_depth > 0
+                        || is_turbofish
+                        || !prev_is_expr_value)
+                        && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
+                } =>
+                {
+                    angle_depth = angle_depth.saturating_add(1);
+                }
+                b'>' if is_fat_arrow_gt => {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                    {
+                        pending_angle = 0;
+                    }
+                }
+                b'>' if !is_non_generic_gt => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                        && pending_angle > angle_depth
+                    {
+                        pending_angle = angle_depth;
+                    }
+                }
+                b'|' if is_single_pipe => {
+                    if in_pipe_params {
+                        in_pipe_params = false;
+                    } else if pipe_starts_closure {
+                        in_pipe_params = true;
+                    }
+                }
+                b';' => {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                    {
+                        pending_angle = 0;
+                    }
+                }
+                _ => {}
+            }
+
+            let comma_can_terminate = b == b','
+                && !in_where_clause
+                && angle_depth <= pending_angle
+                && (pending_depth > 0
+                    || pending_paren > 0
+                    || pending_bracket > 0
+                    || pending_angle > 0
+                    || pending_in_pipe);
+            if (b == b';' || comma_can_terminate)
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
+                i += 1;
+                continue;
+            }
         }
 
         // Normalize ASCII vertical tab (0x0B) and form feed (0x0C) to ASCII space.
@@ -5580,7 +5799,7 @@ fn check_safety_contract_isolation_with_preloaded(
             };
         }
     }
-    let content = match fs::read_to_string(&manifest_path) {
+    let content = match crate::read_regular_to_string_nofollow(&manifest_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -5635,7 +5854,7 @@ fn check_safety_contract_isolation_with_preloaded(
                 )),
             };
         }
-        Ok(_) => match fs::read_to_string(&tools_manifest_path) {
+        Ok(_) => match crate::read_regular_to_string_nofollow(&tools_manifest_path) {
             Ok(tools_manifest) => {
                 violations.extend(check_tools_workspace_manifest_for_safety_contract(
                     &tools_manifest,
@@ -5702,7 +5921,7 @@ fn check_safety_contract_isolation_with_preloaded(
         let owned_src;
         let src_res: Result<&str, std::io::Error> = match preloaded_content {
             Some(c) => Ok(c),
-            None => match fs::read_to_string(&file) {
+            None => match crate::read_regular_to_string_nofollow(&file) {
                 Ok(s) => {
                     owned_src = s;
                     Ok(owned_src.as_str())
@@ -5899,6 +6118,23 @@ fn check_no_symlinks_and_collect_rs_files(
     violations: &mut Vec<String>,
     rs_files: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    check_no_symlinks_and_collect_rs_files_inner(repo_root, dir, skip_dir, 0, violations, rs_files)
+}
+
+fn check_no_symlinks_and_collect_rs_files_inner(
+    repo_root: &Path,
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    violations: &mut Vec<String>,
+    rs_files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     let rel_dir = dir
         .strip_prefix(repo_root)
         .unwrap_or(dir)
@@ -5948,8 +6184,13 @@ fn check_no_symlinks_and_collect_rs_files(
                 continue;
             }
             Ok(meta) if meta.file_type().is_dir() => {
-                check_no_symlinks_and_collect_rs_files(
-                    repo_root, &path, skip_dir, violations, rs_files,
+                check_no_symlinks_and_collect_rs_files_inner(
+                    repo_root,
+                    &path,
+                    skip_dir,
+                    depth + 1,
+                    violations,
+                    rs_files,
                 )?;
             }
             Ok(meta) if meta.file_type().is_file() => {
@@ -6652,7 +6893,7 @@ fn check_safety_contract_citations_with_preloaded(
                 .unwrap_or(file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let content = match fs::read_to_string(file) {
+            let content = match crate::read_regular_to_string_nofollow(file) {
                 Ok(c) => c,
                 Err(err) => {
                     return Phase2GateReport {
@@ -6946,9 +7187,88 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
     None
 }
 
+/// Scans backward from immediately after a closing `>` of a turbofish / generic argument
+/// list, ignoring `<`/`>` nested inside `{ ... }`, `[ ... ]`, `( ... )`, as well as `->`/`=>`.
+/// Returns the byte offset before the leading `::` (if present, or required when
+/// `require_leading_colons` is true), skipping trailing whitespace before `::`.
+fn skip_turbofish_backward(
+    bytes: &[u8],
+    gt_end: usize,
+    require_leading_colons: bool,
+) -> Option<usize> {
+    if gt_end == 0
+        || gt_end > bytes.len()
+        || bytes[gt_end - 1] != b'>'
+        || (gt_end >= 2 && matches!(bytes[gt_end - 2], b'-' | b'='))
+    {
+        return None;
+    }
+    let mut la = gt_end - 1;
+    let mut angle_depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    while la > 0 && angle_depth > 0 {
+        la -= 1;
+        match bytes[la] {
+            b'}' => brace_depth += 1,
+            b'{' => brace_depth = brace_depth.saturating_sub(1),
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b')' => paren_depth += 1,
+            b'(' => paren_depth = paren_depth.saturating_sub(1),
+            b'>' if brace_depth == 0
+                && bracket_depth == 0
+                && paren_depth == 0
+                && (la == 0 || !matches!(bytes[la - 1], b'-' | b'=')) =>
+            {
+                angle_depth += 1;
+            }
+            b'<' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if angle_depth != 0 {
+        return None;
+    }
+    let mut before_lt = la;
+    while before_lt > 0 && bytes[before_lt - 1].is_ascii_whitespace() {
+        before_lt -= 1;
+    }
+    if before_lt >= 2 && bytes[before_lt - 1] == b':' && bytes[before_lt - 2] == b':' {
+        let mut out = before_lt - 2;
+        while out > 0 && bytes[out - 1].is_ascii_whitespace() {
+            out -= 1;
+        }
+        Some(out)
+    } else if require_leading_colons {
+        None
+    } else {
+        Some(before_lt)
+    }
+}
+
+fn ends_with_addr_of_mut_bang(s: &str) -> bool {
+    let Some(before_bang) = s.trim_end().strip_suffix('!') else {
+        return false;
+    };
+    let Some(prefix) = before_bang.trim_end().strip_suffix("addr_of_mut") else {
+        return false;
+    };
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_rust_ident_char(c))
+}
+
 fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -> bool {
     let bytes = prod_masked.as_bytes();
     let mut pos = citation_abs;
+    if pos >= 2 && bytes[pos - 2] == b'r' && bytes[pos - 1] == b'#' {
+        pos -= 2;
+    }
     while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
         pos -= 1;
     }
@@ -6957,6 +7277,8 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
     }
     pos -= 1;
 
+    let mut just_skipped_colons = false;
+    let mut just_skipped_delim = false;
     loop {
         while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
             pos -= 1;
@@ -6981,8 +7303,24 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                     depth -= 1;
                 }
             }
-        } else if prev == b'.' || prev == b'*' {
+            just_skipped_colons = false;
+            just_skipped_delim = true;
+        } else if matches!(prev, b'.' | b'*' | b'?') || (prev == b'!' && just_skipped_delim) {
             pos -= 1;
+            just_skipped_colons = false;
+            just_skipped_delim = false;
+        } else if prev == b':' && pos >= 2 && bytes[pos - 2] == b':' {
+            pos -= 2;
+            just_skipped_colons = true;
+            just_skipped_delim = false;
+        } else if prev == b'>' {
+            if let Some(new_pos) = skip_turbofish_backward(bytes, pos, !just_skipped_colons) {
+                pos = new_pos;
+                just_skipped_colons = false;
+                just_skipped_delim = false;
+            } else {
+                break;
+            }
         } else if let Some(ch) = prod_masked[..pos]
             .chars()
             .next_back()
@@ -6998,25 +7336,113 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                 }
             }
             let word = &prod_masked[ws..word_end];
-            if word == "mut" || word == "raw" {
+            let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+            if !is_raw && (word == "mut" || word == "raw") {
                 break;
             }
-            pos = ws;
+            pos = if is_raw { ws - 2 } else { ws };
+            just_skipped_colons = false;
+            just_skipped_delim = false;
         } else {
             break;
         }
+    }
+
+    // Peel matched surrounding parentheses and unary derefs around the place expression
+    // (e.g. `&mut (inv.citation)`, `&mut *(inv.citation)`, `&raw mut ((inv.citation))`,
+    // `addr_of_mut!((inv.citation))`), while never peeling function-call argument lists
+    // like `addr_of_mut!(*foo(inv.citation))`.
+    let mut right = citation_abs + "citation".len();
+    loop {
+        let mut left_ws = pos;
+        while left_ws > 0 && bytes[left_ws - 1].is_ascii_whitespace() {
+            left_ws -= 1;
+        }
+        let mut right_ws = right;
+        while right_ws < bytes.len() && bytes[right_ws].is_ascii_whitespace() {
+            right_ws += 1;
+        }
+        if left_ws > 0 && right_ws < bytes.len() {
+            let pair = (bytes[left_ws - 1], bytes[right_ws]);
+            if matches!(pair, (b'(', b')') | (b'[', b']') | (b'{', b'}')) {
+                if ends_with_addr_of_mut_bang(&prod_masked[..left_ws - 1]) {
+                    return true;
+                }
+                if pair == (b'(', b')') {
+                    let mut before_open = left_ws - 1;
+                    while before_open > 0 && bytes[before_open - 1].is_ascii_whitespace() {
+                        before_open -= 1;
+                    }
+                    let is_call_args = if before_open > 0
+                        && matches!(bytes[before_open - 1], b')' | b']' | b'>' | b'!')
+                    {
+                        true
+                    } else if let Some(ch) = prod_masked[..before_open]
+                        .chars()
+                        .next_back()
+                        .filter(|&c| is_rust_ident_char(c))
+                    {
+                        let mut ws = before_open - ch.len_utf8();
+                        while let Some(c) = prod_masked[..ws].chars().next_back() {
+                            if is_rust_ident_char(c) {
+                                ws -= c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        let word = &prod_masked[ws..before_open];
+                        let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+                        is_raw
+                            || !matches!(
+                                word,
+                                "mut"
+                                    | "raw"
+                                    | "ref"
+                                    | "return"
+                                    | "yield"
+                                    | "break"
+                                    | "match"
+                                    | "if"
+                                    | "while"
+                                    | "else"
+                                    | "in"
+                                    | "move"
+                            )
+                    } else {
+                        false
+                    };
+                    if is_call_args {
+                        break;
+                    }
+                    pos = left_ws - 1;
+                    right = right_ws + 1;
+                    while pos > 0 {
+                        let mut star_ws = pos;
+                        while star_ws > 0 && bytes[star_ws - 1].is_ascii_whitespace() {
+                            star_ws -= 1;
+                        }
+                        if star_ws > 0 && bytes[star_ws - 1] == b'*' {
+                            pos = star_ws - 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        break;
     }
 
     let mut prefix_start = pos;
     let mut scan = pos;
     while scan > 0 {
         let b = bytes[scan - 1];
-        if matches!(b, b';' | b',' | b'=' | b'{' | b'}') {
+        if matches!(b, b';' | b',' | b'=' | b'}') {
             break;
         }
-        if b == b'(' {
-            let before_paren = prod_masked[..scan - 1].trim_end();
-            if before_paren.ends_with("addr_of_mut!") {
+        if matches!(b, b'(' | b'[' | b'{') {
+            if ends_with_addr_of_mut_bang(&prod_masked[..scan - 1]) {
                 return true;
             }
             break;
@@ -7578,26 +8004,367 @@ fn scan_safety_contract_source_preprocessed(
             // `(inv.citation) = ...`, `(inv.citation, (x,)) = ...`, `[inv.citation] = ...`, `W { x: inv.citation } = ...`.
             if matches!(mbytes[next_pos], b')' | b']' | b'}' | b',') {
                 let mut p_after = next_pos;
-                while p_after < mbytes.len()
-                    && (mbytes[p_after].is_ascii_whitespace()
-                        || matches!(
-                            mbytes[p_after],
-                            b'(' | b')'
-                                | b'['
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | b','
-                                | b'.'
-                                | b':'
-                                | b'*'
-                                | b'_'
+                let mut depth: isize = 0;
+                let mut min_depth: isize = 0;
+                let mut just_closed_enclosing = false;
+                let mut aborted_block_or_kw = false;
+                while p_after < mbytes.len() {
+                    let b = mbytes[p_after];
+                    if b.is_ascii_whitespace() {
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'{' && just_closed_enclosing {
+                        // A `{` immediately after an enclosing `)`/`]`/`}` begins a control-flow block body
+                        // (e.g., `if check(inv.citation) { let x = 1; }`), not a destructuring LHS.
+                        aborted_block_or_kw = true;
+                        break;
+                    }
+                    if matches!(b, b'.' | b'[' | b'(') && just_closed_enclosing {
+                        // Postfix field/method/index/call after an enclosing `)`/`]`/`}` (e.g.,
+                        // `cache.get_mut(inv.citation).field = 1`, `foo(inv.citation)[0] = 1`)
+                        // mutates the returned place, not `.citation`.
+                        aborted_block_or_kw = true;
+                        break;
+                    }
+                    if matches!(b, b'(' | b'[' | b'{') {
+                        depth += 1;
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if matches!(b, b')' | b']' | b'}') {
+                        depth -= 1;
+                        if depth < min_depth {
+                            min_depth = depth;
+                            just_closed_enclosing = true;
+                            if b == b']' {
+                                // Distinguish indexing (`map[inv.citation] = 1`, `map[foo(inv.citation)] = 1`)
+                                // from array destructuring (`[inv.citation] = ["x"]`, `return [inv.citation] = ["x"]`)
+                                // by scanning backward from `p_after` to the matching `[`.
+                                let mut lb = p_after;
+                                let mut bracket_depth = 0usize;
+                                while lb > 0 {
+                                    lb -= 1;
+                                    match mbytes[lb] {
+                                        b']' => bracket_depth += 1,
+                                        b'[' => {
+                                            if bracket_depth == 0 {
+                                                let mut pre = lb;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                if pre > 0
+                                                    && matches!(mbytes[pre - 1], b')' | b']' | b'!')
+                                                {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    let is_raw = w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#';
+                                                    let word = &prod_masked[w_start..pre];
+                                                    if is_raw
+                                                        || !matches!(
+                                                            word,
+                                                            "return"
+                                                                | "break"
+                                                                | "match"
+                                                                | "in"
+                                                                | "else"
+                                                                | "yield"
+                                                        )
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            bracket_depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if aborted_block_or_kw {
+                                    break;
+                                }
+                            } else if b == b')' {
+                                // Distinguish method calls (`*cache.get_mut(inv.citation) = 1`,
+                                // `*cache.get_mut::<str>(inv.citation) = 1`) and dereferenced function
+                                // calls (`*get_mut(cache, inv.citation) = 1`,
+                                // `*Cache::get_mut(cache, inv.citation) = 1`) from tuple-struct
+                                // destructuring (`Wrapper(inv.citation) = w`).
+                                let mut lp = p_after;
+                                let mut paren_depth = 0usize;
+                                while lp > 0 {
+                                    lp -= 1;
+                                    match mbytes[lp] {
+                                        b')' => paren_depth += 1,
+                                        b'(' => {
+                                            if paren_depth == 0 {
+                                                let mut pre = lp;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                // Skip optional turbofish `::<...>` or macro `!` before `(`.
+                                                if let Some(new_pre) =
+                                                    skip_turbofish_backward(mbytes, pre, true)
+                                                {
+                                                    pre = new_pre;
+                                                } else if pre > 0 && mbytes[pre - 1] == b'!' {
+                                                    pre -= 1;
+                                                    while pre > 0
+                                                        && mbytes[pre - 1].is_ascii_whitespace()
+                                                    {
+                                                        pre -= 1;
+                                                    }
+                                                }
+                                                if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
+                                                {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    if w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#'
+                                                    {
+                                                        w_start -= 2;
+                                                    }
+                                                    let mut dot_pos = w_start;
+                                                    while dot_pos > 0
+                                                        && mbytes[dot_pos - 1].is_ascii_whitespace()
+                                                    {
+                                                        dot_pos -= 1;
+                                                    }
+                                                    if dot_pos > 0
+                                                        && mbytes[dot_pos - 1] == b'.'
+                                                        && (dot_pos < 2
+                                                            || mbytes[dot_pos - 2] != b'.')
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    } else {
+                                                        // Walk backward across `::segment` (and optional `::<...>`)
+                                                        // to see if the call expression is dereferenced (`*fn(...)`
+                                                        // or `*Type::fn(...)`).
+                                                        let mut path_pos = dot_pos;
+                                                        loop {
+                                                            if path_pos >= 2
+                                                                && mbytes[path_pos - 1] == b':'
+                                                                && mbytes[path_pos - 2] == b':'
+                                                            {
+                                                                path_pos -= 2;
+                                                                while path_pos > 0
+                                                                    && mbytes[path_pos - 1]
+                                                                        .is_ascii_whitespace()
+                                                                {
+                                                                    path_pos -= 1;
+                                                                }
+                                                                if let Some(new_path_pos) =
+                                                                    skip_turbofish_backward(
+                                                                        mbytes, path_pos, false,
+                                                                    )
+                                                                {
+                                                                    path_pos = new_path_pos;
+                                                                }
+                                                                if path_pos > 0
+                                                                    && is_ident_continue(
+                                                                        mbytes[path_pos - 1],
+                                                                    )
+                                                                {
+                                                                    while path_pos > 0
+                                                                        && is_ident_continue(
+                                                                            mbytes[path_pos - 1],
+                                                                        )
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    if path_pos >= 2
+                                                                        && mbytes[path_pos - 2]
+                                                                            == b'r'
+                                                                        && mbytes[path_pos - 1]
+                                                                            == b'#'
+                                                                    {
+                                                                        path_pos -= 2;
+                                                                    }
+                                                                    while path_pos > 0
+                                                                        && mbytes[path_pos - 1]
+                                                                            .is_ascii_whitespace()
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            break;
+                                                        }
+                                                        while path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'('
+                                                        {
+                                                            path_pos -= 1;
+                                                            while path_pos > 0
+                                                                && mbytes[path_pos - 1]
+                                                                    .is_ascii_whitespace()
+                                                            {
+                                                                path_pos -= 1;
+                                                            }
+                                                        }
+                                                        if path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'*'
+                                                        {
+                                                            aborted_block_or_kw = true;
+                                                        }
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            paren_depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if aborted_block_or_kw {
+                                    break;
+                                }
+                            }
+                        } else {
+                            just_closed_enclosing = false;
+                        }
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'<' {
+                        // Allow turbofish generic arguments in sibling patterns (both top-level and
+                        // nested, e.g. `S::<u8> { a }`, `(S::<'_> { a }, b)`, `S::<fn() -> u8> { a }`).
+                        let mut prev = p_after;
+                        while prev > 0 && mbytes[prev - 1].is_ascii_whitespace() {
+                            prev -= 1;
+                        }
+                        if prev >= 2 && mbytes[prev - 1] == b':' && mbytes[prev - 2] == b':' {
+                            let mut angle_depth = 1usize;
+                            let mut brace_depth = 0usize;
+                            let mut bracket_depth = 0usize;
+                            let mut paren_depth = 0usize;
+                            p_after += 1;
+                            while p_after < mbytes.len() && angle_depth > 0 {
+                                match mbytes[p_after] {
+                                    b'{' => brace_depth += 1,
+                                    b'}' => brace_depth = brace_depth.saturating_sub(1),
+                                    b'[' => bracket_depth += 1,
+                                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                    b'(' => paren_depth += 1,
+                                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                                    b'<' if brace_depth == 0
+                                        && bracket_depth == 0
+                                        && paren_depth == 0 =>
+                                    {
+                                        angle_depth += 1;
+                                    }
+                                    b'>' if brace_depth == 0
+                                        && bracket_depth == 0
+                                        && paren_depth == 0
+                                        && (p_after == 0
+                                            || !matches!(mbytes[p_after - 1], b'-' | b'=')) =>
+                                    {
+                                        angle_depth -= 1;
+                                    }
+                                    _ => {}
+                                }
+                                p_after += 1;
+                            }
+                            just_closed_enclosing = false;
+                            continue;
+                        }
+                        if depth > min_depth {
+                            just_closed_enclosing = false;
+                            p_after += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if matches!(b, b',' | b'.' | b':' | b'*') {
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if depth > min_depth
+                        && matches!(
+                            b,
+                            b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'>' | b'='
                         )
-                        || is_ident_continue(mbytes[p_after]))
-                {
-                    p_after += 1;
+                    {
+                        // Inside a sibling's nested index/expression (e.g. `arr[i as usize + 1]`).
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'r'
+                        && p_after + 2 < mbytes.len()
+                        && mbytes[p_after + 1] == b'#'
+                        && is_ident_start(mbytes[p_after + 2])
+                    {
+                        // Raw identifier (e.g. `r#in`, `r#match`) is a variable name, never a keyword.
+                        p_after += 2;
+                        while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
+                            p_after += 1;
+                        }
+                        just_closed_enclosing = false;
+                        continue;
+                    }
+                    if is_ident_start(b) {
+                        let kw_start = p_after;
+                        while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
+                            p_after += 1;
+                        }
+                        let tok = &prod_masked[kw_start..p_after];
+                        if matches!(
+                            tok,
+                            "let"
+                                | "if"
+                                | "else"
+                                | "while"
+                                | "for"
+                                | "match"
+                                | "loop"
+                                | "return"
+                                | "break"
+                                | "continue"
+                                | "in"
+                        ) || (tok == "as" && depth <= min_depth)
+                        {
+                            aborted_block_or_kw = true;
+                            break;
+                        }
+                        just_closed_enclosing = false;
+                        continue;
+                    }
+                    if is_ident_continue(b) {
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    break;
                 }
-                if p_after < mbytes.len()
+                if !aborted_block_or_kw
+                    && depth < 0
+                    && p_after < mbytes.len()
                     && mbytes[p_after] == b'='
                     && (p_after + 1 >= mbytes.len()
                         || (mbytes[p_after + 1] != b'=' && mbytes[p_after + 1] != b'>'))
@@ -7861,7 +8628,7 @@ fn check_kernel_validation_bounds_with_preloaded(
             };
         }
     }
-    let content = match fs::read_to_string(&val_path) {
+    let content = match crate::read_regular_to_string_nofollow(&val_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -7898,7 +8665,7 @@ fn check_kernel_validation_bounds_with_preloaded(
             };
         }
     }
-    let gen_content = match fs::read_to_string(&val_gen_path) {
+    let gen_content = match crate::read_regular_to_string_nofollow(&val_gen_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -7980,7 +8747,7 @@ fn check_kernel_validation_bounds_with_preloaded(
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let csrc = match fs::read_to_string(&file) {
+            let csrc = match crate::read_regular_to_string_nofollow(&file) {
                 Ok(s) => s,
                 Err(err) => {
                     return Phase2GateReport {
@@ -8783,13 +9550,19 @@ fn validate_kernel_validation_source_with_gen_vals(
                 }
             }
             Some(Ok(None)) | None => {
-                if !(allow_ssot_delegation && gen_reexports.contains(name)) {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP"
+                    && !(allow_ssot_delegation && gen_reexports.contains(name))
+                {
                     violations.push(format!(
                         "{rel_path}: missing required safety constant `{name}`"
                     ));
                 }
             }
-            Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
+            Some(Err(err)) => {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP" {
+                    violations.push(format!("{rel_path}: {err}"));
+                }
+            }
         }
     }
 
@@ -13514,6 +14287,580 @@ impl Default for SafetyLimits {
                 && errs[0].contains("10")
                 && errs[0].contains("2"),
             "unexpected error: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r3_validate_perf_baseline_schema_reports_u64_overflow() {
+        let overflow_json: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            r#""rust_source_files": 10, "rust_loc": 100, "rust_tests": 5, "crates": { "a": { "rs_files": 18446744073709551615, "loc": 50, "tests": 2 }, "b": { "rs_files": 1, "loc": 50, "tests": 3 } }"#,
+        ))
+        .unwrap();
+        let errs = validate_perf_baseline_schema(&overflow_json);
+        assert!(
+            errs.iter().any(|e| e
+                .contains("Numeric overflow accumulating `workspace_counts.crates.b.rs_files`")),
+            "expected checked_add overflow error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r3_preprocess_cfg_test_handles_multi_bound_where_and_raw_where_ident() {
+        // Multi-bound `where` clause inside `impl` must keep `pending_cfg_test` active across `,`
+        // so the test-only method body is stripped.
+        let src_where = "\
+impl Foo {
+    #[cfg(test)]
+    fn helper<T, U>()
+    where
+        T: Clone,
+        U: std::fmt::Debug,
+    {
+        let _ = std::time::Instant::now();
+    }
+    fn prod_fn() {
+        let _ = std::time::Instant::now();
+    }
+}
+";
+        let stripped_where = preprocess_rust_source(src_where, true, true);
+        assert_eq!(
+            stripped_where.matches("Instant::now").count(),
+            1,
+            "multi-bound where clause must strip #[cfg(test)] fn body but keep prod_fn: {stripped_where}"
+        );
+
+        // Raw identifier `r#where` in a struct field must NOT set `in_where_clause = true`;
+        // the trailing comma must terminate `#[cfg(test)]` so the next production field remains visible.
+        let src_raw = "\
+struct Fields {
+    #[cfg(test)]
+    r#where: u32,
+    prod: std::time::Instant,
+}
+";
+        let stripped_raw = preprocess_rust_source(src_raw, true, true);
+        assert!(
+            stripped_raw.contains("prod: std::time::Instant"),
+            "raw ident r#where must not mask subsequent production field: {stripped_raw}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_regular_to_string_nofollow_rejects_fifo_and_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "hello").unwrap();
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let sym_err = crate::read_regular_to_string_nofollow(&link)
+            .expect_err("symlink must be rejected by O_NOFOLLOW");
+        assert!(
+            sym_err.raw_os_error() == Some(libc::ELOOP)
+                || sym_err.kind() == std::io::ErrorKind::InvalidInput,
+            "unexpected symlink error: {sym_err:?}"
+        );
+
+        let fifo = dir.path().join("pipe.fifo");
+        let mkfifo_status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        match mkfifo_status {
+            Ok(st) if st.success() => {
+                let (tx, rx) = mpsc::channel();
+                let fifo_clone = fifo.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::read_regular_to_string_nofollow(&fifo_clone));
+                });
+                let res = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("read_regular_to_string_nofollow blocked on FIFO");
+                let err = res.expect_err("FIFO must be rejected as non-regular file");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            Ok(st) => panic!("mkfifo failed with status {st}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let ci = std::env::var("CI").ok().is_some_and(|v| {
+                    let t = v.trim();
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("0")
+                        && !t.eq_ignore_ascii_case("false")
+                });
+                let req = std::env::var("UCC_REQUIRE_MKFIFO_TESTS")
+                    .ok()
+                    .is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("0")
+                            && !t.eq_ignore_ascii_case("false")
+                    });
+                assert!(
+                    !ci && !req,
+                    "mkfifo required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}"
+                );
+            }
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        }
+    }
+
+    #[test]
+    fn round8_citation_read_only_calls_before_block_do_not_false_positive() {
+        let src = r#"
+            fn check_all(inv: &SafetyInvariant) {
+                let mut n = 0;
+                if check(inv.citation) { let x = 1; n += x; }
+                while cond(inv.citation) { n = n + 1; break; }
+                for _ in split(inv.citation) { let y = 2; n += y; }
+                let _ = n;
+            }
+        "#;
+        let mut violations = Vec::new();
+        let (_, _, count) = scan_safety_contract_source("test.rs", src, &mut violations);
+        assert_eq!(count, 0);
+        assert!(
+            violations.is_empty(),
+            "read-only calls before blocks must not trigger destructuring assignment false positives: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_citation_destructuring_handles_underscore_raw_idents_and_avoids_named_arg_index_method_fps(
+    ) {
+        // Must detect destructuring with `_in` and `r#in`.
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant) {
+                let mut _in = 0;
+                let mut r#in = 0;
+                (inv.citation, _in) = ("", 0);
+                (inv.citation, r#in) = ("", 0);
+                [inv.citation] = [""];
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 3,
+            "expected all 3 destructuring assignments to be flagged, got: {bad_violations:?}"
+        );
+
+        // Must NOT false-positive on named macro args, map indexing, or method-result field writes.
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, map: &mut std::collections::HashMap<&str, i32>, cache: &mut Cache) {
+                let _s = format!("{a} {b}", a = inv.citation, b = 1);
+                tracing::info!(citation = inv.citation, code = 42);
+                map[inv.citation] = 1;
+                cache.get_mut(inv.citation).field = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "named args, map indexing, and method-result field writes must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_deadman_max_gen_jump_missing_and_duplicate_reported_exactly_once() {
+        let base_gen = concat!(
+            "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+            "pub const UWCC_SMRW_TABLE_LIMIT: usize = 16;\n",
+            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 3;\n",
+            "pub const UWCC_PWBT_MAX_WATTS: u16 = 800;\n",
+            "pub const UWCC_PWDB_MAX_WATTS: u16 = 400;\n",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;\n",
+            "pub const UWCC_DEADMAN_MIN_MS: u32 = 8000;\n",
+            "pub const UWCC_DEADMAN_MAX_MS: u32 = 20000;\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10000;\n",
+            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+            "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+            "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {\n",
+            "    match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }\n",
+            "}\n",
+        );
+        let bounds = KernelSafetyBounds::default();
+
+        // 1. Missing UWCC_DEADMAN_MAX_GEN_JUMP -> exactly 1 violation.
+        let (missing_v, _) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            base_gen,
+            bounds,
+            None,
+        );
+        assert_eq!(
+            missing_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 missing violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {missing_v:?}"
+        );
+
+        // 2. Duplicated (re-exported AND redefined) UWCC_DEADMAN_MAX_GEN_JUMP -> exactly 1 violation.
+        let full_gen = format!("{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n");
+        let (gen_v, gen_vals) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &full_gen,
+            bounds,
+            None,
+        );
+        assert!(gen_v.is_empty(), "expected clean full_gen, got: {gen_v:?}");
+
+        let dup_val = concat!(
+            "pub use super::validation_gen::{\n",
+            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
+            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
+            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,\n",
+            "    UWCC_DEADMAN_MAX_GEN_JUMP, EC_READ_ADDR_MIN, EC_READ_ADDR_MAX,\n",
+            "    UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,\n",
+            "};\n",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+            "    super::validation_gen::ec_write_clear_mask_gen(addr)\n",
+            "}\n",
+        );
+        let (dup_v, _) = validate_kernel_validation_source_with_gen_vals(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            dup_val,
+            bounds,
+            Some(&gen_vals),
+        );
+        assert_eq!(
+            dup_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 duplicate violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {dup_v:?}"
+        );
+
+        // 3. Parse error (`Some(Err(_))`, e.g. redefined twice in one module) -> exactly 1 violation.
+        let dup_in_same_file = format!(
+            "{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\npub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n"
+        );
+        let (err_v, _) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &dup_in_same_file,
+            bounds,
+            None,
+        );
+        assert_eq!(
+            err_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 parse-error violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {err_v:?}"
+        );
+    }
+
+    #[test]
+    fn round10_citation_destructuring_nested_struct_kw_array_and_postfix_deref_edge_cases() {
+        // Must catch nested struct destructuring after closed tuple/array/struct, keyword-prefixed
+        // array destructuring, and tuple-struct destructuring.
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S, t: T, w: Wrapper) {
+                let (mut a, mut y) = (0, 0);
+                ((inv.citation), S { a }) = ("", s);
+                ([inv.citation], S { a }) = ([""], s);
+                (S { x: inv.citation }, T { y }) = (s, t);
+                Wrapper(inv.citation) = w;
+                match [inv.citation] = [""] { () => {} }
+                loop { break [inv.citation] = [""]; }
+                return [inv.citation] = [""];
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 destructuring assignments to be flagged, got: {bad_violations:?}"
+        );
+
+        // Must NOT false-positive on nested indexing, postfix indexing, dereferenced method calls,
+        // or `as`-cast conditions before blocks.
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, map: &mut Map, table: &mut Table, cache: &mut Cache) {
+                map[foo(inv.citation)] = 1;
+                map[(inv.citation)] = 1;
+                map[[inv.citation]] = 1;
+                table.row_mut(inv.citation)[0] = 1;
+                foo(inv.citation)[0] = 1;
+                *cache.get_mut(inv.citation) = 1;
+                if check(inv.citation) as bool { let x = 1; let _ = x; }
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "nested indexing, postfix indexing, method deref, and as-cast must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_citation_enclosing_just_closed_paren_mut_borrow_turbofish_and_deref_calls() {
+        let bad_src = r#"
+            fn bad(
+                inv: &mut SafetyInvariant,
+                items: &mut [Item],
+                matrix: &mut [[u32; 2]; 2],
+                s: S<u8>,
+                arr: &mut [u32],
+                i: u32,
+            ) {
+                let mut a = 0;
+                (inv.citation, items[0].flag) = ("", true);
+                (inv.citation, matrix[0][1]) = ("", 1);
+                ((inv.citation,), items[0].flag) = (("",), true);
+                let _p = &mut (inv.citation);
+                let _q = &mut ((inv.citation));
+                let _raw = &raw mut (inv.citation);
+                let _ptr = std::ptr::addr_of_mut!((inv.citation));
+                (inv.citation, S::<u8> { a }) = ("", s);
+                (inv.citation, arr[i as usize]) = ("", 1);
+                (inv.citation, arr[i as usize + 1]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 10,
+            "expected all 10 Round 11 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<str>(inv.citation) = 1;
+                *get_mut(cache, inv.citation) = 1;
+                *Cache::get_mut(cache, inv.citation) = 1;
+                *Cache::<str>::get_mut::<u32>(cache, inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced free/associated/turbofish calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_citation_turbofish_arrow_nested_raw_addr_of_mut_and_paren_deref() {
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S<u8>, arr: &mut [u32], a: u32, b: u32) {
+                let mut x = 0;
+                (inv.citation, S::<fn() -> u8> { a: x }) = ("", s);
+                (inv.citation, (S::<'_> { a: x }, x)) = ("", (s, 1));
+                (inv.citation, (S::<[u8; 4]> { a: x }, x)) = ("", (s, 1));
+                let _p1 = &mut inv.r#citation;
+                let _p2 = &mut (inv.r#citation);
+                let _p3 = &raw mut (inv.r#citation);
+                let _p4 = std::ptr::addr_of_mut!((inv.r#citation));
+                let _p5 = std::ptr::addr_of_mut![inv.citation];
+                let _p6 = std::ptr::addr_of_mut![(inv.citation)];
+                let _p7 = std::ptr::addr_of_mut!{inv.citation};
+                (inv.citation, arr[(a == b) as usize]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 11,
+            "expected all 11 Round 12 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<fn() -> u32>(inv.citation) = 1;
+                *Cache::<fn() -> u32>::get_mut(cache, inv.citation) = 1;
+                *(get_mut(cache, inv.citation)) = 1;
+                *(Cache::get_mut(cache, inv.citation)) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "arrow turbofish and parenthesized deref calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round13_citation_raw_receiver_const_generic_turbofish_and_indirect_call() {
+        let bad_src = r#"
+            fn bad(r#type: &mut SafetyInvariant, s: S<true>, holder: &mut Holder) {
+                let mut x = 0;
+                let _p1 = &mut r#type.citation;
+                let _p2 = &raw mut r#type.citation;
+                let _p3 = &mut (r#type.citation);
+                let _p4 = &mut holder.r#in.citation;
+                let _p5 = std::ptr::addr_of_mut!((r#type.citation));
+                let _p6 = &mut Mod::get_inv().citation;
+                let _p7 = &mut *(r#type.citation);
+                let _p8 = std::ptr::addr_of_mut ! (r#type.citation);
+                (r#type.citation, S::<{ 2 > 1 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ 1 < 2 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ match 0 { _ => 1 } }> { a: x }) = ("", s);
+                *(r#type.citation) = "";
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 12,
+            "expected all 12 Round 13 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache, handlers: &[fn(&str) -> &mut u32]) {
+                *cache.get_mut::<{ 2 > 1 }>(inv.citation) = 1;
+                *Cache::<{ 2 > 1 }>::get_mut(cache, inv.citation) = 1;
+                let _p = std::ptr::addr_of_mut!(*foo(inv.citation));
+                *get_mut_fn()(inv.citation) = 1;
+                *handlers[0](inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "const-generic turbofish, addr_of_mut call arg, and indirect calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_citation_array_len_turbofish_receiver_turbofish_and_macro_arg() {
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S<[u8; 4]>, holder: &mut Holder) {
+                let mut x = 0;
+                (inv.citation, S::<[u8; 8 >> 1]> { a: x }) = ("", s);
+                (inv.citation, S::<[u8; 1 << 2]> { a: x }) = ("", s);
+                (inv.citation, S::<[u8; (2 > 1) as usize]> { a: x }) = ("", s);
+                let _p1 = &mut Mod::get_inv::<u8>().citation;
+                let _p2 = &mut Mod::<u8>::get_inv().citation;
+                let _p3 = &mut holder.get_mut::<u8>().citation;
+                let _p4 = &raw mut Mod::get_inv::<[u8; 8 >> 1]>().citation;
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 Round 14 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<[u8; 8 >> 1]>(inv.citation) = 1;
+                *cache.get_mut::<[u8; 1 << 2]>(inv.citation) = 1;
+                *Cache::<[u8; 8 >> 1]>::get_mut(cache, inv.citation) = 1;
+                let _p = std::ptr::addr_of_mut!(*my_macro!(inv.citation));
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "array-len turbofish and macro arg inside addr_of_mut must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round15_ufcs_try_macro_receiver_deref_macro_and_clock_hygiene_array_len() {
+        let bad_src = r#"
+            fn bad(holder: &mut Holder) -> Result<(), ()> {
+                let _p1 = &mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p2 = &raw mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p3 = &mut <Holder>::get_inv(holder).citation;
+                let _p4 = std::ptr::addr_of_mut!((<Holder as GetInv>::get_inv(holder).citation));
+                let _p5 = &mut holder.get_opt()?.citation;
+                let _p6 = &raw mut holder.get_opt()?.citation;
+                let _p7 = &mut get_inv_mac!(holder).citation;
+                Ok(())
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 Round 15 UFCS/try/macro receiver patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant) {
+                *slot_mac!(inv.citation) = 1;
+                *path::slot_mac!(inv.citation) = 1;
+                *slot_mac![inv.citation] = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced macro calls must not false-positive: {good_violations:?}"
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/round15_clock_array_len.rs",
+            concat!(
+                "pub trait Project { type Out; }
+",
+                "impl Project for [u8; 8 >> 1] { type Out = std::time::Instant; }
+",
+                "pub type ClockR = <[u8; 8 >> 1] as Project>::Out;
+",
+                "pub type ClockL = <[u8; 1 << 2] as Project>::Out;
+",
+                "pub fn a() {
+",
+                "    let _ = ClockR::now();
+",
+                "    let _ = ClockL::now();
+",
+                "}
+",
+                "impl Trait<[u8; (1 < 2) as usize]> for std::time::Instant {
+",
+                "    fn f() { let _ = Self::now(); }
+",
+                "}
+",
+            ),
+        );
+        let clock_report = check_clock_hygiene(dir.path());
+        assert!(!clock_report.passed);
+        assert!(
+            clock_report.violations.len() >= 3,
+            "expected CLOCK_HYGIENE to catch array-len shift/comparison aliases & impl Self::now, got: {:?}",
+            clock_report.violations
         );
     }
 }

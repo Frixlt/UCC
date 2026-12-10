@@ -605,8 +605,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| root.join("tools/target"));
-                xtask::phase3_check::run_tools_semantic_clippy_check(
+                xtask::phase3_check::run_tools_semantic_clippy_check_with_inventory(
                     &root,
+                    &tools_inventory,
                     &[
                         "--profile",
                         "sim-mode-a",
@@ -679,7 +680,7 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let man8_dir = dest.join("share/man/man8");
     fs::create_dir_all(&man8_dir)?;
-    let _ = copy_and_hash_file(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
+    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &man8_dir.join("uccd.8"))?;
 
     for (shell, rel) in [
         (Shell::Bash, "share/bash-completion/completions/ucc-cli"),
@@ -687,11 +688,9 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         (Shell::Fish, "share/fish/vendor_completions.d/ucc-cli.fish"),
     ] {
         let out_path = dest.join(rel);
-        xtask::atomic_write_with(&out_path, None, |f| {
-            let mut writer = io::BufWriter::new(f);
-            ucc_cli::cli::generate_completions(shell, &mut writer);
-            writer.flush()
-        })?;
+        let mut buf = Vec::new();
+        ucc_cli::cli::generate_completions(shell, &mut buf);
+        xtask::atomic_write_with(&out_path, None, |f| f.write_all(&buf))?;
     }
 
     Ok(())
@@ -725,7 +724,7 @@ fn stage_dist_assets(
         ),
     ] {
         let dst = dest.join(dst_rel);
-        let _ = copy_and_hash_file(&root.join(src_rel), &dst)?;
+        copy_file_atomic(&root.join(src_rel), &dst)?;
     }
     let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
     #[cfg(unix)]
@@ -734,7 +733,7 @@ fn stage_dist_assets(
     }
     #[cfg(not(unix))]
     {
-        let _ = copy_and_hash_file(
+        copy_file_atomic(
             &dest.join("lib/systemd/system/uccd-sleep.service"),
             &sleep_alias,
         )?;
@@ -1183,63 +1182,282 @@ fn push_purl_percent_encoded(out: &mut String, raw: &str) {
     }
 }
 
+fn is_cmake_find_package_stop_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "REQUIRED"
+            | "QUIET"
+            | "EXACT"
+            | "CONFIG"
+            | "MODULE"
+            | "NO_MODULE"
+            | "NO_POLICY_SCOPE"
+            | "GLOBAL"
+            | "BYPASS_PROVIDER"
+            | "HINTS"
+            | "PATHS"
+            | "PATH_SUFFIXES"
+            | "NAMES"
+            | "CONFIGS"
+            | "NO_DEFAULT_PATH"
+            | "NO_PACKAGE_ROOT_PATH"
+            | "NO_CMAKE_PATH"
+            | "NO_CMAKE_ENVIRONMENT_PATH"
+            | "NO_SYSTEM_ENVIRONMENT_PATH"
+            | "NO_CMAKE_PACKAGE_REGISTRY"
+            | "NO_CMAKE_SYSTEM_PATH"
+            | "NO_CMAKE_INSTALL_PREFIX"
+            | "NO_CMAKE_SYSTEM_PACKAGE_REGISTRY"
+            | "CMAKE_FIND_ROOT_PATH_BOTH"
+            | "ONLY_CMAKE_FIND_ROOT_PATH"
+            | "NO_CMAKE_FIND_ROOT_PATH"
+            | "REGISTRY_VIEW"
+    )
+}
+
+fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
+    // Assumes `bytes[start] == b'#'`. Supports `#[[...]]` / `#[=[...]=]` bracket comments
+    // and `#...\n` line comments.
+    let len = bytes.len();
+    let mut i = start + 1;
+    if i < len && bytes[i] == b'[' {
+        let mut eq_count = 0usize;
+        let mut j = i + 1;
+        while j < len && bytes[j] == b'=' {
+            eq_count += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'[' {
+            let mut k = j + 1;
+            while k < len {
+                if bytes[k] == b']' {
+                    let mut m = k + 1;
+                    let mut matched_eq = 0usize;
+                    while m < len && matched_eq < eq_count && bytes[m] == b'=' {
+                        matched_eq += 1;
+                        m += 1;
+                    }
+                    if matched_eq == eq_count && m < len && bytes[m] == b']' {
+                        return m + 1;
+                    }
+                }
+                k += 1;
+            }
+            return len;
+        }
+    }
+    while i < len && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn try_scan_cmake_bracket_arg(bytes: &[u8], start: usize) -> Option<(usize, usize, usize, bool)> {
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'[' {
+        return None;
+    }
+    let mut eq_count = 0usize;
+    let mut j = start + 1;
+    while j < len && bytes[j] == b'=' {
+        eq_count += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'[' {
+        return None;
+    }
+    let inner_start = j + 1;
+    let mut k = inner_start;
+    while k < len {
+        if bytes[k] == b']' {
+            let mut m = k + 1;
+            let mut matched_eq = 0usize;
+            while m < len && matched_eq < eq_count && bytes[m] == b'=' {
+                matched_eq += 1;
+                m += 1;
+            }
+            if matched_eq == eq_count && m < len && bytes[m] == b']' {
+                return Some((inner_start, k, m + 1, true));
+            }
+        }
+        k += 1;
+    }
+    Some((inner_start, len, len, false))
+}
+
+fn skip_cmake_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            i = skip_cmake_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn parse_cmake_qt6_components(cmake_raw: &str) -> Vec<String> {
+    let bytes = cmake_raw.as_bytes();
+    let len = bytes.len();
     let mut comps = Vec::new();
-    let mut in_find_qt6 = false;
-    let mut saw_components_kw = false;
-    for raw_line in cmake_raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    let mut i = 0usize;
+
+    while i < len {
+        i = skip_cmake_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        // Skip bracket arguments and quoted strings outside command names.
+        if bytes[i] == b'[' {
+            if let Some((_, _, end, _)) = try_scan_cmake_bracket_arg(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let ch = cmake_raw[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                let ch = cmake_raw[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+            }
             continue;
         }
-        if !in_find_qt6 {
-            if let Some(idx) = line.find("find_package(") {
-                let after = &line[idx + "find_package(".len()..];
-                if after.split_whitespace().next() == Some("Qt6") {
-                    in_find_qt6 = true;
-                    saw_components_kw = false;
-                    let tokens = after.trim_end_matches(')');
-                    for tok in tokens.split_whitespace().skip(1) {
-                        if tok == "COMPONENTS" {
-                            saw_components_kw = true;
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &cmake_raw[start..i];
+            let after_ws = skip_cmake_ws_and_comments(bytes, i);
+            if after_ws < len && bytes[after_ws] == b'(' {
+                let mut pos = after_ws + 1;
+                let mut depth = 1usize;
+                let mut tokens: Vec<String> = Vec::new();
+                while pos < len && depth > 0 {
+                    pos = skip_cmake_ws_and_comments(bytes, pos);
+                    if pos >= len {
+                        break;
+                    }
+                    if bytes[pos] == b'[' {
+                        if let Some((inner_start, inner_end, end, closed)) =
+                            try_scan_cmake_bracket_arg(bytes, pos)
+                        {
+                            pos = end;
+                            if !closed {
+                                break;
+                            }
+                            if depth == 1 {
+                                let mut content = &cmake_raw[inner_start..inner_end];
+                                if let Some(stripped) = content.strip_prefix("\r\n") {
+                                    content = stripped;
+                                } else if let Some(stripped) = content.strip_prefix('\n') {
+                                    content = stripped;
+                                }
+                                if !content.is_empty() {
+                                    tokens.push(content.to_string());
+                                }
+                            }
                             continue;
                         }
-                        if saw_components_kw && tok != "REQUIRED" && tok != "OPTIONAL_COMPONENTS" {
-                            let clean = tok.trim_end_matches(')');
-                            if !clean.is_empty() && !comps.iter().any(|c| c == clean) {
-                                comps.push(clean.to_string());
+                    }
+                    match bytes[pos] {
+                        b'(' => {
+                            depth += 1;
+                            pos += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            pos += 1;
+                        }
+                        b'"' => {
+                            pos += 1;
+                            let mut val = String::new();
+                            let mut closed_quote = false;
+                            while pos < len {
+                                if bytes[pos] == b'\\' && pos + 1 < len {
+                                    let ch = cmake_raw[pos + 1..].chars().next().unwrap_or('\0');
+                                    val.push(ch);
+                                    pos += 1 + ch.len_utf8();
+                                    continue;
+                                }
+                                if bytes[pos] == b'"' {
+                                    pos += 1;
+                                    closed_quote = true;
+                                    break;
+                                }
+                                let ch = cmake_raw[pos..].chars().next().unwrap_or('\0');
+                                val.push(ch);
+                                pos += ch.len_utf8();
+                            }
+                            if !closed_quote {
+                                break;
+                            }
+                            if depth == 1 && !val.is_empty() {
+                                tokens.push(val);
+                            }
+                        }
+                        _ => {
+                            let mut val = String::new();
+                            while pos < len
+                                && !bytes[pos].is_ascii_whitespace()
+                                && !matches!(bytes[pos], b'(' | b')' | b'#' | b'"')
+                            {
+                                if bytes[pos] == b'\\' && pos + 1 < len {
+                                    let ch = cmake_raw[pos + 1..].chars().next().unwrap_or('\0');
+                                    val.push(ch);
+                                    pos += 1 + ch.len_utf8();
+                                    continue;
+                                }
+                                let ch = cmake_raw[pos..].chars().next().unwrap_or('\0');
+                                val.push(ch);
+                                pos += ch.len_utf8();
+                            }
+                            if depth == 1 && !val.is_empty() {
+                                tokens.push(val);
                             }
                         }
                     }
-                    if line.contains(')') {
-                        in_find_qt6 = false;
-                        saw_components_kw = false;
+                }
+                i = pos;
+                if depth == 0
+                    && ident.eq_ignore_ascii_case("find_package")
+                    && tokens.first().map(String::as_str) == Some("Qt6")
+                {
+                    let mut saw_components_kw = false;
+                    for tok in tokens.iter().skip(1) {
+                        if tok == "COMPONENTS" || tok == "OPTIONAL_COMPONENTS" {
+                            saw_components_kw = true;
+                            continue;
+                        }
+                        if is_cmake_find_package_stop_keyword(tok) {
+                            saw_components_kw = false;
+                            continue;
+                        }
+                        if saw_components_kw && !tok.is_empty() && !comps.iter().any(|c| c == tok) {
+                            comps.push(tok.clone());
+                        }
                     }
                 }
+            } else {
+                i = after_ws;
             }
-        } else {
-            let ends = line.contains(')');
-            let slice = line.split(')').next().unwrap_or("");
-            for tok in slice.split_whitespace() {
-                if tok == "COMPONENTS" {
-                    saw_components_kw = true;
-                    continue;
-                }
-                if saw_components_kw
-                    && tok != "REQUIRED"
-                    && tok != "OPTIONAL_COMPONENTS"
-                    && !tok.is_empty()
-                    && !comps.iter().any(|c| c == tok)
-                {
-                    comps.push(tok.to_string());
-                }
-            }
-            if ends {
-                in_find_qt6 = false;
-                saw_components_kw = false;
-            }
+            continue;
         }
+        i += 1;
     }
+
     comps
 }
 
@@ -1468,24 +1686,32 @@ fn generate_sbom_json_with_contours(
     rendered
 }
 
+fn read_required_sbom_input(root: &Path, rel: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = root.join(rel);
+    xtask::read_regular_to_string_nofollow(&path).map_err(|e| {
+        format!(
+            "Failed to read required SBOM input `{rel}` ({}): {e}",
+            path.display()
+        )
+        .into()
+    })
+}
+
 pub fn generate_sbom_json(
     root: &Path,
     app_version: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
-    let tools_lock_raw = fs::read_to_string(root.join("tools/Cargo.lock")).ok();
-    let root_cmake_raw = fs::read_to_string(root.join("CMakeLists.txt")).ok();
-    let gui_cmake_raw = fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).ok();
-    let cmake_sources: Vec<&str> = [root_cmake_raw.as_deref(), gui_cmake_raw.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
-    let kbuild_raw = fs::read_to_string(root.join("kernel/uwcc-rs/Kbuild")).ok();
+    let lock_raw = read_required_sbom_input(root, "Cargo.lock")?;
+    let tools_lock_raw = read_required_sbom_input(root, "tools/Cargo.lock")?;
+    let root_cmake_raw = read_required_sbom_input(root, "CMakeLists.txt")?;
+    let gui_cmake_raw = read_required_sbom_input(root, "ucc-gui/CMakeLists.txt")?;
+    let cmake_sources: Vec<&str> = vec![root_cmake_raw.as_str(), gui_cmake_raw.as_str()];
+    let kbuild_raw = read_required_sbom_input(root, "kernel/uwcc-rs/Kbuild")?;
     Ok(generate_sbom_json_with_contours(
         &lock_raw,
-        tools_lock_raw.as_deref(),
+        Some(tools_lock_raw.as_str()),
         &cmake_sources,
-        kbuild_raw.as_deref(),
+        Some(kbuild_raw.as_str()),
         app_version,
     ))
 }
@@ -1667,6 +1893,22 @@ fn check_runtime_binaries_present(bins: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    let (mut src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
+    #[cfg(unix)]
+    let mode = Some(src_meta.permissions().mode() & 0o777);
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = &src_meta;
+        None
+    };
+    xtask::atomic_write_with(dst, mode, |dst_file| {
+        let mut dst_writer = io::BufWriter::with_capacity(64 * 1024, dst_file);
+        io::copy(&mut src_file, &mut dst_writer)?;
+        dst_writer.flush()
+    })
+}
+
 fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
     let (src_file, src_meta) = xtask::open_regular_file_nonblock(src)?;
     #[cfg(unix)]
@@ -1689,12 +1931,30 @@ fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
 
 fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
     check_runtime_binaries_present(bins)?;
-    for (name, subdir) in RUNTIME_BINARIES {
-        let filename = bin_filename(name);
-        let out = dest.join(subdir);
-        fs::create_dir_all(&out)?;
-        let _ = copy_and_hash_file(&bins.join(&filename), &out.join(&filename))?;
+    for (_, subdir) in RUNTIME_BINARIES {
+        fs::create_dir_all(dest.join(subdir))?;
     }
+    let results: Vec<io::Result<()>> = std::thread::scope(|s| {
+        let handles: Vec<_> = RUNTIME_BINARIES
+            .iter()
+            .map(|&(name, subdir)| {
+                s.spawn(move || -> io::Result<()> {
+                    let filename = bin_filename(name);
+                    let src = bins.join(&filename);
+                    let dst = dest.join(subdir).join(&filename);
+                    copy_file_atomic(&src, &dst)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("copy worker panicked")))
+            })
+            .collect()
+    });
+    results.into_iter().collect::<io::Result<()>>()?;
     let ucc_dir = dest.join("share/ucc");
     fs::create_dir_all(&ucc_dir)?;
     #[cfg(unix)]
@@ -1748,11 +2008,9 @@ fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
 
     for (shell, filename) in shells {
         let path = out_dir.join(filename);
-        xtask::atomic_write_with(&path, None, |f| {
-            let mut writer = io::BufWriter::new(f);
-            ucc_cli::cli::generate_completions(shell, &mut writer);
-            writer.flush()
-        })?;
+        let mut buf = Vec::new();
+        ucc_cli::cli::generate_completions(shell, &mut buf);
+        xtask::atomic_write_with(&path, None, |f| f.write_all(&buf))?;
         println!("Generated completion: {}", path.display());
     }
 
@@ -1771,7 +2029,7 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     println!("Generated man page: {}", path.display());
 
     let daemon_man = out_dir.join("uccd.8");
-    let _ = copy_and_hash_file(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
+    copy_file_atomic(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
     println!("Staged man page: {}", daemon_man.display());
 
     Ok(())
@@ -4011,5 +4269,58 @@ mod tests {
             parse_wiring_check_args(&["--enforce".to_string(), "--enforce".to_string()]).is_err()
         );
         assert!(parse_wiring_check_args(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn round7_parse_cmake_qt6_components_handles_multiline_case_comments_and_boundaries() {
+        let cmake = r#"
+            #[[
+            find_package(Qt6 COMPONENTS FakeBracketComment)
+            ]]
+            #[=[
+            find_package(Qt6 COMPONENTS FakeNestedBracket)
+            ]=]
+            my_find_package(Qt6 COMPONENTS FakePrefix)
+            find_package(Threads REQUIRED) FIND_PACKAGE(
+                Qt6
+                COMPONENTS Core Widgets
+                OPTIONAL_COMPONENTS Charts
+                REQUIRED
+            )
+        "#;
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
+    }
+
+    #[test]
+    fn round8_parse_cmake_qt6_components_handles_utf8_escapes_and_bracket_args() {
+        let cmake = r#"
+            set(UTF8_ESC "\я \é")
+            set(DOC [[ " ) find_package(Qt6 COMPONENTS FakeBracketArg) ]])
+            set(DOC2 [=[ " ) find_package(Qt6 COMPONENTS FakeBracketArg2) ]=])
+            message(STATUS foo\)bar\")
+            find_package(Qt6 COMPONENTS Core Widgets REQUIRED)
+        "#;
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets"]);
+    }
+
+    #[test]
+    fn round9_parse_cmake_qt6_components_extracts_bracket_arg_components() {
+        let cmake = "find_package(Qt6 COMPONENTS [[Core]] [=[Widgets]=] [[\nCharts]] REQUIRED)\n";
+        let comps = parse_cmake_qt6_components(cmake);
+        assert_eq!(comps, vec!["Core", "Widgets", "Charts"]);
+    }
+
+    #[test]
+    fn round10_parse_cmake_qt6_components_ignores_unclosed_bracket_and_call() {
+        let unclosed_bracket = "find_package(Qt6 COMPONENTS [[Core trailing text";
+        assert!(parse_cmake_qt6_components(unclosed_bracket).is_empty());
+
+        let unclosed_quote = "find_package(Qt6 COMPONENTS \"Core trailing text";
+        assert!(parse_cmake_qt6_components(unclosed_quote).is_empty());
+
+        let unclosed_call = "find_package(Qt6 COMPONENTS Core";
+        assert!(parse_cmake_qt6_components(unclosed_call).is_empty());
     }
 }

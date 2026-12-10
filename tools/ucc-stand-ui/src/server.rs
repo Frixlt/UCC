@@ -286,12 +286,9 @@ impl InteractiveGuiController {
 }
 
 /// Interactive HTML5 application served at `GET /` (strict DOM textContent rendering, zero innerHTML).
-pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<title>UCC Stand Interactive Console</title>
-<style>
+macro_rules! interactive_gui_style_lit {
+    () => {
+        r#"
   body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 1.5rem; }
   .bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 1rem; }
   button, select, input { background: #1e293b; color: #f8fafc; border: 1px solid #475569; padding: 0.4rem 0.7rem; border-radius: 4px; cursor: pointer; }
@@ -303,37 +300,13 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
   #err { color: #f87171; min-height: 1.2em; }
   .seek-input { width: 4.5rem; }
   .branch-input { width: 8.5rem; }
-</style>
-</head>
-<body>
-<h1>UCC Simulation Stand — Interactive Console</h1>
-<div class="bar">
-  <label for="fixture">Fixture:</label>
-  <select id="fixture">
-    <option value="mode-a-baseline">Mode A — Baseline (seed 1)</option>
-    <option value="mode-a-thermal-stress">Mode A — Thermal Stress (seed 7)</option>
-    <option value="mode-b-contention">Mode B — Multi-Actor Contention (seed 42)</option>
-  </select>
-  <button id="btnLoadFixture" type="button">Load Fixture</button>
-  <button id="btnPlay" type="button">Play (+5)</button>
-  <button id="btnPause" type="button">Pause</button>
-  <button id="btnStop" type="button">Stop</button>
-  <button id="btnStep" type="button">Step</button>
-  <button id="btnBack" type="button">Back</button>
-  <button id="btnReplay" type="button">Replay (0)</button>
-  <input id="seekStep" class="seek-input" type="number" min="0" value="0"/>
-  <button id="btnSeek" type="button">Seek</button>
-  <input id="branchName" class="branch-input" type="text" placeholder="branch name" maxlength="128"/>
-  <button id="btnBranch" type="button">Branch</button>
-  <select id="branchSelect" aria-label="Branch"></select>
-  <button id="btnSwitch" type="button">Switch</button>
-  <button id="btnFaultClear" type="button">Clear Faults</button>
-  <button id="btnProfileReset" type="button">Reset Profiles</button>
-</div>
-<div id="err"></div>
-<div class="grid" id="kpis"></div>
-<pre id="inspector">Loading...</pre>
-<script>
+"#
+    };
+}
+
+macro_rules! interactive_gui_script_lit {
+    () => {
+        r#"
 function stripBidi(s) {
   return String(s).replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
 }
@@ -525,10 +498,58 @@ setActionButtonsDisabled(true);
 refresh().finally(() => {
   if (inFlightActions === 0) setActionButtonsDisabled(false);
 });
-</script>
+"#
+    };
+}
+
+const INTERACTIVE_GUI_STYLE: &str = interactive_gui_style_lit!();
+const INTERACTIVE_GUI_SCRIPT: &str = interactive_gui_script_lit!();
+
+pub const INTERACTIVE_GUI_HTML: &str = concat!(
+    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>UCC Stand Interactive Console</title>
+<style>"#,
+    interactive_gui_style_lit!(),
+    r#"</style>
+</head>
+<body>
+<h1>UCC Simulation Stand — Interactive Console</h1>
+<div class="bar">
+  <label for="fixture">Fixture:</label>
+  <select id="fixture">
+    <option value="mode-a-baseline">Mode A — Baseline (seed 1)</option>
+    <option value="mode-a-thermal-stress">Mode A — Thermal Stress (seed 7)</option>
+    <option value="mode-b-contention">Mode B — Multi-Actor Contention (seed 42)</option>
+  </select>
+  <button id="btnLoadFixture" type="button">Load Fixture</button>
+  <button id="btnPlay" type="button">Play (+5)</button>
+  <button id="btnPause" type="button">Pause</button>
+  <button id="btnStop" type="button">Stop</button>
+  <button id="btnStep" type="button">Step</button>
+  <button id="btnBack" type="button">Back</button>
+  <button id="btnReplay" type="button">Replay (0)</button>
+  <input id="seekStep" class="seek-input" type="number" min="0" value="0"/>
+  <button id="btnSeek" type="button">Seek</button>
+  <input id="branchName" class="branch-input" type="text" placeholder="branch name" maxlength="128"/>
+  <button id="btnBranch" type="button">Branch</button>
+  <select id="branchSelect" aria-label="Branch"></select>
+  <button id="btnSwitch" type="button">Switch</button>
+  <button id="btnFaultClear" type="button">Clear Faults</button>
+  <button id="btnProfileReset" type="button">Reset Profiles</button>
+</div>
+<div id="err"></div>
+<div class="grid" id="kpis"></div>
+<pre id="inspector">Loading...</pre>
+<script>"#,
+    interactive_gui_script_lit!(),
+    r#"</script>
 </body>
 </html>
-"#;
+"#,
+);
 
 struct ConnectionLimiterState {
     reserved: usize,
@@ -725,40 +746,44 @@ impl InteractiveGuiServer {
             None
         };
 
+        let mut idle_backoff_ms: u64 = 1;
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 limiter.wait_until_idle();
                 return Ok(());
             }
             let mut slot = limiter.acquire();
-            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                drop(slot);
-                limiter.wait_until_idle();
-                return Ok(());
-            }
-            let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    drop(slot);
-                    thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    drop(slot);
-                    let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
-                    continue;
-                }
-                Err(err) => {
+            let stream = loop {
+                if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     drop(slot);
                     limiter.wait_until_idle();
-                    return Err(err);
+                    return Ok(());
+                }
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        idle_backoff_ms = 1;
+                        break stream;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(idle_backoff_ms));
+                        idle_backoff_ms = (idle_backoff_ms * 2).min(16);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        let _ =
+                            writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
+                    }
+                    Err(err) => {
+                        drop(slot);
+                        limiter.wait_until_idle();
+                        return Err(err);
+                    }
                 }
             };
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -1648,6 +1673,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn extract_inline_tag_body<'a>(html: &'a str, start_tag: &str, end_tag: &str) -> &'a str {
     let start = html
         .find(start_tag)
@@ -1660,10 +1686,12 @@ fn extract_inline_tag_body<'a>(html: &'a str, start_tag: &str, end_tag: &str) ->
     &rest[..end]
 }
 
+#[cfg(test)]
 fn extract_inline_script_body(html: &str) -> &str {
     extract_inline_tag_body(html, "<script>", "</script>")
 }
 
+#[cfg(test)]
 fn extract_inline_style_body(html: &str) -> &str {
     extract_inline_tag_body(html, "<style>", "</style>")
 }
@@ -1671,8 +1699,7 @@ fn extract_inline_style_body(html: &str) -> &str {
 fn inline_script_csp_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let script = extract_inline_script_body(INTERACTIVE_GUI_HTML);
-        let digest = sha256(script.as_bytes());
+        let digest = sha256(INTERACTIVE_GUI_SCRIPT.as_bytes());
         format!("'sha256-{}'", base64_encode(&digest))
     })
 }
@@ -1680,8 +1707,7 @@ fn inline_script_csp_hash() -> &'static str {
 fn inline_style_csp_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
-        let digest = sha256(style.as_bytes());
+        let digest = sha256(INTERACTIVE_GUI_STYLE.as_bytes());
         format!("'sha256-{}'", base64_encode(&digest))
     })
 }

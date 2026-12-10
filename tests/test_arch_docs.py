@@ -184,7 +184,7 @@ class ArchDocsConsistencyTests(unittest.TestCase):
             if verifier_bin is None:
                 if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
                     self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
-                if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                if os.environ.get("CI", "").strip().lower() not in {"", "0", "false", "no"} and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
                     self.fail(
                         "ucc-e6-verify binary not found in CI "
                         "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
@@ -492,7 +492,7 @@ BLOCKED
         if verifier_bin is None:
             if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
                 self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
-            if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+            if os.environ.get("CI", "").strip().lower() not in {"", "0", "false", "no"} and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
                 self.fail(
                     "ucc-e6-verify binary not found in CI "
                     "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
