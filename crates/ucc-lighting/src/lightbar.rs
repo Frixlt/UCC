@@ -1590,6 +1590,7 @@ impl LightbarController {
         let mut front_failed = false;
         let mut front_written = false;
         let mut logo_failed = false;
+        let mut logo_written = false;
 
         // 1. If a non-shared (048D:7001) lid-logo animation is finishing into an OFF idle state,
         // turn off the lid logo BEFORE restoring/updating the front lightbar so `0x08 0x05`
@@ -1608,6 +1609,7 @@ impl LightbarController {
                         match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                             Ok(()) => {
                                 logo_turn_off_handled = true;
+                                logo_written = true;
                                 self.last_written_brightness = None;
                                 self.last_written_color = None;
                             }
@@ -1624,6 +1626,7 @@ impl LightbarController {
                 match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     Ok(()) => {
                         logo_turn_off_handled = true;
+                        logo_written = true;
                         if !shared_zone_logo {
                             self.last_written_brightness = None;
                             self.last_written_color = None;
@@ -1795,6 +1798,7 @@ impl LightbarController {
         if logo_completing {
             if !logo_turn_off_handled {
                 if let Some((logo_on, logo_rgb, logo_br)) = logo_idle_target {
+                    let did_logo_io = logo_on || shared_zone_logo;
                     let logo_res = if logo_on {
                         self.write_lid_logo_raw(true, logo_rgb, logo_br)
                     } else if shared_zone_logo {
@@ -1804,7 +1808,11 @@ impl LightbarController {
                         Ok(())
                     };
                     match logo_res {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if did_logo_io {
+                                logo_written = true;
+                            }
+                        }
                         Err(err) => {
                             logo_failed = true;
                             self.set_lid_logo_error(err.to_string());
@@ -1827,6 +1835,7 @@ impl LightbarController {
                 if self.lid_logo_last_written_color != Some(logo_rgb) {
                     match self.write_lid_logo_raw(true, logo_rgb, self.lid_logo_anim_brightness) {
                         Ok(()) => {
+                            logo_written = true;
                             self.lid_logo_consecutive_anim_errors = 0;
                         }
                         Err(err) => {
@@ -1860,7 +1869,9 @@ impl LightbarController {
                     self.write_lid_logo_raw(false, RgbColor::BLACK, 0)
                 };
                 match logo_res {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        logo_written = true;
+                    }
                     Err(err) => {
                         logo_failed = true;
                         self.set_lid_logo_error(err.to_string());
@@ -1875,13 +1886,7 @@ impl LightbarController {
         if !front_failed && front_written {
             self.clear_front_error();
         }
-        if !logo_failed
-            && (logo_elapsed.is_some()
-                || (front_completing
-                    && shared_zone_logo
-                    && self.has_lid_logo
-                    && self.config.lid_logo.is_some()))
-        {
+        if !logo_failed && logo_written {
             self.clear_lid_logo_error();
         }
         if let Some(err) = first_err {

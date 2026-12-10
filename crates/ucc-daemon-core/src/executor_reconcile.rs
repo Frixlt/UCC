@@ -278,51 +278,43 @@ impl ActionExecutor {
             Ok(r) => Ok(r.applied),
             Err(e) => Err(e),
         };
-        let (fan_res, fan_did_io) = if profile_switched {
+        let fan_res = if profile_switched {
             let out = self.reconcile_temp_fan_after_profile_switch(
                 pre_key,
                 pre_epoch,
                 (!profile_degraded).then_some(false),
             );
-            let res = if out.degraded {
+            if out.degraded {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "post-switch TempFanCurves reconciliation degraded",
                 ))
             } else {
                 Ok(())
-            };
-            (res, out.did_io)
+            }
         } else if needs_fan || self.needs_temp_fan_curves_reconcile() {
             let _fan_io = self
                 .fan_curves_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let had_prior_io = matches!(&temp_res, Ok(Some(_)));
             match self.reconcile_temp_fan_curves_io_locked(
                 true,
                 false,
                 (!profile_degraded).then_some(false),
+                had_prior_io,
             ) {
-                Ok(out) if out.degraded => (
-                    Err(ActionError::retryable(
-                        ActionErrorCode::HardwareUnavailable,
-                        "TempFanCurves reconciliation exhausted retry passes",
-                    )),
-                    out.did_io,
-                ),
-                Ok(out) => (Ok(()), out.did_io),
-                Err(e) => (Err(e), false),
+                Ok(out) if out.degraded => Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "TempFanCurves reconciliation exhausted retry passes",
+                )),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
             }
         } else {
-            (Ok(()), false)
+            Ok(())
         };
-        let did_any_io = matches!(&temp_res, Ok(Some(_))) || profile_switched || fan_did_io;
-        if (profile_degraded || fan_res.is_err())
-            && did_any_io
-            && self.state_store.partial_degraded_epoch() == start_degrade_epoch
-        {
-            self.mark_reconcile_partial_degraded();
-        } else if !profile_degraded && fan_res.is_ok() {
+        if !profile_degraded && fan_res.is_ok() {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
         (temp_res, fan_res)
@@ -363,18 +355,17 @@ impl ActionExecutor {
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
         let out = if has_remaining_fan_lease || concurrent_fan_write {
-            let pre_fan_epoch = self.state_store.partial_degraded_epoch();
-            match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write, converge) {
+            match self.reconcile_temp_fan_curves_io_locked(
+                true,
+                concurrent_fan_write,
+                converge,
+                true,
+            ) {
                 Ok(out) => out,
-                Err(_) => {
-                    if self.state_store.partial_degraded_epoch() == pre_fan_epoch {
-                        self.mark_reconcile_partial_degraded();
-                    }
-                    FanReconcileOutcome {
-                        degraded: true,
-                        did_io: false,
-                    }
-                }
+                Err(_) => FanReconcileOutcome {
+                    degraded: true,
+                    did_io: false,
+                },
             }
         } else {
             FanReconcileOutcome {

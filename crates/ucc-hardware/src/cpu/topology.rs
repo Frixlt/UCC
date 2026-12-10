@@ -96,7 +96,11 @@ impl CpuTopology {
         };
 
         for id in present_ids {
-            if from_possible && !self.root_path.join(format!("cpu{id}")).is_dir() {
+            if from_possible
+                && !std::fs::symlink_metadata(self.root_path.join(format!("cpu{id}")))
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let (hotplug, online) = match self.read_node(&format!("cpu{id}/online")) {

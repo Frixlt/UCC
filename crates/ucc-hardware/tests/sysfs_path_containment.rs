@@ -247,6 +247,7 @@ fn w5_11_custom_root_aliases_resolving_to_slash_are_marked_production() {
 
 #[test]
 fn w8_04_sysfs_resolve_rejects_dangling_symlink_in_custom_root() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let custom_root = dir.path().join("sandbox");
     fs::create_dir(&custom_root).unwrap();
