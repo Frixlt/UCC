@@ -2260,11 +2260,17 @@ impl LiveUccdBackend {
             return Err(self.paired_charge_rollback_error(reason, true));
         }
         if result.is_ok() && is_latest_pair {
-            // W-R3 P2-3 / W2-R3 P2-7: Clear PartialDegraded back to Converged only if no newer pair superseded us.
+            // W-R3 P2-3 / W2-R3 P2-7 / R13-CC-01: Clear PartialDegraded back to Converged only if
+            // no newer pair superseded us and all Converged preconditions hold.
             self.facade.state_store().commit_transition(|st| {
                 if !st.applied.mode_reapply_pending
-                    && !st.applied.durability_unknown
                     && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    && self.facade.can_converge_status_preconditions(
+                        st.observed.lifecycle,
+                        st.observed.thermal_safety,
+                        st.applied.durability_unknown,
+                        &st.observed.domain_health,
+                    )
                 {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }

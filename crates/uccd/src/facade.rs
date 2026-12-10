@@ -1236,6 +1236,43 @@ impl UccdFacade {
     /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
     /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`).
     pub fn try_mark_running(&self, degraded: bool) -> bool {
+        self.try_mark_running_with(degraded, "mark_running", || {
+            self.lifecycle.mark_running(degraded)
+        })
+    }
+
+    /// Attempts to transition `Resuming -> Running` via strict C02 `mark_running_from_resume`
+    /// precondition validation (`R13-CC-02`, `F-13`).
+    pub fn try_mark_running_from_resume(
+        &self,
+        degraded: bool,
+        safety_check: ucc_daemon_core::lifecycle::ResumeSafetyCheck,
+        boot_leases_expired: bool,
+    ) -> bool {
+        let awake_now = self.clock.awake_now();
+        let boot_now = self.clock.boot_now();
+        if boot_leases_expired {
+            let _ = self
+                .lease_manager
+                .expire_due_dual(awake_now.as_nanos(), boot_now);
+        }
+        let pre = ucc_daemon_core::lifecycle::ResumePreconditions {
+            safety_check,
+            boot_leases_expired,
+            awake_now,
+            boot_now,
+        };
+        self.try_mark_running_with(degraded, "mark_running_from_resume", || {
+            self.lifecycle.mark_running_from_resume(degraded, pre)
+        })
+    }
+
+    fn try_mark_running_with(
+        &self,
+        degraded: bool,
+        label: &str,
+        transition: impl FnOnce() -> Result<u64, ucc_daemon_core::lifecycle::LifecycleError>,
+    ) -> bool {
         struct PendingDegradedGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for PendingDegradedGuard<'_> {
             fn drop(&mut self) {
@@ -1253,7 +1290,7 @@ impl UccdFacade {
         } else {
             None
         };
-        match self.lifecycle.mark_running(degraded) {
+        match transition() {
             Ok(epoch) => {
                 let marker = epoch.max(1);
                 if degraded {
@@ -1269,16 +1306,14 @@ impl UccdFacade {
             }
             Err(err) => {
                 if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
-                    tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
+                    tracing::warn!("UccdFacade::{label} blocked by EC poisoned latch: {err}");
                 } else if matches!(
                     err,
                     ucc_daemon_core::lifecycle::LifecycleError::ResumePreconditionFailed { .. }
                 ) {
-                    tracing::warn!(
-                        "UccdFacade::mark_running blocked by resume precondition: {err}"
-                    );
+                    tracing::warn!("UccdFacade::{label} blocked by resume precondition: {err}");
                 } else {
-                    tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+                    tracing::debug!("UccdFacade::{label} transition skipped: {err}");
                 }
                 false
             }
@@ -1460,7 +1495,7 @@ impl UccdFacade {
         )
     }
 
-    fn can_converge_status_preconditions(
+    pub(crate) fn can_converge_status_preconditions(
         &self,
         lifecycle: ucc_contracts::LifecycleState,
         thermal_safety: ThermalSafetyState,

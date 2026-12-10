@@ -1004,10 +1004,20 @@ impl LiveUccdBackend {
             {
                 let lifecycle = self.facade.state_store().load().observed.lifecycle;
                 let recovered = match lifecycle {
-                    ucc_contracts::LifecycleState::Resuming => self.facade.try_mark_running(
-                        self.is_vendor_unsupported()
-                            || self.startup_degraded.load(Ordering::SeqCst),
-                    ),
+                    ucc_contracts::LifecycleState::Resuming => {
+                        let safety_check =
+                            if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                            } else {
+                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                            };
+                        self.facade.try_mark_running_from_resume(
+                            self.is_vendor_unsupported()
+                                || self.startup_degraded.load(Ordering::SeqCst),
+                            safety_check,
+                            true,
+                        )
+                    }
                     ucc_contracts::LifecycleState::Running => {
                         self.facade.arbiter().claim_ownership().is_ok()
                     }

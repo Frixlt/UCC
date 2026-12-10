@@ -474,8 +474,14 @@ impl LiveUccdBackend {
                     if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
                         *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
                     }
-                } else if !st.applied.durability_unknown
-                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                } else if *st.transition_status
+                    == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    && self.facade.can_converge_status_preconditions(
+                        st.observed.lifecycle,
+                        st.observed.thermal_safety,
+                        st.applied.durability_unknown,
+                        &st.observed.domain_health,
+                    )
                 {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }

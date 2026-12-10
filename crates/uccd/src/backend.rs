@@ -2953,7 +2953,17 @@ impl LiveUccdBackend {
                 && self.facade.state_store().snapshot().observed.lifecycle
                     == ucc_contracts::LifecycleState::Resuming
             {
-                self.facade.mark_running(self.is_vendor_unsupported());
+                let safety_check =
+                    if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                    } else {
+                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                    };
+                let _ = self.facade.try_mark_running_from_resume(
+                    self.is_vendor_unsupported(),
+                    safety_check,
+                    true,
+                );
             }
         };
         self.platform.reset_deadman_lease();
@@ -3140,7 +3150,17 @@ impl LiveUccdBackend {
                 {
                     false
                 } else {
-                    let marked_running = self.facade.try_mark_running(self.is_vendor_unsupported());
+                    let safety_check =
+                        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                        } else {
+                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                        };
+                    let marked_running = self.facade.try_mark_running_from_resume(
+                        self.is_vendor_unsupported(),
+                        safety_check,
+                        true,
+                    );
                     // F-28 / R2-1 / R2-2 / R2-4:
                     // 1. If `try_mark_running` left lifecycle in `Resuming` (e.g. blocked by
                     //    `ResumePreconditionFailed` while thermal watchdog is active), arm

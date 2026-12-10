@@ -2005,3 +2005,79 @@ fn r4_w3_1_sync_water_cooler_pwup_blocked_during_suspend_fence() {
         "SetPwup must not bypass P0 suspend fence while suspended: {journal:?}"
     );
 }
+
+#[test]
+fn r13_cc_02_try_mark_running_from_resume_enforces_c02_preconditions() {
+    use std::time::Duration;
+    use ucc_daemon_core::lifecycle::ResumeSafetyCheck;
+    use ucc_hardware::traits::MockClock;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0x55; 16]);
+    clock.advance(Duration::from_secs(10));
+
+    let facade = uccd::facade::UccdFacade::from_hardware_clock(
+        Arc::clone(&clock) as Arc<dyn ucc_hardware::traits::Clock>,
+        tmp.path().join("tx_journal.jsonl"),
+        uccd::facade::capability_snapshot_from_platform(&platform.capabilities()),
+        false,
+    );
+    assert!(facade.try_mark_running(false));
+    let (res, _) =
+        facade.suspend_with_platform(Arc::clone(&platform) as Arc<dyn PlatformBackend>, false);
+    assert!(res.is_ok());
+    facade.mark_resuming();
+
+    // 1. SafetyPending must block Resuming -> Running.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::SafetyPending, true),
+        "SafetyPending must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 2. boot_leases_expired = false must block Resuming -> Running.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, false),
+        "boot_leases_expired=false must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 3. All-zero boot_id must block Resuming -> Running.
+    clock.set_boot_id([0u8; 16]);
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "zero boot_id must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 4. Valid monotonic boot clock + AutoVerified + boot_leases_expired=true succeeds.
+    clock.set_boot_id([0x55; 16]);
+    clock.advance(Duration::from_secs(5));
+    assert!(
+        facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "valid C02 resume preconditions must transition Resuming -> Running"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Running
+    );
+
+    // 5. Calling try_mark_running_from_resume while already Running returns false cleanly.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "try_mark_running_from_resume while Running must return false"
+    );
+    let _ = cfg_path;
+}
