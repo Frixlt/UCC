@@ -1816,6 +1816,7 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
     );
     *port.on_apply_temp.lock().unwrap() = None;
     *port.clear_temp_err.lock().unwrap() = None;
+    let _ = exec.reconcile_expired_leases();
 
     // 10. on_session_disconnected & on_power_state_changed reconcile failures mark PartialDegraded.
     let sess = make_session("conn-fan", "uid:2000", 1);
@@ -1835,6 +1836,19 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
         acq_sess_fan.outcome,
         ActionOutcome::Applied { .. }
     ));
+
+    *port.domain_err.lock().unwrap() = Some(ActionError::non_retryable(
+        ActionErrorCode::HardwareUnavailable,
+        "fan revert failed",
+    ));
+    store.commit_transition(|st| {
+        *st.transition_status = TransitionStatus::Converged;
+    });
+    assert!(exec.on_session_disconnected(&sess).is_err());
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::PartialDegraded
+    );
 
     // Acquire a power-change-revocable TempProfile lease directly in LeaseManager.
     let now_ns = clock.awake_now().as_nanos();
@@ -1857,19 +1871,6 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
             true,
         )
         .expect("acquire power-bound temp profile lease");
-
-    *port.domain_err.lock().unwrap() = Some(ActionError::non_retryable(
-        ActionErrorCode::HardwareUnavailable,
-        "fan revert failed",
-    ));
-    store.commit_transition(|st| {
-        *st.transition_status = TransitionStatus::Converged;
-    });
-    assert!(exec.on_session_disconnected(&sess).is_err());
-    assert_eq!(
-        store.load().transition_status,
-        TransitionStatus::PartialDegraded
-    );
 
     *port.apply_temp_err.lock().unwrap() = Some(ActionError::non_retryable(
         ActionErrorCode::HardwareUnavailable,

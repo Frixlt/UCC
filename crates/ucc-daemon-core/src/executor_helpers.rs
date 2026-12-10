@@ -468,6 +468,9 @@ impl ActionExecutor {
             if let Err(err) =
                 port.execute_domain_command(&cmd, &internal_auth, None, None, cur_now_ns)
             {
+                if force_io && target_key.is_some() && self.applied_temp_fan_key() == target_key {
+                    self.clear_applied_temp_fan_lease();
+                }
                 if degrade_on_error || applied_any {
                     self.mark_reconcile_partial_degraded();
                 }
@@ -600,6 +603,41 @@ impl ActionExecutor {
         }
     }
 
+    pub(crate) fn reconcile_temp_profile_and_fan_io(
+        &self,
+        needs_temp: bool,
+        needs_fan: bool,
+    ) -> (Result<Option<String>, ActionError>, Result<(), ActionError>) {
+        let (pre_key, pre_epoch) = if needs_temp {
+            self.applied_temp_fan_snapshot()
+        } else {
+            (None, 0)
+        };
+        let temp_res = if needs_temp {
+            self.reconcile_temp_profile_io(true).map(|r| r.applied)
+        } else {
+            Ok(None)
+        };
+        let fan_res = if matches!(&temp_res, Ok(Some(_))) {
+            if self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch) {
+                Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "post-switch TempFanCurves reconciliation degraded",
+                ))
+            } else {
+                Ok(())
+            }
+        } else if needs_fan || self.needs_temp_fan_curves_reconcile() {
+            self.reconcile_temp_fan_curves_io(true)
+        } else {
+            Ok(())
+        };
+        if temp_res.is_err() || fan_res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
+        (temp_res, fan_res)
+    }
+
     pub(crate) fn reconcile_temp_fan_after_profile_switch(
         &self,
         pre_switch_applied_key: Option<(u64, u64)>,
@@ -629,7 +667,7 @@ impl ActionExecutor {
         let concurrent_fan_write = current_applied_key.is_some()
             && (current_applied_key != pre_switch_applied_key
                 || current_clear_epoch != pre_switch_clear_epoch);
-        if !concurrent_fan_write || has_remaining_fan_lease {
+        if !concurrent_fan_write {
             self.clear_applied_temp_fan_lease();
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;

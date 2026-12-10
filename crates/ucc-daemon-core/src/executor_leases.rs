@@ -170,6 +170,8 @@ impl ActionExecutor {
                 post_snap.published_revision,
                 post_snap.desired.active_profile_id.clone(),
             )
+        } else if profile_changed {
+            (post_snap.published_revision, effective_id)
         } else {
             (rev, effective_id)
         };
@@ -319,9 +321,16 @@ impl ActionExecutor {
                 );
             (now_ns, now_boot, revoked)
         };
+        let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
         match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
             Ok(rec_out) => {
+                drop(_profile_io);
+                let fan_degraded = if rec_out.applied.is_some() {
+                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch)
+                } else {
+                    false
+                };
                 let rev = if rec_out.applied.is_some() {
                     self.state_store.load().published_revision
                 } else {
@@ -332,22 +341,12 @@ impl ActionExecutor {
                     r
                 };
                 let post_snap = self.state_store.load();
-                let effective_id = post_snap.desired.active_profile_id.clone();
                 let data = json!({
                     "revoked_count": revoked.len(),
-                    "effective_profile_id": effective_id,
+                    "effective_profile_id": post_snap.desired.active_profile_id,
                 });
-                if rec_out.applied.is_some()
-                    && (rec_out.degraded || post_snap.applied.mode_reapply_pending)
-                {
-                    ActionOutcome::PartiallyApplied {
-                        details: json!({
-                            "generation": rev,
-                            "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
-                            "transition_status": post_snap.transition_status.as_str(),
-                            "data": data,
-                        }),
-                    }
+                if rec_out.applied.is_some() {
+                    self.profile_switch_outcome(rev, data, rec_out.degraded || fan_degraded)
                 } else {
                     ActionOutcome::Applied {
                         generation: rev,
@@ -681,10 +680,19 @@ impl ActionExecutor {
             } else {
                 (now_ns, now_boot)
             };
+            let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
             let prev_unknown = self.snapshot_unknown_cursor();
             let rec = self.reconcile_temp_profile_io_locked(rec_now_ns, rec_now_boot, false);
             return match rec {
                 Ok(rec_out) => {
+                    drop(_late_profile_io);
+                    drop(_profile_io);
+                    drop(_fan_io);
+                    let fan_degraded = if rec_out.applied.is_some() {
+                        self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch)
+                    } else {
+                        false
+                    };
                     let rev = if rec_out.applied.is_some() {
                         self.state_store.load().published_revision
                     } else {
@@ -700,17 +708,8 @@ impl ActionExecutor {
                         "released_lease_id": handle_id,
                         "effective_profile_id": snap.desired.active_profile_id,
                     });
-                    if rec_out.applied.is_some()
-                        && (rec_out.degraded || snap.applied.mode_reapply_pending)
-                    {
-                        ActionOutcome::PartiallyApplied {
-                            details: json!({
-                                "generation": rev,
-                                "mode_reapply_pending": snap.applied.mode_reapply_pending,
-                                "transition_status": snap.transition_status.as_str(),
-                                "data": data,
-                            }),
-                        }
+                    if rec_out.applied.is_some() {
+                        self.profile_switch_outcome(rev, data, rec_out.degraded || fan_degraded)
                     } else {
                         ActionOutcome::Applied {
                             generation: rev,

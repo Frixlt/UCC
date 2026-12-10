@@ -1225,6 +1225,7 @@ impl LightbarController {
             self.last_error = err.to_string();
             return Err(err);
         }
+        self.pending_lid_logo_off = false;
         self.lid_logo_active_anim = prof.mode;
         self.lid_logo_base_color = base;
         self.lid_logo_anim_brightness = prof.brightness_val;
@@ -1302,6 +1303,12 @@ impl LightbarController {
                             }
                             return Err(err);
                         }
+                    }
+                } else {
+                    self.pending_lid_logo_off = false;
+                    if !self.pending_front_off {
+                        self.last_ok = true;
+                        self.last_error.clear();
                     }
                 }
             }
@@ -1411,6 +1418,7 @@ impl LightbarController {
                     if on && self.lid_logo_last_written_color != Some(rgb) {
                         match self.write_lid_logo_raw(true, rgb, br) {
                             Ok(()) => {
+                                self.pending_lid_logo_off = false;
                                 if !front_failed && !self.pending_front_off {
                                     self.last_ok = true;
                                     self.last_error.clear();
