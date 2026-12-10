@@ -44,6 +44,7 @@ ReadWritePaths=-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c
 # Hardware controls use writable device sysfs (CPU, LEDs and charging).
 ProtectKernelTunables=no
 ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
+ReadOnlyPaths=-/sys/module -/sys/kernel -/sys/power -/sys/fs -/proc/acpi -/proc/irq
 ReadOnlyPaths=-/usr/lib/modules
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

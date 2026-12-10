@@ -988,7 +988,12 @@ impl LiveUccdBackend {
                     %err,
                     "Thermal watchdog (>3s sensor loss) failed restoring fans to firmware auto"
                 );
-                let _ = self.platform.set_fans_auto();
+                if let Err(fallback_err) = self.platform.set_fans_auto() {
+                    tracing::error!(
+                        %fallback_err,
+                        "Thermal watchdog fallback platform.set_fans_auto() also failed"
+                    );
+                }
             }
             tick.fallback_auto = true;
         });

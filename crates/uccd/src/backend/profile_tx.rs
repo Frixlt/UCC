@@ -677,6 +677,11 @@ impl LiveUccdBackend {
                     }
                 }
                 *self.write_rw(&self.active_profile) = committed_profile.clone();
+                *self.lock_mutex(&self.temporary_fan_curves) = None;
+                *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
+                self.lock_mutex(&self.fan_controller)
+                    .clear_temporary_curves();
+                self.facade.clear_applied_temp_fan_lease();
                 match temp_profile_op {
                     TempProfileOp::Keep => {}
                     TempProfileOp::Clear => {
@@ -1631,11 +1636,13 @@ impl LiveUccdBackend {
                     }
                     undo.wrote_kb = applied;
                 }
-                Err(snap) => {
+                Err((wrote_hw, snap)) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
                     }
-                    undo.wrote_kb = true;
+                    if wrote_hw {
+                        undo.wrote_kb = true;
+                    }
                     if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                         return self.abort_apply_on_live_hw_abort(
                             undo,
@@ -1956,11 +1963,13 @@ impl LiveUccdBackend {
                             post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
                             true
                         }
-                        Err(snap) => {
+                        Err((wrote_hw, snap)) => {
                             if undo.prev_kb.is_none() {
                                 undo.prev_kb = snap;
                             }
-                            undo.wrote_kb = true;
+                            if wrote_hw {
+                                undo.wrote_kb = true;
+                            }
                             false
                         }
                     }
@@ -2344,15 +2353,27 @@ impl LiveUccdBackend {
                 return ApplyOutcome::OutcomeUnknown;
             }
 
-            if let Some(outcome) = self.check_phase3_abort_locked(
-                allow_during_resume,
-                &mut undo,
-                start_epoch,
-                rollback_failed,
-                &guard,
-            ) {
+            let phase3_lifecycle_ok = if allow_during_resume {
+                self.facade.allows_resume_reconcile()
+            } else {
+                self.facade.allows_mutation()
+            };
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || !phase3_lifecycle_ok
+            {
                 drop(cfg_mgr_guard);
-                return outcome;
+                if let Some(outcome) = self.check_phase3_abort_locked(
+                    allow_during_resume,
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                ) {
+                    return outcome;
+                }
+                return ApplyOutcome::Failed;
             }
 
             // C05 (#57 / #76) & R10-W4-1 / R2-W4-3: Route Phase 3 persistence and `StateStore`
@@ -3288,6 +3309,9 @@ impl LiveUccdBackend {
                             // under ManageHardware privilege.
                             if prof.fan.enable_water_cooler && prev_stored_wc != Some(true) {
                                 self.sync_saved_profile_wc_flag(true, prev_wc_enabled);
+                            }
+                            if self.facade.needs_temp_fan_curves_reconcile() {
+                                self.notify_power_event();
                             }
                             return true;
                         }

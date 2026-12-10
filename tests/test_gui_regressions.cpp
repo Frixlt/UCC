@@ -303,7 +303,7 @@ public:
         if (m_currentConcurrentReads > m_maxConcurrentReads)
           m_maxConcurrentReads = m_currentConcurrentReads;
         msg.setDelayedReply(true);
-        QTimer::singleShot(m_readDelayMs, [this, bus, msg, payload]() {
+        QTimer::singleShot(m_readDelayMs, this, [this, bus, msg, payload]() {
           if (m_currentConcurrentReads > 0)
             --m_currentConcurrentReads;
           bus.send(msg.createReply(payload));
@@ -383,7 +383,7 @@ public:
         (method == QStringLiteral("GetWaterCoolerSupported") ||
          method == QStringLiteral("GetHwpDynamicBoostSupported"))) {
       msg.setDelayedReply(true);
-      QTimer::singleShot(m_capabilityDelayMs, [bus, msg]() {
+      QTimer::singleShot(m_capabilityDelayMs, this, [bus, msg]() {
         bus.send(msg.createReply(false));
       });
       return true;
@@ -399,7 +399,7 @@ public:
         const int val = m_waterCoolerPumpLevel;
         if (m_wcPollDelayMs > 0) {
           msg.setDelayedReply(true);
-          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+          QTimer::singleShot(m_wcPollDelayMs, this, [bus, msg, val]() {
             bus.send(msg.createReply(val));
           });
         } else {
@@ -411,7 +411,7 @@ public:
         const int val = m_waterCoolerFanSpeed;
         if (m_wcPollDelayMs > 0) {
           msg.setDelayedReply(true);
-          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+          QTimer::singleShot(m_wcPollDelayMs, this, [bus, msg, val]() {
             bus.send(msg.createReply(val));
           });
         } else {
@@ -432,7 +432,7 @@ public:
           m_waterCoolerFanSpeed = msg.arguments().value(0).toInt();
         if (m_wcWriteDelayMs > 0) {
           msg.setDelayedReply(true);
-          QTimer::singleShot(m_wcWriteDelayMs, [bus, msg]() {
+          QTimer::singleShot(m_wcWriteDelayMs, this, [bus, msg]() {
             bus.send(msg.createReply(true));
           });
         } else {

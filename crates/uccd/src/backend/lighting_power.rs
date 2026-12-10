@@ -200,6 +200,10 @@ impl LiveUccdBackend {
         F: FnOnce(&mut UccSettings) -> Option<T>,
         C: FnOnce(),
     {
+        if self.write_aborted_by_shutdown() || self.facade.is_profile_journal_blocked() {
+            tracing::warn!("update_settings aborted by shutdown or journal durability block");
+            return None;
+        }
         let mgr = self.lock_mutex(&self.config_manager);
         if self.write_aborted_by_shutdown() || self.facade.is_profile_journal_blocked() {
             tracing::warn!("update_settings aborted by shutdown or journal durability block");
@@ -622,7 +626,8 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
-    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
+    {
         self.apply_profile_keyboard_for_reconcile(profile, in_flight_tx_id, false)
     }
 
@@ -631,7 +636,8 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
         allow_during_shutdown_rollback: bool,
-    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
+    {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok((false, None));
         }
@@ -671,17 +677,20 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
             {
                 return if allow_during_shutdown_rollback {
-                    Err(None)
+                    Err((false, None))
                 } else {
                     Ok((false, None))
                 };
             }
             if !ctrl.is_available() {
                 if let Err(err) = ctrl.init() {
+                    if matches!(err, ucc_lighting::LightingError::Unavailable) {
+                        return Ok((false, None));
+                    }
                     tracing::warn!(
                         "Keyboard backlight init failed during profile reconcile: {err}"
                     );
-                    return Err(None);
+                    return Err((false, None));
                 }
             }
             if !ctrl.is_available() {
@@ -723,7 +732,7 @@ impl LiveUccdBackend {
             (captured_snap, blanked_under_lid, hw_res)
         };
         if hw_res.is_err() {
-            return Err(captured_snap);
+            return Err((true, captured_snap));
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);

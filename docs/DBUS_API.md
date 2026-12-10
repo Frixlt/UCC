@@ -169,7 +169,7 @@
 | 61 | `SetBatchStateMap` | `(s) -> (b)` | `(state_map_json: &str) -> bool` | `Control` | `Profile` `[256KB]` | Атомарно обновляет несколько привязок `stateMap` из JSON-объекта (внутренний лимит бэкенда `uccd` — `64 KiB`, `MAX_STATE_MAP_JSON_BYTES`). |
 | 62 | `ODMProfilesAvailable` | `() -> (as)` | `() -> Vec<String>` | `Read` | `Read` | Список имён аппаратных ODM-профилей (например, `quiet`, `balanced`, `enthusiast`). |
 | 63 | `ODMPowerLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущих и допустимых ODM-лимитов мощности (PL1, PL2, PL4). |
-| 64 | `ConsumeModeReapplyPending` | `() -> (b)` | `() -> bool` | `Control` | `Misc` | Атомарно считывает и сбрасывает флаг необходимости повторного применения режима; при сбросе `true -> false` шлёт `mode_reapply_pending_changed(false)`. |
+| 64 | `ConsumeModeReapplyPending` | `() -> (b)` | `() -> bool` | `Control` | `Misc` | Атомарно считывает и сбрасывает флаг необходимости повторного применения режима; при сбросе `true -> false` шлёт `ModeReapplyPendingChanged(false)`. |
 
 ### 3.5. Политика питания и устройства питания (9 методов)
 

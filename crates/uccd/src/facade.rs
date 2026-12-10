@@ -1048,17 +1048,31 @@ impl UccdFacade {
     }
 
     /// Revokes all `ExplicitOrProfileBound` `TempFanCurves` leases (preserving `ExplicitOnly`
-    /// leases and `TempProfile` leases) when a non-base profile switch commits.
+    /// leases and `TempProfile` leases) when a non-base profile switch commits, advancing
+    /// `cooling_gen` and waking state-stream subscribers when any lease was revoked.
     pub fn revoke_profile_bound_temp_fan_curves_leases(&self) -> usize {
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();
-        self.lease_manager
+        let revoked = self
+            .lease_manager
             .revoke_profile_bound_with_snapshots_dual(
                 &LeaseResource::TempFanCurves,
                 now_ns,
                 now_boot,
             )
-            .len()
+            .len();
+        if revoked > 0 {
+            if let Ok((rev, _, _)) = self.state_store.try_commit_transition_result(None, |st| {
+                st.desired.revisions.cooling_gen =
+                    st.desired.revisions.cooling_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                Ok::<(), ()>(())
+            }) {
+                self.event_bus.notify_stream(rev);
+            }
+        }
+        revoked
     }
 
     /// Epoch-guarded variant returning `(not_rejected_stale_epoch, emitted_profile_applied)`
