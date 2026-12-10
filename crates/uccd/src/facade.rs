@@ -371,6 +371,12 @@ struct FacadeAtomics {
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
     dbus_watcher_state_epoch: AtomicU64,
+    /// Serializes `try_mark_running` (`Starting -> Running`) against `mark_resuming`
+    /// (`Suspended -> Resuming`) so `try_mark_running` cannot race into
+    /// `LifecycleCoordinator::mark_running` after `Resuming` begins (`R4-P2`).
+    /// Acyclic lock order: `{sleep_op_lock, fence_transition_lock} -> starting_transition_lock -> lifecycle.inner`.
+    /// Never acquired by `shutdown_with_platform` or `suspend_with_platform`.
+    starting_transition_lock: std::sync::Mutex<()>,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -494,6 +500,7 @@ impl UccdFacade {
                 dbus_watcher_state_epoch: AtomicU64::new(u64::from(
                     DbusWatcherState::Unattached as u8,
                 )),
+                starting_transition_lock: std::sync::Mutex::new(()),
             },
         }
     }
@@ -1613,8 +1620,18 @@ impl UccdFacade {
             return false;
         }
         self.try_mark_running_with(degraded, "mark_running", || {
+            let _starting_guard = self
+                .atomics
+                .starting_transition_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lc = self.state_store.load().observed.lifecycle;
             if lc != ucc_contracts::LifecycleState::Starting {
+                if lc == ucc_contracts::LifecycleState::Resuming {
+                    tracing::warn!(
+                        "UccdFacade::try_mark_running rejected Resuming -> Running transition; use try_mark_running_from_resume"
+                    );
+                }
                 return Err(
                     ucc_daemon_core::lifecycle::LifecycleError::InvalidTransition {
                         from: lc,
@@ -1710,6 +1727,12 @@ impl UccdFacade {
         // Capture `pre_epoch` BEFORE `lifecycle.mark_reconciled()` (`R2-W6-1`) so a delayed
         // reconciliation from an older epoch can never advance `reconciled_epoch` past a newer
         // degraded `Running` epoch claimed concurrently after `lifecycle.mark_reconciled()`.
+        // Fail-closed trade-off (`R4-P3`): if a newer `Running` epoch is claimed between this
+        // load and `lifecycle.mark_reconciled()`, `pre_epoch` remains conservative so
+        // `is_running_degraded()` stays `true` until a subsequent reconcile rather than falsely
+        // clearing a newer degraded epoch. Returning the converged epoch atomically from
+        // `ucc-daemon-core` (`LifecycleCoordinator::mark_reconciled() -> Result<u64, LifecycleError>`)
+        // is an Agent 1 follow-up.
         let pre_epoch = self.state_store.load().observed.arbiter_epoch;
         let res = self.lifecycle.mark_reconciled();
         if res.is_ok() && pre_epoch > 0 {
@@ -1744,7 +1767,7 @@ impl UccdFacade {
             has_fan_control,
         ));
         let res = self.lifecycle.suspend(Arc::clone(&port));
-        let ran_p0_triad = port.ran_fans_auto();
+        let ran_p0_triad = port.ran_fans_auto() || (!has_fan_control && port.ran_p0_port());
         match &res {
             Ok(report) if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) => {
                 tracing::warn!(
@@ -1770,6 +1793,11 @@ impl UccdFacade {
     pub fn mark_resuming(&self) {
         self.telemetry_store
             .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        let _starting_guard = self
+            .atomics
+            .starting_transition_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Err(err) = self.lifecycle.begin_resume() {
             tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
         }

@@ -253,17 +253,37 @@ jobs:
             printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kvm_unavailable"}\n' > driver-in-vm-status.json
             exit 1
           fi
+          KVER="${UCC_DRIVER_VM_KVER:-$(uname -r)}"
           missing_pkgs=()
           command -v qemu-system-x86_64 >/dev/null 2>&1 || missing_pkgs+=(qemu-system-x86)
           command -v busybox >/dev/null 2>&1 || missing_pkgs+=(busybox-static)
           command -v iasl >/dev/null 2>&1 || missing_pkgs+=(acpica-tools)
           command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
-          [ -d "/usr/lib/modules/$(uname -r)/build" ] || [ -d "/lib/modules/$(uname -r)/build" ] || missing_pkgs+=("linux-headers-$(uname -r)")
+          command -v cpio >/dev/null 2>&1 || missing_pkgs+=(cpio)
+          command -v modprobe >/dev/null 2>&1 || missing_pkgs+=(kmod)
+          [ -d "/usr/lib/modules/${KVER}/build" ] || [ -d "/lib/modules/${KVER}/build" ] || missing_pkgs+=("linux-headers-${KVER}")
           if [ "${#missing_pkgs[@]}" -gt 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${missing_pkgs[@]}"
           fi
-          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --report-out driver-in-vm-report.json
+          kcfg=""
+          for c in "/usr/lib/modules/${KVER}/build/.config" "/lib/modules/${KVER}/build/.config" "/boot/config-${KVER}"; do
+            if [ -r "$c" ]; then
+              kcfg="$c"
+              break
+            fi
+          done
+          if [ -z "$kcfg" ] || ! grep -qx 'CONFIG_RUST=y' "$kcfg"; then
+            echo "::error::Target kernel ${KVER} lacks CONFIG_RUST=y required to build kernel/uwcc-rs; refusing false-green pass."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kernel_config_rust_unavailable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          if [ ! -r "/usr/lib/modules/${KVER}/vmlinuz" ] && [ ! -r "/boot/vmlinuz-${KVER}" ]; then
+            echo "::error::Guest kernel image vmlinuz for ${KVER} is not readable on this runner; refusing false-green pass."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"vmlinuz_unreadable"}\n' > driver-in-vm-status.json
+            exit 1
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --kver "$KVER" --report-out driver-in-vm-report.json
           printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json
 
       - name: Record failed driver-in-vm assurance status
@@ -282,3 +302,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: driver-in-vm-status.json
+
+      - name: Upload driver-in-vm guest report
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: driver-in-vm-guest-report
+          if-no-files-found: error
+          retention-days: 7
+          path: driver-in-vm-report.json

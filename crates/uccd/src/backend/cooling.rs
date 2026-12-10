@@ -1328,8 +1328,7 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
-                    && !epoch_invalidated()
-                    && (self.allows_runtime_mutation()
+                    && ((!epoch_invalidated() && self.allows_runtime_mutation())
                         || self.thermal_watchdog_fenced.load(Ordering::SeqCst))
                 {
                     let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
@@ -2796,7 +2795,9 @@ pub async fn run_water_cooler_ble_loop(
                     }
                 }
 
-                let packets = if backend.allows_runtime_mutation() {
+                let packets = if backend.allows_runtime_mutation()
+                    || backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                {
                     backend.drain_cooler_commands()
                 } else {
                     Vec::new()
@@ -2821,7 +2822,8 @@ pub async fn run_water_cooler_ble_loop(
                         }
                         if backend.cooler_suspending.load(Ordering::SeqCst)
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
-                            || !backend.allows_runtime_mutation()
+                            || (!backend.allows_runtime_mutation()
+                                && !backend.thermal_watchdog_fenced.load(Ordering::SeqCst))
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
@@ -2873,7 +2875,10 @@ pub async fn run_water_cooler_ble_loop(
         let sleep_dur = if had_activity || active_session.is_some() {
             backoff_idx = 0;
             let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
-            if active_session.is_some() && backend.allows_runtime_mutation() {
+            if active_session.is_some()
+                && (backend.allows_runtime_mutation()
+                    || backend.thermal_watchdog_fenced.load(Ordering::SeqCst))
+            {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0 {
                     let flush_delay = cooler.next_flush_delay_at(backend.clock.now());

@@ -538,6 +538,47 @@ class CausalVmRestoreTests(unittest.TestCase):
         self.assertIn("put_pid(old_pid);", shim)
 
 
+    def test_r6_01_resolve_wmi_module_path_and_decompress_arch_and_ubuntu(self) -> None:
+        import gzip
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # 1. Arch layout: kernel/drivers/platform/wmi/wmi.ko.zst
+            arch_root = base / "arch"
+            arch_mod = arch_root / "kernel" / "drivers" / "platform" / "wmi" / "wmi.ko.zst"
+            arch_mod.parent.mkdir(parents=True)
+            arch_mod.write_bytes(b"fake-zst")
+            self.assertEqual(RUNNER.resolve_wmi_module_path("7.3.0-arch1", (arch_root,)), arch_mod)
+
+            # 2. Ubuntu 24.04 / LTS layout: kernel/drivers/platform/x86/wmi.ko.gz
+            ubu_root = base / "ubuntu"
+            ubu_mod = ubu_root / "kernel" / "drivers" / "platform" / "x86" / "wmi.ko.gz"
+            ubu_mod.parent.mkdir(parents=True)
+            payload = b"\x7fELF-fake-wmi-module"
+            ubu_mod.write_bytes(gzip.compress(payload))
+            resolved = RUNNER.resolve_wmi_module_path("6.8.0-generic", (ubu_root,))
+            self.assertEqual(resolved, ubu_mod)
+            self.assertEqual(RUNNER.decompress_kernel_module(resolved), payload)
+
+            # 3. Raw .ko module
+            raw_root = base / "raw"
+            raw_mod = raw_root / "kernel" / "drivers" / "platform" / "x86" / "wmi.ko"
+            raw_mod.parent.mkdir(parents=True)
+            raw_mod.write_bytes(payload)
+            resolved_raw = RUNNER.resolve_wmi_module_path("6.12.0-lts", (raw_root,))
+            self.assertEqual(resolved_raw, raw_mod)
+            self.assertEqual(RUNNER.decompress_kernel_module(resolved_raw), payload)
+
+            # 4. modules.dep resolution takes precedence
+            dep_root = base / "dep"
+            dep_mod = dep_root / "kernel" / "drivers" / "custom" / "wmi.ko.gz"
+            dep_mod.parent.mkdir(parents=True)
+            dep_mod.write_bytes(gzip.compress(payload))
+            (dep_root / "modules.dep").write_text(
+                "kernel/drivers/custom/wmi.ko.gz:\n", encoding="utf-8"
+            )
+            self.assertEqual(RUNNER.resolve_wmi_module_path("7.3.0-custom", (dep_root,)), dep_mod)
 
     def test_run_driver_in_vm_rejects_excessive_timeout(self) -> None:
         import argparse

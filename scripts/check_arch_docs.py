@@ -1236,6 +1236,14 @@ def _resolve_evidence_artifact_file(
             )
             if oob_flat is not None:
                 return oob_flat
+        if art_rel.startswith("evidence/artifacts/"):
+            art_leaf = art_rel.removeprefix("evidence/artifacts/")
+            if "/" not in art_leaf:
+                oob_leaf = _resolve_repo_relative_file(
+                    evidence_dir, art_leaf, disallow_symlink=True
+                )
+                if oob_leaf is not None:
+                    return oob_leaf
 
     if prefer_artifacts_dir and artifacts_dir is not None:
         art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
@@ -1263,6 +1271,14 @@ def _resolve_evidence_artifact_file(
             )
             if oob_flat is not None:
                 return oob_flat
+        if art_rel.startswith("evidence/artifacts/"):
+            art_leaf = art_rel.removeprefix("evidence/artifacts/")
+            if "/" not in art_leaf:
+                oob_leaf = _resolve_repo_relative_file(
+                    evidence_dir, art_leaf, disallow_symlink=True
+                )
+                if oob_leaf is not None:
+                    return oob_leaf
     return None
 
 
@@ -4716,6 +4732,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     for opt_name, opt_val in (
+        ("--repo-root", args.repo_root),
         ("--trust-anchors", args.trust_anchors),
         ("--pqc-verifier", args.pqc_verifier),
         ("--candidate-manifest", args.candidate_manifest),

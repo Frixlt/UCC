@@ -339,14 +339,10 @@ fn clock_hygiene_filesystem_and_symlink_errors() {
         .unwrap_or("")
         .contains("target path missing"));
 
-    // Intermediate path is a regular file instead of directory, and one target is a `.rs` file.
+    // Intermediate path is a regular file instead of directory.
     seed_all_clock_targets_clean(root);
     fs::remove_dir_all(root.join("crates/ucc-hardware")).expect("rm");
     write_file(root, "crates/ucc-hardware", "not a dir");
-    fs::remove_dir_all(root.join("crates/ucc-contracts/src")).expect("rm");
-    write_file(root, "crates/ucc-contracts/src", "pub fn f() {}");
-    // Make one target a `.rs`-extension file? Wait: target path ends in `src`, so its extension is None,
-    // which exercises the `Ok(meta) if meta.is_file()` branch without pushing.
     let rep = check_clock_hygiene(root);
     assert!(!rep.passed);
     assert!(rep
@@ -354,6 +350,29 @@ fn clock_hygiene_filesystem_and_symlink_errors() {
         .as_deref()
         .unwrap_or("")
         .contains("crates/ucc-hardware/src: target path missing"));
+
+    // R2-002: Replacing a target `src` directory with a regular file must fail closed on its own.
+    {
+        let tmp_reg = TempDir::new().expect("tempdir");
+        let r_reg = tmp_reg.path();
+        seed_all_clock_targets_clean(r_reg);
+        fs::remove_dir_all(r_reg.join("crates/ucc-contracts/src")).expect("rm");
+        write_file(r_reg, "crates/ucc-contracts/src", "not a dir");
+        let rep_reg = check_clock_hygiene(r_reg);
+        assert!(
+            !rep_reg.passed,
+            "regular file replacing CLOCK_HYGIENE_TARGETS dir must fail closed"
+        );
+        assert!(
+            rep_reg
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("crates/ucc-contracts/src: expected directory, found regular file"),
+            "unexpected error: {:?}",
+            rep_reg.error
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -1852,5 +1871,96 @@ fn r2_04_cfg_attr_path_directive_avoids_false_positive_on_path_variable() {
     assert!(
         !iso_bad.passed,
         "actual #[cfg_attr(..., path = ...)] must still be rejected"
+    );
+}
+
+#[test]
+fn r2_001_clock_hygiene_rejects_qualified_ufcs_aliases_parens_local_bindings_and_core_reexports() {
+    let cases = [
+        (
+            "qualified_ufcs",
+            "crates/uccd/src/worker.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn tick() { let _ = <RealClock as Clock>::now(&RealClock); }\n",
+        ),
+        (
+            "trait_alias_ufcs",
+            "crates/uccd/src/worker.rs",
+            "use ucc_hardware::traits::{Clock as C, RealClock};\npub fn tick() { let _ = C::now(&RealClock); }\n",
+        ),
+        (
+            "parenthesized_ref_arg",
+            "crates/uccd/src/worker.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn tick() { let _ = Clock::now((&RealClock)); }\n",
+        ),
+        (
+            "local_binding_method",
+            "crates/uccd/src/worker.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn tick() { let clk = RealClock; let _ = clk.now(); }\n",
+        ),
+    ];
+    for (label, rel_path, src) in cases {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(root, rel_path, src);
+        let rep = check_clock_hygiene(root);
+        assert!(
+            !rep.passed && !rep.violations.is_empty(),
+            "R2-001 case `{label}` must be rejected, got {rep:?}"
+        );
+    }
+
+    // Cross-file type alias `pub type SystemClock = RealClock;` used in deterministic core
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    seed_all_clock_targets_clean(root);
+    write_file(
+        root,
+        "crates/ucc-hardware/src/reexport.rs",
+        "pub type SystemClock = crate::traits::RealClock;\n",
+    );
+    write_file(
+        root,
+        "crates/ucc-daemon-core/src/uses_alias.rs",
+        "pub fn bad() { let _ = SystemClock; }\n",
+    );
+    let rep = check_clock_hygiene(root);
+    assert!(
+        !rep.passed
+            && rep
+                .violations
+                .iter()
+                .any(|v| v.file == "crates/ucc-daemon-core/src/uses_alias.rs"),
+        "cross-file RealClock alias in deterministic core must be rejected, got {rep:?}"
+    );
+}
+
+#[test]
+fn r2_003_no_sim_deps_discovers_root_package_in_non_virtual_tools_manifest() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    write_file(
+        root,
+        "tools/Cargo.toml",
+        "[package]\nname = \"ucc-root-sim-tool\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"sub\"]\n",
+    );
+    write_file(
+        root,
+        "tools/sub/Cargo.toml",
+        "[package]\nname = \"ucc-sub-sim-tool\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        root,
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"ucc-root-sim-tool\"\nversion = \"0.1.0\"\n",
+    );
+    let rep = check_no_sim_deps_in_prod_lock(root);
+    assert!(
+        !rep.passed
+            && rep
+                .violations
+                .iter()
+                .any(|v| v.crate_name == "ucc-root-sim-tool"),
+        "root [package] in tools/Cargo.toml must be forbidden in prod Cargo.lock, got {rep:?}"
     );
 }

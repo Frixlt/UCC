@@ -995,13 +995,19 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             st.applied.mode_reapply_pending = false;
             *st.transition_status = TransitionStatus::PartialDegraded;
         });
+        assert!(
+            !matches!(
+                facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Claimed(_)
+            ),
+            "arbiter ownership must not be Claimed before resume completes"
+        );
         let gate = Gate::new();
         let facade_h = Arc::clone(facade);
         let gate_h = Arc::clone(&gate);
         let holder = std::thread::spawn(move || {
-            facade_h.state_store().commit_transition(|st| {
+            facade_h.state_store().commit_transition(|_st| {
                 gate_h.arrive_and_wait();
-                st.observed.lifecycle = ucc_contracts::LifecycleState::Resuming;
             });
         });
         gate.wait_until_entered();
@@ -1014,7 +1020,30 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
                 true,
             )
         });
-        std::thread::sleep(Duration::from_millis(30));
+        // `try_mark_running_from_resume(true, ...)` increments `pending_degraded_starts` BEFORE
+        // calling `lifecycle.mark_running_from_resume`, which claims arbiter ownership BEFORE
+        // blocking on `state_store`'s writer lock (held by `holder`). Polling lock-free
+        // `arbiter().ownership()` deterministically confirms `pending_degraded_starts == 1`
+        // without risking a fixed-sleep deadlock.
+        let mut claimed = false;
+        for _ in 0..500 {
+            if matches!(
+                facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Claimed(_)
+            ) {
+                claimed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !claimed {
+            gate.release();
+            let _ = holder.join();
+            let _ = degraded_starter.join();
+            panic!(
+                "degraded_starter must claim arbiter ownership (pending_degraded_starts == 1) before blocking on state_store"
+            );
+        }
 
         // While degraded_starter is blocked on state_store writer_lock with pending_degraded_starts == 1,
         // commit_reconciled_temp_profile_with_pending_at_epoch checks snap_can_converge ->
@@ -1032,15 +1061,15 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         assert!(degraded_starter.join().unwrap());
     }
 
-    // E. try_mark_running rejects Resuming -> Running (R4-P2), and try_mark_running_from_resume
-    //    is blocked by LifecycleError::EcPoisoned after mark_resuming().
+    // E. try_mark_running rejects Resuming -> Running (R4-P2) before EC poisoning, and
+    //    try_mark_running_from_resume is blocked by LifecycleError::EcPoisoned after poisoning.
     {
         let rig = build_rig(true);
         let facade = rig.backend.facade();
         let _ = facade.suspend_with_platform(rig.platform.clone(), false);
         facade.mark_resuming();
-        poison_ec(&rig.backend);
         assert!(!facade.try_mark_running(false));
+        poison_ec(&rig.backend);
         assert!(!facade.try_mark_running_from_resume(
             false,
             ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified,

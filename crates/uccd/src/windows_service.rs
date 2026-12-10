@@ -269,7 +269,8 @@ impl PowerEventDispatcher {
                         let power_changed = std::mem::take(&mut state.power_status_changed);
                         let periodic_tick = now >= next_tick;
                         if periodic_tick {
-                            next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
+                            next_tick = (next_tick + PERIODIC_TICK_INTERVAL)
+                                .max(now + PERIODIC_TICK_INTERVAL);
                         }
                         if sleep_task.is_none() && !power_changed && !periodic_tick {
                             continue;
@@ -797,7 +798,8 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                     if *closed {
                         break;
                     }
-                    next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
+                    next_tick =
+                        (next_tick + PERIODIC_TICK_INTERVAL).max(now + PERIODIC_TICK_INTERVAL);
                 }
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if worker_backend.was_hardware_activated()

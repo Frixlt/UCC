@@ -18,6 +18,13 @@ pub(super) struct NvmlPowerCache {
     pub(super) cache_epoch: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NvmlApplyOutcome {
+    Applied(i32),
+    DeferredGpuSuspended,
+    Failed,
+}
+
 impl LiveUccdBackend {
     /// Lazily retries `NvmlWrapper::new` (`UCC-14`) after startup deferred initialization due
     /// to `NvmlError::GpuSuspended` (D3cold). Because `NvmlWrapper::new` runs
@@ -291,30 +298,39 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                if self.set_nvidia_power_offset_internal(offset) {
-                    self.nvml_ctgp_reapply_pending
-                        .store(false, Ordering::SeqCst);
-                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                } else {
-                    let failures = self
-                        .nvml_ctgp_reapply_failures
-                        .fetch_add(1, Ordering::SeqCst)
-                        .saturating_add(1);
-                    if failures >= 5 {
+                match self.set_nvidia_power_offset_internal_outcome(offset, false) {
+                    NvmlApplyOutcome::Applied(_) => {
                         self.nvml_ctgp_reapply_pending
                             .store(false, Ordering::SeqCst);
-                        tracing::warn!(
-                            offset,
-                            attempts = failures,
-                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
-                            failures
-                        );
-                    } else {
+                        self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                    }
+                    NvmlApplyOutcome::DeferredGpuSuspended => {
                         tracing::debug!(
                             offset,
-                            attempt = failures,
-                            "Deferred NVML cTGP offset reapply failed; will retry"
+                            "Deferred NVML cTGP offset reapply skipped while dGPU is suspended; will retry"
                         );
+                    }
+                    NvmlApplyOutcome::Failed => {
+                        let failures = self
+                            .nvml_ctgp_reapply_failures
+                            .fetch_add(1, Ordering::SeqCst)
+                            .saturating_add(1);
+                        if failures >= 5 {
+                            self.nvml_ctgp_reapply_pending
+                                .store(false, Ordering::SeqCst);
+                            tracing::warn!(
+                                offset,
+                                attempts = failures,
+                                "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
+                                failures
+                            );
+                        } else {
+                            tracing::debug!(
+                                offset,
+                                attempt = failures,
+                                "Deferred NVML cTGP offset reapply failed; will retry"
+                            );
+                        }
                     }
                 }
             }
@@ -477,6 +493,7 @@ impl LiveUccdBackend {
         true
     }
 
+    #[allow(dead_code)]
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {
         self.set_nvidia_power_offset_internal_checked(offset, false)
             .is_some()
@@ -491,6 +508,18 @@ impl LiveUccdBackend {
         offset: i32,
         allow_during_shutdown_rollback: bool,
     ) -> Option<i32> {
+        match self.set_nvidia_power_offset_internal_outcome(offset, allow_during_shutdown_rollback)
+        {
+            NvmlApplyOutcome::Applied(applied) => Some(applied),
+            NvmlApplyOutcome::DeferredGpuSuspended | NvmlApplyOutcome::Failed => None,
+        }
+    }
+
+    fn set_nvidia_power_offset_internal_outcome(
+        &self,
+        offset: i32,
+        allow_during_shutdown_rollback: bool,
+    ) -> NvmlApplyOutcome {
         let aborted = || {
             let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -504,7 +533,7 @@ impl LiveUccdBackend {
             || !self.capabilities.device.ctgp_supported
             || !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
         {
-            return None;
+            return NvmlApplyOutcome::Failed;
         }
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
@@ -512,7 +541,7 @@ impl LiveUccdBackend {
             if !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
                 || aborted()
             {
-                return None;
+                return NvmlApplyOutcome::Failed;
             }
             let prev_sysfs = self
                 .sysfs
@@ -531,7 +560,7 @@ impl LiveUccdBackend {
                     == Some(offset);
                 if readback_ok {
                     self.lock_mutex(&self.nvml_power_cache).power_offset = Some(offset);
-                    return Some(offset);
+                    return NvmlApplyOutcome::Applied(offset);
                 }
                 if let Some(prev) = prev_sysfs {
                     if prev != offset
@@ -544,19 +573,19 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            return None;
+            return NvmlApplyOutcome::Failed;
         }
 
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
             if self.is_ec_poisoned() {
-                return None;
+                return NvmlApplyOutcome::Failed;
             }
             if min_w > max_w {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
-                return None;
+                return NvmlApplyOutcome::Failed;
             }
             if !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset) || aborted() {
-                return None;
+                return NvmlApplyOutcome::Failed;
             }
             let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
             let clamped_offset = target_w - min_w;
@@ -572,7 +601,7 @@ impl LiveUccdBackend {
                 };
                 if verified {
                     self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
-                    return Some(clamped_offset);
+                    return NvmlApplyOutcome::Applied(clamped_offset);
                 }
                 if let Some(pw) = prev_w {
                     if !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -593,7 +622,7 @@ impl LiveUccdBackend {
                 error = ?res.err(),
                 "Platform cTGP write failed"
             );
-            return None;
+            return NvmlApplyOutcome::Failed;
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
@@ -619,7 +648,7 @@ impl LiveUccdBackend {
                     let baseline_w = {
                         let mut cache = self.lock_mutex(&self.nvml_power_cache);
                         if cache.cache_epoch != epoch_before {
-                            return None;
+                            return NvmlApplyOutcome::Failed;
                         }
                         if let Some((ref stored_bdf, val)) = cache.default_power_limit_w {
                             if stored_bdf == bdf {
@@ -639,57 +668,77 @@ impl LiveUccdBackend {
                     };
                     if let Some(base_w) = baseline_w {
                         if !base_w.is_finite() || base_w <= 0.0 {
-                            return None;
+                            return NvmlApplyOutcome::Failed;
                         }
                         let base_i64 = base_w.round() as i64;
-                        let target_w = base_i64.checked_add(i64::from(offset))?;
+                        let Some(target_w) = base_i64.checked_add(i64::from(offset)) else {
+                            return NvmlApplyOutcome::Failed;
+                        };
                         if target_w <= 0 {
-                            return None;
+                            return NvmlApplyOutcome::Failed;
                         }
-                        let target_mw_i64 = target_w.checked_mul(1000)?;
+                        let Some(target_mw_i64) = target_w.checked_mul(1000) else {
+                            return NvmlApplyOutcome::Failed;
+                        };
                         let Ok(target_mw) = u32::try_from(target_mw_i64) else {
-                            return None;
+                            return NvmlApplyOutcome::Failed;
                         };
                         if aborted() {
-                            return None;
+                            return NvmlApplyOutcome::Failed;
                         }
-                        let prev_mw = nvml.get_power_limit_by_bdf(bdf).ok().flatten();
+                        let prev_mw = match nvml.get_power_limit_by_bdf(bdf) {
+                            Ok(val) => val,
+                            Err(ucc_hardware::NvmlError::GpuSuspended) => {
+                                return NvmlApplyOutcome::DeferredGpuSuspended;
+                            }
+                            Err(_) => None,
+                        };
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let nv_res = nvml.set_power_limit_by_bdf(bdf, target_mw);
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                        if nv_res.is_ok() {
-                            let verified = match nvml.get_power_limit_by_bdf(bdf) {
-                                Ok(Some(actual_mw)) => {
-                                    (i64::from(actual_mw) - i64::from(target_mw)).abs() <= 500
+                        match nv_res {
+                            Ok(()) => {
+                                let verified = match nvml.get_power_limit_by_bdf(bdf) {
+                                    Ok(Some(actual_mw)) => {
+                                        (i64::from(actual_mw) - i64::from(target_mw)).abs() <= 500
+                                    }
+                                    Ok(None) => true,
+                                    Err(ucc_hardware::NvmlError::GpuSuspended) => {
+                                        return NvmlApplyOutcome::DeferredGpuSuspended;
+                                    }
+                                    Err(_) => false,
+                                };
+                                if verified {
+                                    let mut cache = self.lock_mutex(&self.nvml_power_cache);
+                                    if cache.cache_epoch == epoch_before {
+                                        cache.power_offset = Some(offset);
+                                    } else {
+                                        self.nvml_ctgp_reapply_pending
+                                            .store(true, Ordering::SeqCst);
+                                    }
+                                    return NvmlApplyOutcome::Applied(offset);
                                 }
-                                Ok(None) => true,
-                                Err(_) => false,
-                            };
-                            if verified {
-                                let mut cache = self.lock_mutex(&self.nvml_power_cache);
-                                if cache.cache_epoch == epoch_before {
-                                    cache.power_offset = Some(offset);
-                                } else {
-                                    self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
+                                if let Some(pmw) = prev_mw {
+                                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                    {
+                                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                        let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
+                                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                    }
                                 }
-                                return Some(offset);
                             }
-                            if let Some(pmw) = prev_mw {
-                                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                                {
-                                    self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                                    let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
-                                    self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                                }
+                            Err(ucc_hardware::NvmlError::GpuSuspended) => {
+                                return NvmlApplyOutcome::DeferredGpuSuspended;
                             }
+                            Err(_) => {}
                         }
                     }
                 }
             }
         }
 
-        None
+        NvmlApplyOutcome::Failed
     }
 
     pub(super) fn read_ctgp_baseline(&self) -> Option<i32> {

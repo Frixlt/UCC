@@ -764,15 +764,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         pathlib.Path(f"/boot/vmlinuz-{kver}"),
     ]
     vmlinuz = next((p for p in vmlinuz_candidates if p.exists()), vmlinuz_candidates[0])
-    wmi_candidates = [
-        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst"),
-        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst"),
-        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.xz"),
-        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.xz"),
-        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko"),
-        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko"),
-    ]
-    wmi_src = next((p for p in wmi_candidates if p.exists()), wmi_candidates[0])
+    wmi_src = resolve_wmi_module_path(kver)
     for p in (kdir, vmlinuz, wmi_src, ASL_PATH, PROBE_C_PATH):
         if not p.exists():
             raise RuntimeError(f"required path missing: {p}")
@@ -809,13 +801,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
 
         # 2. Decompress wmi.ko from matching host kernel package
         wmi_ko = workdir / "wmi.ko"
-        if wmi_src.suffix == ".zst":
-            wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_src)], timeout=60)
-        elif wmi_src.suffix == ".xz":
-            wmi_bytes = subprocess.check_output(["xz", "-dc", str(wmi_src)], timeout=60)
-        else:
-            wmi_bytes = wmi_src.read_bytes()
-        wmi_ko.write_bytes(wmi_bytes)
+        wmi_ko.write_bytes(decompress_kernel_module(wmi_src))
 
         # 3. Compile clean-room ACPI SSDT AML with iasl (wrap table header in workdir)
         asl_copy = workdir / "uwcc_vm_ssdt.asl"
@@ -1150,6 +1136,55 @@ def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def resolve_wmi_module_path(
+    kver: str,
+    module_roots: tuple[pathlib.Path, ...] | None = None,
+) -> pathlib.Path:
+    """Resolve host wmi.ko(.zst|.xz|.gz|) across Arch (platform/wmi) and Ubuntu/LTS (platform/x86)."""
+    roots = (
+        module_roots
+        if module_roots is not None
+        else (
+            pathlib.Path(f"/usr/lib/modules/{kver}"),
+            pathlib.Path(f"/lib/modules/{kver}"),
+        )
+    )
+    # 1. Prefer modules.dep when present so custom/distro layouts resolve accurately.
+    for root in roots:
+        dep_file = root / "modules.dep"
+        if dep_file.is_file():
+            try:
+                for line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    mod_rel = line.split(":", 1)[0].strip()
+                    if not mod_rel or ".." in pathlib.PurePosixPath(mod_rel).parts:
+                        continue
+                    name = pathlib.PurePosixPath(mod_rel).name
+                    if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
+                        cand = root / mod_rel
+                        if cand.exists():
+                            return cand
+            except OSError:
+                pass
+    # 2. Fallback to well-known platform/wmi and platform/x86 paths with all compression suffixes.
+    candidates: list[pathlib.Path] = []
+    for subdir in ("kernel/drivers/platform/wmi", "kernel/drivers/platform/x86"):
+        for suffix in (".zst", ".xz", ".gz", ""):
+            for root in roots:
+                candidates.append(root / subdir / f"wmi.ko{suffix}")
+    return next((p for p in candidates if p.exists()), candidates[0])
+
+
+def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
+    """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko)."""
+    if mod_path.suffix == ".zst":
+        return subprocess.check_output(["zstd", "-dc", str(mod_path)], timeout=60)
+    if mod_path.suffix == ".xz":
+        return subprocess.check_output(["xz", "-dc", str(mod_path)], timeout=60)
+    if mod_path.suffix == ".gz":
+        return gzip.decompress(mod_path.read_bytes())
+    return mod_path.read_bytes()
 
 
 def main() -> int:

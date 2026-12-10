@@ -3114,6 +3114,7 @@ impl UccdBackend for LiveUccdBackend {
         // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
         // ReadOnlyPreview, idempotency reservation/replay/conflict, lifecycle/ownership fencing,
         // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
+        let correlation_id = env.correlation_id;
         let mut applied_temp_hw = false;
         let mut deferred_delete_profile_reconcile = false;
         let mut deferred_watcher_mismatch_reconcile_power = false;
@@ -3131,7 +3132,7 @@ impl UccdBackend for LiveUccdBackend {
                 Err(err) => {
                     return ExecuteActionResponseDto {
                         contract_version: CONTRACT_VERSION,
-                        correlation_id: 0,
+                        correlation_id,
                         outcome: ActionOutcome::Rejected(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
                             format!("failed spawning action executor worker: {err}"),
@@ -3233,10 +3234,8 @@ impl UccdBackend for LiveUccdBackend {
                         self.facade.is_dbus_session_lease_admitted_with_epoch()
                             != Some(admitted_epoch)
                     }) {
-                    let (revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
-                    if revoked_leases {
-                        deferred_watcher_mismatch_reconcile_leases = true;
-                    }
+                    let (_revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
+                    deferred_watcher_mismatch_reconcile_leases = true;
                     if revoked_power {
                         deferred_watcher_mismatch_reconcile_power = true;
                     }
@@ -3252,7 +3251,7 @@ impl UccdBackend for LiveUccdBackend {
 
             handle.join().unwrap_or_else(|_| ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
-                correlation_id: 0,
+                correlation_id,
                 outcome: ActionOutcome::Rejected(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "action executor worker panicked",
@@ -3695,9 +3694,10 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        // R6-P2: Register D-Bus unique senders in `in_flight_session_calls` with an RAII guard
-        // BEFORE pinning the watcher epoch and acquiring arbiter/hardware locks so mid-flight
-        // disconnects and watcher ABA transitions fail closed.
+        // R6-P2: Register non-local senders (D-Bus unique and Named Pipe) in
+        // `in_flight_session_calls` with an RAII guard BEFORE pinning the watcher epoch and
+        // acquiring arbiter/hardware locks so mid-flight disconnects and watcher ABA transitions
+        // fail closed.
         struct InFlightPowerCallGuard<'a> {
             backend: &'a LiveUccdBackend,
             id: u64,
@@ -3710,9 +3710,9 @@ impl LiveUccdBackend {
                     .retain(|(entry_id, _, _)| *entry_id != self.id);
             }
         }
-        let in_flight_tracker = if is_dbus_unique {
+        let in_flight_tracker = if !sender.is_empty() && sender != "local" {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            if disconnected.seen.contains_key(sender) {
+            if is_dbus_unique && disconnected.seen.contains_key(sender) {
                 return false;
             }
             let id = disconnected.next_in_flight_id;
