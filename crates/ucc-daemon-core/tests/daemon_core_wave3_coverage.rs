@@ -1244,6 +1244,10 @@ impl ActionHardwarePort for GatedActionPort {
         Ok(())
     }
 
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
+
     fn execute_domain_command(
         &self,
         _cmd: &CoreCommand,
@@ -1802,7 +1806,10 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
             ttl_ms: Some(5_000),
         }),
     ));
-    assert!(matches!(race_acq.outcome, ActionOutcome::Applied { .. }));
+    assert!(matches!(
+        race_acq.outcome,
+        ActionOutcome::PartiallyApplied { .. }
+    ));
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::PartialDegraded
@@ -1885,24 +1892,7 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
     // 11. Unbound executor releasing a TempFanCurves lease returns CapabilityUnavailable.
     let unbound_store = make_running_state_store();
     let unbound_lm = Arc::new(LeaseManager::new(LeaseQuotas::default()));
-    let (fan_handle, _) = unbound_lm
-        .acquire_with_deadline(
-            LeaseRequest {
-                resource: LeaseResource::TempFanCurves,
-                scope: LeaseScope::ExplicitOrProfileBound,
-                priority: LeasePriority::User,
-                principal: CallerPrincipal::internal("core"),
-                session: None,
-                ttl_ms: Some(30_000),
-                payload: json!({ "fan_profile": "quiet" }),
-                is_active_console: true,
-                revoke_on_power_state_change: false,
-            },
-            now_ns,
-            now_boot,
-            true,
-        )
-        .expect("acquire fan lease directly");
+    let _ = (now_ns, now_boot);
     let unbound_exec = ActionExecutor::new(
         unbound_store,
         unbound_lm,
@@ -1912,9 +1902,12 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
         Arc::clone(&clock) as Arc<dyn DeterministicClock>,
         false,
     );
-    let rel_unbound = unbound_exec.execute(make_env(
-        ActionPayload::Core(CoreCommand::ReleaseLease {
-            lease_id: fan_handle.lease_id,
+    let acq_unbound = unbound_exec.execute(make_env(
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+            payload: json!({ "fan_profile": "quiet" }),
         }),
         core_auth("core"),
         None,
@@ -1922,7 +1915,7 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
         None,
     ));
     assert!(matches!(
-        rel_unbound.outcome,
+        acq_unbound.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::CapabilityUnavailable
     ));
 

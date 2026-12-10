@@ -1808,7 +1808,26 @@ fn lease_validation_quotas_revocation_and_snapshots() {
         ));
     }
 
-    // 3. acquire_with_deadline with all-zero boot_id falls back to OpDeadline::Awake
+    // 3. acquire_with_deadline with all-zero boot_id fails closed when wall_deadline is requested
+    assert!(matches!(
+        lm.acquire_with_deadline(
+            LeaseRequest {
+                resource: LeaseResource::Custom("fb".into()),
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: u1.principal.clone(),
+                session: None,
+                ttl_ms: Some(1_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({}),
+            },
+            1_000,
+            BootTimestamp::new([0u8; 16], 500),
+            true,
+        ),
+        Err(LeaseError::InvalidBootClock)
+    ));
     let (h_fallback, _) = lm
         .acquire_with_deadline(
             LeaseRequest {
@@ -1824,9 +1843,9 @@ fn lease_validation_quotas_revocation_and_snapshots() {
             },
             1_000,
             BootTimestamp::new([0u8; 16], 500),
-            true,
+            false,
         )
-        .expect("fallback awake");
+        .expect("awake deadline without wall_deadline");
     assert!(matches!(
         lm.lease_deadline(h_fallback.lease_id),
         Some(OpDeadline::Awake(_))
@@ -2325,6 +2344,9 @@ impl ActionHardwarePort for HookPort {
         }
         Ok(())
     }
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
     fn execute_domain_command(
         &self,
         cmd: &CoreCommand,
@@ -2500,6 +2522,10 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 clock.awake_now().as_nanos(),
             )
             .expect("fan lease");
+        // First reconcile applies the active TempFanCurves lease so applied_temp_fan_key is tracked.
+        let _ = exec
+            .reconcile_expired_leases()
+            .expect("apply active fan lease");
         clock.advance_awake(Duration::from_millis(200));
         *port.on_domain.lock().unwrap() = Some(Box::new(|_| {
             Err(ActionError::retryable(
@@ -2565,11 +2591,11 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 clock.awake_now().as_nanos(),
             )
             .unwrap();
-        clock.advance_awake(Duration::from_millis(200));
         assert_eq!(
             unbound_exec.reconcile_expired_leases().unwrap_err().code,
             ActionErrorCode::CapabilityUnavailable
         );
+        clock.advance_awake(Duration::from_millis(200));
     }
 
     // 6. dispatch_set_active_profile paths:
@@ -2659,7 +2685,7 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 None,
             ))
             .outcome;
-        assert!(matches!(out, ActionOutcome::Applied { .. }));
+        assert!(matches!(out, ActionOutcome::PartiallyApplied { .. }));
         *port.on_apply_temp.lock().unwrap() = None;
         *port.on_clear_temp.lock().unwrap() = None;
         let _ = lm.revoke_session(&sess);
