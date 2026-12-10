@@ -82,8 +82,7 @@ fn run_shutdown_worker_body(
             warn!(
                 "Timed out draining in-flight hardware operations during {context_label}; forcing EC handoff"
             );
-            backend.emergency_ec_handoff();
-            None
+            backend.emergency_ec_handoff_checked().err()
         } else {
             backend.shutdown_checked().err()
         };

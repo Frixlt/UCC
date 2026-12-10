@@ -485,7 +485,7 @@
 }
 ```
 
-Допустимые значения `mode`: `"Pulse (stays on)"`, `"Flash (stays off)"`, `"Rainbow"`, `"Police Strobe"`, `"Disco"`.
+Допустимые значения `mode`: `"Pulse (stays on)"`, `"Pulse (stays off)"`, `"Flash (stays off)"`, `"Rainbow"`, `"Police Strobe"`, `"Disco"`.
 Допустимые значения `color_mode`: `"Auto"` либо массив `[r, g, b]` (`0..=255`).
 
 ### 5.7. `PowerDeviceSettings` (`GetPowerDeviceSettingsJSON`, `SetPowerDeviceSettingsJSON`)

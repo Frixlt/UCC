@@ -651,7 +651,12 @@ impl Drop for BackendShutdownGuard<'_> {
             tracing::warn!(
                 "Windows service backend shutdown timed out waiting for in-flight hardware ops; running emergency EC handoff"
             );
-            self.backend.emergency_ec_handoff();
+            if let Err(err) = self.backend.emergency_ec_handoff_checked() {
+                tracing::error!(
+                    error = %err,
+                    "Windows service emergency EC handoff reported P0 hardware handoff failure"
+                );
+            }
         } else if let Err(err) = self.backend.shutdown_checked() {
             tracing::error!(
                 error = %err,
