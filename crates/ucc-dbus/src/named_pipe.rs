@@ -2614,31 +2614,31 @@ mod win32 {
         }
 
         /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] with
-        /// an explicit overlapped I/O timeout in milliseconds.
+        /// an explicit shared overlapped I/O timeout in milliseconds.
         pub fn call_with_timeout(
             &mut self,
             req: &IpcRequest,
             timeout_ms: u32,
         ) -> Result<IpcResponse, NamedPipeError> {
+            let clock = crate::clock::RealDbusClock;
             let timeout_ms = timeout_ms.max(1);
+            let deadline = clock.now() + Duration::from_millis(u64::from(timeout_ms));
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-            write_all_and_flush(
-                self.handle.as_raw(),
-                &wire,
-                true,
-                None,
-                timeout_ms,
-                &crate::clock::RealDbusClock,
-            )?;
+            write_all_and_flush(self.handle.as_raw(), &wire, true, None, timeout_ms, &clock)?;
+            let rem_ms = deadline.saturating_duration_since(clock.now()).as_millis();
+            if rem_ms == 0 {
+                return Err(NamedPipeError::Disconnected);
+            }
+            let read_timeout_ms = u32::try_from(rem_ms).unwrap_or(u32::MAX - 1);
             let Some(raw_resp) = read_framed_line(
                 self.handle.as_raw(),
                 &mut self.pending,
                 MAX_IPC_FRAME_BYTES,
                 true,
                 None,
-                timeout_ms,
-                &crate::clock::RealDbusClock,
+                read_timeout_ms,
+                &clock,
             )?
             else {
                 return Err(NamedPipeError::Disconnected);
