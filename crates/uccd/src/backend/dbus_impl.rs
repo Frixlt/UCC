@@ -1144,7 +1144,12 @@ impl UccdBackend for LiveUccdBackend {
                 // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
                 // profile switch that reconciled cleanly to the newer committed profile returns
                 // true rather than surfacing a spurious error to clients.
-                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
+                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
+                    if self.facade.needs_temp_fan_curves_reconcile() {
+                        self.notify_power_event();
+                    }
+                    return true;
+                }
                 ApplyOutcome::StaleRevision => continue,
                 ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }

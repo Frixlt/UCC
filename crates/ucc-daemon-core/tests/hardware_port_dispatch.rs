@@ -528,6 +528,7 @@ struct SelectiveFanHardwarePort {
     calls: Mutex<Vec<String>>,
     fail_set_active_profile: AtomicBool,
     fail_apply_fan_profiles: AtomicBool,
+    fail_revert_fan_profiles: AtomicBool,
     on_set_active_profile: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -608,6 +609,14 @@ impl ActionHardwarePort for SelectiveFanHardwarePort {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "injected ApplyFanProfiles failure",
+            ));
+        }
+        if matches!(cmd, CoreCommand::RevertFanProfiles)
+            && self.fail_revert_fan_profiles.load(Ordering::Acquire)
+        {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "injected RevertFanProfiles failure",
             ));
         }
         Ok(json!({ "dispatched": action_id }))
@@ -893,5 +902,79 @@ fn w13_set_active_profile_keeps_profile_bound_temp_fan_curves_intact_during_io()
     assert!(
         exec.get_active_leases_dto().leases.is_empty(),
         "ProfileBound TempFanCurves must be revoked after SetActiveProfile succeeds"
+    );
+}
+
+#[test]
+fn w14_set_active_profile_reverts_concurrent_profile_bound_temp_fan_lease_acquired_during_io() {
+    let (store, exec, port) = build_selective_executor();
+
+    // During SetActiveProfile I/O, a concurrent client acquires a ProfileBound TempFanCurves lease
+    // and writes its curves to hardware after SetActiveProfile. Post-switch reconciliation must
+    // detect the concurrent fan write and issue RevertFanProfiles instead of silently clearing the key.
+    let exec_hook = Arc::clone(&exec);
+    *port.on_set_active_profile.lock().unwrap() = Some(Box::new(move || {
+        let acq = exec_hook.execute(make_env(
+            77,
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(60_000),
+                payload: json!({ "fan_profiles_json": "[{\"name\":\"quiet\"}]" }),
+            },
+            PrivilegeLevel::ManageHardware,
+        ));
+        assert!(matches!(acq.outcome, ActionOutcome::Applied { .. }));
+    }));
+
+    let cooling_before = store.load().desired.revisions.cooling_gen;
+    let sw = exec.execute(make_env(
+        2,
+        CoreCommand::SetActiveProfile {
+            profile_id: "performance".to_string(),
+        },
+        PrivilegeLevel::ManageHardware,
+    ));
+    assert!(
+        matches!(sw.outcome, ActionOutcome::Applied { .. }),
+        "expected Applied after reverting concurrent ProfileBound fan lease, got {:?}",
+        sw.outcome
+    );
+    assert!(exec.get_active_leases_dto().leases.is_empty());
+    assert!(!exec.needs_temp_fan_curves_reconcile());
+    assert!(store.load().desired.revisions.cooling_gen > cooling_before);
+    assert_eq!(
+        port.calls(),
+        vec![
+            "domain:core.profile.set_active",
+            "domain:core.cooling.apply_fan_profiles",
+            "domain:core.cooling.revert_fan_profiles",
+        ]
+    );
+
+    // If RevertFanProfiles fails, SetActiveProfile must return PartiallyApplied + PartialDegraded
+    // and preserve needs_temp_fan_curves_reconcile() == true so background reconcile can recover.
+    port.clear_calls();
+    port.fail_revert_fan_profiles.store(true, Ordering::Release);
+    let sw_fail = exec.execute(make_env(
+        3,
+        CoreCommand::SetActiveProfile {
+            profile_id: "quiet".to_string(),
+        },
+        PrivilegeLevel::ManageHardware,
+    ));
+    assert!(
+        matches!(sw_fail.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "expected PartiallyApplied when concurrent-write RevertFanProfiles fails, got {:?}",
+        sw_fail.outcome
+    );
+    assert_eq!(
+        store.load().transition_status,
+        TransitionStatus::PartialDegraded
+    );
+    assert!(exec.get_active_leases_dto().leases.is_empty());
+    assert!(
+        exec.needs_temp_fan_curves_reconcile(),
+        "failed RevertFanProfiles must keep applied key dirty for recovery"
     );
 }
