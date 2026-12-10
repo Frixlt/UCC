@@ -1221,7 +1221,7 @@ impl ActionHardwarePort for GatedActionPort {
             entered.wait();
             release.wait();
         }
-        if let Some(err) = self.brightness_err.lock().unwrap().clone() {
+        if let Some(err) = self.brightness_err.lock().unwrap().take() {
             return Err(err);
         }
         Ok(())
@@ -1443,8 +1443,8 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
     release2.wait();
     let res_f = th_f.join().unwrap();
     assert!(matches!(res_f.outcome, ActionOutcome::Rejected(_)));
-    *port.brightness_err.lock().unwrap() = None;
-    let _res_g = th_g.join().unwrap();
+    let res_g = th_g.join().unwrap();
+    assert!(matches!(res_g.outcome, ActionOutcome::Applied { .. }));
 
     // 3. Sidecar temporary filename exhaustion in idempotency.rs sets durability_unknown = true.
     let dir = TempDir::new().expect("tempdir");

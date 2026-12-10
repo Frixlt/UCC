@@ -597,14 +597,16 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
     // without touching HidLighting, so call 1's HidLighting task observes the newer ec_phase_seq.
     {
         let ec1_entered = Arc::new(Barrier::new(2));
+        let ec1_release = Arc::new(Barrier::new(2));
         let ec1_e = Arc::clone(&ec1_entered);
+        let ec1_r = Arc::clone(&ec1_release);
         let ctrl1 = Arc::clone(&ctrl);
         let t1 = std::thread::spawn(move || {
             ctrl1.apply_lightbar(
                 400,
                 move || {
                     ec1_e.wait();
-                    std::thread::sleep(Duration::from_millis(20));
+                    ec1_r.wait();
                     Ok(())
                 },
                 || Ok(()),
@@ -615,10 +617,16 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
         let t2 = std::thread::spawn(move || {
             ctrl2.apply_lightbar(500, || Err("bump-only".into()), || Ok(()))
         });
+        for _ in 0..2000 {
+            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ec1_release.wait();
         let r1 = t1.join().expect("t1");
         let r2 = t2.join().expect("t2");
         assert_eq!(r2.unwrap_err(), "bump-only");
-        // Either r1 observed superseded phase inside HidLighting or completed before t2
         if let Err(e) = r1 {
             assert!(e.contains("superseded"), "unexpected err: {e}");
         }

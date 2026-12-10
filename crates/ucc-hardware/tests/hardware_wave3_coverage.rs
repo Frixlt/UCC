@@ -273,6 +273,10 @@ fn set_readonly(path: &Path, readonly: bool) {
 #[cfg(unix)]
 #[test]
 fn cpu_worker_rollback_paths_on_write_errors() {
+    // Under root (CAP_DAC_OVERRIDE), chmod 0o444 does not block writes.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     // 1. no_turbo write failure rolls back online cores
     {
         let tmp = TempDir::new().expect("tempdir");

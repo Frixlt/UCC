@@ -816,6 +816,10 @@ fn w15_02_no_turbo_without_explicit_freqs_detects_base_frequency_drift() {
 #[cfg(unix)]
 #[test]
 fn w15_03_cpufreq_boost_write_error_propagates_and_rolls_back_prev_boost() {
+    // Under root (CAP_DAC_OVERRIDE), chmod 0o444 does not block writes.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     use ucc_core::profile::UccProfile;
     use ucc_hardware::cpu::CpuWorker;

@@ -14,6 +14,22 @@ use crate::executor_helpers::{
 use crate::state::TransitionStatus;
 
 impl ActionExecutor {
+    fn commit_reconcile_profile_degraded(&self, applied_any: bool, now_ns: u64) {
+        if !applied_any {
+            self.mark_reconcile_partial_degraded();
+            return;
+        }
+        let mut active_id = String::new();
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            st.mark_reconcile_partial_degraded();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            active_id = st.desired.active_profile_id.clone();
+        });
+        self.publish_profile_applied(active_id, rev);
+    }
+
     /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain
     /// `profile_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
@@ -45,7 +61,7 @@ impl ActionExecutor {
             };
             if let Some(err) = pre_err {
                 if applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(true, now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -93,7 +109,7 @@ impl ActionExecutor {
                     "ActionHardwarePort is not bound on ActionExecutor",
                 );
                 if applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(true, now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -112,7 +128,7 @@ impl ActionExecutor {
             };
             if let Err(err) = io_res {
                 if degrade_on_error || applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(applied_any.is_some(), now_ns);
                 }
                 return if applied_any.is_some() && !degrade_on_error {
                     Ok(ReconcileProfileOutcome {
@@ -162,7 +178,7 @@ impl ActionExecutor {
             now_ns = post_io_now_ns;
             now_boot = post_io_now_boot;
         }
-        self.mark_reconcile_partial_degraded();
+        self.commit_reconcile_profile_degraded(applied_any.is_some(), now_ns);
         Ok(ReconcileProfileOutcome {
             applied: applied_any,
             degraded: true,
@@ -301,9 +317,12 @@ impl ActionExecutor {
             (Ok(()), false)
         };
         let did_any_io = matches!(&temp_res, Ok(Some(_))) || profile_switched || fan_did_io;
-        if (profile_degraded || fan_res.is_err()) && did_any_io {
+        if (profile_degraded || fan_res.is_err())
+            && did_any_io
+            && self.state_store.partial_degraded_epoch() == start_degrade_epoch
+        {
             self.mark_reconcile_partial_degraded();
-        } else if !profile_degraded && fan_res.is_ok() && did_any_io {
+        } else if !profile_degraded && fan_res.is_ok() {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
         (temp_res, fan_res)
@@ -344,10 +363,13 @@ impl ActionExecutor {
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
         let out = if has_remaining_fan_lease || concurrent_fan_write {
+            let pre_fan_epoch = self.state_store.partial_degraded_epoch();
             match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write, converge) {
                 Ok(out) => out,
                 Err(_) => {
-                    self.mark_reconcile_partial_degraded();
+                    if self.state_store.partial_degraded_epoch() == pre_fan_epoch {
+                        self.mark_reconcile_partial_degraded();
+                    }
                     FanReconcileOutcome {
                         degraded: true,
                         did_io: false,

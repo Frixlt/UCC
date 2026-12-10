@@ -22,12 +22,14 @@ pub(crate) fn arbiter_error_domain_health(
     }
 }
 
-pub(crate) fn degrade_transition_status(status: &mut TransitionStatus) {
+pub(crate) fn degrade_transition_status(status: &mut crate::state::TransitionStatusMut<'_>) {
     if matches!(
-        *status,
-        TransitionStatus::Converged | TransitionStatus::InProgress
+        **status,
+        TransitionStatus::Converged
+            | TransitionStatus::InProgress
+            | TransitionStatus::PartialDegraded
     ) {
-        *status = TransitionStatus::PartialDegraded;
+        **status = TransitionStatus::PartialDegraded;
     }
 }
 
@@ -79,7 +81,7 @@ pub(crate) fn commit_arbiter_error<F>(
             st.observed
                 .set_domain_health_preserving_poison(domain.as_str(), health);
         }
-        degrade_transition_status(st.transition_status);
+        degrade_transition_status(&mut st.transition_status);
         let floor = if health == HardwareHealth::Poisoned {
             u64::MAX
         } else {

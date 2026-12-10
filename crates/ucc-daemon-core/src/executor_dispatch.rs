@@ -546,9 +546,7 @@ impl ActionExecutor {
                 if committed_temp {
                     self.publish_profile_applied(temp_id.clone(), rev);
                 } else {
-                    let pre_reconcile_profile_gen =
-                        self.state_store.load().desired.revisions.profile_gen;
-                    let rec_res = self.reconcile_temp_profile_io_locked(
+                    let _ = self.reconcile_temp_profile_io_locked(
                         post_ns,
                         post_boot,
                         true,
@@ -556,18 +554,12 @@ impl ActionExecutor {
                         Some(temp_id.clone()),
                         None,
                     );
-                    if rec_res.is_err()
-                        || self.state_store.load().desired.revisions.profile_gen
-                            == pre_reconcile_profile_gen
-                    {
-                        let (bump_rev, _) = self.state_store.commit_transition(|st| {
-                            st.desired.revisions.profile_gen =
-                                st.desired.revisions.profile_gen.saturating_add(1);
-                        });
-                        self.publish_profile_applied(temp_id.clone(), bump_rev);
-                    }
                 }
-                self.mark_reconcile_partial_degraded();
+                let _ = self.state_store.commit_transition(|st| {
+                    if *st.transition_status != crate::state::TransitionStatus::Unknown {
+                        *st.transition_status = crate::state::TransitionStatus::PartialDegraded;
+                    }
+                });
                 drop(_profile_io);
                 let _ = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
@@ -627,7 +619,6 @@ impl ActionExecutor {
                 ) {
                     Err(_) => {
                         reconcile_failed = true;
-                        self.mark_reconcile_partial_degraded();
                     }
                     Ok(rec_out) if rec_out.degraded => reconcile_failed = true,
                     Ok(_) => {}

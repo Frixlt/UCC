@@ -523,12 +523,37 @@ impl<T: Clone> DerefMut for LazyArcMut<T> {
     }
 }
 
+/// Deref-tracking mutable wrapper around `TransitionStatus` inside `StateTransition`.
+/// Records whenever a caller explicitly obtains `&mut TransitionStatus` so `StateStore`
+/// distinguishes explicit non-reconcile `PartialDegraded` writes from untouched state.
+pub struct TransitionStatusMut<'a> {
+    value: &'a mut TransitionStatus,
+    written: &'a mut bool,
+}
+
+impl Deref for TransitionStatusMut<'_> {
+    type Target = TransitionStatus;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.value
+    }
+}
+
+impl DerefMut for TransitionStatusMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.written = true;
+        self.value
+    }
+}
+
 /// Mutable view passed to `StateStore::commit_transition` for atomic Read-Your-Writes.
 pub struct StateTransition<'a> {
     pub desired: LazyArcMut<DesiredState>,
     pub applied: LazyArcMut<AppliedState>,
     pub observed: LazyArcMut<ObservedState>,
-    pub transition_status: &'a mut TransitionStatus,
+    pub transition_status: TransitionStatusMut<'a>,
     unknown_outcome_epoch: u64,
     unknown_outcome_marked: bool,
     reconcile_partial_degraded: bool,
@@ -679,13 +704,17 @@ impl StateStore {
         let prev_applied = Arc::clone(&current.applied);
         let prev_observed = Arc::clone(&current.observed);
         let mut transition_status = current.transition_status;
+        let mut transition_status_written = false;
         drop(current);
 
         let mut tx = StateTransition {
             desired: LazyArcMut::new(Arc::clone(&prev_desired)),
             applied: LazyArcMut::new(Arc::clone(&prev_applied)),
             observed: LazyArcMut::new(Arc::clone(&prev_observed)),
-            transition_status: &mut transition_status,
+            transition_status: TransitionStatusMut {
+                value: &mut transition_status,
+                written: &mut transition_status_written,
+            },
             unknown_outcome_epoch: prev_unknown_epoch,
             unknown_outcome_marked: false,
             reconcile_partial_degraded: false,
@@ -741,21 +770,21 @@ impl StateStore {
         };
         if tx_reconcile_degraded {
             self.partial_degraded_epoch.fetch_add(1, Ordering::Release);
-            if transition_status == TransitionStatus::PartialDegraded
-                && prev_transition_status != TransitionStatus::PartialDegraded
-            {
+            if transition_status != TransitionStatus::PartialDegraded {
+                self.partial_degraded_by_reconcile
+                    .store(false, Ordering::Release);
+            } else if prev_transition_status != TransitionStatus::PartialDegraded {
                 self.partial_degraded_by_reconcile
                     .store(true, Ordering::Release);
             }
         } else if transition_status == TransitionStatus::PartialDegraded
-            && prev_transition_status != TransitionStatus::PartialDegraded
+            && (prev_transition_status != TransitionStatus::PartialDegraded
+                || transition_status_written)
         {
             self.partial_degraded_epoch.fetch_add(1, Ordering::Release);
             self.partial_degraded_by_reconcile
                 .store(false, Ordering::Release);
-        } else if transition_status != TransitionStatus::PartialDegraded
-            && prev_transition_status == TransitionStatus::PartialDegraded
-        {
+        } else if transition_status != TransitionStatus::PartialDegraded {
             self.partial_degraded_by_reconcile
                 .store(false, Ordering::Release);
         }
