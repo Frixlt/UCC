@@ -976,9 +976,17 @@ impl LightbarController {
 
     /// Re-applies currently stored configuration (e.g. retry after transient hardware I/O error).
     pub fn apply_current(&mut self) -> Result<(), LightingError> {
-        self.last_written_brightness = None;
-        self.last_written_color = None;
+        // W23-01: Disarm active front/lid-logo animations before re-applying idle state,
+        // matching configure(), on_resume(), shutdown(), and set_power_mode().
+        self.animating = false;
+        self.anim_started = None;
+        self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
         self.lid_logo_last_written_color = None;
+        self.lid_logo_consecutive_anim_errors = 0;
+        self.last_written_color = None;
+        self.last_written_brightness = None;
+        self.consecutive_anim_errors = 0;
         if self.config.managed {
             self.discover();
             self.flush_pending_lid_logo_off()?;
@@ -2963,6 +2971,40 @@ mod tests {
         assert_eq!(
             transport.lid_logo_writes.lock().unwrap().as_slice(),
             &[(false, RgbColor::BLACK, 0)]
+        );
+
+        // 13. W23-01: apply_current() disarms active front/lid-logo animations before re-applying idle state.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "notify_enabled": true,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 180 }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "brightness_val": 120
+            }
+        }))
+        .unwrap();
+        ctrl.trigger_notification().unwrap();
+        assert!(ctrl.animating);
+        assert!(ctrl.lid_logo_animating);
+        transport.lid_logo_writes.lock().unwrap().clear();
+        ctrl.apply_current().unwrap();
+        assert!(!ctrl.animating);
+        assert!(ctrl.anim_started.is_none());
+        assert!(!ctrl.lid_logo_animating);
+        assert!(ctrl.lid_logo_anim_started.is_none());
+        assert_eq!(ctrl.consecutive_anim_errors, 0);
+        assert_eq!(ctrl.lid_logo_consecutive_anim_errors, 0);
+        assert!(
+            !transport.lid_logo_writes.lock().unwrap().is_empty(),
+            "apply_current() must re-apply lid logo idle state once animation is disarmed"
         );
     }
 }
