@@ -1510,12 +1510,17 @@ mod dbus_and_auth_tests {
         let conn_clone = caller_conn.clone();
         let unique_clone = unique.clone();
         let entered = Arc::clone(&check_entered);
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
         let handle = tokio::spawn(async move {
             let a = PolkitAuthorizer::new();
             a.check_auth(&conn_clone, Some(&unique_clone), AuthAction::Read)
                 .await
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("in-flight Polkit check must enter CheckAuthorization");
         handle.abort();
         let _ = handle.await;
 
@@ -1563,12 +1568,17 @@ mod dbus_and_auth_tests {
         let conn_clone = caller_conn.clone();
         let unique_clone = unique.clone();
         let entered = Arc::clone(&check_entered);
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
         let handle = tokio::spawn(async move {
             let a = PolkitAuthorizer::new();
             a.check_auth(&conn_clone, Some(&unique_clone), AuthAction::Read)
                 .await
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("in-flight Polkit check must enter CheckAuthorization");
         handle.abort();
         let _ = handle.await;
 
@@ -1672,6 +1682,7 @@ mod dbus_and_auth_tests {
         action_gate: Arc<tokio::sync::Notify>,
         action_released: AtomicBool,
         revoked_senders: Mutex<Vec<String>>,
+        executed_actions: Mutex<Vec<(String, String)>>,
         lightbar_calls: AtomicUsize,
         dgpu_d0_calls: AtomicUsize,
         wc_auto_calls: AtomicUsize,
@@ -1686,6 +1697,7 @@ mod dbus_and_auth_tests {
                 action_gate: Arc::new(tokio::sync::Notify::new()),
                 action_released: AtomicBool::new(false),
                 revoked_senders: Mutex::new(Vec::new()),
+                executed_actions: Mutex::new(Vec::new()),
                 lightbar_calls: AtomicUsize::new(0),
                 dgpu_d0_calls: AtomicUsize::new(0),
                 wc_auto_calls: AtomicUsize::new(0),
@@ -1704,7 +1716,9 @@ mod dbus_and_auth_tests {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if !self.action_released.load(Ordering::SeqCst) {
-                        let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                        tokio::time::timeout(Duration::from_secs(3), notified)
+                            .await
+                            .expect("InterfaceCoverageBackend action_gate must be released before timeout");
                     }
                 }
             });
@@ -1765,14 +1779,18 @@ mod dbus_and_auth_tests {
 
         fn execute_action_json_with_deadline(
             &self,
-            _request_json: &str,
-            _caller_id: &str,
+            request_json: &str,
+            caller_id: &str,
             _caller_uid: Option<u32>,
             _granted_privilege: ucc_contracts::PrivilegeLevel,
             _is_named_pipe: bool,
             _deadline: Option<Instant>,
             _remaining_budget: Option<Duration>,
         ) -> String {
+            self.executed_actions
+                .lock()
+                .unwrap()
+                .push((caller_id.to_string(), request_json.to_string()));
             if self.panic_on_action.load(Ordering::SeqCst) {
                 panic!("simulated worker panic");
             }
@@ -2262,12 +2280,17 @@ mod dbus_and_auth_tests {
             .unwrap();
 
         let entered = Arc::clone(&backend.action_entered);
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
         let h_reg = tokio::spawn(async move {
             let _ = eph1_proxy
                 .register_power_request("app1", "gaming", "performance")
                 .await;
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("RegisterPowerRequest must enter blocking backend");
         // Drop ephemeral1 connection while RegisterPowerRequest is blocked in backend!
         h_reg.abort();
         drop(ephemeral1);
@@ -2320,10 +2343,15 @@ mod dbus_and_auth_tests {
             None,
         );
         let entered2 = Arc::clone(&backend.action_entered);
+        let entered2_fut = entered2.notified();
+        tokio::pin!(entered2_fut);
+        entered2_fut.as_mut().enable();
         let h_lease = tokio::spawn(async move {
             let _ = eph2_proxy.execute_action_json(&lease_req).await;
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), entered2.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), entered2_fut)
+            .await
+            .expect("SessionBound ExecuteActionJSON must enter blocking backend");
         h_lease.abort();
         drop(ephemeral2);
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2382,6 +2410,11 @@ mod dbus_and_auth_tests {
     struct SlowCancelPolkitAuthority {
         check_entered: Arc<tokio::sync::Notify>,
         cancel_entered: Arc<tokio::sync::Notify>,
+        check_calls: Arc<AtomicUsize>,
+        cancel_calls: Arc<AtomicUsize>,
+        received_cancel_ids: Arc<Mutex<Vec<String>>>,
+        cancelled_ids: Arc<Mutex<Vec<String>>>,
+        allow_immediately: Arc<AtomicBool>,
     }
 
     #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
@@ -2392,17 +2425,27 @@ mod dbus_and_auth_tests {
             _action_id: String,
             _details: HashMap<String, String>,
             _flags: u32,
-            _cancellation_id: String,
+            cancellation_id: String,
         ) -> zbus::fdo::Result<(bool, bool, HashMap<String, String>)> {
+            self.check_calls.fetch_add(1, Ordering::SeqCst);
+            self.received_cancel_ids
+                .lock()
+                .unwrap()
+                .push(cancellation_id);
             self.check_entered.notify_waiters();
+            if self.allow_immediately.load(Ordering::SeqCst) {
+                return Ok((true, false, HashMap::new()));
+            }
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok((false, false, HashMap::new()))
         }
 
         async fn cancel_check_authorization(
             &self,
-            _cancellation_id: String,
+            cancellation_id: String,
         ) -> zbus::fdo::Result<()> {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            self.cancelled_ids.lock().unwrap().push(cancellation_id);
             self.cancel_entered.notify_waiters();
             tokio::time::sleep(Duration::from_secs(3)).await;
             Ok(())
@@ -2414,6 +2457,11 @@ mod dbus_and_auth_tests {
         let daemon = PrivateDbusDaemon::spawn();
         let check_entered = Arc::new(tokio::sync::Notify::new());
         let cancel_entered = Arc::new(tokio::sync::Notify::new());
+        let check_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let received_cancel_ids = Arc::new(Mutex::new(Vec::new()));
+        let cancelled_ids = Arc::new(Mutex::new(Vec::new()));
+        let allow_immediately = Arc::new(AtomicBool::new(false));
 
         let _auth_conn = Builder::address(daemon.address.as_str())
             .unwrap()
@@ -2424,6 +2472,11 @@ mod dbus_and_auth_tests {
                 SlowCancelPolkitAuthority {
                     check_entered: Arc::clone(&check_entered),
                     cancel_entered: Arc::clone(&cancel_entered),
+                    check_calls: Arc::clone(&check_calls),
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    received_cancel_ids: Arc::clone(&received_cancel_ids),
+                    cancelled_ids: Arc::clone(&cancelled_ids),
+                    allow_immediately: Arc::clone(&allow_immediately),
                 },
             )
             .unwrap()
@@ -2440,19 +2493,71 @@ mod dbus_and_auth_tests {
 
         let c_clone = caller_conn.clone();
         let u_clone = unique.clone();
-        let entered = Arc::clone(&check_entered);
+        let check_fut = check_entered.notified();
+        tokio::pin!(check_fut);
+        check_fut.as_mut().enable();
+        let cancel_fut = cancel_entered.notified();
+        tokio::pin!(cancel_fut);
+        cancel_fut.as_mut().enable();
         let handle = tokio::spawn(async move {
             let auth = PolkitAuthorizer::new();
             auth.check_auth(&c_clone, Some(&u_clone), AuthAction::Read)
                 .await
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), check_fut)
+            .await
+            .expect("Polkit CheckAuthorization must be invoked before aborting");
+        assert_eq!(
+            check_calls.load(Ordering::SeqCst),
+            1,
+            "expected exactly one CheckAuthorization call before abort"
+        );
         handle.abort();
         let _ = handle.await;
 
         // Wait for cancel_check_authorization to be invoked and hit its 2s timeout (auth.rs 899-901).
-        let _ = tokio::time::timeout(Duration::from_secs(2), cancel_entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), cancel_fut)
+            .await
+            .expect("PolkitCancelGuard drop must invoke CancelCheckAuthorization");
+        assert_eq!(
+            cancel_calls.load(Ordering::SeqCst),
+            1,
+            "expected exactly one CancelCheckAuthorization call on drop"
+        );
+        {
+            let received = received_cancel_ids.lock().unwrap();
+            let cancelled = cancelled_ids.lock().unwrap();
+            assert_eq!(received.len(), 1);
+            assert!(
+                !received[0].is_empty(),
+                "CheckAuthorization must pass a non-empty cancellation_id"
+            );
+            assert_eq!(
+                *cancelled, *received,
+                "CancelCheckAuthorization must receive the matching cancellation_id"
+            );
+        }
+
+        // Allow the 2s cancel timeout to elapse and invalidate the cached Polkit proxy,
+        // then verify a subsequent check rebuilds the proxy and succeeds.
         tokio::time::sleep(Duration::from_millis(2_150)).await;
+        allow_immediately.store(true, Ordering::SeqCst);
+        let auth = PolkitAuthorizer::new();
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(2),
+            auth.check_auth(&caller_conn, Some(&unique), AuthAction::Read),
+        )
+        .await
+        .expect("subsequent Polkit check after proxy invalidation must not hang");
+        assert!(
+            recovered,
+            "PolkitAuthorizer must recover and allow after cancel-timeout proxy invalidation"
+        );
+        assert_eq!(
+            check_calls.load(Ordering::SeqCst),
+            2,
+            "second CheckAuthorization call must succeed over the rebuilt Polkit proxy"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2549,7 +2654,9 @@ mod dbus_and_auth_tests {
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         if !released.load(Ordering::SeqCst) {
-                            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                            tokio::time::timeout(Duration::from_secs(2), notified)
+                                .await
+                                .expect("GatedAuthorizer gate must be released before timeout");
                         }
                     }
                 }
@@ -2566,6 +2673,7 @@ mod dbus_and_auth_tests {
         let auth_entered = Arc::new(tokio::sync::Notify::new());
         let auth_gate = Arc::new(tokio::sync::Notify::new());
         let auth_released = Arc::new(AtomicBool::new(false));
+        let backend_pre = Arc::new(InterfaceCoverageBackend::new());
         let bus_pre = unique_bus_name("pre_disc");
         let _srv_pre = Builder::address(daemon.address.as_str())
             .unwrap()
@@ -2574,7 +2682,7 @@ mod dbus_and_auth_tests {
             .serve_at(
                 DBUS_PATH,
                 UccdInterface::new_with_backend_authorizer(
-                    Arc::new(InterfaceCoverageBackend::new()),
+                    Arc::clone(&backend_pre),
                     Arc::new(GatedAuthorizer {
                         entered: Arc::clone(&auth_entered),
                         gate: Arc::clone(&auth_gate),
@@ -2592,6 +2700,7 @@ mod dbus_and_auth_tests {
             .build()
             .await
             .unwrap();
+        let eph_pre_sender = eph_pre.unique_name().unwrap().as_str().to_string();
         let proxy_pre = UccdProxy::builder(&eph_pre)
             .destination(bus_pre)
             .unwrap()
@@ -2609,16 +2718,28 @@ mod dbus_and_auth_tests {
             },
             None,
         );
+        let auth_entered_fut = auth_entered.notified();
+        tokio::pin!(auth_entered_fut);
+        auth_entered_fut.as_mut().enable();
         let h_pre = tokio::spawn(async move {
             let _ = proxy_pre.execute_action_json(&lease_req).await;
         });
-        let _ = tokio::time::timeout(Duration::from_secs(2), auth_entered.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), auth_entered_fut)
+            .await
+            .expect("GatedAuthorizer must enter Control auth for eph_pre");
         h_pre.abort();
         drop(eph_pre);
         tokio::time::sleep(Duration::from_millis(50)).await;
         auth_released.store(true, Ordering::SeqCst);
         auth_gate.notify_waiters();
         tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let executed_pre = backend_pre.executed_actions.lock().unwrap();
+            assert!(
+                executed_pre.is_empty(),
+                "TempProfile SessionBound lease for disconnected caller {eph_pre_sender} must NOT reach backend, got {executed_pre:?}"
+            );
+        }
 
         // Part 2: Caller queues > 25ms behind saturated Display lane, disconnects, and lane releases ->
         // hits acquire_lane_permit liveness check with deadline (230-255) and without deadline (266-268).
@@ -2658,14 +2779,18 @@ mod dbus_and_auth_tests {
 
             let disp_req =
                 make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
+            let action_entered_fut = backend.action_entered.notified();
+            tokio::pin!(action_entered_fut);
+            action_entered_fut.as_mut().enable();
             let mut blockers = Vec::new();
             for _ in 0..4 {
                 let p = holder_proxy.clone();
                 let r = disp_req.clone();
                 blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
             }
-            let _ = tokio::time::timeout(Duration::from_secs(2), backend.action_entered.notified())
-                .await;
+            tokio::time::timeout(Duration::from_secs(2), action_entered_fut)
+                .await
+                .expect("Display lane blocker must enter backend");
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Ephemeral caller queues on the saturated Display lane, waits > 35ms, then disconnects.
@@ -2674,6 +2799,7 @@ mod dbus_and_auth_tests {
                 .build()
                 .await
                 .unwrap();
+            let eph_q_sender = eph_q.unique_name().unwrap().as_str().to_string();
             let eph_proxy = UccdProxy::builder(&eph_q)
                 .destination(bus_q)
                 .unwrap()
@@ -2698,9 +2824,27 @@ mod dbus_and_auth_tests {
             backend.action_released.store(true, Ordering::SeqCst);
             backend.action_gate.notify_waiters();
             for h in blockers {
-                let _ = h.await;
+                let res = h
+                    .await
+                    .expect("blocker task must not panic")
+                    .expect("active holder Display-lane RPC must succeed");
+                assert!(!res.is_empty());
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
+            {
+                let executed = backend.executed_actions.lock().unwrap();
+                assert_eq!(
+                    executed.len(),
+                    4,
+                    "only the 4 active holder requests should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
+                );
+                assert!(
+                    !executed.iter().any(|(caller, req)| {
+                        caller == &eph_q_sender || req.contains(r#""percent":60"#)
+                    }),
+                    "SetDisplayBrightness(60) from disconnected caller {eph_q_sender} must NOT reach backend (with_deadline={with_deadline:?})"
+                );
+            }
         }
     }
 }

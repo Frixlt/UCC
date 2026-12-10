@@ -1139,11 +1139,32 @@ where
         }
     };
     #[cfg(not(unix))]
-    let (status, interrupted_code) = tokio::select! {
-        res = child.wait() => (res, None),
-        _ = tokio::signal::ctrl_c() => {
-            let _ = child.start_kill();
-            (child.wait().await, Some(130))
+    let (status, interrupted_code) = {
+        let mut keepalive = tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first keepalive fires after 120s.
+        keepalive.tick().await;
+        let mut keepalive_active = active_client.is_some();
+        loop {
+            tokio::select! {
+                res = child.wait() => break (res, None),
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = child.start_kill();
+                    break (child.wait().await, Some(130));
+                }
+                _ = keepalive.tick(), if keepalive_active => {
+                    if let Some((client, _, profile_id)) = active_client.as_ref() {
+                        if let Err(err) = client.keepalive_session_lease().await {
+                            keepalive_active = false;
+                            crate::format::write_stderr_line(&format!(
+                                "Warning: temporary profile lease for '{profile_id}' may have been revoked early (daemon connection lost during keepalive: {err})"
+                            ));
+                        }
+                    } else {
+                        keepalive_active = false;
+                    }
+                }
+            }
         }
     };
 

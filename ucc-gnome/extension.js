@@ -736,12 +736,18 @@ class UccIndicator extends PanelMenu.Button {
             this._wcLedSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._wcLedReqSeq = (this._wcLedReqSeq ?? 0) + 1);
-            const ok = val
-                ? await this._client.setWaterCoolerLEDColor(
-                    this._state.wcLedR, this._state.wcLedG,
-                    this._state.wcLedB, this._state.wcLedMode,
-                )
-                : await this._client.turnOffWaterCoolerLED();
+            this._beginWrite('wcLed');
+            let ok = false;
+            try {
+                ok = val
+                    ? await this._client.setWaterCoolerLEDColor(
+                        this._state.wcLedR, this._state.wcLedG,
+                        this._state.wcLedB, this._state.wcLedMode,
+                    )
+                    : await this._client.turnOffWaterCoolerLED();
+            } finally {
+                this._endWrite('wcLed', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcLedReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.wcLedEnabled = resolved;
@@ -972,6 +978,10 @@ class UccIndicator extends PanelMenu.Button {
         const next = (this._inFlightWrites?.get(key) ?? 0) - 1;
         if (next > 0) this._inFlightWrites?.set(key, next);
         else this._inFlightWrites?.delete(key);
+    }
+
+    _isWriteActive(key) {
+        return (this._inFlightWrites?.get(key) ?? 0) > 0;
     }
 
     // One outstanding read batch per category; never block the Shell main loop.
@@ -1297,7 +1307,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _pollSlowState() {
         if (!this._capabilitiesLoaded) this._loadCapabilities();
-        if (!this._profilesLoaded && this._activeTab === 'profile') this._loadProfiles();
+        if (!this._profilesLoaded && !this._pendingReads.has('profiles') && this._activeTab === 'profile') this._loadProfiles();
         if (this._pendingReads.has('slow')) {
             if (!this._destroyed && this._client.connected) {
                 this._slowPollQueued = true;
@@ -1314,6 +1324,7 @@ class UccIndicator extends PanelMenu.Button {
         const startWcEnableSeq = this._wcEnableReqSeq ?? 0;
         const startWcFanSeq = this._wcFanReqSeq ?? 0;
         const startWcPumpSeq = this._wcPumpReqSeq ?? 0;
+        const startWcLedSeq = this._wcLedReqSeq ?? 0;
         const wcSupported = this._state.waterCoolerSupported !== false;
         const hardwareVisible = !this._activeTab || this._activeTab === 'hardware';
         const profileVisible = !this._activeTab || this._activeTab === 'profile';
@@ -1462,6 +1473,14 @@ class UccIndicator extends PanelMenu.Button {
                     !(this._inFlightWrites?.get('wcPump') > 0)) {
                     s.wcPumpVoltageCode = wcPump;
                     if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
+                }
+                if (startWcLedSeq === (this._wcLedReqSeq ?? 0) &&
+                    !this._isWriteActive('wcLed') &&
+                    this._wcLedSwitch &&
+                    this._wcLedSwitch.checked !== Boolean(s.wcLedEnabled)) {
+                    const ledEnabled = Boolean(s.wcLedEnabled);
+                    this._wcLedSwitch.checked = ledEnabled;
+                    this._wcLedSwitch.label = ledEnabled ? 'ON' : 'OFF';
                 }
             }
         });

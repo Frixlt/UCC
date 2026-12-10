@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +62,23 @@ impl DbusDaemonGuard {
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
         Self { child, address }
+    }
+}
+
+struct PidGuard(PathBuf);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.0) {
+            if let Ok(raw) = text.trim().parse::<i32>() {
+                if raw > 1 {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(raw),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -276,24 +294,28 @@ impl MockUccd {
 
 struct MockUPower {
     lid_is_closed: Arc<StdMutex<bool>>,
+    reads: Arc<AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl MockUPower {
     #[zbus(property)]
     async fn lid_is_closed(&self) -> bool {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         *self.lid_is_closed.lock().unwrap()
     }
 }
 
 struct MockLogin1 {
     lid_closed: Arc<StdMutex<bool>>,
+    reads: Arc<AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogin1 {
     #[zbus(property)]
     async fn lid_closed(&self) -> bool {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         *self.lid_closed.lock().unwrap()
     }
 }
@@ -398,11 +420,14 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
 
     let fake_bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
+    let monitor_pid_file = tmp.path().join("dbus-monitor.pid");
+    let _monitor_guard = PidGuard(monitor_pid_file.clone());
     let fake_monitor = fake_bin_dir.join("dbus-monitor");
     fs::write(
         &fake_monitor,
         format!(
-            "#!/bin/sh\nexec tail -f -n +1 \"{}\"\n",
+            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -f -n +1 \"{}\"\n",
+            monitor_pid_file.display(),
             feed_path.display()
         ),
     )
@@ -609,6 +634,11 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(
+        uccd_state.lock().unwrap().lightbar_notify_calls.len() >= 5,
+        "timed out waiting for 5th TriggerLightbarNotification call (got {})",
+        uccd_state.lock().unwrap().lightbar_notify_calls.len()
+    );
 
     // Exit cleanly via SIGINT
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
@@ -778,6 +808,7 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
 
     // 1. Register UPower FIRST (login1 absent) so session agent subscribes to UPower LidIsClosed.
     let upower_lid = Arc::new(StdMutex::new(false));
+    let upower_reads = Arc::new(AtomicUsize::new(0));
     let upower_conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .name("org.freedesktop.UPower")
@@ -786,6 +817,7 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
             "/org/freedesktop/UPower",
             MockUPower {
                 lid_is_closed: Arc::clone(&upower_lid),
+                reads: Arc::clone(&upower_reads),
             },
         )
         .unwrap()
@@ -813,16 +845,36 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait for initial UPower LidIsClosed seed read from the agent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while upower_reads.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        upower_reads.load(Ordering::SeqCst) > 0,
+        "timed out waiting for initial UPower LidIsClosed read"
+    );
 
     // Emit UPower LidIsClosed property changes (false -> seeds, true -> schedules lid check).
+    let reads_before_false = upower_reads.load(Ordering::SeqCst);
     upower_iface
         .get()
         .await
         .lid_is_closed_changed(upower_iface.signal_emitter())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while upower_reads.load(Ordering::SeqCst) <= reads_before_false
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        upower_reads.load(Ordering::SeqCst) > reads_before_false,
+        "UPower LidIsClosed=false signal must be read/emitted"
+    );
+
+    let reads_before_true = upower_reads.load(Ordering::SeqCst);
     *upower_lid.lock().unwrap() = true;
     upower_iface
         .get()
@@ -830,10 +882,21 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
         .lid_is_closed_changed(upower_iface.signal_emitter())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while upower_reads.load(Ordering::SeqCst) <= reads_before_true
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        upower_reads.load(Ordering::SeqCst) > reads_before_true,
+        "UPower LidIsClosed=true signal must be read/emitted"
+    );
 
-    // 2. Now register login1 and emit LidClosed property change -> activates login1 and deactivates UPower.
+    // 2. Now register login1 and wait for the agent to discover it and read LidClosed,
+    //    then emit LidClosed property change -> activates login1 and deactivates UPower.
     let login1_lid = Arc::new(StdMutex::new(false));
+    let login1_reads = Arc::new(AtomicUsize::new(0));
     let login1_conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .name("org.freedesktop.login1")
@@ -842,6 +905,7 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
             "/org/freedesktop/login1",
             MockLogin1 {
                 lid_closed: Arc::clone(&login1_lid),
+                reads: Arc::clone(&login1_reads),
             },
         )
         .unwrap()
@@ -854,8 +918,16 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
         .await
         .unwrap();
 
-    // Give reconnect timer a moment if needed, then emit LidClosed change.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while login1_reads.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        login1_reads.load(Ordering::SeqCst) > 0,
+        "timed out waiting for agent to discover login1 and read LidClosed"
+    );
+
+    let login1_reads_before = login1_reads.load(Ordering::SeqCst);
     *login1_lid.lock().unwrap() = true;
     login1_iface
         .get()
@@ -863,7 +935,16 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
         .lid_closed_changed(login1_iface.signal_emitter())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while login1_reads.load(Ordering::SeqCst) <= login1_reads_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        login1_reads.load(Ordering::SeqCst) > login1_reads_before,
+        "login1 LidClosed=true property change must increment login1 reads"
+    );
 
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();

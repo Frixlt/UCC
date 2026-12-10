@@ -863,12 +863,30 @@ pub fn merge_tcc(
         }
     }
 
+    let merged_value = Value::Object(result_map);
+    let mut validation_value = merged_value.clone();
+    if let Some(Value::Object(profiles_map)) = validation_value.get_mut("profiles") {
+        for (key, prof_val) in profiles_map.iter_mut() {
+            if let Some(prof_obj) = prof_val.as_object_mut() {
+                prof_obj
+                    .entry("id".to_string())
+                    .or_insert_with(|| Value::String(key.clone()));
+                prof_obj
+                    .entry("name".to_string())
+                    .or_insert_with(|| Value::String(key.clone()));
+            }
+        }
+    }
+    let parsed: crate::UccSettings = serde_json::from_value(validation_value)
+        .map_err(|e| ConfigError::Validation(format!("Invalid merged TCC settings: {e}")))?;
+    crate::ConfigManager::validate_settings(&parsed)?;
+
     let report = json!({
         "profiles": Value::Object(report_profiles),
         "runtimeCooling": "UCC filtering, hysteresis and critical-temperature overrides",
     });
 
-    Ok((Value::Object(result_map), report))
+    Ok((merged_value, report))
 }
 
 fn parse_merge_tcc_threshold(
@@ -1040,7 +1058,7 @@ fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError>
 fn parse_curve_coord(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| {
         v.as_f64()
-            .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
             .map(|f| f.round() as i64)
     })
 }

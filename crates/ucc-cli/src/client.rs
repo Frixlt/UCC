@@ -645,6 +645,11 @@ pub type CliProxy = UccdProxy<'static>;
 #[cfg(windows)]
 pub type CliProxy = crate::win_ipc::Win32IpcProxy;
 
+const _: () = assert!(
+    CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL.as_secs() * 2
+        < ucc_dbus::DEFAULT_CONNECTION_TIMEOUT.as_secs()
+);
+
 pub struct CliClient {
     #[cfg(not(windows))]
     _conn: Connection,
@@ -889,9 +894,39 @@ impl CliClient {
         })
     }
 
+    /// Periodic keepalive interval (`120s`) for long-lived `SessionBound` temporary profile
+    /// leases over Windows Named Pipes, synchronized below
+    /// `ucc_dbus::DEFAULT_CONNECTION_TIMEOUT` (`300s`) (`R1-01`).
+    pub const SESSION_LEASE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(120);
+
     /// Access the typed daemon proxy (`UccdProxy` on Unix, `Win32IpcProxy` on Windows).
     pub fn proxy(&self) -> &CliProxy {
         &self.proxy
+    }
+
+    /// Sends a lightweight read-RPC keepalive over the existing active daemon connection without
+    /// opening a new connection (`R1-01`), refreshing `last_activity_at` on `NamedPipeServer`.
+    #[cfg(windows)]
+    pub async fn keepalive_session_lease(&self) -> Result<(), String> {
+        match with_rpc_timeout(self.proxy().keepalive_active_connection()).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let (_, msg) = classify_rpc_error(&err, "Session keepalive failed");
+                Err(msg)
+            }
+        }
+    }
+
+    /// Sends a lightweight read-RPC keepalive over the active daemon connection (`R1-01`).
+    #[cfg(not(windows))]
+    pub async fn keepalive_session_lease(&self) -> Result<(), String> {
+        match with_rpc_timeout(self.proxy().get_power_state()).await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let (_, msg) = classify_rpc_error(&err, "Session keepalive failed");
+                Err(msg)
+            }
+        }
     }
 
     /// Acquire a `SessionBound` `TempProfile` lease via M16 `ExecuteActionJSON` (with optional
@@ -904,11 +939,9 @@ impl CliClient {
         json_mode: bool,
     ) -> Result<TempProfileLeaseHandle, i32> {
         self.ensure_writable(json_mode)?;
-        let ttl_ms = ttl.and_then(|d| {
-            let ms = u64::try_from(d.as_millis()).ok()?;
-            (1..=ucc_contracts::MAX_LEASE_TTL_MS)
-                .contains(&ms)
-                .then_some(ms)
+        let ttl_ms = ttl.map(|d| {
+            let ms = u64::try_from(d.as_millis()).unwrap_or(ucc_contracts::MAX_LEASE_TTL_MS);
+            ms.clamp(1, ucc_contracts::MAX_LEASE_TTL_MS)
         });
         let req = ucc_contracts::ActionRequest {
             id: ucc_contracts::ActionId::new("core.profile.set_temp"),

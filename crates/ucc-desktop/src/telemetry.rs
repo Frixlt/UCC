@@ -26,6 +26,7 @@ impl Drop for DirGuard {
 }
 
 const MAX_SAMPLED_PROCESSES: usize = 512;
+const MAX_TELEMETRY_READ_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
@@ -91,10 +92,20 @@ impl SessionReader {
         Self { paths }
     }
 
+    fn open_telemetry_file(path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+        }
+        opts.open(path)
+    }
+
     pub fn read_trimmed(path: &Path) -> String {
-        let Ok(mut s) = fs::read_to_string(path) else {
-            return String::new();
-        };
+        let mut s = String::new();
+        Self::read_trimmed_into(path, &mut s);
         let end = s.trim_end().len();
         s.truncate(end);
         let start = s.len() - s.trim_start().len();
@@ -106,10 +117,14 @@ impl SessionReader {
 
     fn read_trimmed_into<'a>(path: &Path, buf: &'a mut String) -> &'a str {
         buf.clear();
-        let Ok(mut file) = fs::File::open(path) else {
+        let Ok(file) = Self::open_telemetry_file(path) else {
             return "";
         };
-        if file.read_to_string(buf).is_err() {
+        if file
+            .take(MAX_TELEMETRY_READ_BYTES)
+            .read_to_string(buf)
+            .is_err()
+        {
             buf.clear();
             return "";
         }
@@ -624,5 +639,32 @@ mod tests {
         let summary = battery_summary(&active_snap);
         assert!(summary.contains("BAT0: 85%"));
         assert!(summary.contains("BAT1: 90%"));
+    }
+
+    #[test]
+    fn desk02_read_trimmed_caps_at_64kib_and_does_not_block_on_fifo() {
+        let root = TempDirGuard::new("bounded_nonblock");
+
+        // 1. File larger than 64 KiB must be capped at 64 KiB.
+        let big_path = root.path().join("big_telemetry.txt");
+        let big_data = "x".repeat(96 * 1024);
+        fs::write(&big_path, &big_data).unwrap();
+        let trimmed = SessionReader::read_trimmed(&big_path);
+        assert_eq!(trimmed.len(), 64 * 1024);
+
+        // 2. FIFO with no writer must return immediately without blocking.
+        #[cfg(unix)]
+        {
+            let fifo_path = root.path().join("telemetry.fifo");
+            nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let started = std::time::Instant::now();
+            let fifo_out = SessionReader::read_trimmed(&fifo_path);
+            assert!(fifo_out.is_empty());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "reading FIFO blocked unexpectedly: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

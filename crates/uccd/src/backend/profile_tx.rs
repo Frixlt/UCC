@@ -3189,6 +3189,9 @@ impl LiveUccdBackend {
     }
 
     fn sync_saved_profile_wc_flag(&self, wc_on: bool, prev_enabled: bool) {
+        if self.facade.is_profile_journal_blocked() {
+            return;
+        }
         let mut new_enabled = prev_enabled;
         let committed = self.update_settings_with_commit(
             |s| {
@@ -3196,6 +3199,9 @@ impl LiveUccdBackend {
                 Some(())
             },
             || {
+                if self.facade.is_profile_journal_blocked() {
+                    return;
+                }
                 self.water_cooler_user_disabled
                     .store(!wc_on, Ordering::SeqCst);
                 new_enabled = if self.water_cooler_available.load(Ordering::SeqCst) {
@@ -3206,7 +3212,10 @@ impl LiveUccdBackend {
                 };
             },
         );
-        if committed.is_some() && new_enabled != prev_enabled {
+        if committed.is_some()
+            && !self.facade.is_profile_journal_blocked()
+            && new_enabled != prev_enabled
+        {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if new_enabled { "enabled" } else { "disabled" }.to_string(),
             });

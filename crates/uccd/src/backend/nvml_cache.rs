@@ -345,6 +345,16 @@ impl LiveUccdBackend {
                     baselines.clear();
                 }
             }
+            drop(_reconcile_guard);
+            if !restored {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
             return false;
         }
         let updated = {

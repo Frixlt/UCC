@@ -628,6 +628,11 @@ impl SessionState {
                 .await;
             return;
         };
+        if RefreshAdvisor::apply_command_candidates(self.backend, &plan).is_empty() {
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
+            return;
+        }
         let key = (plan.output.clone(), plan.target_mode.clone());
         if self.last_notified_refresh.as_ref() == Some(&key) {
             return;
@@ -3347,6 +3352,66 @@ mod tests {
                 .join("ucc-session-agent.lock")
                 .exists(),
             "lock file must be created in verified private per-UID fallback dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_02_empty_apply_candidates_invalidates_pending_refresh_without_notifying() {
+        use crate::{RefreshAdvisor, RefreshBackend, SessionState};
+
+        let drm_dir = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "outputs": [{
+                "name": "eDP-1",
+                "connected": true,
+                "enabled": true,
+                "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "size": { "width": 2560, "height": 1600 }, "refreshRate": 165.0 },
+                    { "id": "2", "size": { "width": 2560, "height": 1600 }, "refreshRate": 60.0 }
+                ]
+            }]
+        });
+
+        let expected_plan = RefreshAdvisor::plan(&cfg, "bat", drm_dir.path(), 60)
+            .expect("config must produce a refresh plan");
+        assert!(
+            RefreshAdvisor::apply_command_candidates(RefreshBackend::Unsupported, &expected_plan)
+                .is_empty(),
+            "Unsupported backend must produce no apply command candidates"
+        );
+
+        let mut state = SessionState {
+            backend: RefreshBackend::Unsupported,
+            drm_root: drm_dir.path().to_path_buf(),
+            policy_source: "bat".to_string(),
+            policy_mode: Some("bat".to_string()),
+            lightbar_notify: None,
+            requested_hz: 60,
+            pending_refresh: Some((42, expected_plan.clone())),
+            last_notified_refresh: Some((
+                expected_plan.output.clone(),
+                expected_plan.target_mode.clone(),
+            )),
+            refresh_task: None,
+            refresh_gen: 0,
+            refresh_queued: false,
+            lid_task: None,
+            lid_gen: 0,
+            lid_cmd_task: None,
+        };
+
+        state
+            .apply_compositor_config_for_refresh(Some(cfg), None, None)
+            .await;
+
+        assert!(
+            state.pending_refresh.is_none(),
+            "pending_refresh must be invalidated when no apply candidates exist"
+        );
+        assert!(
+            state.last_notified_refresh.is_none(),
+            "last_notified_refresh must be cleared when no apply candidates exist"
         );
     }
 }

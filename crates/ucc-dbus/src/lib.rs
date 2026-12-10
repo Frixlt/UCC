@@ -35,7 +35,7 @@ pub use ipc::{
 pub use named_pipe::{
     MockNamedPipeConnection, MockNamedPipeTransport, NamedPipeConnection, NamedPipeError,
     NamedPipeServer, NamedPipeTransport, PipeAce, PipeAclError, PipeAclPolicy, ServerStats,
-    WINDOWS_PIPE_SDDL,
+    DEFAULT_CONNECTION_TIMEOUT, WINDOWS_PIPE_SDDL,
 };
 #[cfg(windows)]
 pub use named_pipe::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedPipeTransport};

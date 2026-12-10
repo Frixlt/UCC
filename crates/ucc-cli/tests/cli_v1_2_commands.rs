@@ -867,3 +867,28 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
         ));
     }
 }
+
+#[test]
+fn r10_a2_03_profile_duration_limit_aligned_with_max_lease_ttl() {
+    assert_eq!(
+        ucc_cli::cli::MAX_PROFILE_DURATION_SECS,
+        ucc_contracts::MAX_LEASE_TTL_MS / 1_000,
+        "MAX_PROFILE_DURATION_SECS must match ucc_contracts::MAX_LEASE_TTL_MS (24h)"
+    );
+    assert_eq!(
+        parse_duration_arg("24h").expect("24h must be accepted"),
+        Duration::from_secs(86_400)
+    );
+    assert_eq!(
+        parse_duration_arg("86400").expect("86400s must be accepted"),
+        Duration::from_secs(86_400)
+    );
+    for over in ["24h1s", "25h", "86401", "86400001ms"] {
+        let err = parse_duration_arg(over)
+            .expect_err(&format!("duration '{over}' exceeding 24h must be rejected"));
+        assert!(
+            err.contains("exceeds maximum"),
+            "unexpected error for '{over}': {err}"
+        );
+    }
+}

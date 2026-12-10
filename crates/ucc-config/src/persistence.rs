@@ -1344,10 +1344,15 @@ fn write_atomic_with_gate_inner(
                     }
                 }
             }
-            Err(ConfigError::PermissionDenied(msg)) => {
-                return Err(ConfigError::PermissionDenied(msg));
+            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    path = %target_path.display(),
+                    error = %err,
+                    "Existing target exceeds maximum config size; skipping backup rotation"
+                );
             }
-            Err(_) => {}
+            Err(err) => return Err(err),
         }
 
         check_parent_and_target(parent, target_path)?;

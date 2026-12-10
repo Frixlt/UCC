@@ -637,7 +637,7 @@ impl ConfigManager {
         fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
             v.as_i64().or_else(|| {
                 v.as_f64()
-                    .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+                    .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
                     .map(|f| f.round() as i64)
             })
         }

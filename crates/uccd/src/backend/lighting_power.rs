@@ -1591,7 +1591,8 @@ impl LiveUccdBackend {
         // #58 / W-R3 P1-6..P1-8: Hold `lightbar_ctrl` across merge, hardware apply, and
         // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
         // never observe an unpersisted failed state, and preserve all omitted fields.
-        let (actual_json, my_seq) = {
+        let mut rollback_failed = false;
+        let Some((actual_json, my_seq)) = ({
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -1654,6 +1655,7 @@ impl LiveUccdBackend {
                     let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                     let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
                     if let Err(err) = lb.configure(&rollback_json) {
+                        rollback_failed = true;
                         tracing::warn!(
                             error = %err,
                             "Lightbar hardware rollback failed after settings persistence error"
@@ -1666,9 +1668,21 @@ impl LiveUccdBackend {
                     lb.restore_config_preserving_error(prev_cfg);
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }
-                return false;
+                None
+            } else {
+                Some((lb.settings_json().to_string(), my_seq))
             }
-            (lb.settings_json().to_string(), my_seq)
+        }) else {
+            if rollback_failed {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
+            return false;
         };
         if self.facade.is_profile_journal_blocked() {
             return false;

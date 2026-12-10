@@ -154,13 +154,31 @@ impl SettingsManager {
         }
 
         // customFanProfiles
-        if let Some(fps) = parsed.get("customFanProfiles").and_then(|v| v.as_object()) {
-            for (k, v) in fps {
-                validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
-                settings
-                    .custom_fan_profiles
-                    .insert(k.clone(), v.to_string());
+        match parsed.get("customFanProfiles") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(fps)) => {
+                for (k, v) in fps {
+                    validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
+                    settings
+                        .custom_fan_profiles
+                        .insert(k.clone(), v.to_string());
+                }
             }
+            Some(serde_json::Value::Array(arr)) => {
+                for v in arr {
+                    let obj = v.as_object()?;
+                    let id = obj
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    validate_legacy_fan_profile_pump_safety(id, v, 0).ok()?;
+                    settings
+                        .custom_fan_profiles
+                        .insert(id.to_string(), v.to_string());
+                }
+            }
+            Some(_) => return None,
         }
 
         // booleans
@@ -677,6 +695,84 @@ fn validate_legacy_fan_profile_pump_safety(
             } else {
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conf01_parse_settings_json_handles_custom_fan_profiles_array_and_rejects_invalid() {
+        let mgr = SettingsManager::new("/nonexistent/settings");
+
+        // None and null are skipped cleanly.
+        let parsed_null = mgr
+            .parse_settings_json(r#"{"customFanProfiles": null}"#)
+            .expect("null customFanProfiles should be skipped");
+        assert!(parsed_null.custom_fan_profiles.is_empty());
+
+        // Array with valid entries extracts non-empty id and validates pump safety.
+        let parsed_arr = mgr
+            .parse_settings_json(
+                r#"{
+                    "customFanProfiles": [
+                        {
+                            "id": "fan-arr-1",
+                            "name": "Quiet Array",
+                            "json": {
+                                "manualPumpVoltage": 2,
+                                "tablePump": [{"temp": 40, "speed": 1}, {"temp": 70, "speed": 3}]
+                            }
+                        }
+                    ]
+                }"#,
+            )
+            .expect("valid customFanProfiles array should parse");
+        assert!(parsed_arr.custom_fan_profiles.contains_key("fan-arr-1"));
+
+        // Array with unsafe V12 pump voltage (1) or speed (>3) must be rejected.
+        assert!(mgr
+            .parse_settings_json(
+                r#"{
+                    "customFanProfiles": [
+                        {"id": "unsafe-v12", "json": {"manualPumpVoltage": 1}}
+                    ]
+                }"#,
+            )
+            .is_none());
+        assert!(mgr
+            .parse_settings_json(
+                r#"{
+                    "customFanProfiles": [
+                        {"id": "unsafe-pump", "json": {"tablePump": [{"temp": 50, "speed": 4}]}}
+                    ]
+                }"#,
+            )
+            .is_none());
+
+        // Array with missing/empty id or non-object element must be rejected.
+        assert!(mgr
+            .parse_settings_json(r#"{"customFanProfiles": [{"id": "   ", "json": {}}]}"#)
+            .is_none());
+        assert!(mgr
+            .parse_settings_json(r#"{"customFanProfiles": [{"json": {}}]}"#)
+            .is_none());
+        assert!(mgr
+            .parse_settings_json(r#"{"customFanProfiles": ["not-an-object"]}"#)
+            .is_none());
+
+        // Non-object / non-array / non-null types must be rejected.
+        for bad in [
+            r#"{"customFanProfiles": 42}"#,
+            r#"{"customFanProfiles": "legacy"}"#,
+            r#"{"customFanProfiles": true}"#,
+        ] {
+            assert!(
+                mgr.parse_settings_json(bad).is_none(),
+                "expected None for {bad}"
+            );
         }
     }
 }

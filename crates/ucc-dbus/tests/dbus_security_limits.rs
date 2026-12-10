@@ -38,7 +38,9 @@ impl UccdBackend for BlockingWebcamBackend {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                    tokio::time::timeout(Duration::from_secs(3), notified)
+                        .await
+                        .expect("BlockingWebcamBackend gate must be released before timeout");
                 }
             }
         });
@@ -474,7 +476,9 @@ impl MockScopedPolkitAuthority {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                    tokio::time::timeout(Duration::from_secs(2), notified)
+                        .await
+                        .expect("MockScopedPolkitAuthority gate must be released before timeout");
                 }
             }
             self.in_flight_for_gated.fetch_sub(1, Ordering::SeqCst);
@@ -809,7 +813,11 @@ impl UccdBackend for LaneIsolationBackend {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                    tokio::time::timeout(Duration::from_secs(3), notified)
+                        .await
+                        .expect(
+                            "LaneIsolationBackend charging gate must be released before timeout",
+                        );
                 }
             }
         });

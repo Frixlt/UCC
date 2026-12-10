@@ -1001,7 +1001,22 @@ impl DaemonRuntime {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let snap = tel_backend.poll_telemetry_once();
                                 let cpu_temp = snap.cpu.temp_c;
-                                let gpu_temp = snap.igpu.as_ref().and_then(|g| g.temp_c);
+                                let igpu_temp = snap
+                                    .igpu
+                                    .as_ref()
+                                    .and_then(|g| g.temp_c)
+                                    .filter(|t| t.is_finite());
+                                let dgpu_temp = snap
+                                    .dgpu
+                                    .as_ref()
+                                    .and_then(|g| g.temp_c)
+                                    .filter(|t| t.is_finite());
+                                let gpu_temp = match (igpu_temp, dgpu_temp) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (Some(a), None) => Some(a),
+                                    (None, Some(b)) => Some(b),
+                                    (None, None) => None,
+                                };
                                 if cpu_temp.is_some() || gpu_temp.is_some() {
                                     tel_backend
                                         .facade()

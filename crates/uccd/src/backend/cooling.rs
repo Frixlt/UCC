@@ -997,6 +997,7 @@ impl LiveUccdBackend {
             }
             tick.fallback_auto = true;
         });
+        let mut recovered = false;
         if thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
             && self.thermal_watchdog_fenced.load(Ordering::SeqCst)
         {
@@ -1008,7 +1009,7 @@ impl LiveUccdBackend {
                 && !self.facade.is_manual_thermal_override_blocked()
             {
                 let lifecycle = self.facade.state_store().load().observed.lifecycle;
-                let recovered = match lifecycle {
+                recovered = match lifecycle {
                     ucc_contracts::LifecycleState::Resuming => {
                         let safety_check =
                             if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
@@ -1032,6 +1033,9 @@ impl LiveUccdBackend {
                     self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                 }
             }
+        }
+        if recovered {
+            self.notify_power_event();
         }
         if matches!(
             thermal_safety,
@@ -1180,14 +1184,20 @@ impl LiveUccdBackend {
             apply_ctrl(&mut ctrl)
         };
         if !ok {
-            let _ = self.persist_active_profile_and_settings(
+            if !self.persist_active_profile_and_settings(
                 |_| {},
                 |prof| {
                     prof.fan.auto_control_wc = prev_fan.auto_control_wc;
                     prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
                     prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
                 },
-            );
+            ) {
+                tracing::error!(
+                    "Failed to roll back persisted water cooler manual settings after hardware apply failure"
+                );
+                self.set_mode_reapply_pending(true);
+                self.facade.mark_journal_durability_unknown();
+            }
             return false;
         }
         let updated = {
@@ -2108,6 +2118,9 @@ impl LiveUccdBackend {
         };
         if should_tick {
             let _ = self.tick_fans_once();
+        }
+        if self.facade.needs_temp_fan_curves_reconcile() {
+            self.notify_power_event();
         }
         !self.facade.is_profile_journal_blocked()
     }

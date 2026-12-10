@@ -867,7 +867,9 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
         .await
         .expect("start uwcc runtime");
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), wmi_16_notify.notified()).await;
+        tokio::time::timeout(Duration::from_secs(2), wmi_16_notify.notified())
+            .await
+            .expect("timed out waiting for 16 WMI events to be polled");
         rt.shutdown(Duration::from_secs(2)).await;
         assert!(
             h.platform.wmi_polled_count.load(Ordering::SeqCst) >= 16,
@@ -1285,12 +1287,13 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
                     && !trimmed.eq_ignore_ascii_case("false")
             })
         };
-        // Stock Ubuntu 24.04 CI runners restrict unprivileged userns via
-        // `kernel.apparmor_restrict_unprivileged_userns=1`, so strict failure is gated on
-        // explicit `UCC_REQUIRE_USERNS_TESTS=1` rather than generic `CI=1`.
+        // Fail loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS=1`)
+        // or whenever `UCC_REQUIRE_USERNS_TESTS=1` is set; locally without either flag, skip safely.
+        let require_userns = env_truthy("UCC_REQUIRE_USERNS_TESTS")
+            || (env_truthy("CI") && !env_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"));
         assert!(
-            !env_truthy("UCC_REQUIRE_USERNS_TESTS"),
-            "unprivileged user/mount namespace probe failed under UCC_REQUIRE_USERNS_TESTS=1"
+            !require_userns,
+            "unprivileged user/mount namespace probe failed (required under CI=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
         );
         eprintln!(
             "skipping ucc-sleep namespace e2e test: unprivileged user/mount namespace unavailable"

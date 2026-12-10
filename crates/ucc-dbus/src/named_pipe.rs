@@ -249,6 +249,17 @@ pub enum NamedPipeError {
     Shutdown,
 }
 
+impl NamedPipeError {
+    /// Returns `true` when an error from [`NamedPipeTransport::accept_with_shutdown`] is fatal
+    /// and must stop [`NamedPipeServer::run_until_shutdown`] immediately (`R1-02`).
+    ///
+    /// Configuration/ACL failures (`InvalidAcl`) and explicit shutdown (`Shutdown`) are fatal,
+    /// whereas transient per-connection I/O failures (`Io`, `Disconnected`, etc.) are recoverable.
+    pub fn is_fatal_accept_error(&self) -> bool {
+        matches!(self, Self::InvalidAcl(_) | Self::Shutdown)
+    }
+}
+
 /// Windows Mandatory Integrity Level RIDs for Named Pipe client authorization (`R10-A2-001`).
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000_0000;
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
@@ -1149,17 +1160,49 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             self.privileged_reserved_workers,
             self.max_connections_per_unprivileged_client,
         );
+        const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+        const ACCEPT_ERROR_BACKOFF_SLICE: Duration = Duration::from_millis(10);
+        const MAX_CONSECUTIVE_ACCEPT_ERRORS: usize = 64;
+
         let mut accept_err: Option<NamedPipeError> = None;
+        let mut consecutive_accept_errors: usize = 0;
 
         std::thread::scope(|scope| {
             while !self.is_shutdown() {
                 let conn = match self.transport.accept_with_shutdown(&self.shutdown) {
-                    Ok(Some(c)) => c,
+                    Ok(Some(c)) => {
+                        consecutive_accept_errors = 0;
+                        c
+                    }
                     Ok(None) => break,
                     Err(err) => {
-                        accept_err = Some(err);
-                        self.request_shutdown();
-                        break;
+                        if err.is_fatal_accept_error() {
+                            accept_err = Some(err);
+                            self.request_shutdown();
+                            break;
+                        }
+                        consecutive_accept_errors += 1;
+                        if consecutive_accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                            tracing::error!(
+                                "Named Pipe accept_with_shutdown failed {consecutive_accept_errors} consecutive times; shutting down server: {err}"
+                            );
+                            accept_err = Some(err);
+                            self.request_shutdown();
+                            break;
+                        }
+                        tracing::warn!(
+                            "Transient Named Pipe accept_with_shutdown error ({consecutive_accept_errors}/{MAX_CONSECUTIVE_ACCEPT_ERRORS}); retrying after {:?}: {err}",
+                            ACCEPT_ERROR_BACKOFF
+                        );
+                        let mut slept = Duration::ZERO;
+                        while slept < ACCEPT_ERROR_BACKOFF && !self.is_shutdown() {
+                            let step = ACCEPT_ERROR_BACKOFF
+                                .saturating_sub(slept)
+                                .min(ACCEPT_ERROR_BACKOFF_SLICE);
+                            std::thread::sleep(step);
+                            slept += step;
+                        }
+                        continue;
                     }
                 };
                 let pre_caller = conn.pre_read_caller_identity();
@@ -2755,7 +2798,7 @@ mod win32 {
                         }
                     }
                 }
-                if err == ERROR_NO_DATA {
+                if err == ERROR_NO_DATA || err == ERROR_BROKEN_PIPE {
                     unsafe {
                         DisconnectNamedPipe(handle.as_raw());
                     }
