@@ -4,9 +4,9 @@
 
 ---
 
-## 1. Карта крейтов и ключевые точки входа (`v1.1.3`)
+## 1. Карта крейтов и ключевые точки входа (`v1.2.0`)
 
-Проект разделён на 12 Rust-крейтов в корневом `Cargo.toml` (`version = "1.1.3"`, `edition = "2021"`, MSRV `rust-version = "1.89"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`), ядерный драйвер `kernel/uwcc-rs` (`no_std` Rust + C ACPI shim) и переходный автономный C++20/Qt6 клиент `ucc-gui` (`ADR-01`, запланирован к замене на Rust/Slint по `ADR-14` к `v2.0.0 GA`).
+Проект разделён на 12 Rust-крейтов в корневом `Cargo.toml` (`version = "1.2.0"`, `edition = "2021"`, MSRV `rust-version = "1.89"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`), ядерный драйвер `kernel/uwcc-rs` (`no_std` Rust + C ACPI shim) и переходный автономный C++20/Qt6 клиент `ucc-gui` (`ADR-01`, запланирован к замене на Rust/Slint по `ADR-14` к `v2.0.0 GA`).
 
 ### 1.1 Rust Workspace (`crates/`)
 
