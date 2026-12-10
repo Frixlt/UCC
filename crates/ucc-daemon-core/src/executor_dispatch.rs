@@ -610,7 +610,7 @@ impl ActionExecutor {
 
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
-            let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+            let mut revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
                 &LeaseResource::TempProfile,
                 now_ns,
                 now_boot,
@@ -621,6 +621,13 @@ impl ActionExecutor {
                 now_boot,
             );
             let overriding = lease_temp_profile_id(remaining.as_ref()).map(ToOwned::to_owned);
+            if overriding.is_none() {
+                revoked.extend(self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                    &LeaseResource::TempFanCurves,
+                    now_ns,
+                    now_boot,
+                ));
+            }
             (now_ns, cur_active, revoked, overriding)
         };
 
@@ -769,6 +776,7 @@ impl ActionExecutor {
         ) {
             Ok(data) => {
                 self.set_base_profile_id_inner(profile_id);
+                self.clear_applied_temp_fan_lease();
                 let post_snap = self.state_store.load();
                 if post_snap.applied.mode_reapply_pending {
                     ActionOutcome::PartiallyApplied {

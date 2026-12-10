@@ -714,7 +714,7 @@ impl LightbarController {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
-                            if !self.pending_front_off {
+                            if !self.pending_front_off && !self.pending_lid_logo_off {
                                 self.last_ok = true;
                                 self.last_error.clear();
                             }
@@ -729,7 +729,7 @@ impl LightbarController {
                 } else {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
-                    if !self.pending_front_off {
+                    if !self.pending_front_off && !self.pending_lid_logo_off {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
@@ -814,6 +814,10 @@ impl LightbarController {
         }
         if !self.has_lid_logo {
             self.pending_lid_logo_off = false;
+            if !self.pending_front_off {
+                self.last_ok = true;
+                self.last_error.clear();
+            }
             return Ok(());
         }
         if let Err(e) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
@@ -949,6 +953,11 @@ impl LightbarController {
             )));
         }
         if !self.has_lid_logo {
+            self.pending_lid_logo_off = false;
+            if !self.pending_front_off {
+                self.last_ok = true;
+                self.last_error.clear();
+            }
             return Ok(());
         }
         let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
@@ -1141,6 +1150,10 @@ impl LightbarController {
                     }
                 } else {
                     self.pending_lid_logo_off = false;
+                    if !self.pending_front_off {
+                        self.last_ok = true;
+                        self.last_error.clear();
+                    }
                 }
             }
             self.lid_closed = true;
@@ -1446,8 +1459,8 @@ impl LightbarController {
         self.active_animation = prof.mode;
         self.base_color = self.resolve_color();
         if !self.pending_front_off
-            && !(self.lid_logo_probe_failed
-                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+            && !self.pending_lid_logo_off
+            && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
         {
             self.last_ok = true;
             self.last_error.clear();
@@ -1607,7 +1620,9 @@ impl LightbarController {
                 self.resolve_color()
             };
             self.last_written_color = None;
-            let restore_br = logo_turn_off_handled && !shared_zone_logo && self.config.managed;
+            let restore_br = (logo_turn_off_handled || self.last_written_brightness.is_none())
+                && !shared_zone_logo
+                && self.config.managed;
             if final_color == RgbColor::BLACK {
                 if let Err(err) = self.write_color_result(final_color) {
                     if first_err.is_none() {
@@ -1642,7 +1657,9 @@ impl LightbarController {
                 }
             }
         } else if let Some(elapsed_ms) = front_elapsed {
-            let restore_br = logo_turn_off_handled && !shared_zone_logo && self.config.managed;
+            let restore_br = (logo_turn_off_handled || self.last_written_brightness.is_none())
+                && !shared_zone_logo
+                && self.config.managed;
             let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
             let write_frame_color = |this: &mut Self, first_err: &mut Option<LightingError>| {
                 if this.last_written_color != Some(frame_rgb) {
@@ -1794,8 +1811,8 @@ impl LightbarController {
             return Err(err);
         }
         if !self.pending_front_off
-            && !(self.lid_logo_probe_failed
-                && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
+            && !self.pending_lid_logo_off
+            && !(self.lid_logo_probe_failed && self.config.lid_logo.is_some())
         {
             self.last_ok = true;
             self.last_error.clear();
@@ -3289,5 +3306,67 @@ mod tests {
         ctrl2.restore_config_preserving_error(prev_managed);
         assert!(ctrl2.config.managed);
         assert!(!ctrl2.pending_front_off);
+    }
+
+    #[test]
+    fn w27_pending_front_off_error_preserved_across_discover_lid_open_and_anim_tick() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(
+            Arc::clone(&transport) as _,
+            Arc::clone(&clock) as _,
+        );
+
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "brightness": 50,
+                "color": [10, 20, 30]
+            }
+        }))
+        .unwrap();
+
+        // Transition managed -> unmanaged while front writes fail, arming pending_front_off.
+        transport
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl
+            .configure(&json!({
+                "managed": false,
+                "lid_logo": {
+                    "enabled": true,
+                    "notify_enabled": true,
+                    "silent_mode": false,
+                    "brightness": 50,
+                    "color": [10, 20, 30]
+                }
+            }))
+            .is_err());
+        assert!(ctrl.pending_front_off);
+        assert!(!ctrl.last_ok);
+        assert!(!ctrl.last_error.is_empty());
+
+        // 1. discover() must not clear last_ok / last_error while pending_front_off is armed.
+        ctrl.discover();
+        assert!(!ctrl.last_ok);
+        assert!(!ctrl.last_error.is_empty());
+
+        // 2. Lid close + lid open (apply_unmanaged_lid_logo_result) must preserve last_ok = false.
+        ctrl.set_lid_closed(true).unwrap();
+        assert!(!ctrl.last_ok);
+        ctrl.set_lid_closed(false).unwrap();
+        assert!(!ctrl.last_ok);
+        assert!(!ctrl.last_error.is_empty());
+
+        // 3. Lid-logo animation tick (advance_split_result) must preserve last_ok = false.
+        ctrl.trigger_notification().unwrap();
+        assert!(ctrl.lid_logo_animating);
+        clock.advance(Duration::from_millis(50));
+        ctrl.advance_result(50).unwrap();
+        assert!(!ctrl.last_ok);
+        assert!(!ctrl.last_error.is_empty());
     }
 }
