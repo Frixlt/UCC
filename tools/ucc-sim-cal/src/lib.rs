@@ -1351,12 +1351,17 @@ pub fn calibrate_thermal_plant_with_mode(
         // so independent steady-state idle recordings do not trigger false positives.
         let is_non_trivial_window = |w: &[ThermalObservation]| -> bool {
             let first = &w[0];
+            let first_cpu = canonicalize_f64(first.observed_cpu_temp_c).to_bits();
+            let first_gpu = canonicalize_f64(first.observed_gpu_temp_c).to_bits();
+            let first_amb = canonicalize_f64(first.ambient_temp_c).to_bits();
+            let first_cpu_p = canonicalize_f64(first.cpu_power_w).to_bits();
+            let first_gpu_p = canonicalize_f64(first.gpu_power_w).to_bits();
             w[1..].iter().any(|s| {
-                s.observed_cpu_temp_c.to_bits() != first.observed_cpu_temp_c.to_bits()
-                    || s.observed_gpu_temp_c.to_bits() != first.observed_gpu_temp_c.to_bits()
-                    || s.ambient_temp_c.to_bits() != first.ambient_temp_c.to_bits()
-                    || s.cpu_power_w.to_bits() != first.cpu_power_w.to_bits()
-                    || s.gpu_power_w.to_bits() != first.gpu_power_w.to_bits()
+                canonicalize_f64(s.observed_cpu_temp_c).to_bits() != first_cpu
+                    || canonicalize_f64(s.observed_gpu_temp_c).to_bits() != first_gpu
+                    || canonicalize_f64(s.ambient_temp_c).to_bits() != first_amb
+                    || canonicalize_f64(s.cpu_power_w).to_bits() != first_cpu_p
+                    || canonicalize_f64(s.gpu_power_w).to_bits() != first_gpu_p
                     || s.fan_duty_pct != first.fan_duty_pct
                     || s.pump_duty_pct != first.pump_duty_pct
             })

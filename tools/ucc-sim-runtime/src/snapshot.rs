@@ -157,6 +157,17 @@ impl WorldSnapshot {
         }
         self.scheduler_state.validate()?;
         self.fault_state.validate()?;
+        if self
+            .execution_state
+            .pending_ops
+            .keys()
+            .any(|&op_id| op_id >= self.execution_state.next_op_id)
+        {
+            return Err(
+                "invalid execution_state in WorldSnapshot: pending_ops contains op_id >= next_op_id"
+                    .to_owned(),
+            );
+        }
         plant
             .validate_state(&self.scheduler_state.solver)
             .map_err(|e| format!("invalid plant_state in WorldSnapshot: {e}"))?;

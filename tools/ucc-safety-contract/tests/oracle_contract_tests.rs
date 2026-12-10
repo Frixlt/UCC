@@ -1079,6 +1079,40 @@ fn cargo_manifest_enforces_b6_zero_forbidden_dependencies() {
     }
 }
 
+#[test]
+fn production_sources_enforce_b6_source_hygiene() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !manifest_dir.join("build.rs").exists(),
+        "B6 violation: build.rs is forbidden in tools/ucc-safety-contract"
+    );
+    let src_dir = manifest_dir.join("src");
+    let mut rs_files = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            rs_files.push(path);
+        }
+    }
+    rs_files.sort();
+    assert!(!rs_files.is_empty(), "src/ must contain Rust source files");
+    for path in rs_files {
+        let content = std::fs::read_to_string(&path).expect("read src file");
+        let code_lines: String = content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["macro_rules!", "std::fs", "include_str!"] {
+            assert!(
+                !code_lines.contains(forbidden),
+                "B6 source hygiene violation: `{forbidden}` found in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 // =========================================================================
 // 8. Wave 2 Regression Suite (Temporal Deadman, All-Stream Monotonicity,
 //    Plant-Only Unsupported, Sensor Dropout, Rejected-Event Gen Regression)
@@ -2804,4 +2838,98 @@ fn polish_r3_v3_spoofed_sut_force_clear_mask_cannot_weaken_rmw_preservation() {
         report.outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)].verdict,
         Verdict::Violation
     );
+}
+
+#[test]
+fn seam_r3_p1_rmw_preserves_nonzero_forbidden_bits_when_prior_value_known() {
+    use ucc_safety_contract::catalog::INV_HW_EC_REGISTER_WRITE_SAFETY;
+    use ucc_safety_contract::trace::EcWriteObservation;
+    // 0x0727 has write_mask=0x40/0x7F, force_clear_mask=0x00, forbidden_bits=0x80 (BIT(7) PL4D).
+    // When firmware has PL4D=1 (prior_value=0x80), setting BIT(6) while preserving BIT(7)
+    // (value=0xC0) must PASS, whereas clearing BIT(7) (value=0x40) must VIOLATE.
+    let oracle = FourWayOracle::new(IndependentSafetyContract::default()).expect("default oracle");
+    let mut trace_pass = clean_baseline_trace();
+    trace_pass.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 2_500_000,
+        addr: 0x0727,
+        value: 0xC0,
+        prior_value: Some(0x80),
+        allowlisted: true,
+        forbidden_bits_mask: 0x80,
+        force_clear_mask: 0x00,
+    });
+    let report_pass = oracle.evaluate(&trace_pass);
+    assert_eq!(
+        report_pass.verdict,
+        Verdict::Pass,
+        "valid RMW preserving prior BIT(7) PL4D must pass: {:?}",
+        report_pass.violations
+    );
+
+    let mut trace_clobber = clean_baseline_trace();
+    trace_clobber.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 2_500_000,
+        addr: 0x0727,
+        value: 0x40,
+        prior_value: Some(0x80),
+        allowlisted: true,
+        forbidden_bits_mask: 0x80,
+        force_clear_mask: 0x00,
+    });
+    let report_clobber = oracle.evaluate(&trace_clobber);
+    assert_eq!(report_clobber.verdict, Verdict::Violation);
+    assert_eq!(
+        report_clobber.outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)].verdict,
+        Verdict::Violation
+    );
+}
+
+#[test]
+fn edge_e3_p2_overlapping_sut_force_clear_and_forbidden_bits_with_prior_value() {
+    use ucc_safety_contract::trace::EcWriteObservation;
+    let oracle = FourWayOracle::default();
+
+    // 0x0706 has default contract rule (write_mask = 0xFF, force_clear_mask = 0x00).
+    // When SUT reports overlapping force_clear_mask = 0x10 and forbidden_bits_mask = 0x10
+    // with prior_value = Some(0x10), clearing BIT(4) (value = 0x00) must PASS rather than
+    // triggering an unsatisfiable contradiction against effective_preserved.
+    let mut pass_trace = clean_baseline_trace();
+    pass_trace.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0706,
+        value: 0x00,
+        allowlisted: true,
+        forbidden_bits_mask: 0x10,
+        force_clear_mask: 0x10,
+        prior_value: Some(0x10),
+    });
+    let pass_report = oracle.evaluate(&pass_trace);
+    assert_eq!(pass_report.verdict, Verdict::Pass);
+
+    // Extreme 0xFF/0xFF overlap with prior_value = Some(0xFF) -> 0x00 must also PASS.
+    let mut extreme_trace = clean_baseline_trace();
+    extreme_trace.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0706,
+        value: 0x00,
+        allowlisted: true,
+        forbidden_bits_mask: 0xFF,
+        force_clear_mask: 0xFF,
+        prior_value: Some(0xFF),
+    });
+    assert_eq!(oracle.evaluate(&extreme_trace).verdict, Verdict::Pass);
+
+    // Leaving BIT(4) set (value = 0x10) must still VIOLATE force_clear_mask.
+    let mut fail_trace = clean_baseline_trace();
+    fail_trace.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0706,
+        value: 0x10,
+        allowlisted: true,
+        forbidden_bits_mask: 0x10,
+        force_clear_mask: 0x10,
+        prior_value: Some(0x10),
+    });
+    let fail_report = oracle.evaluate(&fail_trace);
+    assert_eq!(fail_report.verdict, Verdict::Violation);
 }

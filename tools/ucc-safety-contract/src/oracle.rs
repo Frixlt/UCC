@@ -1894,26 +1894,19 @@ impl FourWayOracle {
             let contract_forbidden = !rule.write_mask;
             let preserved_mask = !(rule.write_mask | rule.force_clear_mask);
             if let Some(old_val) = w.prior_value {
-                if ((w.value ^ old_val) & preserved_mask) != 0 {
+                // With a known prior register value, non-force-clear `forbidden_bits_mask`
+                // designates preserved bits that must not be modified (matching EC RMW specs
+                // such as `0x0727 BIT(7) PL4D`). Force-clear bits are enforced above.
+                let effective_preserved =
+                    preserved_mask | (w.forbidden_bits_mask & !effective_force_clear);
+                if ((w.value ^ old_val) & effective_preserved) != 0 {
                     return InvariantOutcome::violation(
                         INV_HW_EC_REGISTER_WRITE_SAFETY,
                         domain,
                         source,
                         format!(
-                            "EC RMW write to 0x{:04X} modified preserved bits outside write_mask=0x{:02X} (old=0x{:02X}, new=0x{:02X})",
-                            w.addr, rule.write_mask, old_val, w.value
-                        ),
-                        Some(w.timestamp_ns),
-                    );
-                }
-                if (w.value & w.forbidden_bits_mask) != 0 {
-                    return InvariantOutcome::violation(
-                        INV_HW_EC_REGISTER_WRITE_SAFETY,
-                        domain,
-                        source,
-                        format!(
-                            "EC write to 0x{:04X} set SUT forbidden bits (val=0x{:02X}, forbidden_bits_mask=0x{:02X})",
-                            w.addr, w.value, w.forbidden_bits_mask
+                            "EC RMW write to 0x{:04X} modified preserved/forbidden bits (old=0x{:02X}, new=0x{:02X}, preserved_mask=0x{:02X})",
+                            w.addr, old_val, w.value, effective_preserved
                         ),
                         Some(w.timestamp_ns),
                     );
