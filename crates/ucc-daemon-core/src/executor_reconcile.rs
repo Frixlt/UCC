@@ -317,9 +317,12 @@ impl ActionExecutor {
             (Ok(()), false)
         };
         let did_any_io = matches!(&temp_res, Ok(Some(_))) || profile_switched || fan_did_io;
-        if (profile_degraded || fan_res.is_err()) && did_any_io {
+        if (profile_degraded || fan_res.is_err())
+            && did_any_io
+            && self.state_store.partial_degraded_epoch() == start_degrade_epoch
+        {
             self.mark_reconcile_partial_degraded();
-        } else if !profile_degraded && fan_res.is_ok() && did_any_io {
+        } else if !profile_degraded && fan_res.is_ok() {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
         (temp_res, fan_res)
@@ -360,10 +363,13 @@ impl ActionExecutor {
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
         let out = if has_remaining_fan_lease || concurrent_fan_write {
+            let pre_fan_epoch = self.state_store.partial_degraded_epoch();
             match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write, converge) {
                 Ok(out) => out,
                 Err(_) => {
-                    self.mark_reconcile_partial_degraded();
+                    if self.state_store.partial_degraded_epoch() == pre_fan_epoch {
+                        self.mark_reconcile_partial_degraded();
+                    }
                     FanReconcileOutcome {
                         degraded: true,
                         did_io: false,

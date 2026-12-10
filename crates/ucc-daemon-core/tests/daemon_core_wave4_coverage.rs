@@ -530,25 +530,16 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         });
         started.wait();
 
-        // Queue a P0 safety task that times out quickly (becomes aborted in p0 queue).
-        let p0_res = arbiter.execute_sync(
-            HardwareDomain::Ec,
-            ArbiterPriority::P0Safety,
-            None,
-            Duration::from_millis(15),
-            |_tok| 1u8,
-        );
-        assert!(matches!(p0_res, Err(ArbiterError::TimedOut { .. })));
-
-        // Also queue an aborted P2 task and a live P2 task so prune_aborted retains the live one
-        // and pop_live skips the aborted one.
-        let _ = arbiter.execute_sync(
+        // Queue an aborted P2 task and a live P2 task BEFORE poisoning Ec so prune_aborted
+        // retains the live one and pop_live skips the aborted one.
+        let p2_abort = arbiter.execute_sync(
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
             None,
             Duration::from_millis(15),
             |_tok| 2u8,
         );
+        assert!(matches!(p2_abort, Err(ArbiterError::TimedOut { .. })));
 
         let a_p2_live = Arc::clone(&arbiter);
         let p2_live_t = std::thread::spawn(move || {
@@ -560,21 +551,57 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 |_tok| 3u8,
             )
         });
+        let mut p2_queued = false;
         for _ in 0..2000 {
             if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) >= 1 {
+                p2_queued = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            p2_queued,
+            "live P2 task should be queued while Ec worker is blocked"
+        );
 
-        // Release blocker so worker pops aborted P0 (pruned_p0 > 0) and aborted P2 (pop_live),
-        // then executes live P2.
+        // Release blocker so worker skips aborted P2 (pop_live) and executes live P2.
         release.wait();
         let _ = blk_t.join();
-        assert!(matches!(
-            p2_live_t.join().expect("p2_live_t"),
-            Err(ArbiterError::DomainPoisoned { .. })
-        ));
+        assert_eq!(
+            p2_live_t.join().expect("p2_live_t").expect("p2_live ok"),
+            3u8
+        );
+
+        // Now block Ec again and queue a P0 safety task that times out quickly (pruned_p0 > 0
+        // and poisons Ec).
+        let started2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        let s2_b = Arc::clone(&started2);
+        let r2_b = Arc::clone(&release2);
+        let a_blk2 = Arc::clone(&arbiter);
+        let blk_t2 = std::thread::spawn(move || {
+            let _ = a_blk2.execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                move |_tok| {
+                    s2_b.wait();
+                    r2_b.wait();
+                },
+            );
+        });
+        started2.wait();
+        let p0_res = arbiter.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P0Safety,
+            None,
+            Duration::from_millis(15),
+            |_tok| 1u8,
+        );
+        assert!(matches!(p0_res, Err(ArbiterError::TimedOut { .. })));
+        release2.wait();
+        let _ = blk_t2.join();
 
         // Also test release_ownership when EC is Poisoned -> forces OwnershipState::Fenced(next)
         // (arbiter.rs 413).

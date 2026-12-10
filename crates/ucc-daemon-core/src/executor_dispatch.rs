@@ -619,7 +619,6 @@ impl ActionExecutor {
                 ) {
                     Err(_) => {
                         reconcile_failed = true;
-                        self.mark_reconcile_partial_degraded();
                     }
                     Ok(rec_out) if rec_out.degraded => reconcile_failed = true,
                     Ok(_) => {}

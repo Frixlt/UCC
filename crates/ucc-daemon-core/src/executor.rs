@@ -563,12 +563,11 @@ impl ActionExecutor {
             self.needs_temp_fan_reconcile(false, now_ns, now_boot)
         };
         if !needs_fan {
+            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
             return Ok(());
         }
-        let did_io = self.reconcile_temp_fan_curves_io_with_flag(true)?;
-        if did_io {
-            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
-        }
+        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true)?;
+        self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         Ok(())
     }
 

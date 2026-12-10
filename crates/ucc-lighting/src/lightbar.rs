@@ -1015,6 +1015,8 @@ impl LightbarController {
             self.set_lid_logo_error(e.to_string());
             return Err(e);
         }
+        self.pending_lid_logo_off = false;
+        self.clear_lid_logo_error();
         if !on && self.transport.lid_logo_off_extinguishes_front() {
             // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` (`stop_fx`), which
             // extinguishes the front bar; invalidate dedup caches and restore an active
@@ -1032,8 +1034,6 @@ impl LightbarController {
                 }
             }
         }
-        self.pending_lid_logo_off = false;
-        self.clear_lid_logo_error();
         Ok(())
     }
 
@@ -1588,6 +1588,7 @@ impl LightbarController {
 
         let mut first_err: Option<LightingError> = None;
         let mut front_failed = false;
+        let mut front_written = false;
         let mut logo_failed = false;
 
         // 1. If a non-shared (048D:7001) lid-logo animation is finishing into an OFF idle state,
@@ -1604,9 +1605,9 @@ impl LightbarController {
                     let target = self.resolve_lid_logo_idle(&logo);
                     logo_idle_target = Some(target);
                     if !target.0 && !shared_zone_logo {
-                        logo_turn_off_handled = true;
                         match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                             Ok(()) => {
+                                logo_turn_off_handled = true;
                                 self.last_written_brightness = None;
                                 self.last_written_color = None;
                             }
@@ -1620,9 +1621,9 @@ impl LightbarController {
                 }
             } else if self.has_lid_logo {
                 // Config removed lid_logo while animating: turn it off cleanly.
-                logo_turn_off_handled = true;
                 match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     Ok(()) => {
+                        logo_turn_off_handled = true;
                         if !shared_zone_logo {
                             self.last_written_brightness = None;
                             self.last_written_color = None;
@@ -1656,19 +1657,25 @@ impl LightbarController {
                 && !shared_zone_logo
                 && self.config.managed;
             if final_color == RgbColor::BLACK {
-                if let Err(err) = self.write_color_result(final_color) {
-                    front_failed = true;
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                match self.write_color_result(final_color) {
+                    Ok(()) => front_written = true,
+                    Err(err) => {
+                        front_failed = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
                 if restore_br {
                     let prof = *self.current_profile();
                     if prof.brightness_val > 0 {
-                        if let Err(err) = self.write_brightness_result(prof.brightness_val) {
-                            front_failed = true;
-                            if first_err.is_none() {
-                                first_err = Some(err);
+                        match self.write_brightness_result(prof.brightness_val) {
+                            Ok(()) => front_written = true,
+                            Err(err) => {
+                                front_failed = true;
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
                             }
                         }
                     }
@@ -1677,18 +1684,24 @@ impl LightbarController {
                 if restore_br {
                     let prof = *self.current_profile();
                     if prof.brightness_val > 0 {
-                        if let Err(err) = self.write_brightness_result(prof.brightness_val) {
-                            front_failed = true;
-                            if first_err.is_none() {
-                                first_err = Some(err);
+                        match self.write_brightness_result(prof.brightness_val) {
+                            Ok(()) => front_written = true,
+                            Err(err) => {
+                                front_failed = true;
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
                             }
                         }
                     }
                 }
-                if let Err(err) = self.write_color_result(final_color) {
-                    front_failed = true;
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                match self.write_color_result(final_color) {
+                    Ok(()) => front_written = true,
+                    Err(err) => {
+                        front_failed = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
             }
@@ -1697,52 +1710,60 @@ impl LightbarController {
                 && !shared_zone_logo
                 && self.config.managed;
             let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
-            let write_frame_color =
-                |this: &mut Self, first_err: &mut Option<LightingError>, failed: &mut bool| {
-                    if this.last_written_color != Some(frame_rgb) {
-                        match this.write_color_result(frame_rgb) {
-                            Ok(()) => {
-                                this.consecutive_anim_errors = 0;
+            let write_frame_color = |this: &mut Self,
+                                     first_err: &mut Option<LightingError>,
+                                     failed: &mut bool,
+                                     written: &mut bool| {
+                if this.last_written_color != Some(frame_rgb) {
+                    match this.write_color_result(frame_rgb) {
+                        Ok(()) => {
+                            *written = true;
+                            this.consecutive_anim_errors = 0;
+                        }
+                        Err(err) => {
+                            *failed = true;
+                            this.consecutive_anim_errors =
+                                this.consecutive_anim_errors.saturating_add(1);
+                            if this.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
+                                this.animating = false;
+                                this.anim_started = None;
+                                this.flash_off = matches!(
+                                    this.active_animation,
+                                    LightbarAnimation::Flash | LightbarAnimation::PulseOff
+                                );
                             }
+                            if first_err.is_none() {
+                                *first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            };
+            let restore_brightness = |this: &mut Self,
+                                      first_err: &mut Option<LightingError>,
+                                      failed: &mut bool,
+                                      written: &mut bool| {
+                if restore_br {
+                    let prof = *this.current_profile();
+                    if prof.brightness_val > 0 {
+                        match this.write_brightness_result(prof.brightness_val) {
+                            Ok(()) => *written = true,
                             Err(err) => {
                                 *failed = true;
-                                this.consecutive_anim_errors =
-                                    this.consecutive_anim_errors.saturating_add(1);
-                                if this.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
-                                    this.animating = false;
-                                    this.anim_started = None;
-                                    this.flash_off = matches!(
-                                        this.active_animation,
-                                        LightbarAnimation::Flash | LightbarAnimation::PulseOff
-                                    );
-                                }
                                 if first_err.is_none() {
                                     *first_err = Some(err);
                                 }
                             }
                         }
                     }
-                };
-            let restore_brightness =
-                |this: &mut Self, first_err: &mut Option<LightingError>, failed: &mut bool| {
-                    if restore_br {
-                        let prof = *this.current_profile();
-                        if prof.brightness_val > 0 {
-                            if let Err(err) = this.write_brightness_result(prof.brightness_val) {
-                                *failed = true;
-                                if first_err.is_none() {
-                                    *first_err = Some(err);
-                                }
-                            }
-                        }
-                    }
-                };
+                }
+            };
             if frame_rgb == RgbColor::BLACK {
-                write_frame_color(self, &mut first_err, &mut front_failed);
-                restore_brightness(self, &mut first_err, &mut front_failed);
+                write_frame_color(self, &mut first_err, &mut front_failed, &mut front_written);
+                restore_brightness(self, &mut first_err, &mut front_failed, &mut front_written);
             } else {
-                restore_brightness(self, &mut first_err, &mut front_failed);
-                write_frame_color(self, &mut first_err, &mut front_failed);
+                restore_brightness(self, &mut first_err, &mut front_failed, &mut front_written);
+                write_frame_color(self, &mut first_err, &mut front_failed, &mut front_written);
             }
         } else if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
             // Front lightbar was idle (not animating) when 048D:7001 lid_logo turned off via stop_fx:
@@ -1764,6 +1785,8 @@ impl LightbarController {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                } else {
+                    front_written = true;
                 }
             }
         }
@@ -1849,10 +1872,7 @@ impl LightbarController {
             }
         }
 
-        if !front_failed
-            && (front_elapsed.is_some()
-                || (logo_turn_off_handled && !shared_zone_logo && self.config.managed))
-        {
+        if !front_failed && front_written {
             self.clear_front_error();
         }
         if !logo_failed
