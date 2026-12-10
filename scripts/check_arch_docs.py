@@ -1173,6 +1173,16 @@ def _resolve_repo_relative_file(
         return None
 
 
+def _resolve_in_repo_trust_anchors(repo_root: Path) -> Path | None:
+    """Resolve in-repo `evidence/trust_anchors.json` strictly within `evidence/` without following symlinks."""
+    return _resolve_repo_relative_file(
+        repo_root,
+        TRUST_ANCHORS_REL,
+        allowed_subdir="evidence",
+        disallow_symlink=True,
+    )
+
+
 def _resolve_evidence_file(
     repo_root: Path,
     evidence_rel: str,
@@ -1728,7 +1738,7 @@ def check_release_evidence_gate(
                     trust_anchors_path, min_trust_floor_epoch=ext_floor
                 )
             else:
-                resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
                 if resolved_ta is None:
                     anchors_errors = [
                         f"trust anchors file `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
@@ -2640,7 +2650,7 @@ def check_candidate_manifest(
                     trust_anchors_path, min_trust_floor_epoch=ext_floor
                 )
             else:
-                resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
                 if resolved_ta is None:
                     anchor_errs = [
                         f"trust anchors file `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
@@ -4287,7 +4297,7 @@ def check_repo_consistency(
                             f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to verify referenced evidence."
                         )
                 else:
-                    resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                    resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
                     if resolved_ta is None:
                         errors.append(
                             f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
@@ -4654,6 +4664,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.artifacts_dir is not None and args.candidate_manifest is None:
         parser.error("--artifacts-dir requires --candidate-manifest")
+    if args.enforce_suite_policy and args.candidate_manifest is None:
+        parser.error("--enforce-suite-policy requires --candidate-manifest")
+    if args.suite_policy is not None and args.candidate_manifest is None:
+        parser.error("--suite-policy requires --candidate-manifest")
+    if args.require_payload_coverage and args.candidate_manifest is None:
+        parser.error("--require-payload-coverage requires --candidate-manifest")
     if args.mode == "design":
         if args.target_release is not None:
             parser.error("--target-release is only valid with --mode rc-gate or --mode release-gate")
@@ -4699,16 +4715,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
-    if args.trust_anchors is not None and not args.trust_anchors.strip():
-        parser.error("--trust-anchors must be a non-empty path")
-    if args.pqc_verifier is not None and not args.pqc_verifier.strip():
-        parser.error("--pqc-verifier must be a non-empty path")
-    if args.candidate_manifest is not None and not args.candidate_manifest.strip():
-        parser.error("--candidate-manifest must be a non-empty path")
-    if args.artifacts_dir is not None and not args.artifacts_dir.strip():
-        parser.error("--artifacts-dir must be a non-empty path")
-    if args.evidence_dir is not None and not args.evidence_dir.strip():
-        parser.error("--evidence-dir must be a non-empty path")
+    for opt_name, opt_val in (
+        ("--trust-anchors", args.trust_anchors),
+        ("--pqc-verifier", args.pqc_verifier),
+        ("--candidate-manifest", args.candidate_manifest),
+        ("--artifacts-dir", args.artifacts_dir),
+        ("--evidence-dir", args.evidence_dir),
+        ("--trust-floor-file", args.trust_floor_file),
+        ("--suite-policy", args.suite_policy),
+    ):
+        if opt_val is not None and not opt_val.strip():
+            parser.error(f"{opt_name} must be a non-empty path")
     if args.expected_revision is not None and not HEX_40_RE.match(args.expected_revision):
         parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
 

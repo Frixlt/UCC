@@ -1720,4 +1720,137 @@ fn r2_f1_f2_f3_rejects_fifo_build_rs_non_utf8_preload_collision_and_glob_entry()
         "expected forbidden epistemic path violation: {:?}",
         phase2.safety_contract_isolation.violations
     );
+
+    // R2-F3 / R2-03 / R2-05: non-UTF-8 entries and symlinked `target`/`.git` in workspace glob dirs
+    // must be rejected fail-closed for BOTH `crates/*` and `crates/**`.
+    for glob_member in ["crates/*", "crates/**"] {
+        let gtmp = TempDir::new().expect("glob tempdir");
+        let groot = gtmp.path();
+        write_file(
+            groot,
+            "tools/Cargo.toml",
+            &format!("[workspace]\nmembers = [\"{glob_member}\"]\n"),
+        );
+        std::fs::create_dir_all(groot.join("tools/crates")).expect("mkdir crates");
+        let bad_utf8_dir = groot
+            .join("tools/crates")
+            .join(OsStr::from_bytes(b"\x80_bad"));
+        std::fs::create_dir_all(&bad_utf8_dir).expect("mkdir bad utf8");
+        write_file(groot, "Cargo.lock", "version = 4\n");
+
+        let res = check_no_sim_deps_in_prod_lock(groot);
+        assert!(
+            !res.passed,
+            "non-UTF-8 glob entry must fail closed for {glob_member}"
+        );
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("non-UTF-8 entry name is forbidden")),
+            "expected non-UTF-8 error for {glob_member}: {:?}",
+            res.error
+        );
+    }
+
+    // R2-03: symlinked `target` inside `crates/**` must NOT be silently skipped before symlink check
+    let stmp = TempDir::new().expect("symlink target tempdir");
+    let sroot = stmp.path();
+    write_file(
+        sroot,
+        "tools/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/**\"]\n",
+    );
+    std::fs::create_dir_all(sroot.join("tools/crates")).expect("mkdir crates");
+    std::os::unix::fs::symlink("/tmp", sroot.join("tools/crates/target")).expect("symlink target");
+    write_file(sroot, "Cargo.lock", "version = 4\n");
+    let sym_res = check_no_sim_deps_in_prod_lock(sroot);
+    assert!(
+        !sym_res.passed,
+        "symlinked `target` under `crates/**` must fail closed"
+    );
+    assert!(
+        sym_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("symlink is forbidden")),
+        "expected symlink error for crates/target under **: {:?}",
+        sym_res.error
+    );
+}
+
+#[test]
+fn r2_01_02_clock_hygiene_rejects_string_literal_marker_multiline_and_method_realclock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // R2-01: string literal containing allow marker must NOT suppress RealClock in core or uccd
+    write_file(
+        root,
+        "crates/ucc-daemon-core/src/core_bypass.rs",
+        "pub fn bypass() {\n    let _ = \"CLOCK_HYGIENE: RealClock adapter\";\n    let _ = ucc_hardware::traits::RealClock;\n}\n",
+    );
+    // R2-02: multiline Clock::now(&RealClock) and method-call RealClock.now() in uccd
+    write_file(
+        root,
+        "crates/uccd/src/multiline_and_method.rs",
+        "use ucc_hardware::traits::{Clock, RealClock};\npub fn a() {\n    let _ = Clock::now(\n        &RealClock,\n    );\n}\npub fn b() {\n    let _ = \"CLOCK_HYGIENE: RealClock adapter\";\n    let _ = RealClock.now();\n}\n",
+    );
+
+    let res = check_clock_hygiene(root);
+    assert!(
+        !res.passed,
+        "CLOCK_HYGIENE must fail on R2-01 and R2-02 bypasses"
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.file == "crates/ucc-daemon-core/src/core_bypass.rs"),
+        "string literal marker must not suppress core RealClock: {:?}",
+        res.violations
+    );
+    let uccd_hits: Vec<_> = res
+        .violations
+        .iter()
+        .filter(|v| v.file == "crates/uccd/src/multiline_and_method.rs")
+        .collect();
+    assert!(
+        uccd_hits.len() >= 2,
+        "expected both multiline Clock::now(&RealClock) and RealClock.now() violations: {:?}",
+        uccd_hits
+    );
+}
+
+#[test]
+fn r2_04_cfg_attr_path_directive_avoids_false_positive_on_path_variable() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    write_file(
+        root,
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        root,
+        "tools/ucc-safety-contract/src/lib.rs",
+        "#[cfg_attr(feature = \"serde\", derive(serde::Serialize))]\npub struct SafeItem;\npub fn helper() -> &'static str {\n    let file_path = \"ok\";\n    file_path\n}\n",
+    );
+
+    let iso = check_safety_contract_isolation(root);
+    assert!(
+        iso.passed,
+        "legitimate cfg_attr + file_path variable must not trigger #[path] false positive: {:?}",
+        iso.violations
+    );
+
+    // Negative control: actual #[cfg_attr(all(), path = "other.rs")] must still be rejected
+    write_file(
+        root,
+        "tools/ucc-safety-contract/src/lib.rs",
+        "#[cfg_attr(all(), path = \"other.rs\")]\nmod evil;\n",
+    );
+    let iso_bad = check_safety_contract_isolation(root);
+    assert!(
+        !iso_bad.passed,
+        "actual #[cfg_attr(..., path = ...)] must still be rejected"
+    );
 }

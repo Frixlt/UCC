@@ -253,11 +253,17 @@ jobs:
             printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kvm_unavailable"}\n' > driver-in-vm-status.json
             exit 1
           fi
-          if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+          missing_pkgs=()
+          command -v qemu-system-x86_64 >/dev/null 2>&1 || missing_pkgs+=(qemu-system-x86)
+          command -v busybox >/dev/null 2>&1 || missing_pkgs+=(busybox-static)
+          command -v iasl >/dev/null 2>&1 || missing_pkgs+=(acpica-tools)
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          [ -d "/usr/lib/modules/$(uname -r)/build" ] || [ -d "/lib/modules/$(uname -r)/build" ] || missing_pkgs+=("linux-headers-$(uname -r)")
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static
+            sudo apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
           fi
-          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/driver-in-vm/run_driver_in_vm.py --report-out driver-in-vm-report.json
           printf '{"check":"driver-in-vm","status":"SCENARIO_TESTED","mode":"qemu_kvm_guest","reason":null}\n' > driver-in-vm-status.json
 
       - name: Record failed driver-in-vm assurance status

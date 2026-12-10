@@ -790,7 +790,7 @@ pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
 ) -> Result<(MsrvVersion, Vec<String>), String> {
-    let root_cargo = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+    let root_cargo = read_regular_to_string_nofollow(&workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
 
     let mut section = "";
@@ -933,7 +933,7 @@ pub fn verify_workspace_msrv_and_members(
 
     for unquoted in &members {
         let manifest = workspace_root.join(unquoted).join("Cargo.toml");
-        let content = std::fs::read_to_string(&manifest)
+        let content = read_regular_to_string_nofollow(&manifest)
             .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
         let mut in_package = false;
         let mut inherits_msrv = false;

@@ -746,10 +746,26 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"invalid kernel version string: {kver!r}")
     if args.timeout <= 0:
         raise ValueError(f"timeout must be > 0, got {args.timeout!r}")
-    kdir = pathlib.Path(f"/usr/lib/modules/{kver}/build")
-    vmlinuz = pathlib.Path(f"/usr/lib/modules/{kver}/vmlinuz")
-    wmi_zst = pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst")
-    for p in (kdir, vmlinuz, wmi_zst, ASL_PATH, PROBE_C_PATH):
+    kdir_candidates = [
+        pathlib.Path(f"/usr/lib/modules/{kver}/build"),
+        pathlib.Path(f"/lib/modules/{kver}/build"),
+    ]
+    kdir = next((p for p in kdir_candidates if p.exists()), kdir_candidates[0])
+    vmlinuz_candidates = [
+        pathlib.Path(f"/usr/lib/modules/{kver}/vmlinuz"),
+        pathlib.Path(f"/boot/vmlinuz-{kver}"),
+    ]
+    vmlinuz = next((p for p in vmlinuz_candidates if p.exists()), vmlinuz_candidates[0])
+    wmi_candidates = [
+        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst"),
+        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst"),
+        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.xz"),
+        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.xz"),
+        pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko"),
+        pathlib.Path(f"/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko"),
+    ]
+    wmi_src = next((p for p in wmi_candidates if p.exists()), wmi_candidates[0])
+    for p in (kdir, vmlinuz, wmi_src, ASL_PATH, PROBE_C_PATH):
         if not p.exists():
             raise RuntimeError(f"required path missing: {p}")
 
@@ -785,7 +801,12 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
 
         # 2. Decompress wmi.ko from matching host kernel package
         wmi_ko = workdir / "wmi.ko"
-        wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_zst)], timeout=60)
+        if wmi_src.suffix == ".zst":
+            wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_src)], timeout=60)
+        elif wmi_src.suffix == ".xz":
+            wmi_bytes = subprocess.check_output(["xz", "-dc", str(wmi_src)], timeout=60)
+        else:
+            wmi_bytes = wmi_src.read_bytes()
         wmi_ko.write_bytes(wmi_bytes)
 
         # 3. Compile clean-room ACPI SSDT AML with iasl (wrap table header in workdir)
