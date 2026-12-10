@@ -503,5 +503,28 @@ class CausalVmRestoreTests(unittest.TestCase):
         )
 
 
+
+    def test_ucc02_acpi_shim_ioctl_origin_tgid_binding(self) -> None:
+        """UCC-02: dead-man CLAIM/HEARTBEAT and manual fan writes must bind owner_tgid."""
+        shim = (pathlib.Path(__file__).resolve().parents[2] / "kernel" / "uwcc-rs" / "src" / "acpi_shim.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("#include <linux/pid.h>", shim)
+        self.assertIn("struct pid *owner_tgid;", shim)
+        self.assertIn("uwcc_deadman_clear_owner_locked(", shim)
+        self.assertIn("uwcc_deadman.owner_tgid = get_pid(task_tgid(current));", shim)
+        self.assertGreaterEqual(
+            shim.count("uwcc_deadman.owner_tgid != task_tgid(current)"),
+            3,
+            "owner_tgid origin check must be enforced in heartbeat, manual-fan precheck, and ECRW frontier",
+        )
+        self.assertEqual(
+            shim.count("uwcc_deadman.owner_ctx = NULL;"),
+            1,
+            "all owner clears must go through uwcc_deadman_clear_owner_locked() so put_pid() is never leaked",
+        )
+        self.assertIn("put_pid(old_pid);", shim)
+
+
 if __name__ == "__main__":
     unittest.main()
