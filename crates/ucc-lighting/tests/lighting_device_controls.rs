@@ -764,3 +764,150 @@ fn w16_09_keyboard_restore_hardware_state_uses_current_states_brightness_fallbac
         mock.ops()
     );
 }
+
+#[test]
+fn w17_10_11_12_13_lightbar_probe_errors_rollback_resume_and_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_lighting::LightingTransport;
+
+    struct W17LightbarTransport {
+        fail_detect: AtomicBool,
+        fail_has_lid_logo: AtomicBool,
+        fail_front_write: AtomicBool,
+        front_brightness_writes: std::sync::Mutex<Vec<u32>>,
+        lid_logo_writes: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl LightingTransport for W17LightbarTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, _zones: &[RgbColor]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(vec![RgbColor::new(100, 100, 100)])
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            if self.fail_detect.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("detect fail".into()));
+            }
+            Ok(Some(LightbarCapabilities {
+                zones: 1,
+                max_brightness: 255,
+            }))
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front br fail".into()));
+            }
+            self.front_brightness_writes
+                .lock()
+                .unwrap()
+                .push(brightness);
+            Ok(())
+        }
+        fn write_lightbar_color(&self, _color: RgbColor) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front color fail".into()));
+            }
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            if self.fail_has_lid_logo.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("lid logo probe fail".into()));
+            }
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            _color: RgbColor,
+            _brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes.lock().unwrap().push(enabled);
+            Ok(())
+        }
+    }
+
+    let tr = Arc::new(W17LightbarTransport {
+        fail_detect: AtomicBool::new(false),
+        fail_has_lid_logo: AtomicBool::new(true),
+        fail_front_write: AtomicBool::new(false),
+        front_brightness_writes: std::sync::Mutex::new(Vec::new()),
+        lid_logo_writes: std::sync::Mutex::new(Vec::new()),
+    });
+
+    // W17-10: managed mode with lid_logo: Some(...) must NOT swallow has_lid_logo() probe failure.
+    let mut lb = LightbarController::new(Arc::clone(&tr) as _);
+    let managed_with_logo = json!({
+        "managed": true,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 180,
+                "mode": "Pulse (stays on)",
+                "color_mode": "Auto"
+            }
+        },
+        "lid_logo": {
+            "enabled": true,
+            "brightness": 255,
+            "color_mode": "Auto"
+        }
+    });
+    assert!(
+        lb.configure(&managed_with_logo).is_err(),
+        "managed configure with lid_logo must fail when has_lid_logo probe fails"
+    );
+    assert_eq!(lb.status_json()["ok"], false);
+
+    // Recover lid logo probe and succeed.
+    tr.fail_has_lid_logo.store(false, Ordering::SeqCst);
+    lb.apply_current()
+        .expect("apply_current recovers after probe");
+    assert_eq!(lb.status_json()["ok"], true);
+    assert_eq!(*tr.lid_logo_writes.lock().unwrap(), vec![true]);
+
+    // W17-11 & W17-12: managed true -> false fails (arms pending_front_off), then failed managed=true
+    // + restore_config_preserving_error(prev) must keep pending_front_off armed for on_resume().
+    tr.fail_front_write.store(true, Ordering::SeqCst);
+    assert!(lb.configure(&json!({ "managed": false })).is_err());
+    let prev_unmanaged = lb.settings().clone();
+    assert!(!prev_unmanaged.managed);
+    assert!(lb.configure(&managed_with_logo).is_err());
+    lb.restore_config_preserving_error(prev_unmanaged);
+
+    // on_resume() with detect failure must fail closed rather than silently succeeding.
+    tr.fail_detect.store(true, Ordering::SeqCst);
+    assert!(lb.on_resume().is_err());
+
+    // Once hardware recovers, on_resume() must flush pending_front_off.
+    tr.fail_detect.store(false, Ordering::SeqCst);
+    tr.fail_front_write.store(false, Ordering::SeqCst);
+    tr.front_brightness_writes.lock().unwrap().clear();
+    lb.on_resume().expect("on_resume flushes pending_front_off");
+    assert!(
+        tr.front_brightness_writes.lock().unwrap().contains(&0),
+        "on_resume must turn off front lightbar when pending_front_off is armed"
+    );
+
+    // W17-13: shutdown() must also turn off front lightbar when pending_front_off is armed.
+    lb.configure(&managed_with_logo).expect("re-enable managed");
+    tr.fail_front_write.store(true, Ordering::SeqCst);
+    assert!(lb.configure(&json!({ "managed": false })).is_err());
+    tr.fail_front_write.store(false, Ordering::SeqCst);
+    tr.front_brightness_writes.lock().unwrap().clear();
+    lb.shutdown().expect("shutdown flushes pending_front_off");
+    assert!(
+        tr.front_brightness_writes.lock().unwrap().contains(&0),
+        "shutdown must turn off front lightbar when pending_front_off is armed"
+    );
+}

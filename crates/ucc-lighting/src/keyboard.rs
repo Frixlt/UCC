@@ -235,7 +235,7 @@ impl KeyboardBacklightController {
         snapshot: &KeyboardHardwareSnapshot,
     ) -> Result<(), LightingError> {
         if !self.is_available() {
-            let _ = self.init();
+            self.init()?;
         }
         let (max_brightness, max_red, fallback_colors) = {
             let caps = self
@@ -609,6 +609,56 @@ mod tests {
         assert_eq!(
             *transport.zone_writes.lock().unwrap(),
             vec![vec![RgbColor::new(10, 20, 30), RgbColor::new(40, 50, 60)]]
+        );
+    }
+
+    #[test]
+    fn w19_05_restore_hardware_state_propagates_detect_keyboard_io_error() {
+        struct FailingDetectTransport;
+
+        impl LightingTransport for FailingDetectTransport {
+            fn detect_keyboard(
+                &self,
+            ) -> Result<Option<crate::transport::KeyboardCapabilities>, LightingError> {
+                Err(LightingError::Io(std::io::Error::other(
+                    "transient hidraw detect failure",
+                )))
+            }
+            fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+                Ok(Vec::new())
+            }
+            fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn detect_lightbar(
+                &self,
+            ) -> Result<Option<crate::transport::LightbarCapabilities>, LightingError> {
+                Ok(None)
+            }
+            fn write_lightbar_color(&self, _rgb: RgbColor) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let mut ctrl = KeyboardBacklightController::new(Arc::new(FailingDetectTransport));
+        let snap = KeyboardHardwareSnapshot {
+            brightness: Some(50),
+            colors: vec![RgbColor::WHITE],
+            states: Vec::new(),
+        };
+        let err = ctrl.restore_hardware_state(&snap);
+        assert!(
+            matches!(err, Err(LightingError::Io(_))),
+            "restore_hardware_state must propagate detect_keyboard Io error instead of Unavailable, got {err:?}"
         );
     }
 }
