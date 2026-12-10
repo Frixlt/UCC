@@ -162,6 +162,8 @@ pub struct ControllerState {
     pub health: ControllerHealth,
     pub thermal_state: ThermalSafetyState,
     pub desired_state: BTreeMap<ResourceKey, ResourceValue>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub drifted_resources: std::collections::BTreeSet<ResourceKey>,
     pub last_tx_entries: Vec<JournalEntry>,
     pub last_tx_outcome: Option<TxOutcome>,
     pub active_boot_leases: BTreeMap<String, OpDeadline>,
@@ -176,6 +178,7 @@ impl Default for ControllerState {
             health: ControllerHealth::Healthy,
             thermal_state: ThermalSafetyState::AutoVerified,
             desired_state: BTreeMap::new(),
+            drifted_resources: std::collections::BTreeSet::new(),
             last_tx_entries: Vec::new(),
             last_tx_outcome: None,
             active_boot_leases: BTreeMap::new(),
@@ -291,14 +294,31 @@ impl ProfileTxController {
             };
         }
 
-        // Reject duplicate ResourceKey within the same transaction up front (R6-P2-3).
+        // Enforce bounded transaction size matching WorldSnapshot::validate_complete() (R6-R2-P3-1).
+        if steps.len() > 1_024 {
+            self.state.last_tx_entries.clear();
+            self.state.last_tx_outcome = Some(TxOutcome::Rejected);
+            return ProfileTxReport {
+                tx_id,
+                outcome: TxOutcome::Rejected,
+                entries: Vec::new(),
+                diagnostics: vec![TxDiagnostic::DispatchRejected {
+                    resource: steps[0].resource.clone(),
+                    reason: format!("transaction step count {} exceeds 1024 cap", steps.len()),
+                }],
+            };
+        }
+
+        // Reject duplicate ResourceKey within the same transaction up front (R6-P2-3 / R6-R2-P2-3).
         {
             let mut seen_keys = std::collections::BTreeSet::new();
             for step in steps {
                 if !seen_keys.insert(&step.resource) {
+                    self.state.last_tx_entries.clear();
+                    self.state.last_tx_outcome = Some(TxOutcome::Rejected);
                     return ProfileTxReport {
                         tx_id,
-                        outcome: TxOutcome::RolledBack,
+                        outcome: TxOutcome::Rejected,
                         entries: Vec::new(),
                         diagnostics: vec![TxDiagnostic::DispatchRejected {
                             resource: step.resource.clone(),
@@ -403,17 +423,29 @@ impl ProfileTxController {
                         .desired_state
                         .insert(entry.resource.clone(), entry.target_value.clone());
                 }
+                self.state.drifted_resources.remove(&entry.resource);
             }
             let has_durability_unknown = diagnostics
                 .iter()
                 .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
+            if has_durability_unknown {
+                for d in &diagnostics {
+                    if let TxDiagnostic::OutcomeUnknown { resource, .. } = d {
+                        if self.state.drifted_resources.len() < 1_024 {
+                            self.state.drifted_resources.insert(resource.clone());
+                        }
+                    }
+                }
+            }
             // Never clear Poisoned, an unresolved Degraded compensation conflict, or
-            // mode_reapply_pending unless the transaction covers all tracked desired_state keys (R6-P2-2).
-            let covers_all_desired = self
-                .state
-                .desired_state
-                .keys()
-                .all(|k| entries.iter().any(|e| &e.resource == k));
+            // mode_reapply_pending unless all drifted_resources and tracked desired_state keys
+            // are covered by this transaction (R6-P2-2 / R6-R2-P2-2).
+            let covers_all_desired = self.state.drifted_resources.is_empty()
+                && self
+                    .state
+                    .desired_state
+                    .keys()
+                    .all(|k| entries.iter().any(|e| &e.resource == k));
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
                 ControllerHealth::Degraded {
@@ -562,6 +594,17 @@ impl ProfileTxController {
             // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
             TxOutcome::RolledBack
         } else {
+            for entry in &entries {
+                if !matches!(
+                    entry.state,
+                    WriteState::NotStarted
+                        | WriteState::ConfirmedNotApplied
+                        | WriteState::Compensated
+                ) && self.state.drifted_resources.len() < 1_024
+                {
+                    self.state.drifted_resources.insert(entry.resource.clone());
+                }
+            }
             // Never downgrade Poisoned to Degraded, and preserve sticky compensation conflict.
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
@@ -694,6 +737,7 @@ impl ProfileTxController {
                 .desired_state
                 .insert(key.clone(), slot.value.clone());
         }
+        self.state.drifted_resources.clear();
         self.state.health = ControllerHealth::Healthy;
         Ok(ControllerHealth::Healthy)
     }
@@ -740,6 +784,7 @@ impl ProfileTxController {
             }
         }
 
+        self.state.drifted_resources.clear();
         self.state.thermal_state = ThermalSafetyState::AutoVerified;
         self.state.health = ControllerHealth::Healthy;
         self.state.health
@@ -790,6 +835,12 @@ impl FanSafetyController {
                                 .read_resource(&resource)
                                 .map(|slot| (slot.value.clone(), slot.rev))
                                 .unwrap_or((ResourceValue::Int(0), 0));
+                            if controller.state.drifted_resources.len() < 1_024 {
+                                controller.state.drifted_resources.insert(resource.clone());
+                            }
+                            if controller.state.last_tx_entries.len() >= 1_024 {
+                                controller.state.last_tx_entries.remove(0);
+                            }
                             controller.state.last_tx_entries.push(JournalEntry {
                                 op_id,
                                 resource,

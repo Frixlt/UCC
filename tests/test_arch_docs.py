@@ -8101,13 +8101,14 @@ UNBLOCKED only here
             subprocess.run(["git", "add", "."], cwd=root, env=clean_git_env, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, env=clean_git_env, check=True)
             rev_head = subprocess.check_output(
-                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True, env=clean_git_env
             ).strip()
 
             art_dir = Path(td) / "dist"
             art_dir.mkdir()
             tar_bytes = subprocess.check_output(
-                ["git", "-C", str(root), "archive", "--format=tar", "--prefix=ucc-1.2.0/", "HEAD"]
+                ["git", "-C", str(root), "archive", "--format=tar", "--prefix=ucc-1.2.0/", "HEAD"],
+                env=clean_git_env,
             )
             tarball = art_dir / "ucc-1.2.0.tar.gz"
             tarball.write_bytes(tar_bytes)
@@ -8223,6 +8224,47 @@ UNBLOCKED only here
                     require_external_trust_floor=True,
                 )
             self.assertEqual(errs, [], errs)
+
+
+    def test_r5_aud_101_cli_rejects_empty_or_whitespace_repo_root(self) -> None:
+        for bad_root in ("", "   ", "\t"):
+            with self.assertRaises(SystemExit) as ctx:
+                check_arch_docs.main(["--repo-root", bad_root, "--mode", "design"])
+            self.assertEqual(ctx.exception.code, 2, f"Expected argparse exit 2 for --repo-root {bad_root!r}")
+
+    def test_r7_002_oob_flat_gh_release_download_artifact_overrides_stale_in_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / "evidence" / "artifacts").mkdir(parents=True)
+            stale = root / "evidence" / "artifacts" / "stand_driver_vm_report.json"
+            stale.write_text('{"stale": true}\n', encoding="utf-8")
+
+            oob_dir = Path(td) / "oob"
+            oob_dir.mkdir()
+            # GitHub Release `gh release download` writes flat asset filenames without subdirectories.
+            fresh = oob_dir / "stand_driver_vm_report.json"
+            fresh.write_text('{"fresh": true}\n', encoding="utf-8")
+
+            resolved = check_arch_docs._resolve_evidence_artifact_file(
+                root,
+                "evidence/artifacts/stand_driver_vm_report.json",
+                evidence_dir=oob_dir,
+                from_evidence_dir=True,
+            )
+            self.assertEqual(resolved, fresh.resolve())
+
+            # Symlink in flat oob_dir must still be rejected (fail-closed)
+            fresh.unlink()
+            outside = Path(td) / "outside.json"
+            outside.write_text('{"evil": true}\n', encoding="utf-8")
+            fresh.symlink_to(outside)
+            resolved_sym = check_arch_docs._resolve_evidence_artifact_file(
+                root,
+                "evidence/artifacts/stand_driver_vm_report.json",
+                evidence_dir=oob_dir,
+                from_evidence_dir=True,
+            )
+            self.assertNotEqual(resolved_sym, outside.resolve())
 
 
 if __name__ == "__main__":

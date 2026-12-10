@@ -3090,10 +3090,14 @@ impl FourWayOracle {
                     }
                 }
             }
-            let mut seen_dm: BTreeMap<u64, (DeadmanState, Option<crate::DeadmanBudget>)> =
+            let mut seen_dm: BTreeMap<u64, (bool, DeadmanState, Option<crate::DeadmanBudget>)> =
                 BTreeMap::new();
             for dm in &trace.deadman_observations {
-                let tuple = (dm.deadman_state, dm.budget);
+                let tuple = (
+                    dm.manual_fan_requested_or_active,
+                    dm.deadman_state,
+                    dm.budget,
+                );
                 if let Some(prev) = seen_dm.insert(dm.timestamp_ns, tuple) {
                     if prev != tuple {
                         reasons.push(format!(

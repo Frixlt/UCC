@@ -763,7 +763,12 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
                                 violations.push(format!("{rel_src}: {err}"));
                             }
                         }
-                        Ok(_) => {}
+                        Ok(Some(_)) => {
+                            violations.push(format!(
+                                "{rel_src}: expected directory, found non-directory"
+                            ));
+                        }
+                        Ok(None) => {}
                         Err(err) => violations.push(format!("{rel_src}: {err}")),
                     }
                 }
@@ -928,6 +933,8 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             Ok(meta) if meta.is_file() => {
                 if target.extension().and_then(|e| e.to_str()) == Some("rs") {
                     rs_files.push(target);
+                } else {
+                    io_errors.push(format!("{rel}: expected directory, found regular file"));
                 }
             }
             Ok(meta) if meta.is_dir() => {
@@ -985,6 +992,10 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     }
     finalize_generic_alias_apps(&mut alias_pairs, &mut transparent_generics, &generic_apps);
     let global_instant_aliases = resolve_instant_aliases(&alias_pairs);
+    let mut real_clock_names = resolve_named_aliases(&alias_pairs, "RealClock");
+    real_clock_names.insert("RealClock".to_string());
+    let mut clock_trait_names = resolve_named_aliases(&alias_pairs, "Clock");
+    clock_trait_names.insert("Clock".to_string());
 
     let mut violations = Vec::new();
     for (rel_str, content, preprocessed) in &loaded_files {
@@ -999,6 +1010,8 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             rel_str,
             content,
             preprocessed.as_deref(),
+            &real_clock_names,
+            &clock_trait_names,
             &mut violations,
         );
     }
@@ -1023,10 +1036,127 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
 const MAX_DIR_DEPTH: usize = 64;
 const MAX_CFG_DEPTH: usize = 64;
 
+fn collect_local_real_clock_vars(
+    code: &str,
+    real_clock_names: &std::collections::BTreeSet<String>,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut vars = std::collections::BTreeSet::new();
+    let mut ref_vars = std::collections::BTreeSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = code[i..].find("let") {
+        let pos = i + rel;
+        let after_let = pos + 3;
+        i = after_let;
+        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let right_ok = after_let < bytes.len() && bytes[after_let].is_ascii_whitespace();
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let mut cursor = after_let;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if code[cursor..].starts_with("mut") {
+            let after_mut = cursor + 3;
+            if after_mut < bytes.len() && bytes[after_mut].is_ascii_whitespace() {
+                cursor = after_mut;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+        }
+        let Some((var_name, after_var)) = read_ident(bytes, cursor) else {
+            continue;
+        };
+        if var_name == "_" {
+            continue;
+        }
+        cursor = after_var;
+        // Scan until `=` (allowing optional `: Type`), stopping on `;` or `{`.
+        let mut found_eq = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if b == b'=' {
+                if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'=' {
+                    break;
+                }
+                found_eq = Some(cursor);
+                break;
+            }
+            if b == b';' || b == b'{' || b == b'}' {
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(eq_pos) = found_eq else {
+            continue;
+        };
+        // Read RHS up to `;` at paren depth 0.
+        let mut rhs_end = eq_pos + 1;
+        let mut pdepth = 0usize;
+        while rhs_end < bytes.len() {
+            let b = bytes[rhs_end];
+            if b == b'(' {
+                pdepth += 1;
+            } else if b == b')' {
+                pdepth = pdepth.saturating_sub(1);
+            } else if (b == b';' || b == b'}') && pdepth == 0 {
+                break;
+            }
+            rhs_end += 1;
+        }
+        let mut rhs = code[eq_pos + 1..rhs_end].trim();
+        let mut is_ref = false;
+        loop {
+            let prev = rhs;
+            rhs = rhs.trim();
+            if rhs.starts_with('(') && rhs.ends_with(')') && rhs.len() >= 2 {
+                rhs = rhs[1..rhs.len() - 1].trim();
+            }
+            if let Some(rest) = rhs.strip_prefix('&') {
+                is_ref = true;
+                rhs = rest.trim();
+                if let Some(mrest) = rhs.strip_prefix("mut") {
+                    if mrest.is_empty()
+                        || mrest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+                    {
+                        rhs = mrest.trim();
+                    }
+                }
+            }
+            if rhs == prev {
+                break;
+            }
+        }
+        // Check if RHS is a path (e.g. `RealClock` or `ucc_hardware::traits::RealClock`)
+        // whose final segment is in `real_clock_names` or a previously bound local RealClock var
+        // (excludes `Arc::new(RealClock)` and `RealClock::monotonic_now()`).
+        let compact: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !compact.is_empty() && compact.bytes().all(|b| is_ident_continue(b) || b == b':') {
+            if let Some(last_seg) = compact.rsplit("::").next() {
+                if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
+                    let propagates_ref = is_ref || ref_vars.contains(last_seg);
+                    vars.insert(var_name.to_string());
+                    if propagates_ref {
+                        ref_vars.insert(var_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (vars, ref_vars)
+}
+
 fn scan_rust_source_for_direct_real_clock(
     rel_path: &str,
     content: &str,
     preprocessed_override: Option<&str>,
+    real_clock_names: &std::collections::BTreeSet<String>,
+    clock_trait_names: &std::collections::BTreeSet<String>,
     violations: &mut Vec<ClockViolation>,
 ) {
     if rel_path == REAL_CLOCK_TRAITS_REL_PATH {
@@ -1035,7 +1165,10 @@ fn scan_rust_source_for_direct_real_clock(
     let is_deterministic_core = rel_path.starts_with("crates/ucc-core/src/")
         || rel_path.starts_with("crates/ucc-contracts/src/")
         || rel_path.starts_with("crates/ucc-daemon-core/src/");
-    if !content.contains("RealClock") {
+    if !real_clock_names
+        .iter()
+        .any(|name| content.contains(name.as_str()))
+    {
         return;
     }
     let owned_code;
@@ -1081,124 +1214,158 @@ fn scan_rust_source_for_direct_real_clock(
         }
     };
 
-    // 1. Scan all identifier occurrences of `RealClock` (core crates ban all unannotated uses;
-    //    all target crates ban direct `RealClock.now()` / `(RealClock).now()` method calls).
-    let mut search_from = 0usize;
-    while let Some(rel_pos) = code[search_from..].find("RealClock") {
-        let pos = search_from + rel_pos;
-        let end = pos + "RealClock".len();
-        search_from = end;
-        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
-        let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
-        if !left_ok || !right_ok {
-            continue;
+    let (local_vars, local_ref_vars) = collect_local_real_clock_vars(code, real_clock_names);
+    let mut effective_real_clocks = real_clock_names.clone();
+    effective_real_clocks.extend(local_vars);
+
+    let is_os_boundary_entrypoint = matches!(
+        rel_path,
+        "crates/uccd/src/main.rs"
+            | "crates/uccd/src/orchestrator.rs"
+            | "crates/uccd/src/bin/ucc-sleep.rs"
+    );
+
+    // 1. Scan all identifier occurrences of `RealClock` (and its aliases / local bindings):
+    //    core crates ban all unannotated uses of `RealClock`/aliases;
+    //    all non-entrypoint target crates ban direct `.now()` method calls.
+    for rc_name in &effective_real_clocks {
+        let is_type_or_alias = real_clock_names.contains(rc_name);
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = code[search_from..].find(rc_name.as_str()) {
+            let pos = search_from + rel_pos;
+            let end = pos + rc_name.len();
+            search_from = end;
+            let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+            let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
+            if !left_ok || !right_ok {
+                continue;
+            }
+            let start_line = byte_offset_to_line(pos);
+            if is_deterministic_core && is_type_or_alias {
+                record_violation(start_line, start_line);
+                continue;
+            }
+            if is_os_boundary_entrypoint {
+                continue;
+            }
+            // Check method-call syntax: `rc.now(...)` or `(rc).now(...)` across whitespace/newlines.
+            let mut cursor = end;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
+            {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'.' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if code[cursor..].starts_with("r#") {
+                    cursor += 2;
+                }
+                if code[cursor..].starts_with("now") {
+                    let after_now = cursor + "now".len();
+                    let now_boundary_ok =
+                        after_now == bytes.len() || !is_ident_continue(bytes[after_now]);
+                    if now_boundary_ok {
+                        let mut p = after_now;
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < bytes.len() && bytes[p] == b'(' {
+                            let end_line = byte_offset_to_line(p);
+                            record_violation(start_line, end_line);
+                        }
+                    }
+                }
+            }
         }
-        let start_line = byte_offset_to_line(pos);
-        if is_deterministic_core {
-            record_violation(start_line, start_line);
-            continue;
-        }
-        // Explicit OS-boundary daemon runtime entrypoints own the real-time clock boundary.
-        if matches!(
-            rel_path,
-            "crates/uccd/src/main.rs"
-                | "crates/uccd/src/orchestrator.rs"
-                | "crates/uccd/src/bin/ucc-sleep.rs"
-        ) {
-            continue;
-        }
-        // Check method-call syntax: `RealClock.now(...)` or `(RealClock).now(...)` across whitespace/newlines.
-        let mut cursor = end;
-        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
-        {
-            cursor += 1;
-        }
-        if cursor < bytes.len() && bytes[cursor] == b'.' {
-            cursor += 1;
+    }
+
+    // 2. Scan multi-line UFCS calls `Clock::now(...)`, `C::now(...)`, `<RealClock as Clock>::now(...)`,
+    //    including parenthesized reference arguments like `Clock::now((&RealClock))`.
+    for clock_name in clock_trait_names {
+        let mut ufcs_from = 0usize;
+        while let Some(rel_pos) = code[ufcs_from..].find(clock_name.as_str()) {
+            let pos = ufcs_from + rel_pos;
+            let end = pos + clock_name.len();
+            ufcs_from = end;
+            let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+            let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
+            if !left_ok || !right_ok {
+                continue;
+            }
+            let mut cursor = end;
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
-            if code[cursor..].starts_with("now") {
-                let after_now = cursor + "now".len();
-                let now_boundary_ok =
-                    after_now == bytes.len() || !is_ident_continue(bytes[after_now]);
-                if now_boundary_ok {
-                    let mut p = after_now;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p < bytes.len() && bytes[p] == b'(' {
-                        let end_line = byte_offset_to_line(p);
-                        record_violation(start_line, end_line);
+            // Allow `<T as Clock>::now(...)` qualified path closing `>`.
+            if cursor < bytes.len() && bytes[cursor] == b'>' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+            if !code[cursor..].starts_with("::") {
+                continue;
+            }
+            cursor += 2;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if code[cursor..].starts_with("r#") {
+                cursor += 2;
+            }
+            if !code[cursor..].starts_with("now") {
+                continue;
+            }
+            let after_now = cursor + "now".len();
+            if after_now < bytes.len() && is_ident_continue(bytes[after_now]) {
+                continue;
+            }
+            cursor = after_now;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || bytes[cursor] != b'(' {
+                continue;
+            }
+            let open_paren = cursor;
+            let mut depth = 0usize;
+            let mut close_paren = None;
+            for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_paren = Some(i);
+                        break;
                     }
                 }
             }
-        }
-    }
-
-    // 2. Scan multi-line UFCS calls `Clock::now(&...RealClock)` in all target crates.
-    let mut ufcs_from = 0usize;
-    while let Some(rel_pos) = code[ufcs_from..].find("Clock") {
-        let pos = ufcs_from + rel_pos;
-        let end = pos + "Clock".len();
-        ufcs_from = end;
-        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
-        let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
-        if !left_ok || !right_ok {
-            continue;
-        }
-        let mut cursor = end;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if !code[cursor..].starts_with("::") {
-            continue;
-        }
-        cursor += 2;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if !code[cursor..].starts_with("now") {
-            continue;
-        }
-        let after_now = cursor + "now".len();
-        if after_now < bytes.len() && is_ident_continue(bytes[after_now]) {
-            continue;
-        }
-        cursor = after_now;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || bytes[cursor] != b'(' {
-            continue;
-        }
-        let open_paren = cursor;
-        let mut depth = 0usize;
-        let mut close_paren = None;
-        for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    close_paren = Some(i);
-                    break;
-                }
+            let Some(close_idx) = close_paren else {
+                continue;
+            };
+            let arg_slice = &code[open_paren + 1..close_idx];
+            let trimmed_arg =
+                arg_slice.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '(');
+            let is_ref_arg = trimmed_arg.starts_with('&')
+                && effective_real_clocks
+                    .iter()
+                    .any(|rc| code_contains_ident(arg_slice, rc));
+            let is_local_ref_arg = !trimmed_arg.starts_with('&')
+                && local_ref_vars
+                    .iter()
+                    .any(|rv| code_contains_ident(arg_slice, rv));
+            if is_ref_arg || is_local_ref_arg {
+                let start_line = byte_offset_to_line(pos);
+                let end_line = byte_offset_to_line(close_idx);
+                record_violation(start_line, end_line);
             }
-        }
-        let Some(close_idx) = close_paren else {
-            continue;
-        };
-        let arg_slice = &code[open_paren + 1..close_idx];
-        let trimmed_arg = arg_slice.trim_start();
-        if trimmed_arg.starts_with('&') && code_contains_ident(arg_slice, "RealClock") {
-            let start_line = byte_offset_to_line(pos);
-            let end_line = byte_offset_to_line(close_idx);
-            record_violation(start_line, end_line);
         }
     }
 }
-
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_prod_rs_files_inner(dir, 0, out)
 }
@@ -2176,18 +2343,25 @@ fn collect_instant_alias_info(
     }
 }
 
-fn resolve_instant_aliases(pairs: &[(String, String)]) -> std::collections::BTreeSet<String> {
+fn resolve_named_aliases(
+    pairs: &[(String, String)],
+    seed: &str,
+) -> std::collections::BTreeSet<String> {
     let mut aliases = std::collections::BTreeSet::new();
     let mut changed = true;
     while changed {
         changed = false;
         for (alias, target) in pairs {
-            if (target == "Instant" || aliases.contains(target)) && aliases.insert(alias.clone()) {
+            if (target == seed || aliases.contains(target)) && aliases.insert(alias.clone()) {
                 changed = true;
             }
         }
     }
     aliases
+}
+
+fn resolve_instant_aliases(pairs: &[(String, String)]) -> std::collections::BTreeSet<String> {
+    resolve_named_aliases(pairs, "Instant")
 }
 
 fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
@@ -3200,8 +3374,26 @@ fn expand_workspace_member_pattern_inner(
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
             let manifest = base.join("Cargo.toml");
-            if check_file_not_symlink(&manifest)? {
-                out.push(base.to_path_buf());
+            match fs::symlink_metadata(&manifest) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!("symlink is forbidden: {}", manifest.display()));
+                }
+                Ok(m) if m.is_file() => {
+                    out.push(base.to_path_buf());
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "non-regular file is forbidden: {}",
+                        manifest.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "symlink_metadata failed for {}: {e}",
+                        manifest.display()
+                    ));
+                }
             }
         }
         return Ok(());
@@ -3363,8 +3555,24 @@ fn split_toml_inline_commas(s: &str) -> Vec<&str> {
 /// paths and globs) as well as all recursively walked `tools/**/Cargo.toml` directories.
 pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
     let tools_dir = repo_root.join("tools");
-    if !check_dir_not_symlink(&tools_dir)? {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&tools_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("symlink is forbidden: {}", tools_dir.display()));
+        }
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "expected directory at {}, found non-directory",
+                tools_dir.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "symlink_metadata failed for {}: {e}",
+                tools_dir.display()
+            ));
+        }
     }
     let mut dirs = Vec::new();
     collect_tools_manifest_dirs(&tools_dir, &mut dirs)?;
@@ -3377,6 +3585,7 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
             ));
         }
         Ok(m) if m.is_file() => {
+            dirs.push(tools_dir.clone());
             let ws_content = crate::read_regular_to_string_nofollow(&tools_manifest)
                 .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
             for member in parse_workspace_members_from_toml(&ws_content) {

@@ -30,14 +30,21 @@ struct test_result {
 	char detail[512];
 };
 
-static struct test_result results[7];
+#define MAX_TEST_RESULTS 16
+
+static struct test_result results[MAX_TEST_RESULTS];
 static int num_results = 0;
+static int results_overflow = 0;
 
 static void record_result(const char *name, int passed, const char *detail)
 {
 	struct test_result *r;
-	if (num_results >= (int)(sizeof(results) / sizeof(results[0])))
+	if (num_results >= MAX_TEST_RESULTS) {
+		results_overflow = 1;
+		fprintf(stderr, "FATAL: guest_probe results[] capacity (%d) exceeded by %s\n",
+			MAX_TEST_RESULTS, name ? name : "<null>");
 		return;
+	}
 	r = &results[num_results++];
 	r->name = name;
 	r->passed = passed;
@@ -1124,6 +1131,8 @@ int main(void)
 	       observed_info.api_version, observed_info.project_id,
 	       observed_info.ec_version, observed_info.flags);
 	printf("  \"tests\": [\n");
+	if (results_overflow)
+		all_passed = 0;
 	for (i = 0; i < num_results; i++) {
 		const char *c;
 		if (!results[i].passed)

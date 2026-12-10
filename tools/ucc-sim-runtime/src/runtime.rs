@@ -128,6 +128,14 @@ impl SimRuntime {
 
     /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
     /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
+    const MAX_VIOLATION_REASONS: usize = 128;
+
+    fn push_violation_reason(reasons: &mut Vec<String>, msg: String) {
+        if reasons.len() < Self::MAX_VIOLATION_REASONS {
+            reasons.push(msg);
+        }
+    }
+
     fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
         match (&mut self.oracle.verdict, verdict) {
             (
@@ -136,7 +144,9 @@ impl SimRuntime {
                     reasons: new_reasons,
                 },
             ) => {
-                reasons.extend(new_reasons.iter().cloned());
+                for r in new_reasons {
+                    Self::push_violation_reason(reasons, r.clone());
+                }
             }
             (current, incoming) => {
                 let is_initial_no_audit = matches!(
@@ -147,7 +157,16 @@ impl SimRuntime {
                     || Self::verdict_dominance_rank(incoming)
                         > Self::verdict_dominance_rank(current)
                 {
-                    *current = incoming.clone();
+                    *current = match incoming {
+                        Verdict::Violation { reasons } => Verdict::Violation {
+                            reasons: reasons
+                                .iter()
+                                .take(Self::MAX_VIOLATION_REASONS)
+                                .cloned()
+                                .collect(),
+                        },
+                        other => other.clone(),
+                    };
                 }
             }
         }
@@ -285,7 +304,7 @@ impl SimRuntime {
                         format!("thermal limit exceeded: {cpu_t:.2} C")
                     };
                     match &mut self.oracle.verdict {
-                        Verdict::Violation { reasons } => reasons.push(msg),
+                        Verdict::Violation { reasons } => Self::push_violation_reason(reasons, msg),
                         other => {
                             *other = Verdict::Violation { reasons: vec![msg] };
                         }
@@ -518,6 +537,9 @@ impl SimRuntime {
                         vec!["scoped FourWayOracle reported safety violation".to_owned()]
                     } else {
                         contract_reasons
+                            .into_iter()
+                            .take(Self::MAX_VIOLATION_REASONS)
+                            .collect()
                     };
                     self.oracle.verdict = Verdict::Violation { reasons };
                 }
@@ -990,7 +1012,12 @@ mod tests {
             ],
             OpDeadline::Awake(AwakeInstant(1_000_000)),
         );
-        assert_eq!(rep.outcome, crate::controller::TxOutcome::RolledBack);
+        assert_eq!(rep.outcome, crate::controller::TxOutcome::Rejected);
         assert!(rep.entries.is_empty());
+        assert_eq!(
+            rt.controller.state.last_tx_outcome,
+            Some(crate::controller::TxOutcome::Rejected)
+        );
+        assert!(rt.controller.state.last_tx_entries.is_empty());
     }
 }
