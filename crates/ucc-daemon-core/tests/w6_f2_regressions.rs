@@ -2638,3 +2638,179 @@ fn w17_02_03_tx_owned_unknown_epoch_claims_phase2_and_never_hijacks_external_dur
         "ProfileTxEngine must not hijack and clear externally latched durability_unknown"
     );
 }
+
+#[test]
+fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already_latched() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::state::TransitionStatus;
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{CapabilityRegistry, HardwareDomain};
+
+    struct NoopAppliedStep;
+    impl TxStep for NoopAppliedStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w19_noop")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    struct ExpiringFanCurvePort {
+        clock: Arc<MockDeterministicClock>,
+    }
+    impl ActionHardwarePort for ExpiringFanCurvePort {
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => {
+                    self.clock.advance_awake(Duration::from_millis(25));
+                    self.clock.advance_boot(Duration::from_millis(25));
+                    Ok(json!({ "ok": true }))
+                }
+                CoreCommand::RevertFanProfiles => Err(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "simulated revert failure producing PartiallyApplied",
+                )),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w19_01_tx.jsonl")));
+    let sidecar_dir = tmp.path().join("sidecar_dir");
+    std::fs::create_dir_all(&sidecar_dir).expect("create sidecar dir");
+    let sidecar_path = sidecar_dir.join("idem.json");
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x19; 16],
+        1_000_000_000,
+        1_000_000_000,
+        1_000_000_000,
+    ));
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), journal);
+
+    // Step 1: ProfileTxEngine latches durability_unknown = true and owns unknown_outcome_epoch E.
+    let res_rec = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::RecoveryRequired {
+            reason: "simulated recovery required".to_string(),
+        },
+    );
+    assert!(matches!(res_rec.outcome, TxOutcome::Unknown));
+    let epoch_owned_by_engine = store.load().unknown_outcome_epoch;
+    assert!(store.load().applied.durability_unknown);
+    assert!(epoch_owned_by_engine > 0);
+
+    // Step 2: Attach sidecar, then replace its parent directory with a regular file so commit_completed fails.
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::new(ExpiringFanCurvePort {
+            clock: Arc::clone(&clock),
+        }),
+    )
+    .with_idempotency_store(&sidecar_path)
+    .expect("attach sidecar store");
+
+    std::fs::remove_dir_all(&sidecar_dir).expect("remove sidecar dir");
+    std::fs::write(&sidecar_dir, b"not a dir").expect("replace sidecar dir with file");
+
+    let mut env = make_env(
+        1901,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(10),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env.request.idempotency_key = Some("w19-01-idem-key".to_string());
+    let resp = exec.execute(env);
+    assert!(
+        matches!(resp.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "expected PartiallyApplied from post-IO reconcile failure, got {:?}",
+        resp.outcome
+    );
+
+    let snap = store.load();
+    assert!(snap.applied.durability_unknown);
+    assert_eq!(snap.transition_status, TransitionStatus::Unknown);
+    assert!(
+        snap.unknown_outcome_epoch > epoch_owned_by_engine,
+        "sidecar persist failure must advance unknown_outcome_epoch even when durability_unknown was already latched (before={epoch_owned_by_engine}, after={})",
+        snap.unknown_outcome_epoch
+    );
+
+    // Step 3: ProfileTxEngine completing a durable commit must NOT clear the external sidecar latch.
+    let res_ok = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(NoopAppliedStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(res_ok.outcome, TxOutcome::Committed));
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine must not clear external sidecar durability_unknown latch"
+    );
+}

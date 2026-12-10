@@ -1018,8 +1018,16 @@ impl LightbarController {
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
+        let need_front = self.config.managed || self.pending_front_off;
+        let need_logo = self.config.lid_logo.is_some() || self.pending_lid_logo_off;
+        if (need_front && (self.caps.is_none() || self.detect_failed))
+            || (need_logo
+                && (self.caps.is_none() || self.detect_failed || self.lid_logo_probe_failed))
+        {
+            self.discover();
+        }
         let mut front_err = None;
-        if self.config.managed || self.pending_front_off {
+        if need_front {
             self.config.managed = false;
             if self.caps.is_some() {
                 self.pending_front_off = true;
@@ -1040,19 +1048,31 @@ impl LightbarController {
             }
         }
         let mut logo_err = None;
-        if (self.config.lid_logo.is_some() || self.pending_lid_logo_off) && self.has_lid_logo {
-            match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
-                Ok(()) => self.pending_lid_logo_off = false,
-                Err(e) => {
-                    self.last_ok = false;
-                    self.last_error = e.to_string();
-                    logo_err = Some(e);
+        if need_logo {
+            if self.detect_failed || self.lid_logo_probe_failed {
+                self.pending_lid_logo_off = true;
+                logo_err = Some(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            } else if self.has_lid_logo {
+                self.pending_lid_logo_off = true;
+                match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
+                    Ok(()) => self.pending_lid_logo_off = false,
+                    Err(e) => {
+                        self.last_ok = false;
+                        self.last_error = e.to_string();
+                        logo_err = Some(e);
+                    }
                 }
+            } else {
+                self.pending_lid_logo_off = false;
             }
         }
         if let Some(err) = front_err.or(logo_err) {
             return Err(err);
         }
+        self.last_ok = true;
+        self.last_error.clear();
         Ok(())
     }
 
@@ -1806,11 +1826,18 @@ impl LightbarController {
                 .then_some(idle_color)
         });
         let has_logo = self.has_lid_logo;
+        if !has_logo && !self.lid_logo_probe_failed && self.config.lid_logo.is_none() {
+            self.pending_lid_logo_off = false;
+        }
         let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
         let lid_logo_idle = if !self.lid_logo_animating && has_logo {
             self.config
                 .lid_logo
                 .map(|logo| self.resolve_lid_logo_idle_with_kbd(&logo, kbd_majority))
+                .or_else(|| {
+                    self.pending_lid_logo_off
+                        .then_some((false, RgbColor::BLACK, 0))
+                })
         } else {
             None
         };
@@ -2684,6 +2711,73 @@ mod tests {
         assert!(
             matches!(trig_err, Err(LightingError::Io(_))),
             "detect_lightbar I/O error in trigger_result must not be masked as Unavailable, got {trig_err:?}"
+        );
+
+        // 5. W19-02 & W19-04: shutdown() fails closed on lid_logo_probe_failed, re-probes on retry,
+        // and clears stale last_ok/last_error on successful retry.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }))
+        .unwrap();
+        transport.fail_has_lid_logo.store(true, Ordering::Release);
+        ctrl.discover();
+        assert!(ctrl.lid_logo_probe_failed);
+        let shut_err = ctrl.shutdown();
+        assert!(matches!(shut_err, Err(LightingError::Io(_))));
+        assert!(ctrl.pending_lid_logo_off);
+        transport.fail_has_lid_logo.store(false, Ordering::Release);
+        transport.lid_logo_writes.lock().unwrap().clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert!(ctrl.last_ok);
+        assert!(ctrl.last_error.is_empty());
+        assert_eq!(
+            transport.lid_logo_writes.lock().unwrap().as_slice(),
+            &[(false, RgbColor::BLACK, 0)],
+            "shutdown retry must re-probe and turn off lid logo"
+        );
+
+        // 6. W19-03: apply_idle_result_with_color flushes pending_lid_logo_off on power-mode transition.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 180 },
+                "bat": { "enabled": true, "brightness_val": 120 }
+            },
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }))
+        .unwrap();
+        transport.fail_has_lid_logo.store(true, Ordering::Release);
+        ctrl.discover();
+        let rm_err = ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 180 },
+                "bat": { "enabled": true, "brightness_val": 120 }
+            }
+        }));
+        assert!(matches!(rm_err, Err(LightingError::Io(_))));
+        assert!(ctrl.pending_lid_logo_off);
+        transport.fail_has_lid_logo.store(false, Ordering::Release);
+        transport.lid_logo_writes.lock().unwrap().clear();
+        ctrl.set_power_mode(LightbarPowerMode::Bat);
+        assert!(
+            !ctrl.pending_lid_logo_off,
+            "set_power_mode -> apply_idle_result_with_color must flush pending_lid_logo_off"
+        );
+        assert_eq!(
+            transport.lid_logo_writes.lock().unwrap().as_slice(),
+            &[(false, RgbColor::BLACK, 0)],
+            "pending_lid_logo_off must actually turn off lid logo on hardware"
         );
     }
 }

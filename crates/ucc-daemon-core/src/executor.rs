@@ -734,6 +734,7 @@ impl ActionExecutor {
                 if persist_err {
                     self.state_store.commit_transition(|st| {
                         st.applied.durability_unknown = true;
+                        st.mark_unknown_outcome();
                     });
                 }
             }
