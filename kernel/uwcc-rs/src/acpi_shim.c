@@ -157,6 +157,7 @@ struct uwcc_deadman_state {
 	u64 owner_generation;
 	u64 last_seq;
 	u64 restore_epoch;
+	u64 unknown_outcome_writes;
 	u32 timeout_ms;
 	ktime_t deadline;
 	ktime_t scheduled_deadline;
@@ -299,12 +300,68 @@ static bool uwcc_ec_write_is_safe_fan_auto(u16 addr, u8 val)
 	return false;
 }
 
-static int uwcc_ec_write_locked(u16 addr, u8 val)
+struct uwcc_ec_write_fence {
+	const void *owner_ctx;
+	u64 expected_gen;
+	bool enforce;
+};
+
+static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
+					   u16 addr, u8 val);
+
+static void uwcc_invalidate_fan_cache_locked(void)
+{
+	unsigned int i;
+
+	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+	spin_lock(&uwcc_cache_lock);
+	for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
+		uwcc_hwmon_cache[i].valid = false;
+	spin_unlock(&uwcc_cache_lock);
+}
+
+/*
+ * UCC-06: Mandatory write-dispatch frontier executed under uwcc_ec_lock
+ * immediately before EVERY acpi_evaluate_object(ECRW) invocation (after any
+ * blocking RMW read and before every retry attempt). Guarantees that once
+ * authority is revoked, expired, or suspended, no new write enters ACPICA;
+ * if an earlier attempt already entered ACPICA (dispatched_any), its physical
+ * outcome is conservatively tracked as OutcomeUnknown until retired.
+ */
+static int uwcc_ec_write_dispatch_frontier_locked(const struct uwcc_ec_write_fence *fence,
+						  u16 addr, u8 val,
+						  bool dispatched_any)
+{
+	int ret;
+
+	if (!fence || !fence->enforce)
+		return 0;
+
+	ret = uwcc_deadman_recheck_in_ec_lock(fence->owner_ctx, fence->expected_gen,
+					      addr, val);
+	if (ret) {
+		if (dispatched_any) {
+			spin_lock(&uwcc_deadman_lock);
+			uwcc_deadman.unknown_outcome_writes++;
+			spin_unlock(&uwcc_deadman_lock);
+			if (uwcc_ec_reg_affects_fan_cache(addr))
+				uwcc_invalidate_fan_cache_locked();
+		}
+		return ret;
+	}
+
+	return 0;
+}
+
+static int uwcc_ec_write_locked(const struct uwcc_ec_write_fence *fence,
+				u16 addr, u8 val)
 {
 	union acpi_object args[2];
 	struct acpi_object_list params;
 	unsigned int attempt;
+	bool dispatched_any = false;
 	acpi_status status;
+	int ret;
 
 	if (!uwcc_acpi_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
@@ -318,23 +375,30 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	params.pointer = args;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
+		ret = uwcc_ec_write_dispatch_frontier_locked(fence, addr, val,
+							     dispatched_any);
+		if (ret)
+			return ret;
+
+		dispatched_any = true;
 		status = acpi_evaluate_object(uwcc_ecrw_handle, NULL, &params, NULL);
 		if (ACPI_SUCCESS(status)) {
-			if (uwcc_ec_reg_affects_fan_cache(addr)) {
-				unsigned int i;
-
-				memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
-				spin_lock(&uwcc_cache_lock);
-				for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
-					uwcc_hwmon_cache[i].valid = false;
-				spin_unlock(&uwcc_cache_lock);
-			}
+			if (uwcc_ec_reg_affects_fan_cache(addr))
+				uwcc_invalidate_fan_cache_locked();
 			return 0;
 		}
 		if (!uwcc_acpi_is_transient_error(status) ||
 		    attempt + 1 >= UWCC_EC_MAX_RETRIES)
 			break;
 		usleep_range(1000, 2000);
+	}
+
+	if (dispatched_any) {
+		spin_lock(&uwcc_deadman_lock);
+		uwcc_deadman.unknown_outcome_writes++;
+		spin_unlock(&uwcc_deadman_lock);
+		if (uwcc_ec_reg_affects_fan_cache(addr))
+			uwcc_invalidate_fan_cache_locked();
 	}
 
 	return -EIO;
@@ -483,7 +547,8 @@ int uwcc_acpi_ec_read(u16 addr, u8 *out_val)
 	return ret;
 }
 
-static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
+static int uwcc_ec_rmw_locked(const struct uwcc_ec_write_fence *fence,
+			      u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	u8 cur = 0;
 	u8 next;
@@ -496,7 +561,7 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 
 	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
 		next = (u8)((val & write_mask) & ~force_clear_mask);
-		return uwcc_ec_write_locked(addr, next);
+		return uwcc_ec_write_locked(fence, addr, next);
 	}
 
 	ret = uwcc_ec_read_locked(addr, &cur);
@@ -504,15 +569,17 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 		return ret;
 
 	next = (u8)(((cur & ~write_mask) | (val & write_mask)) & ~force_clear_mask);
-	return uwcc_ec_write_locked(addr, next);
+	return uwcc_ec_write_locked(fence, addr, next);
 }
-
-static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
-					   u16 addr, u8 val);
 
 int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 		     u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
+	const struct uwcc_ec_write_fence fence = {
+		.owner_ctx = owner_ctx,
+		.expected_gen = expected_gen,
+		.enforce = true,
+	};
 	int ret;
 
 	if (write_mask == 0U && force_clear_mask == 0U)
@@ -521,13 +588,18 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
+	/*
+	 * Pre-read fast-fail avoids issuing an unnecessary blocking ECRR when
+	 * authority is already stale; uwcc_ec_write_locked re-enforces the same
+	 * fence at every ECRW dispatch frontier after ECRR and before each retry.
+	 */
 	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
 	if (ret) {
 		mutex_unlock(&uwcc_ec_lock);
 		return ret;
 	}
 
-	ret = uwcc_ec_rmw_locked(addr, write_mask, force_clear_mask, val);
+	ret = uwcc_ec_rmw_locked(&fence, addr, write_mask, force_clear_mask, val);
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
@@ -536,7 +608,6 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 static int uwcc_ec_restore_fan_auto_locked(void)
 {
 	int ret1, ret2;
-	unsigned int i;
 
 	if (!uwcc_acpi_handle || !uwcc_ecrr_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
@@ -546,14 +617,10 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	 * mask 0x40) via RMW to hand fan control back to EC firmware automatic
 	 * mode without clobbering non-manual performance-mode bits on 0x0751 (F-14).
 	 */
-	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x07U, 0x07U, 0x00U);
-	ret2 = uwcc_ec_rmw_locked(0x0751U, 0x40U, 0x40U, 0x00U);
+	ret1 = uwcc_ec_rmw_locked(NULL, 0x07C6U, 0x07U, 0x07U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(NULL, 0x0751U, 0x40U, 0x40U, 0x00U);
 
-	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
-	spin_lock(&uwcc_cache_lock);
-	for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
-		uwcc_hwmon_cache[i].valid = false;
-	spin_unlock(&uwcc_cache_lock);
+	uwcc_invalidate_fan_cache_locked();
 
 	return ret1 ? ret1 : ret2;
 }

@@ -64,11 +64,11 @@ fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
         )
         .expect("schedule oracle audit");
         let v = rt.run_until(3_000_000_000);
-        assert_eq!(
-            v,
-            Verdict::Pass,
-            "KAT scenario with OracleAudit must produce Verdict::Pass, got {v:?}"
+        assert!(
+            matches!(v, Verdict::Inconclusive { .. }),
+            "KAT scenario with diagnostic OracleAudit must stay Inconclusive (UCC-07), got {v:?}"
         );
+        assert!(rt.oracle.audits_performed > 0);
         rt.snapshot().digest_sha256_hex()
     };
 
@@ -91,8 +91,9 @@ fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
     assert!(d1.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(d1, d2);
     assert_ne!(d1, d_other);
+    // Updated for UCC-07: single-sample OracleAudit stays strictly diagnostic (Verdict::Inconclusive).
     const EXPECTED_SNAPSHOT_SHA256: &str =
-        "45b8fe7442d2fbcc9084c5d70abde8cab5f1bcd76f19226551da6d16862f3c4c";
+        "c78ceb859569035d33d76fecbc50bc2e8a09271207bd1a7f2a8f6492bd684ec9";
     assert_eq!(d1, EXPECTED_SNAPSHOT_SHA256);
 }
 
@@ -555,12 +556,12 @@ fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
     }
     let verdict = rt.run_until(2_000 * 50_000_000);
     let verdict_repeat = rt_repeat.run_until(2_000 * 50_000_000);
-    assert_eq!(
-        verdict,
-        Verdict::Pass,
-        "SOAK-01..04 must end with Verdict::Pass"
+    assert!(
+        matches!(verdict, Verdict::Inconclusive { .. }),
+        "SOAK-01..04 diagnostic OracleAudit must stay Inconclusive (UCC-07), got {verdict:?}"
     );
-    assert_eq!(verdict_repeat, Verdict::Pass);
+    assert_eq!(verdict_repeat, verdict);
+    assert!(rt.oracle.audits_performed > 0);
     assert_eq!(
         rt.snapshot().digest_sha256_hex(),
         rt_repeat.snapshot().digest_sha256_hex(),
@@ -694,7 +695,10 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
         .unwrap();
     };
     schedule_chain(&mut continuous);
-    assert_eq!(continuous.run_until(4_000_000_000), Verdict::Pass);
+    assert!(matches!(
+        continuous.run_until(4_000_000_000),
+        Verdict::Inconclusive { .. }
+    ));
     let expected_final_digest = continuous.snapshot().digest_sha256_hex();
 
     let mut stepped = SimRuntime::new(0xA301_0002, "a3_rc_001_chained");
@@ -731,7 +735,10 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
         "snap2 replay_state ({snap2_recs}) must accumulate beyond snap1 ({snap1_recs})"
     );
     let mut resumed2 = SimRuntime::try_restore(&snap2_parsed).expect("restore snap2");
-    assert_eq!(resumed2.run_until(4_000_000_000), Verdict::Pass);
+    assert!(matches!(
+        resumed2.run_until(4_000_000_000),
+        Verdict::Inconclusive { .. }
+    ));
     assert_eq!(
         resumed2.snapshot().digest_sha256_hex(),
         expected_final_digest,
