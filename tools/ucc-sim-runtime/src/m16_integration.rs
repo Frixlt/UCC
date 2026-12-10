@@ -111,6 +111,12 @@ impl M16StandHarness {
             fn clear_temp_profile(&self) -> Result<(), ucc_contracts::ActionError> {
                 Ok(())
             }
+            fn persist_deferred_base_profile(
+                &self,
+                _profile_id: &str,
+            ) -> Result<(), ucc_contracts::ActionError> {
+                Ok(())
+            }
         }
         let port: Arc<dyn ActionHardwarePort> =
             hardware_port.unwrap_or_else(|| Arc::new(StandTempProfilePort));
@@ -230,7 +236,9 @@ pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
         ActionOutcome::Rejected(err) => match err.code {
             ActionErrorCode::CapabilityUnavailable
             | ActionErrorCode::HardwareUnavailable
-            | ActionErrorCode::QueueFull => NormalizedOutcome::InfrastructureError,
+            | ActionErrorCode::QueueFull
+            | ActionErrorCode::DeadlineExceeded
+            | ActionErrorCode::Unknown => NormalizedOutcome::InfrastructureError,
             _ => NormalizedOutcome::Rejected,
         },
     }
@@ -406,6 +414,10 @@ impl ActionHardwarePort for SimulatedHardwarePort {
         Ok(())
     }
 
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
+
     fn execute_domain_command(
         &self,
         cmd: &CoreCommand,
@@ -535,12 +547,9 @@ fn apply_production_domain_command(
             }))
         }
         CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
-            if !(-50..=100).contains(offset_watts) {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    format!("invalid cTGP offset {offset_watts}W (expected -50..=100)"),
-                ));
-            }
+            ucc_core::validate_nvidia_ctgp_offset(*offset_watts).map_err(|err| {
+                ActionError::non_retryable(ActionErrorCode::ValidationError, err.to_string())
+            })?;
             plane.applied_ctgp_offset_w = Some(*offset_watts);
             plane.step_ctgp_offset_written = Some(*offset_watts);
             Ok(serde_json::json!({ "offset_watts": offset_watts }))
@@ -835,13 +844,22 @@ fn execute_pinned_baseline(
                         plane.step_profile_applied.is_none(),
                     )
                 } else {
+                    let changed = plane.active_temp_profile.as_deref() != Some(profile_id.as_str());
                     plane.active_temp_profile = Some(profile_id.clone());
-                    plane.step_profile_applied = Some(profile_id.clone());
-                    plane.active_lease_count = plane.active_lease_count.saturating_add(1);
+                    if changed {
+                        plane.step_profile_applied = Some(profile_id.clone());
+                    }
+                    // Mirror LeaseManager singleton TempProfile upsert semantics.
+                    plane.active_lease_count = plane.active_lease_count.max(1);
                     plane.record_observation(&spec.scenario_id);
                     let obs = plane.effects.last().expect("observation recorded");
-                    let witness = plane.step_profile_applied.as_deref()
-                        == Some(profile_id.as_str())
+                    let write_ok = if changed {
+                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                    } else {
+                        plane.step_profile_applied.is_none()
+                    };
+                    let witness = write_ok
+                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
                         && obs.active_lease_count >= 1;
                     (NormalizedOutcome::Committed, witness)
                 }
@@ -940,10 +958,11 @@ fn execute_m16_candidate(
     let mut summaries = Vec::with_capacity(scenarios.len());
 
     for spec in scenarios {
-        {
+        let prev_active_profile = {
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.begin_scenario();
-        }
+            plane.active_temp_profile.clone()
+        };
         let (cmd, lease_spec) = scenario_action_to_core_command(&spec.action);
 
         let resp = harness.execute_core_command(
@@ -964,7 +983,13 @@ fn execute_m16_candidate(
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        let changed = prev_active_profile.as_deref() != Some(profile_id.as_str());
+                        let write_ok = if changed {
+                            plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        } else {
+                            plane.step_profile_applied.is_none()
+                        };
+                        write_ok
                             && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
                             && obs.active_lease_count >= 1
                     }
@@ -1131,7 +1156,6 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
     thread::scope(|s| {
         for (worker_id, worker_committed) in per_worker_committed.iter().enumerate() {
             let exec = &*harness.executor;
-            let lm = &*harness.lease_manager;
             let clk = &*harness.clock;
             let b = &barrier;
             let committed = &committed_ops;
@@ -1201,14 +1225,15 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                         && worker_id == 0
                         && seq + 1 == disconnect_after_seq
                     {
-                        let revoked = lm.revoke_session(&session);
-                        let none_remaining = if revoked.is_empty() {
-                            false
-                        } else {
+                        let disconnect_res = exec.on_session_disconnected(&session);
+                        let none_remaining = if matches!(disconnect_res, Ok(count) if count > 0) {
                             let active = exec.get_active_leases_dto();
-                            revoked
+                            !active
+                                .leases
                                 .iter()
-                                .all(|h| !active.leases.iter().any(|l| l.lease_id == h.lease_id))
+                                .any(|l| l.session.as_ref() == Some(&session))
+                        } else {
+                            false
                         };
 
                         // ADR-11: verify post-revoke resurrection attempt on same session fails closed.
@@ -1245,7 +1270,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                         } else {
                             local_rejected += 1;
                         }
-                        if !revoked.is_empty() && none_remaining && fenced {
+                        if none_remaining && fenced {
                             disconnects.fetch_add(1, Ordering::Relaxed);
                         }
                         break;
@@ -1442,6 +1467,159 @@ mod tests {
                 .cohort_counts
                 .get(&DiffCohort::UnexpectedDrift),
             Some(&1)
+        );
+    }
+
+    #[test]
+    fn stand_post_merge_deferred_base_profile_disconnect_power_state_and_outcome_mapping() {
+        let harness = M16StandHarness::new(false);
+        let auth = AuthContext {
+            principal: CallerPrincipal::unix_uid(1000, Some("conn-post-merge".to_owned())),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone3UserSession,
+        };
+        let session = SessionIdentity::new(
+            "conn-post-merge".to_owned(),
+            1,
+            auth.principal.quota_key.clone(),
+        );
+        let origin = ActionOrigin::Internal {
+            component: "stand-post-merge".to_owned(),
+        };
+
+        // 1. Acquire a SessionBound TempProfile lease.
+        let temp_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "GameBoost".to_owned(),
+        });
+        let resp = harness.executor.execute(ActionEnvelope {
+            correlation_id: 1,
+            request: ActionRequest {
+                id: temp_payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: Some("pm-temp-1".to_owned()),
+                expected_revision: None,
+                deadline_ms: Some(5_000),
+                payload: temp_payload,
+                lease: Some(LeaseSpec {
+                    scope: LeaseScope::SessionBound,
+                    ttl_ms: Some(15_000),
+                }),
+            },
+            origin: origin.clone(),
+            auth: auth.clone(),
+            session: Some(session.clone()),
+        });
+        assert!(
+            matches!(resp.outcome, ActionOutcome::Applied { .. }),
+            "SetTempProfile must apply: {:?}",
+            resp.outcome
+        );
+
+        // 2. SetActiveProfile while overriding TempProfile lease is active -> exercises
+        //    polish/1.2.0 ActionHardwarePort::persist_deferred_base_profile.
+        let base_payload = ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "QuietBase".to_owned(),
+        });
+        let resp_base = harness.executor.execute(ActionEnvelope {
+            correlation_id: 2,
+            request: ActionRequest {
+                id: base_payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: Some("pm-base-1".to_owned()),
+                expected_revision: None,
+                deadline_ms: Some(5_000),
+                payload: base_payload,
+                lease: None,
+            },
+            origin: origin.clone(),
+            auth: auth.clone(),
+            session: Some(session.clone()),
+        });
+        assert!(
+            matches!(resp_base.outcome, ActionOutcome::Applied { .. }),
+            "SetActiveProfile under active TempProfile lease must persist deferred base profile: {:?}",
+            resp_base.outcome
+        );
+        // Verify intermediate deferred state: base updated to QuietBase while active stays GameBoost.
+        let snap_deferred = harness.state_store.snapshot();
+        assert_eq!(snap_deferred.desired.base_profile_id, "QuietBase");
+        assert_eq!(snap_deferred.desired.active_profile_id, "GameBoost");
+
+        // 3. Disconnect via ActionExecutor::on_session_disconnected reconciles active -> base.
+        let revoked_count = harness
+            .executor
+            .on_session_disconnected(&session)
+            .expect("on_session_disconnected must reconcile cleanly");
+        assert_eq!(revoked_count, 1);
+        let snap = harness.state_store.snapshot();
+        assert_eq!(snap.desired.base_profile_id, "QuietBase");
+        assert_eq!(snap.desired.active_profile_id, "QuietBase");
+
+        // 4. Acquire a fresh power-state-bound TempProfile lease on a new session and verify
+        //    on_power_state_changed() actively revokes it and reconciles back to QuietBase.
+        let auth2 = AuthContext {
+            principal: CallerPrincipal::unix_uid(1000, Some("conn-post-merge-2".to_owned())),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone3UserSession,
+        };
+        let session2 = SessionIdentity::new(
+            "conn-post-merge-2".to_owned(),
+            2,
+            auth2.principal.quota_key.clone(),
+        );
+        let pm_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "TurboPowerBound".to_owned(),
+        });
+        let resp_pm_temp = harness.executor.execute(ActionEnvelope {
+            correlation_id: 3,
+            request: ActionRequest {
+                id: pm_payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: Some("pm-temp-2".to_owned()),
+                expected_revision: None,
+                deadline_ms: Some(5_000),
+                payload: pm_payload,
+                lease: Some(LeaseSpec {
+                    scope: LeaseScope::SessionBound,
+                    ttl_ms: Some(15_000),
+                }),
+            },
+            origin: origin.clone(),
+            auth: auth2,
+            session: Some(session2),
+        });
+        assert!(
+            matches!(resp_pm_temp.outcome, ActionOutcome::Applied { .. }),
+            "second SetTempProfile must apply: {:?}",
+            resp_pm_temp.outcome
+        );
+        assert_eq!(
+            harness.state_store.snapshot().desired.active_profile_id,
+            "TurboPowerBound"
+        );
+        let pm_revoked = harness
+            .executor
+            .on_power_state_changed()
+            .expect("on_power_state_changed must succeed");
+        assert_eq!(pm_revoked, 1);
+        let snap_after_pm = harness.state_store.snapshot();
+        assert_eq!(snap_after_pm.desired.base_profile_id, "QuietBase");
+        assert_eq!(snap_after_pm.desired.active_profile_id, "QuietBase");
+
+        // 5. normalize_m16_outcome maps DeadlineExceeded & Unknown to InfrastructureError.
+        assert_eq!(
+            normalize_m16_outcome(&ActionOutcome::Rejected(ActionError::retryable(
+                ActionErrorCode::DeadlineExceeded,
+                "deadline exceeded",
+            ))),
+            NormalizedOutcome::InfrastructureError
+        );
+        assert_eq!(
+            normalize_m16_outcome(&ActionOutcome::Rejected(ActionError::non_retryable(
+                ActionErrorCode::Unknown,
+                "unknown backend error",
+            ))),
+            NormalizedOutcome::InfrastructureError
         );
     }
 

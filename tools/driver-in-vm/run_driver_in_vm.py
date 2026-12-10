@@ -964,6 +964,8 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                 except subprocess.TimeoutExpired:
                     pass
             serial_thread.join(timeout=2.0)
+            if proc.stdout is not None and not serial_thread.is_alive():
+                proc.stdout.close()
             qmp_stop.set()
             qmp_thread.join(timeout=2.0)
         with state_lock:

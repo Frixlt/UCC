@@ -2805,3 +2805,47 @@ fn polish_r3_v3_spoofed_sut_force_clear_mask_cannot_weaken_rmw_preservation() {
         Verdict::Violation
     );
 }
+
+#[test]
+fn seam_r3_p1_rmw_preserves_nonzero_forbidden_bits_when_prior_value_known() {
+    use ucc_safety_contract::catalog::INV_HW_EC_REGISTER_WRITE_SAFETY;
+    use ucc_safety_contract::trace::EcWriteObservation;
+    // 0x0727 has write_mask=0x40/0x7F, force_clear_mask=0x00, forbidden_bits=0x80 (BIT(7) PL4D).
+    // When firmware has PL4D=1 (prior_value=0x80), setting BIT(6) while preserving BIT(7)
+    // (value=0xC0) must PASS, whereas clearing BIT(7) (value=0x40) must VIOLATE.
+    let oracle = FourWayOracle::new(IndependentSafetyContract::default()).expect("default oracle");
+    let mut trace_pass = clean_baseline_trace();
+    trace_pass.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 2_500_000,
+        addr: 0x0727,
+        value: 0xC0,
+        prior_value: Some(0x80),
+        allowlisted: true,
+        forbidden_bits_mask: 0x80,
+        force_clear_mask: 0x00,
+    });
+    let report_pass = oracle.evaluate(&trace_pass);
+    assert_eq!(
+        report_pass.verdict,
+        Verdict::Pass,
+        "valid RMW preserving prior BIT(7) PL4D must pass: {:?}",
+        report_pass.violations
+    );
+
+    let mut trace_clobber = clean_baseline_trace();
+    trace_clobber.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: 2_500_000,
+        addr: 0x0727,
+        value: 0x40,
+        prior_value: Some(0x80),
+        allowlisted: true,
+        forbidden_bits_mask: 0x80,
+        force_clear_mask: 0x00,
+    });
+    let report_clobber = oracle.evaluate(&trace_clobber);
+    assert_eq!(report_clobber.verdict, Verdict::Violation);
+    assert_eq!(
+        report_clobber.outcomes[&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)].verdict,
+        Verdict::Violation
+    );
+}
