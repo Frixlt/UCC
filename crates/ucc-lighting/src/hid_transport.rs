@@ -927,6 +927,7 @@ impl UniwillHidTransport {
         let fresh = self
             .select_device_from_list(&devices, S::PRODUCT_IDS)
             .map(Arc::new);
+        let was_present = matches!(state.cached_dev(), Some(Some(_)));
         let same_device = match (state.cached_dev(), &fresh) {
             (Some(Some(prev)), Some(next)) => {
                 prev.path == next.path
@@ -938,6 +939,14 @@ impl UniwillHidTransport {
         };
         if !same_device {
             state.invalidate();
+        }
+        if was_present && fresh.is_none() {
+            // A previously present device disappeared in another subsystem's
+            // enumeration (e.g., transient USB bus reset/re-enumeration). Leave
+            // the cache invalidated (`None`) rather than latching a negative
+            // cache (`Some(None)`) so subsequent writes re-enumerate once it
+            // returns.
+            return;
         }
         state.set_cached_dev(fresh, snap_epoch, self);
     }
@@ -1001,9 +1010,13 @@ impl UniwillHidTransport {
                 if transient {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let Some(fresh) = self.find_device_cached(state)? else {
+                let (fresh_opt, new_epoch) = self.find_device(S::PRODUCT_IDS)?;
+                let Some(fresh) = fresh_opt else {
+                    state.invalidate();
                     return Err(first_err);
                 };
+                let fresh = Arc::new(fresh);
+                state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
                 let retry_res = op(state, &fresh);
                 if retry_res.is_err() {
                     state.invalidate();
@@ -2176,5 +2189,119 @@ mod tests {
         // Once a valid response IS cached, changing the mock response should not alter cached mask.
         mock.set_feature_response(path, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
         assert!(!transport.has_lid_logo().unwrap());
+    }
+
+    struct DynamicHidTransport {
+        devices: Mutex<Vec<HidDeviceInfo>>,
+        fail_writes: std::sync::atomic::AtomicBool,
+    }
+
+    impl DynamicHidTransport {
+        fn new(devices: Vec<HidDeviceInfo>) -> Self {
+            Self {
+                devices: Mutex::new(devices),
+                fail_writes: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn set_devices(&self, devices: Vec<HidDeviceInfo>) {
+            *self.devices.lock().unwrap() = devices;
+        }
+
+        fn set_fail_writes(&self, fail: bool) {
+            self.fail_writes.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    impl HidDeviceTransport for DynamicHidTransport {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(self.devices.lock().unwrap().clone())
+        }
+
+        fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "transient USB disconnect",
+                )));
+            }
+            let devs = self.devices.lock().unwrap();
+            if devs.iter().any(|d| d.path == path) && !data.is_empty() {
+                Ok(())
+            } else {
+                Err(LightingError::Unavailable)
+            }
+        }
+
+        fn send_output_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+            self.send_feature_report(path, data)
+        }
+
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0u8; len])
+        }
+
+        fn device_usage_page(&self, _path: &str) -> Option<u16> {
+            Some(ITE_USAGE_PAGE_PER_KEY)
+        }
+    }
+
+    #[test]
+    fn w24_01_transient_usb_disconnect_during_retry_does_not_latch_negative_cache() {
+        let kb_v1 = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_IDS[0],
+            path: "/dev/hidraw0".to_string(),
+        };
+        let kb_v2 = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_IDS[0],
+            path: "/dev/hidraw1".to_string(),
+        };
+        let hid = Arc::new(DynamicHidTransport::new(vec![kb_v1]));
+        let transport = UniwillHidTransport::new(hid.clone());
+
+        assert!(transport.detect_keyboard().unwrap().is_some());
+        transport.write_keyboard_brightness(128).unwrap();
+
+        // Simulate USB disconnect: write fails with Io and device is momentarily absent during retry.
+        hid.set_fail_writes(true);
+        hid.set_devices(vec![]);
+        let err = transport.write_keyboard_brightness(200).unwrap_err();
+        assert!(matches!(err, LightingError::Io(_)));
+
+        // Keyboard re-enumerates at a new hidraw node; subsequent writes must recover without re-detect.
+        hid.set_fail_writes(false);
+        hid.set_devices(vec![kb_v2]);
+        transport.write_keyboard_brightness(200).unwrap();
+        assert_eq!(transport.read_keyboard_brightness().unwrap(), Some(200));
+    }
+
+    #[test]
+    fn w24_01_cross_subsystem_enumeration_during_usb_reset_does_not_latch_negative_cache() {
+        let kb = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_IDS[0],
+            path: "/dev/hidraw0".to_string(),
+        };
+        let lb = HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: "/dev/hidraw2".to_string(),
+        };
+        let hid = Arc::new(DynamicHidTransport::new(vec![kb.clone(), lb.clone()]));
+        let transport = UniwillHidTransport::new(hid.clone());
+
+        assert!(transport.detect_keyboard().unwrap().is_some());
+        assert!(transport.detect_lightbar().unwrap().is_some());
+
+        // Keyboard momentarily disappears while lightbar re-enumerates (advancing enum_epoch).
+        hid.set_devices(vec![lb.clone()]);
+        assert!(transport.detect_lightbar().unwrap().is_some());
+
+        // Keyboard returns before the next keyboard write. Syncing from the stale snapshot
+        // must invalidate rather than latch Some(None), allowing the write to re-enumerate and succeed.
+        hid.set_devices(vec![kb, lb]);
+        transport.write_keyboard_brightness(180).unwrap();
+        assert_eq!(transport.read_keyboard_brightness().unwrap(), Some(180));
     }
 }
