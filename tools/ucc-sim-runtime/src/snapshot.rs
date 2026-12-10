@@ -196,6 +196,20 @@ impl WorldSnapshot {
                     .to_owned(),
             );
         }
+        if self.controller_state.drifted_resources.len() > 1_024 {
+            return Err(
+                "invalid controller_state in WorldSnapshot: drifted_resources exceeds 1024 cap"
+                    .to_owned(),
+            );
+        }
+        if let crate::solver::Verdict::Violation { reasons } = &self.oracle_state.verdict {
+            if reasons.len() > 128 {
+                return Err(
+                    "invalid oracle_state in WorldSnapshot: Violation.reasons exceeds 128 cap"
+                        .to_owned(),
+                );
+            }
+        }
         plant
             .validate_state(&self.scheduler_state.solver)
             .map_err(|e| format!("invalid plant_state in WorldSnapshot: {e}"))?;

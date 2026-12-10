@@ -409,8 +409,8 @@ def verify_causal_vm_restore(
                 manual_c6_val = 0
                 manual_51_val = 0
 
-    if restore_pairs < 4 or restore_pairs > 6:
-        raise RuntimeError(f"expected 4..=6 auto-fan restore pairs on host observer, observed {restore_pairs}")
+    if restore_pairs < 4 or restore_pairs > 7:
+        raise RuntimeError(f"expected 4..=7 auto-fan restore pairs on host observer, observed {restore_pairs}")
 
     # Every one of the first 3 tested phases MUST demonstrate physical manual->auto progress
     # (rejects clustered pairs and no-op restores over already-auto EC state).
@@ -745,9 +745,14 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
     kver = args.kver
     if not KVER_RE.fullmatch(kver) or ".." in kver:
         raise ValueError(f"invalid kernel version string: {kver!r}")
-    if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECS:
+    if (
+        isinstance(args.timeout, bool)
+        or not isinstance(args.timeout, int)
+        or args.timeout <= 0
+        or args.timeout > MAX_TIMEOUT_SECS
+    ):
         raise ValueError(
-            f"timeout must be in 1..={MAX_TIMEOUT_SECS}, got {args.timeout!r}"
+            f"timeout must be an integer in 1..={MAX_TIMEOUT_SECS}, got {args.timeout!r}"
         )
     kdir_candidates = [
         pathlib.Path(f"/usr/lib/modules/{kver}/build"),

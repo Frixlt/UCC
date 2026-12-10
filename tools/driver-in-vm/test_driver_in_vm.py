@@ -84,12 +84,12 @@ def _baseline_guest_report() -> dict:
             {
                 "name": "deadman_foreign_tgid_rejected",
                 "passed": True,
-                "detail": "tok=6 child_heartbeat=ESTALE child_manual_fan=EBUSY",
+                "detail": "tok=4 child_heartbeat=ESTALE child_manual_fan=EBUSY",
             },
             {
                 "name": "pm_suspend_resume_restore",
                 "passed": True,
-                "detail": "tok4=4 tok5=5 s3_auto_restored=1",
+                "detail": "tok4=5 tok5=6 s3_auto_restored=1",
             },
             {
                 "name": "f14_non_boost_and_tcc_no_deadman",
@@ -115,7 +115,7 @@ class CausalVmRestoreTests(unittest.TestCase):
         self.assertEqual(len(summary["causal_phase_witnesses"]), 3)
         self.assertEqual(summary["causal_phase_witnesses"][0]["c03_token"], 1)
         self.assertEqual(summary["causal_phase_witnesses"][1]["c03_token"], 3)
-        self.assertEqual(summary["causal_phase_witnesses"][2]["c03_token"], 4)
+        self.assertEqual(summary["causal_phase_witnesses"][2]["c03_token"], 5)
         self.assertTrue(summary["f14_verified"])
 
     def test_rejects_clustered_pairs(self) -> None:
@@ -211,13 +211,17 @@ class CausalVmRestoreTests(unittest.TestCase):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
 
-    def test_accepts_live_qemu_6_pair_shape_without_causal_windows(self) -> None:
-        # Live QEMU shape includes idempotent close(fd1) release-restore after Phase 1 tok2
-        # and idempotent close(fd) release-restore after Phase 3 tok5, without causal_windows.
+    def test_accepts_live_qemu_7_pair_shape_without_causal_windows(self) -> None:
+        # Live QEMU shape includes idempotent close(fd1) after Phase 1 tok2,
+        # idempotent close(fd) after deadman_foreign_tgid_rejected (tok=4),
+        # and idempotent close(fd) after Phase 3 tok5 (tok=6), without causal_windows.
         events = _baseline_events()
         # Insert idempotent release-restore pair after Phase 1 (index 12)
         events.insert(12, _ev("W", "07C6", "0000"))
         events.insert(13, _ev("W", "0751", "0000"))
+        # Insert idempotent release-restore pair after Phase 2 (from deadman_foreign_tgid_rejected close(fd))
+        events.insert(19, _ev("W", "07C6", "0000"))
+        events.insert(20, _ev("W", "0751", "0080"))
         # Insert idempotent release-restore pair after Phase 3 (immediately before F-14 tail)
         f14_idx = len(events) - 4
         events.insert(f14_idx, _ev("W", "07C6", "0000"))
@@ -225,7 +229,7 @@ class CausalVmRestoreTests(unittest.TestCase):
         report = copy.deepcopy(_baseline_guest_report())
         del report["causal_windows"]
         res = RUNNER.verify_causal_vm_restore(events, guest_report=report)
-        self.assertEqual(res["auto_fan_restore_pairs"], 6)
+        self.assertEqual(res["auto_fan_restore_pairs"], 7)
         self.assertEqual(res["physical_progress_episodes"], 3)
 
     def test_rejects_stale_manual_entered_idx_after_non_adjacent_exit(self) -> None:
@@ -357,14 +361,14 @@ class CausalVmRestoreTests(unittest.TestCase):
         too_few = _baseline_events()
         last_c6 = max(i for i, e in enumerate(too_few) if e == _ev("W", "07C6", "0000"))
         del too_few[last_c6 : last_c6 + 2]
-        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=7 auto-fan restore pairs"):
             RUNNER.verify_causal_vm_restore(too_few)
 
-        # Append 3 extra restore pairs so 7 restore pairs exist (> 6).
+        # Append 4 extra restore pairs so 8 restore pairs exist (> 7).
         too_many = _baseline_events()
-        for _ in range(3):
+        for _ in range(4):
             too_many.extend([_ev("W", "07C6", "0000"), _ev("W", "0751", "0000")])
-        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=7 auto-fan restore pairs"):
             RUNNER.verify_causal_vm_restore(too_many)
 
         base = _baseline_events()
@@ -416,7 +420,7 @@ class CausalVmRestoreTests(unittest.TestCase):
         import argparse
 
         args = argparse.Namespace(kver="6.12.0-arch1-1", timeout=0)
-        with self.assertRaisesRegex(ValueError, "timeout must be in 1..="):
+        with self.assertRaisesRegex(ValueError, "timeout must be an integer in 1..="):
             RUNNER.run_driver_in_vm(args)
 
     def test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown(self) -> None:
@@ -523,8 +527,11 @@ class CausalVmRestoreTests(unittest.TestCase):
             3,
             "owner_tgid origin check must be enforced in heartbeat, manual-fan precheck, and ECRW frontier",
         )
+        import re
+        code_only = re.sub(r"/\*.*?\*/", "", shim, flags=re.S)
+        code_only = re.sub(r"//.*", "", code_only)
         self.assertEqual(
-            shim.count("uwcc_deadman.owner_ctx = NULL;"),
+            code_only.count("uwcc_deadman.owner_ctx = NULL;"),
             1,
             "all owner clears must go through uwcc_deadman_clear_owner_locked() so put_pid() is never leaked",
         )
@@ -535,10 +542,38 @@ class CausalVmRestoreTests(unittest.TestCase):
     def test_run_driver_in_vm_rejects_excessive_timeout(self) -> None:
         import argparse
         ns = argparse.Namespace(kver="6.12.0-test", timeout=RUNNER.MAX_TIMEOUT_SECS + 1)
-        with self.assertRaisesRegex(ValueError, "timeout must be in 1..="):
+        with self.assertRaisesRegex(ValueError, "timeout must be an integer in 1..="):
             RUNNER.run_driver_in_vm(ns)
 
+    def test_run_driver_in_vm_rejects_bool_and_nan_timeout(self) -> None:
+        import argparse
+
+        for bad in (True, False, float("nan"), float("inf"), 10.5):
+            ns = argparse.Namespace(kver="6.12.0-test", timeout=bad)
+            with self.assertRaisesRegex(ValueError, "timeout must be an integer in 1..="):
+                RUNNER.run_driver_in_vm(ns)
+
+    def test_guest_probe_results_capacity_covers_expected_tests(self) -> None:
+        import re
+
+        probe_src = (pathlib.Path(__file__).resolve().parent / "guest_probe.c").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(r"#define\s+MAX_TEST_RESULTS\s+(\d+)", probe_src)
+        self.assertIsNotNone(m, "guest_probe.c must define MAX_TEST_RESULTS")
+        capacity = int(m.group(1))
+        self.assertGreaterEqual(
+            capacity,
+            len(RUNNER.EXPECTED_GUEST_TESTS),
+            f"guest_probe.c MAX_TEST_RESULTS ({capacity}) < EXPECTED_GUEST_TESTS ({len(RUNNER.EXPECTED_GUEST_TESTS)})",
+        )
+        recorded = set(re.findall(r'record_result\("([^"]+)"', probe_src))
+        missing = [t for t in RUNNER.EXPECTED_GUEST_TESTS if t not in recorded]
+        self.assertEqual(missing, [], f"guest_probe.c missing record_result calls for: {missing}")
+
     def test_acpi_shim_single_workqueue_for_deadman_work(self) -> None:
+        import re
+
         shim = (
             pathlib.Path(__file__).resolve().parents[2]
             / "kernel"
@@ -546,8 +581,11 @@ class CausalVmRestoreTests(unittest.TestCase):
             / "src"
             / "acpi_shim.c"
         ).read_text(encoding="utf-8")
-        self.assertNotIn("uwcc_deadman.suspending ? system_freezable_wq", shim)
-        self.assertIn("if (uwcc_deadman.shutting_down || uwcc_deadman.suspending)", shim)
+        # Strip C comments so benign comment updates never cause false positives.
+        code_only = re.sub(r"/\*.*?\*/", "", shim, flags=re.S)
+        code_only = re.sub(r"//.*", "", code_only)
+        self.assertNotIn("system_freezable_wq", code_only)
+        self.assertRegex(code_only, r"uwcc_deadman\.shutting_down\s*\|\|\s*uwcc_deadman\.suspending")
 
 
 if __name__ == "__main__":

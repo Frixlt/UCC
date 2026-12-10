@@ -1409,9 +1409,10 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                             schema_version: CONTRACT_VERSION,
                             idempotency_key: Some(idem_key),
                             expected_revision: None,
-                            deadline_ms: Some(
-                                (workers.saturating_mul(ops) as u64).saturating_add(5_000),
-                            ),
+                            // M16 §2.1: omit per-request deadline_ms in synthetic Mode B soak
+                            // because shared MockDeterministicClock advances 1ms per op across
+                            // all workers and MAX_ACTION_DEADLINE_MS is 30_000 ms (R7-R2-P1-1).
+                            deadline_ms: None,
                             payload: action_payload,
                             lease: Some(LeaseSpec {
                                 scope: LeaseScope::SessionBound,
@@ -1458,7 +1459,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                                 schema_version: CONTRACT_VERSION,
                                 idempotency_key: Some("idem-post-revoke".to_owned()),
                                 expected_revision: None,
-                                deadline_ms: Some(5_000),
+                                deadline_ms: None,
                                 payload: post_payload,
                                 lease: Some(LeaseSpec {
                                     scope: LeaseScope::SessionBound,
@@ -1950,5 +1951,20 @@ mod tests {
         assert_eq!(last.applied_pump_voltage_code, Some(0));
         assert!(!last.forbidden_v12_latched);
         assert_eq!(last.active_temp_profile, None);
+    }
+
+    #[test]
+    fn round2_r7_mode_b_large_workload_exceeding_max_action_deadline_ms_succeeds() {
+        let rep = run_mode_b_m16_concurrent(ModeBConfig {
+            worker_threads: 4,
+            ops_per_worker: 7_000,
+            inject_abrupt_disconnect: true,
+        });
+        assert!(
+            rep.liveness_ok,
+            "large Mode B workload (workers*ops=28000 > 25000) must not fail MAX_ACTION_DEADLINE_MS or post-revoke deadline: {rep:?}"
+        );
+        assert!(rep.committed_ops > 0);
+        assert_eq!(rep.abrupt_disconnects_handled, 1);
     }
 }

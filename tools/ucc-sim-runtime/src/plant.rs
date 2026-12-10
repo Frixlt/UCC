@@ -1279,7 +1279,8 @@ impl AdversarialPlantEnvelope {
                 .max(c0.abs())
                 .max(g0.abs())
                 .max(s0.abs())
-                .max(self.ambient_temp_c.abs());
+                .max(self.ambient_temp_c.abs())
+                .max(h * d1_inf);
             let err = (q * q * q * q) * h * d1_inf / 60.0 + 1e-11 * scale;
             if !err.is_finite() {
                 return Err(SolverError::SolverNonConvergence {
@@ -1518,7 +1519,7 @@ impl AdversarialPlantEnvelope {
                             residual: None,
                         });
                     }
-                    elapsed_s = canonicalize_f64((t_lo - 1e-6).max(0.0));
+                    elapsed_s = canonicalize_f64((t_lo - 1e-6_f64.max(t_lo * 1e-12)).max(0.0));
                     critical_node = Some(hit_node);
                     break;
                 }
@@ -2077,5 +2078,48 @@ mod tests {
             Some(ThermalNode::Cpu),
             "right-half crossing near step-0 endpoint must not be missed, got {report:?}"
         );
+    }
+
+    #[test]
+    fn round2_r5_p2_1_extreme_power_step_ratio_rounding_floor_never_false_safe() {
+        let params = ThermalPlantParams {
+            c_cpu_j_per_k: 1.0,
+            c_gpu_j_per_k: 1.0,
+            c_sink_j_per_k: 1.0,
+            r_cpu_to_sink_k_per_w: 1e10,
+            r_gpu_to_sink_k_per_w: 1e10,
+            r_sink_to_amb_base_k_per_w: 1e10,
+            fan_cooling_gain: 0.0,
+            pump_cooling_gain: 0.0,
+        };
+        let plant = AdversarialPlantEnvelope {
+            params,
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 25.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 25.0,
+            cpu_power_w: 1e20,
+            gpu_power_w: 0.0,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+        let report = plant
+            .evaluate_thermal_margin(
+                &solver,
+                0.0,
+                0.0,
+                0.0,
+                100_000_000_000_024.99,
+                1e18,
+                1e-6,
+                1e-6,
+            )
+            .expect("extreme power step margin evaluation must succeed");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "post-step magnitude h*d1_inf in rounding floor must prevent false-safe: {report:?}"
+        );
+        assert!(report.thermal_margin_s <= 1e-6);
     }
 }

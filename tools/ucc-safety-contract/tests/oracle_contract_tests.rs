@@ -3161,7 +3161,10 @@ fn round1_r4_p1_3_same_timestamp_tripped_and_armed_deadman_never_masks_tripped()
     trace.deadman_observations.push(DeadmanObservation {
         timestamp_ns: 5_000_000,
         deadman_state: DeadmanState::Tripped,
-        manual_fan_requested_or_active: true,
+        // Keep manual_fan_requested_or_active = false on the deadman observation itself
+        // so eval_deadman_fail_closed reaches resolve_covering_deadman_monotonic on the
+        // PlantSample(fan_manual_mode=true) instead of short-circuiting early (R4-R2-OBS-1).
+        manual_fan_requested_or_active: false,
         budget: None,
     });
     trace.deadman_observations.push(DeadmanObservation {
@@ -3169,9 +3172,70 @@ fn round1_r4_p1_3_same_timestamp_tripped_and_armed_deadman_never_masks_tripped()
         deadman_state: DeadmanState::Armed {
             lease_remaining_ms: 5_000,
         },
-        manual_fan_requested_or_active: true,
+        manual_fan_requested_or_active: false,
         budget: None,
     });
     let report = FourWayOracle::default().evaluate(&trace);
     assert_eq!(report.verdict, Verdict::Violation);
+}
+
+#[test]
+fn round2_r4_p3_1_same_timestamp_deadman_manual_flag_contradiction_is_inconclusive() {
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.metadata.positive_witnesses = 2;
+    let valid_budget = Some(DeadmanBudget {
+        t_deadman_ms: 15_000,
+        latency_to_safe_ms: 500,
+        uncertainty_ms: 250,
+        thermal_margin_ms: 30_000,
+    });
+    trace.deadman_observations.push(DeadmanObservation {
+        timestamp_ns: 5_000_000,
+        deadman_state: DeadmanState::Armed {
+            lease_remaining_ms: 5_000,
+        },
+        manual_fan_requested_or_active: true,
+        budget: valid_budget,
+    });
+    trace.deadman_observations.push(DeadmanObservation {
+        timestamp_ns: 5_000_000,
+        deadman_state: DeadmanState::Armed {
+            lease_remaining_ms: 5_000,
+        },
+        manual_fan_requested_or_active: false,
+        budget: valid_budget,
+    });
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "deadman_observations".to_owned(),
+        "obs::kernel_dm".to_owned(),
+    );
+    let spec = ucc_safety_contract::RunCompletenessSpec {
+        scope: ucc_safety_contract::VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(
+            ucc_safety_contract::INV_TIME_DEADMAN_FAIL_CLOSED,
+        )]),
+        required_witnesses: BTreeSet::from(["deadman_observations".to_owned()]),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: ucc_safety_contract::bind_origin_proof(
+            "oracle::r4",
+            "sut::r4",
+            &trace,
+            channels,
+        ),
+    };
+    let res = FourWayOracle::default().evaluate_scoped(&trace, &spec);
+    assert_eq!(res.overall_verdict, Verdict::Inconclusive);
+    assert!(!res.run_level_pass_eligible);
+    assert!(
+        res.reasons
+            .iter()
+            .any(|r| r.contains("contradictory deadman_observations")),
+        "expected contradictory deadman_observations reason, got {:?}",
+        res.reasons
+    );
 }
