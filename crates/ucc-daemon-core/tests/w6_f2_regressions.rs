@@ -3087,3 +3087,273 @@ fn w21_01_journal_dispatched_to_superseded_is_unresolved_fail_closed() {
         "ProfileTxEngine::new must latch durability_unknown on Dispatched -> Superseded recovery"
     );
 }
+
+#[test]
+fn w22_01_tx_engine_fails_closed_after_u64_max_without_wraparound() {
+    use ucc_contracts::{
+        CasOutcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
+    };
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::HardwareDomain;
+
+    struct OkStep;
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w22_01")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w22_01.jsonl")));
+    journal
+        .append_durable(
+            u64::MAX - 1,
+            &JournalEntry {
+                op_id: OpId(1),
+                resource: ResourceKey::new("ec.w22_01"),
+                expected_resource_rev: 0,
+                baseline_value: ResourceValue::U64(0),
+                target_value: ResourceValue::U64(1),
+                state: WriteState::ConfirmedApplied,
+            },
+        )
+        .expect("seed u64::MAX - 1");
+
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    // ReadOnlyPreview must not consume the final u64::MAX tx_id.
+    let preview = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: true,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(preview.outcome, TxOutcome::RolledBack));
+    assert_eq!(preview.tx_id, 0);
+
+    // First real execution consumes u64::MAX cleanly.
+    let at_max = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(at_max.outcome, TxOutcome::Committed));
+    assert_eq!(at_max.tx_id, u64::MAX);
+
+    // Next execution must fail closed instead of wrapping tx_id to 0.
+    let exhausted = engine.execute(
+        TxRequest {
+            generation: 3,
+            expected_resource_rev: 0,
+            now_awake_ns: 3_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "performance".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(exhausted.outcome, TxOutcome::Unknown));
+    assert_eq!(exhausted.tx_id, 0);
+    assert!(exhausted.durability_unknown);
+    assert!(exhausted.mode_reapply_pending);
+    assert!(store.load().applied.durability_unknown);
+
+    let replay = journal.replay_and_recover().expect("replay");
+    assert_eq!(replay.max_tx_id, u64::MAX);
+    assert!(replay.unresolved_tx_ids.is_empty());
+}
+
+#[test]
+fn w22_02_temp_fan_release_uses_internal_reconciler_auth_for_privileged_fallback() {
+    use ucc_daemon_core::CapabilityRegistry;
+
+    #[derive(Default)]
+    struct AuthCheckingFanPort {
+        calls: Mutex<Vec<(String, CallerPrincipal, PrivilegeLevel, bool)>>,
+    }
+
+    impl ActionHardwarePort for AuthCheckingFanPort {
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            auth: &AuthContext,
+            session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            let required = ActionPayload::Core(cmd.clone()).required_privilege();
+            if auth.granted < required {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::AuthDenied,
+                    format!("requires {:?}, got {:?}", required, auth.granted),
+                ));
+            }
+            let kind = match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => "apply_fan_profiles",
+                CoreCommand::RevertFanProfiles => "revert_fan_profiles",
+                _ => "other",
+            };
+            self.calls.lock().unwrap().push((
+                kind.to_string(),
+                auth.principal.clone(),
+                auth.granted,
+                session.is_some(),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x22; 16],
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let port = Arc::new(AuthCheckingFanPort::default());
+    let exec = ActionExecutor::with_hardware_port(
+        store,
+        Arc::new(LeaseManager::default()),
+        arbiter,
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        clock,
+        false,
+        port.clone(),
+    );
+
+    let user_auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, Some(":1.1000".to_string())),
+        granted: PrivilegeLevel::Control,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
+    let user_session = SessionIdentity {
+        connection_id: ":1.1000".to_string(),
+        generation: 1,
+        principal: "uid:1000".to_string(),
+    };
+
+    // 1. Principal A (ManageHardware) acquires a TempFanCurves lease requiring ManageHardware
+    //    (contains a custom pump curve).
+    let priv_payload = json!({
+        "tableCPU": [{"temp": 50, "speed": 40}, {"temp": 90, "speed": 100}],
+        "tablePump": [{"temp": 50, "speed": 2}, {"temp": 80, "speed": 3}]
+    });
+    assert_eq!(
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: priv_payload.clone(),
+        })
+        .required_privilege(),
+        PrivilegeLevel::ManageHardware
+    );
+    let r1 = exec.execute(make_env(
+        2201,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: priv_payload,
+        }),
+        None,
+    ));
+    assert!(
+        matches!(r1.outcome, ActionOutcome::Applied { .. }),
+        "{r1:?}"
+    );
+
+    // 2. Principal B (Control) acquires a newer Control-level TempFanCurves lease.
+    let mut env2 = make_env(
+        2202,
+        user_auth.clone(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env2.session = Some(user_session.clone());
+    let r2 = exec.execute(env2);
+    let l2_id = match r2.outcome {
+        ActionOutcome::Applied { data, .. } => data["lease_id"].as_u64().expect("lease_id"),
+        other => panic!("expected Applied for L2, got {other:?}"),
+    };
+
+    // 3. Principal B (Control) releases L2 -> fallback to L1 (ManageHardware) must succeed
+    //    via lease_reconciler internal_auth rather than failing with AuthDenied.
+    let mut env3 = make_env(
+        2203,
+        user_auth,
+        ActionPayload::Core(CoreCommand::ReleaseLease { lease_id: l2_id }),
+        None,
+    );
+    env3.session = Some(user_session);
+    let r3 = exec.execute(env3);
+    assert!(
+        matches!(r3.outcome, ActionOutcome::Applied { .. }),
+        "ReleaseLease fallback to privileged TempFanCurves must use lease_reconciler auth, got {r3:?}"
+    );
+
+    let calls = port.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].0, "apply_fan_profiles");
+    assert_eq!(calls[2].1, CallerPrincipal::internal("lease_reconciler"));
+    assert_eq!(calls[2].2, PrivilegeLevel::ManageHardware);
+    assert!(
+        !calls[2].3,
+        "reconciler fallback must not attach releasing caller's session"
+    );
+}
