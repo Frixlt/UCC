@@ -267,3 +267,51 @@ fn a1_rc_001_dedicated_lifecycle_handoff_reserve_and_no_reclaim_before_retire() 
         vec!["set_pwup", "set_mode_enable", "set_fans_auto"]
     );
 }
+
+/// W1-20 (R3-03): `JournalTransactionGuard::finish` and `finish_all_with_state` must reject
+/// non-terminal states (`WriteState::NotStarted | WriteState::Dispatched`) with
+/// `io::ErrorKind::InvalidInput` before writing to the journal.
+#[test]
+fn w1_20_journal_transaction_guard_finish_rejects_non_terminal_states() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let jpath = tmp.path().join("w1_20.jsonl");
+    let journal = TxJournal::new(&jpath);
+
+    let g1 = JournalTransactionGuard::begin(
+        &journal,
+        101,
+        vec![entry(1, "ec:tdp", 1, WriteState::NotStarted)],
+    )
+    .unwrap();
+    let len_after_begin_1 = std::fs::metadata(&jpath).unwrap().len();
+    let err_ns = g1
+        .finish(&[entry(1, "ec:tdp", 1, WriteState::NotStarted)])
+        .expect_err("finish(NotStarted) must be rejected");
+    assert_eq!(err_ns.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::metadata(&jpath).unwrap().len(),
+        len_after_begin_1,
+        "rejected finish(NotStarted) must not append to journal"
+    );
+
+    let mut g2 = JournalTransactionGuard::begin(
+        &journal,
+        102,
+        vec![entry(1, "ec:fan", 1, WriteState::NotStarted)],
+    )
+    .unwrap();
+    g2.mark_dispatched().unwrap();
+    let len_after_dispatched_2 = std::fs::metadata(&jpath).unwrap().len();
+    let err_disp = g2
+        .finish_all_with_state(WriteState::Dispatched)
+        .expect_err("finish_all_with_state(Dispatched) must be rejected");
+    assert_eq!(err_disp.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::metadata(&jpath).unwrap().len(),
+        len_after_dispatched_2,
+        "rejected finish_all_with_state(Dispatched) must not append to journal"
+    );
+
+    let rep = journal.replay_and_recover().unwrap();
+    assert_eq!(rep.unresolved_tx_ids, vec![101, 102]);
+}

@@ -14,10 +14,9 @@ use ucc_hardware::{HardwareIo, IoctlError, SysfsRoot, TuxedoIoDevice};
 #[cfg(unix)]
 #[test]
 fn safe_trait_rejects_incompatible_ioctl_before_syscall() {
-    // Ordinary temporary file. ENOTTY proves the malformed call reached ioctl;
-    // this test never opens a hardware device.
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let device = TuxedoIoDevice::open(file.path()).unwrap();
+    // `/dev/null` is a benign character device; ENOTTY would prove the malformed call reached
+    // ioctl instead of being rejected by pre-validation.
+    let device = TuxedoIoDevice::open("/dev/null").unwrap();
     let result = HardwareIo::read_i32(&device, requests::R_MOD_VERSION);
     assert!(
         matches!(result, Err(IoctlError::PreconditionFailed(_))),

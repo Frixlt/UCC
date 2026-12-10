@@ -17,21 +17,31 @@ use ucc_contracts::{
     GetDiagnosticsResponseDto, LeaseResource, OwnershipState, SessionIdentity, SystemEvent,
     TrustZone, CONTRACT_VERSION,
 };
-use ucc_core::clock::{BootTimestamp, DeterministicClock};
+use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
-    effective_domain_health, effective_ownership, effective_temp_or_base,
-    hardware_unavailable_error, is_profile_mutation, is_state_blocked,
-    journal_recovery_blocked_error, lease_temp_profile_id,
+    effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
+    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
+    ReconcileProfileOutcome,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
 use crate::lease::LeaseManager;
 pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
 use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
+
+/// In-flight dispatch barrier coordinating optimistic CAS (`expected_revision: Some(r)`)
+/// and concurrent non-CAS (`None`) mutations without holding `dispatch_lock` across blocking I/O
+/// (`W1-08`, `R3-02`, `F-11`).
+#[derive(Default)]
+pub(crate) struct DispatchInFlight {
+    pub(crate) active_cas_rev: Option<u64>,
+    pub(crate) active_non_cas: usize,
+    pub(crate) waiters: usize,
+}
 
 /// Typed `ActionExecutor` implementing the 7-step ingress pipeline (`M16 §2.1`).
 ///
@@ -48,9 +58,13 @@ pub struct ActionExecutor {
     pub(crate) clock: Arc<dyn DeterministicClock>,
     pub(crate) read_only_preview: AtomicBool,
     pub(crate) hardware_port: Option<Arc<dyn ActionHardwarePort>>,
-    pub(crate) dispatch_lock: Mutex<Option<u64>>,
+    pub(crate) dispatch_lock: Mutex<DispatchInFlight>,
+    pub(crate) dispatch_cv: Condvar,
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
+    pub(crate) applied_temp_fan_lease: Mutex<Option<(u64, u64)>>,
+    pub(crate) display_io_lock: Mutex<()>,
+    pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
     idempotency_cv: Condvar,
 }
@@ -76,9 +90,13 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: None,
-            dispatch_lock: Mutex::new(None),
+            dispatch_lock: Mutex::new(DispatchInFlight::default()),
+            dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
+            applied_temp_fan_lease: Mutex::new(None),
+            display_io_lock: Mutex::new(()),
+            misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -107,9 +125,13 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             hardware_port: Some(hardware_port),
-            dispatch_lock: Mutex::new(None),
+            dispatch_lock: Mutex::new(DispatchInFlight::default()),
+            dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
+            applied_temp_fan_lease: Mutex::new(None),
+            display_io_lock: Mutex::new(()),
+            misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -160,11 +182,20 @@ impl ActionExecutor {
     /// (`M16.LEASES`, issue #55). Checks active `TempProfile` leases atomically inside
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
+        let _in_flight = self.enter_non_cas_in_flight();
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.set_base_profile_id_locked(profile_id.into());
+        self.set_base_profile_id_locked(profile_id.into(), false);
     }
 
-    pub(crate) fn set_base_profile_id_locked(&self, base_id: String) {
+    /// Internal base-profile update for callers that already hold a `DispatchInFlightGuard`
+    /// and have just applied `base_id` to hardware (such as `dispatch_set_active_profile`),
+    /// avoiding self-deadlock on CAS (`W2-03`).
+    pub(crate) fn set_base_profile_id_inner(&self, base_id: String) {
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_base_profile_id_locked(base_id, true);
+    }
+
+    pub(crate) fn set_base_profile_id_locked(&self, base_id: String, hw_applied: bool) {
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();
         let mut active_changed = false;
@@ -175,8 +206,12 @@ impl ActionExecutor {
                 now_boot,
             );
             let has_temp_lease = lease_temp_profile_id(effective_temp.as_ref()).is_some();
+            let was_following_base = st.desired.active_profile_id == st.desired.base_profile_id;
             st.desired.base_profile_id = base_id.clone();
-            if !has_temp_lease && st.desired.active_profile_id != base_id {
+            if !has_temp_lease
+                && (hw_applied || was_following_base)
+                && st.desired.active_profile_id != base_id
+            {
                 st.desired.active_profile_id = base_id.clone();
                 st.desired.revisions.profile_gen =
                     st.desired.revisions.profile_gen.saturating_add(1);
@@ -298,7 +333,8 @@ impl ActionExecutor {
     /// Expires due leases at the current deterministic dual clock (`Awake` + `Boot`) and
     /// reconciles `TempProfile` and `TempFanCurves` hardware state (`F-05`, `F-11`, `R5-5`).
     pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
-        let (now_ns, now_boot, needs_temp, fan_expired) = {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let (needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -309,31 +345,17 @@ impl ActionExecutor {
             let fan_expired = expired
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
-            let needs_temp = if temp_expired {
-                true
-            } else {
-                let snap = self.state_store.load();
-                let active_temp = self.lease_manager.effective_lease_dual(
-                    &LeaseResource::TempProfile,
-                    now_ns,
-                    now_boot,
-                );
-                let expected =
-                    effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
-                (!expected.is_empty() && snap.desired.active_profile_id != expected)
-                    || (active_temp.is_none()
-                        && snap.desired.base_profile_id.is_empty()
-                        && !snap.desired.active_profile_id.is_empty())
-            };
-            (now_ns, now_boot, needs_temp, fan_expired)
+            let needs_temp = self.needs_temp_profile_reconcile(temp_expired, now_ns, now_boot);
+            let needs_fan = self.needs_temp_fan_reconcile(fan_expired, now_ns, now_boot);
+            (needs_temp, needs_fan)
         };
-        let fan_res = if fan_expired {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        let fan_res = if needs_fan {
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };
         let temp_res = if needs_temp {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
+            self.reconcile_temp_profile_io(true).map(|r| r.applied)
         } else {
             Ok(None)
         };
@@ -347,7 +369,8 @@ impl ActionExecutor {
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
     /// `TempFanCurves` state (`F-11`, `R5-5`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
-        let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let (count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -358,16 +381,17 @@ impl ActionExecutor {
             let fan = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
-            (now_ns, now_boot, revoked.len(), temp, fan)
+            let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
+            let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
+            (revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if temp_revoked {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
-                .map(|_| ())
+        let temp_res = if needs_temp {
+            self.reconcile_temp_profile_io(true).map(|_| ())
         } else {
             Ok(())
         };
-        let fan_res = if fan_revoked {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        let fan_res = if needs_fan {
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };
@@ -382,7 +406,8 @@ impl ActionExecutor {
     /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` and reconciles
     /// `TempProfile` and `TempFanCurves` state (`F-05`, `F-11`, `R5-5`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
-        let (now_ns, now_boot, count, temp_revoked, fan_revoked) = {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let (count, needs_temp, needs_fan) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
@@ -395,16 +420,17 @@ impl ActionExecutor {
             let fan = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempFanCurves);
-            (now_ns, now_boot, revoked.len(), temp, fan)
+            let needs_temp = self.needs_temp_profile_reconcile(temp, now_ns, now_boot);
+            let needs_fan = self.needs_temp_fan_reconcile(fan, now_ns, now_boot);
+            (revoked.len(), needs_temp, needs_fan)
         };
-        let temp_res = if temp_revoked {
-            self.reconcile_temp_profile_io(now_ns, now_boot, true)
-                .map(|_| ())
+        let temp_res = if needs_temp {
+            self.reconcile_temp_profile_io(true).map(|_| ())
         } else {
             Ok(())
         };
-        let fan_res = if fan_revoked {
-            self.reconcile_temp_fan_curves_io(now_ns, now_boot, true)
+        let fan_res = if needs_fan {
+            self.reconcile_temp_fan_curves_io(true)
         } else {
             Ok(())
         };
@@ -438,14 +464,14 @@ impl ActionExecutor {
     /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn reconcile_temp_profile_io(
         &self,
-        now_ns: u64,
-        now_boot: BootTimestamp,
         degrade_on_error: bool,
-    ) -> Result<Option<String>, ActionError> {
+    ) -> Result<ReconcileProfileOutcome, ActionError> {
         let _profile_io = self
             .profile_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         self.reconcile_temp_profile_io_locked(now_ns, now_boot, degrade_on_error)
     }
 

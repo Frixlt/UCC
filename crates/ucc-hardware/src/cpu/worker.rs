@@ -114,6 +114,7 @@ impl CpuWorker {
 
         let prev_no_turbo = self.cpu_ctrl.read_intel_pstate_no_turbo();
         let prev_hwp_boost = self.cpu_ctrl.read_intel_hwp_dynamic_boost();
+        let prev_boost = self.cpu_ctrl.read_boost();
         // Snapshot governor/EPP and frequency bounds in a single pass over online cores before
         // toggling intel_pstate/no_turbo, which can immediately clamp scaling_max_freq down to base_frequency.
         let mut prev_gov: Option<String> = None;
@@ -183,18 +184,25 @@ impl CpuWorker {
             if let Some(prev) = prev_no_turbo {
                 let _ = ctrl.write_intel_pstate_no_turbo(prev);
             }
+            if let Some(prev) = prev_boost {
+                let _ = ctrl.write_boost(prev);
+            }
         };
 
         // 3. Reset frequency bounds on selected cores to avoid clamp conflicts
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
         if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
-            let _ = self
-                .cpu_ctrl
-                .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
-            let _ = self
-                .cpu_ctrl
-                .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
+            let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+                None,
+                false,
+                &mut freq_snapshots,
+            );
+            let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+                None,
+                false,
+                &mut freq_snapshots,
+            );
         }
 
         // 4. Resolve and apply governor
@@ -305,6 +313,7 @@ impl CpuWorker {
         // 6. Write requested scaling frequencies
         if let Err(e) = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
             cpu.min_freq_khz.map(|f| f as i64),
+            cpu.no_turbo,
             &mut freq_snapshots,
         ) {
             rollback_pstate(&self.cpu_ctrl);
@@ -320,6 +329,7 @@ impl CpuWorker {
         }
         if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
             cpu.max_freq_khz.map(|f| f as i64),
+            cpu.no_turbo,
             &mut freq_snapshots,
         ) {
             rollback_pstate(&self.cpu_ctrl);
@@ -367,12 +377,16 @@ impl CpuWorker {
         // Reset frequency limits to full hardware boundaries
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
-        let _ = self
-            .cpu_ctrl
-            .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
-        let _ = self
-            .cpu_ctrl
-            .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
+        let _ = self.cpu_ctrl.set_governor_scaling_min_frequency_cached(
+            None,
+            false,
+            &mut freq_snapshots,
+        );
+        let _ = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
+            None,
+            false,
+            &mut freq_snapshots,
+        );
 
         // Restore default governor before EPP so intel_pstate does not reject EPP with EBUSY
         if let Some(ref default_gov) = self.system_default_governor {
@@ -430,7 +444,12 @@ impl CpuWorker {
                 return false;
             }
         }
-        let no_turbo = cur_no_turbo.unwrap_or(false);
+        if let Some(hwp) = self.cpu_ctrl.read_intel_hwp_dynamic_boost() {
+            if hwp != cpu.hwp_dynamic_boost {
+                return false;
+            }
+        }
+        let no_turbo = cur_no_turbo.unwrap_or(cpu.no_turbo);
 
         let enabled_set: Option<HashSet<u32>> = cpu
             .enabled_cores
@@ -459,7 +478,9 @@ impl CpuWorker {
         let mut epp_to_check: Option<Option<&str>> = None;
         let mut cached_driver: Option<String> = None;
         let mut acpi_fallback: Option<bool> = None;
-        let check_freqs = cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some();
+        let check_no_turbo_base_cap = cur_no_turbo.is_none() && cpu.no_turbo;
+        let check_freqs =
+            cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() || check_no_turbo_base_cap;
         let mut freq_cache = check_freqs.then(|| {
             self.core_freq_cache
                 .0
@@ -561,7 +582,12 @@ impl CpuWorker {
                     }
                 }
 
-                if let Some(req_max) = cpu.max_freq_khz {
+                let check_max = cpu.max_freq_khz.is_some()
+                    || (check_no_turbo_base_cap
+                        && snapshot.effective_hw_max.is_some()
+                        && snapshot.cpuinfo_max.is_some()
+                        && snapshot.effective_hw_max < snapshot.cpuinfo_max);
+                if check_max {
                     let acpi_fb = match acpi_fallback {
                         Some(fb) => fb,
                         None => {
@@ -581,7 +607,7 @@ impl CpuWorker {
                     };
                     let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
                         snapshot,
-                        Some(req_max as i64),
+                        cpu.max_freq_khz.map(|f| f as i64),
                         acpi_fb,
                         scaling_min,
                         scaling_max,
@@ -595,6 +621,39 @@ impl CpuWorker {
                             );
                             return false;
                         }
+                    }
+                }
+            }
+        }
+
+        if cur_no_turbo.is_none() && self.cpu_ctrl.has_boost() {
+            if let Some(first_core) = self.cpu_ctrl.first_online_core() {
+                if let Some(cur_boost) = self.cpu_ctrl.read_boost() {
+                    let driver = cached_driver
+                        .as_deref()
+                        .map(str::to_owned)
+                        .or_else(|| first_core.read_scaling_driver());
+                    let expected_boost = if cpu.no_turbo {
+                        false
+                    } else if driver.as_deref() == Some("acpi-cpufreq") {
+                        match cpu.max_freq_khz {
+                            None => true,
+                            Some(req) => {
+                                let snap = CoreFreqSnapshot::read(first_core, false);
+                                let max_freq = snap.cpuinfo_max.unwrap_or(0);
+                                let max_avail = snap
+                                    .available_freqs
+                                    .as_ref()
+                                    .and_then(|v| v.iter().copied().max())
+                                    .unwrap_or(max_freq);
+                                (req as i64) > max_avail as i64
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if cur_boost != expected_boost {
+                        return false;
                     }
                 }
             }

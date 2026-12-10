@@ -14,6 +14,7 @@ use crate::transport::{
 };
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -577,6 +578,7 @@ pub fn read_sysfs_hidraw_interface_number(
 #[derive(Debug, Default)]
 struct KeyboardHidState {
     cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
+    cached_enum_epoch: u64,
     cached_kind: Option<IteKeyboardKind>,
     cached_colors: Vec<RgbColor>,
     cached_brightness: Option<u32>,
@@ -585,6 +587,7 @@ struct KeyboardHidState {
 #[derive(Debug, Default)]
 struct LightbarHidState {
     cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
+    cached_enum_epoch: u64,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
     lightbar_7001_zone3_powered: bool,
@@ -598,7 +601,13 @@ struct LightbarHidState {
 trait HidDeviceCacheState {
     const PRODUCT_IDS: &'static [u16];
     fn cached_dev(&self) -> Option<&Option<Arc<HidDeviceInfo>>>;
-    fn set_cached_dev(&mut self, dev: Option<Arc<HidDeviceInfo>>, transport: &UniwillHidTransport);
+    fn cached_enum_epoch(&self) -> u64;
+    fn set_cached_dev(
+        &mut self,
+        dev: Option<Arc<HidDeviceInfo>>,
+        enum_epoch: u64,
+        transport: &UniwillHidTransport,
+    );
     fn invalidate(&mut self);
 }
 
@@ -609,15 +618,26 @@ impl HidDeviceCacheState for KeyboardHidState {
         self.cached_dev.as_ref()
     }
 
-    fn set_cached_dev(&mut self, dev: Option<Arc<HidDeviceInfo>>, transport: &UniwillHidTransport) {
+    fn cached_enum_epoch(&self) -> u64 {
+        self.cached_enum_epoch
+    }
+
+    fn set_cached_dev(
+        &mut self,
+        dev: Option<Arc<HidDeviceInfo>>,
+        enum_epoch: u64,
+        transport: &UniwillHidTransport,
+    ) {
         self.cached_kind = dev
             .as_deref()
             .map(|d| transport.classify_keyboard_device(d));
         self.cached_dev = Some(dev);
+        self.cached_enum_epoch = enum_epoch;
     }
 
     fn invalidate(&mut self) {
         self.cached_dev = None;
+        self.cached_enum_epoch = 0;
         self.cached_kind = None;
     }
 }
@@ -629,16 +649,23 @@ impl HidDeviceCacheState for LightbarHidState {
         self.cached_dev.as_ref()
     }
 
+    fn cached_enum_epoch(&self) -> u64 {
+        self.cached_enum_epoch
+    }
+
     fn set_cached_dev(
         &mut self,
         dev: Option<Arc<HidDeviceInfo>>,
+        enum_epoch: u64,
         _transport: &UniwillHidTransport,
     ) {
         self.cached_dev = Some(dev);
+        self.cached_enum_epoch = enum_epoch;
     }
 
     fn invalidate(&mut self) {
         self.cached_dev = None;
+        self.cached_enum_epoch = 0;
         self.last_ec_lightbar_power = None;
         self.lightbar_7001_powered = false;
         self.lightbar_7001_zone3_powered = false;
@@ -652,6 +679,8 @@ impl HidDeviceCacheState for LightbarHidState {
 /// keyboards and `048D:7001`/`048D:7000` Lightbar + lid logo controllers.
 pub struct UniwillHidTransport {
     hid: Arc<dyn HidDeviceTransport>,
+    enum_epoch: AtomicU64,
+    last_enumeration: Mutex<(u64, Vec<HidDeviceInfo>)>,
     keyboard: Mutex<KeyboardHidState>,
     lightbar: Mutex<LightbarHidState>,
     ec_lightbar_power_hook: Option<EcLightbarPowerHook>,
@@ -663,6 +692,8 @@ impl UniwillHidTransport {
     pub fn new(hid: Arc<dyn HidDeviceTransport>) -> Self {
         Self {
             hid,
+            enum_epoch: AtomicU64::new(1),
+            last_enumeration: Mutex::new((0, Vec::new())),
             keyboard: Mutex::new(KeyboardHidState::default()),
             lightbar: Mutex::new(LightbarHidState::default()),
             ec_lightbar_power_hook: None,
@@ -811,11 +842,13 @@ impl UniwillHidTransport {
         Ok(())
     }
 
-    fn find_device(&self, product_ids: &[u16]) -> Result<Option<HidDeviceInfo>, LightingError> {
-        let best = self
-            .hid
-            .enumerate_devices()?
-            .into_iter()
+    fn select_device_from_list(
+        &self,
+        enumerated: &[HidDeviceInfo],
+        product_ids: &[u16],
+    ) -> Option<HidDeviceInfo> {
+        enumerated
+            .iter()
             .enumerate()
             .filter_map(|(idx, d)| {
                 if d.vendor_id != ITE_VENDOR_ID || !product_ids.contains(&d.product_id) {
@@ -847,22 +880,79 @@ impl UniwillHidTransport {
                         && self.hid.device_usage(&d.path) == Some(0x0002),
                 );
                 let prefer_iface_1 = u8::from(interface_number == Some(1));
-                Some(((up_prio, prefer_usage_2, prefer_iface_1, Reverse(idx)), d))
+                Some((
+                    (up_prio, prefer_usage_2, prefer_iface_1, Reverse(idx)),
+                    d.clone(),
+                ))
             })
             .max_by_key(|(key, _)| *key)
-            .map(|(_, d)| d);
+            .map(|(_, d)| d)
+    }
+
+    fn find_device(&self, product_ids: &[u16]) -> Result<Option<HidDeviceInfo>, LightingError> {
+        let enumerated = self.hid.enumerate_devices()?;
+        let best = self.select_device_from_list(&enumerated, product_ids);
+        // Any re-enumeration refreshes underlying transport `known_ids` and evicts open FDs;
+        // publish the snapshot + new `enum_epoch` so the peer subsystem adopts any changed path
+        // without triggering a redundant ping-pong re-enumeration.
+        {
+            let mut last = self
+                .last_enumeration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let epoch = self.enum_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            *last = (epoch, enumerated);
+        }
         Ok(best)
+    }
+
+    fn sync_from_latest_enumeration<S: HidDeviceCacheState>(&self, state: &mut S) {
+        if state.cached_dev().is_none() {
+            return;
+        }
+        let current_epoch = self.enum_epoch.load(Ordering::Acquire);
+        if state.cached_enum_epoch() == current_epoch {
+            return;
+        }
+        let (snap_epoch, devices) = {
+            let last = self
+                .last_enumeration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.0 == 0 || state.cached_enum_epoch() == last.0 {
+                return;
+            }
+            last.clone()
+        };
+        let fresh = self
+            .select_device_from_list(&devices, S::PRODUCT_IDS)
+            .map(Arc::new);
+        let same_device = match (state.cached_dev(), &fresh) {
+            (Some(Some(prev)), Some(next)) => {
+                prev.path == next.path
+                    && prev.vendor_id == next.vendor_id
+                    && prev.product_id == next.product_id
+            }
+            (Some(None), None) => true,
+            _ => false,
+        };
+        if !same_device {
+            state.invalidate();
+        }
+        state.set_cached_dev(fresh, snap_epoch, self);
     }
 
     fn find_device_cached<S: HidDeviceCacheState>(
         &self,
         state: &mut S,
     ) -> Result<Option<Arc<HidDeviceInfo>>, LightingError> {
+        self.sync_from_latest_enumeration(state);
         if let Some(cached) = state.cached_dev() {
             return Ok(cached.clone());
         }
         let dev = self.find_device(S::PRODUCT_IDS)?.map(Arc::new);
-        state.set_cached_dev(dev.clone(), self);
+        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        state.set_cached_dev(dev.clone(), new_epoch, self);
         Ok(dev)
     }
 
@@ -871,6 +961,7 @@ impl UniwillHidTransport {
         state: &mut S,
         mut op: impl FnMut(&mut S, &HidDeviceInfo) -> Result<T, LightingError>,
     ) -> Result<T, LightingError> {
+        self.sync_from_latest_enumeration(state);
         let was_cached = matches!(state.cached_dev(), Some(Some(_)));
         let Some(dev) = self.find_device_cached(state)? else {
             return Err(LightingError::Unavailable);
@@ -894,7 +985,8 @@ impl UniwillHidTransport {
                     }
                     let fresh = Arc::new(fresh);
                     state.invalidate();
-                    state.set_cached_dev(Some(Arc::clone(&fresh)), self);
+                    let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+                    state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
                     let retry_res = op(state, &fresh);
                     if retry_res.is_err() {
                         state.invalidate();
@@ -1221,14 +1313,23 @@ impl UniwillHidTransport {
                                 .map(Self::scale_lightbar_7001_brightness)
                                 .unwrap_or(100);
                             if lb_level > 0 {
-                                self.ensure_7001_zone2_power_on(state, dev)?;
-                                for (idx, c) in z2_colors.iter().enumerate() {
-                                    let slot = (idx + 1) as u8;
-                                    let pkt = [0x14, 0x02, slot, c.r, c.g, c.b, 0x00, 0x00];
-                                    self.hid.send_feature_report(&dev.path, &pkt)?;
+                                self.ensure_lightbar_ec_power_on(state)?;
+                                let z2_res = (|| -> Result<(), LightingError> {
+                                    self.ensure_7001_zone2_power_on(state, dev)?;
+                                    for (idx, c) in z2_colors.iter().enumerate() {
+                                        let slot = (idx + 1) as u8;
+                                        let pkt = [0x14, 0x02, slot, c.r, c.g, c.b, 0x00, 0x00];
+                                        self.hid.send_feature_report(&dev.path, &pkt)?;
+                                    }
+                                    let apply =
+                                        [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
+                                    self.hid.send_feature_report(&dev.path, &apply)?;
+                                    Ok(())
+                                })();
+                                if let Err(err) = z2_res {
+                                    let _ = self.set_lightbar_ec_power_locked(state, false);
+                                    return Err(err);
                                 }
-                                let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
-                                self.hid.send_feature_report(&dev.path, &apply)?;
                                 state.cached_7001_zone2_colors = Some(z2_colors);
                                 if state.cached_brightness.is_none() {
                                     state.cached_brightness = saved_brightness;
@@ -1425,7 +1526,8 @@ impl LightingTransport for UniwillHidTransport {
         let prev_kind = state.cached_kind;
         state.invalidate();
         let dev = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?.map(Arc::new);
-        state.set_cached_dev(dev.clone(), self);
+        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
             state.cached_colors.clear();
             state.cached_brightness = None;
@@ -1593,13 +1695,26 @@ impl LightingTransport for UniwillHidTransport {
 
     fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_identity = state
+            .cached_dev
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .map(|d| (d.path.clone(), d.product_id));
         state.invalidate();
         let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?.map(Arc::new);
-        state.set_cached_dev(dev.clone(), self);
+        let new_epoch = self.enum_epoch.load(Ordering::Acquire);
+        state.set_cached_dev(dev.clone(), new_epoch, self);
         let Some(dev) = dev else {
+            state.cached_brightness = None;
             state.lid_logo_active = false;
             return Ok(None);
         };
+        if prev_identity
+            .as_ref()
+            .is_none_or(|(p, pid)| p != &dev.path || *pid != dev.product_id)
+        {
+            state.cached_brightness = None;
+        }
         let zones = if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
             self.ite7000_zones_for(&mut state, &dev, true).1.len()
         } else {

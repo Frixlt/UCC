@@ -5,11 +5,35 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
 use serde::{Deserialize, Serialize};
 use ucc_contracts::{DiagnosticsFreshnessDto, LifecycleState, OwnershipState};
+
+thread_local! {
+    static THREAD_UNKNOWN_OUTCOME_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_ACTION_DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the calling thread's monotonic counter of `StateStore` transitions that entered
+/// `Unknown` or `durability_unknown` (`W2-02`).
+#[inline]
+pub(crate) fn thread_unknown_outcome_epoch() -> u64 {
+    THREAD_UNKNOWN_OUTCOME_EPOCH.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn set_thread_action_dispatch(enter: bool) {
+    THREAD_ACTION_DISPATCH_DEPTH.with(|c| {
+        c.set(if enter {
+            c.get().saturating_add(1)
+        } else {
+            c.get().saturating_sub(1)
+        });
+    });
+}
 
 /// Explicit observation provenance wrapper (`M16 §1.3`, `C05`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,13 +499,10 @@ impl<T: Clone> LazyArcMut<T> {
             owned: None,
         }
     }
-
     #[inline]
     fn into_arc_if_mutated(self) -> (Arc<T>, bool) {
-        match self.owned {
-            Some(v) => (Arc::new(v), true),
-            None => (self.shared, false),
-        }
+        self.owned
+            .map_or((self.shared, false), |v| (Arc::new(v), true))
     }
 }
 
@@ -507,6 +528,7 @@ pub struct StateTransition<'a> {
     pub applied: LazyArcMut<AppliedState>,
     pub observed: LazyArcMut<ObservedState>,
     pub transition_status: &'a mut TransitionStatus,
+    unknown_outcome_epoch: u64,
     unknown_outcome_marked: bool,
 }
 
@@ -517,6 +539,19 @@ impl StateTransition<'_> {
     pub fn mark_unknown_outcome(&mut self) {
         *self.transition_status = TransitionStatus::Unknown;
         self.unknown_outcome_marked = true;
+    }
+
+    /// Returns `true` when `transition_status` is `Unknown` due to an explicit
+    /// `mark_unknown_outcome()` fault (rather than initial uninitialized startup).
+    #[must_use]
+    pub fn has_latched_unknown(&self) -> bool {
+        *self.transition_status == TransitionStatus::Unknown
+            && (self.unknown_outcome_epoch > 0 || self.unknown_outcome_marked)
+    }
+
+    #[inline]
+    pub(crate) fn unknown_outcome_epoch(&self) -> u64 {
+        self.unknown_outcome_epoch
     }
 }
 
@@ -535,6 +570,7 @@ pub enum TelemetryPatchOutcome {
 pub struct StateStore {
     inner: ArcSwap<StateSnapshot>,
     writer_lock: Mutex<()>,
+    external_unknown_outcome_epoch: AtomicU64,
 }
 
 impl Default for StateStore {
@@ -550,7 +586,13 @@ impl StateStore {
         Self {
             inner: ArcSwap::from_pointee(initial),
             writer_lock: Mutex::new(()),
+            external_unknown_outcome_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn external_unknown_outcome_epoch(&self) -> u64 {
+        self.external_unknown_outcome_epoch.load(Ordering::Acquire)
     }
 
     /// Lock-free zero-refcount guard to the latest `StateSnapshot` (0 I/O, 0 mutexes).
@@ -614,6 +656,7 @@ impl StateStore {
             applied: LazyArcMut::new(Arc::clone(&prev_applied)),
             observed: LazyArcMut::new(Arc::clone(&prev_observed)),
             transition_status: &mut transition_status,
+            unknown_outcome_epoch: prev_unknown_epoch,
             unknown_outcome_marked: false,
         };
         let res = mutate(&mut tx);
@@ -650,13 +693,16 @@ impl StateStore {
         let (applied_arc, _) = applied.into_arc_if_mutated();
         let (observed_arc, _) = observed.into_arc_if_mutated();
 
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
+        let next_rev = prev_rev.saturating_add(1);
         let entered_unknown = tx_marked_unknown
             || (!prev_transition_unknown && transition_status == TransitionStatus::Unknown)
             || (!prev_durability_unknown && applied_arc.durability_unknown);
         let unknown_outcome_epoch = if entered_unknown {
+            THREAD_UNKNOWN_OUTCOME_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
+            if THREAD_ACTION_DISPATCH_DEPTH.with(std::cell::Cell::get) == 0 {
+                self.external_unknown_outcome_epoch
+                    .fetch_add(1, Ordering::Release);
+            }
             prev_unknown_epoch.saturating_add(1)
         } else {
             prev_unknown_epoch
@@ -759,9 +805,7 @@ impl StateStore {
         observed.preserve_poison_against(&prev_observed);
         observed.arbiter_epoch = observed.arbiter_epoch.max(prev_arbiter_epoch);
 
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
+        let next_rev = prev_rev.saturating_add(1);
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             unknown_outcome_epoch: prev_unknown_epoch,

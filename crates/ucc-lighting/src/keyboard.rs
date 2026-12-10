@@ -253,7 +253,11 @@ impl KeyboardBacklightController {
         };
 
         let prev_brightness = if snapshot.brightness.is_some() {
-            self.transport.read_keyboard_brightness().ok().flatten()
+            self.transport
+                .read_keyboard_brightness()
+                .ok()
+                .flatten()
+                .or_else(|| self.current_states.first().map(|s| s.brightness as u32))
         } else {
             None
         };
@@ -362,13 +366,34 @@ impl KeyboardBacklightController {
 
         let target_brightness = (states[0].brightness as u32).min(caps.max_brightness);
         let clamped_brightness = target_brightness.min(u8::MAX as u32) as u8;
+        let clamped_states: Vec<KeyboardBacklightState> = states
+            .iter()
+            .map(|state| KeyboardBacklightState {
+                brightness: clamped_brightness,
+                red: if caps.max_red > 0 {
+                    state.red.min(caps.max_red)
+                } else {
+                    state.red
+                },
+                green: if caps.max_green > 0 {
+                    state.green.min(caps.max_green)
+                } else {
+                    state.green
+                },
+                blue: if caps.max_blue > 0 {
+                    state.blue.min(caps.max_blue)
+                } else {
+                    state.blue
+                },
+            })
+            .collect();
 
         let write_res = (|| -> Result<(), LightingError> {
             self.transport
                 .write_keyboard_brightness(target_brightness)?;
 
             if caps.max_red > 0 {
-                let zone_colors = map_states_by_led_id(caps, states);
+                let zone_colors = map_states_by_led_id(caps, &clamped_states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
                     if let Some(prev_b) = prev_brightness {
                         let _ = self
@@ -385,25 +410,29 @@ impl KeyboardBacklightController {
         write_res?;
         release_res?;
 
-        if states.len() < self.current_states.len() {
-            for (idx, state) in states.iter().enumerate() {
-                let mut clamped = *state;
-                clamped.brightness = clamped_brightness;
-                self.current_states[idx] = clamped;
+        if clamped_states.len() < caps.zones && clamped_states.len() < self.current_states.len() {
+            if self.current_states.len() > caps.zones && caps.led_ids.len() == caps.zones {
+                let compact_colors = map_states_by_led_id(caps, &self.current_states);
+                self.current_states = compact_colors
+                    .into_iter()
+                    .map(|c| KeyboardBacklightState {
+                        brightness: clamped_brightness,
+                        red: c.r,
+                        green: c.g,
+                        blue: c.b,
+                    })
+                    .collect();
             }
-            for untouched in &mut self.current_states[states.len()..] {
+            for (idx, state) in clamped_states.iter().enumerate() {
+                if idx < self.current_states.len() {
+                    self.current_states[idx] = *state;
+                }
+            }
+            for untouched in &mut self.current_states[clamped_states.len()..] {
                 untouched.brightness = clamped_brightness;
             }
         } else {
-            self.current_states = states
-                .iter()
-                .map(|state| KeyboardBacklightState {
-                    brightness: clamped_brightness,
-                    red: state.red,
-                    green: state.green,
-                    blue: state.blue,
-                })
-                .collect();
+            self.current_states = clamped_states;
         }
         Ok(())
     }

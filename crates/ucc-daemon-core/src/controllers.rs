@@ -179,18 +179,19 @@ impl LightingController {
         if self.ec_phase_seq.load(Ordering::Acquire) != ec_phase {
             return Err("stale lightbar HID phase superseded by newer EC phase".to_string());
         }
-        let ec_healthy = self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Healthy;
         let rev = commit_sequenced(&self.state_store, &self.committed_seq, hid_seq, |st| {
             st.desired.revisions.lighting_gen = st.desired.revisions.lighting_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
             st.applied.lighting_status = AppliedDomainStatus::Applied;
-            if ec_healthy {
+            if self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Healthy {
                 st.observed
                     .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
             }
-            st.observed
-                .set_domain_health_preserving_poison("hid_lighting", HardwareHealth::Healthy);
+            if self.arbiter.domain_health(HardwareDomain::HidLighting) == HardwareHealth::Healthy {
+                st.observed
+                    .set_domain_health_preserving_poison("hid_lighting", HardwareHealth::Healthy);
+            }
             st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
         });
         Ok(rev)
@@ -302,8 +303,14 @@ impl CpuDomainController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.cpu_status = AppliedDomainStatus::Applied;
-                    st.observed
-                        .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Healthy);
+                    if self.arbiter.domain_health(HardwareDomain::SysfsCpu)
+                        == HardwareHealth::Healthy
+                    {
+                        st.observed.set_domain_health_preserving_poison(
+                            "sysfs_cpu",
+                            HardwareHealth::Healthy,
+                        );
+                    }
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                 },
             )),
@@ -399,10 +406,14 @@ impl DisplayDeviceController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.display_status = AppliedDomainStatus::Applied;
-                    st.observed.set_domain_health_preserving_poison(
-                        "sysfs_device",
-                        HardwareHealth::Healthy,
-                    );
+                    if self.arbiter.domain_health(HardwareDomain::SysfsDevice)
+                        == HardwareHealth::Healthy
+                    {
+                        st.observed.set_domain_health_preserving_poison(
+                            "sysfs_device",
+                            HardwareHealth::Healthy,
+                        );
+                    }
                     st.observed.ec_live.display_brightness = Observation::write_through(
                         percent,
                         now_awake_ns,
@@ -555,8 +566,14 @@ impl CoolingController {
                         st.desired.revisions.cooling_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-                    st.observed
-                        .set_domain_health_preserving_poison("ble_cooler", HardwareHealth::Healthy);
+                    if self.arbiter.domain_health(HardwareDomain::BleCooler)
+                        == HardwareHealth::Healthy
+                    {
+                        st.observed.set_domain_health_preserving_poison(
+                            "ble_cooler",
+                            HardwareHealth::Healthy,
+                        );
+                    }
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                 },
             )),
@@ -677,8 +694,10 @@ impl PowerThermalController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.charging_status = AppliedDomainStatus::Applied;
-                    st.observed
-                        .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+                    if self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Healthy {
+                        st.observed
+                            .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+                    }
                     st.observed.ec_live.charge_thresholds = Observation::write_through(
                         (start_percent, end_percent),
                         now_awake_ns,

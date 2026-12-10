@@ -5,6 +5,68 @@
 use super::*;
 
 impl ProfileTxEngine {
+    pub(super) fn clear_resolved_resources(&self, entries: &[JournalEntry]) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        for e in entries {
+            if e.state == WriteState::ConfirmedApplied && e.resource.0 != "__tx_persisted__" {
+                guard.remove(&e.resource.0);
+            }
+        }
+    }
+
+    /// Records unresolved resources with fail-closed barrier tracking when journal durability
+    /// degraded or a transaction with hardware steps failed without leaving a non-terminal entry
+    /// in memory (`W9-02`, `W10-03`, `W11-02`).
+    pub(super) fn record_unresolved_resources_checked(
+        &self,
+        tx_id: u64,
+        entries: &[JournalEntry],
+        has_hw_steps: bool,
+        journal_write_degraded: bool,
+    ) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut inserted_any = false;
+        for e in entries {
+            if e.resource.0 != "__tx_persisted__"
+                && (journal_write_degraded
+                    || !matches!(
+                        e.state,
+                        WriteState::ConfirmedNotApplied | WriteState::Compensated
+                    ))
+            {
+                guard.insert(e.resource.0.clone());
+                inserted_any = true;
+            }
+        }
+        if has_hw_steps && !inserted_any {
+            guard.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
+        }
+    }
+
+    pub(super) fn mark_tx_unknown_outcome(&self, st: &mut crate::state::StateTransition<'_>) {
+        let cur_owned = self.owned_unknown_epoch.load(Ordering::Acquire);
+        let claim =
+            !st.has_latched_unknown() || (cur_owned > 0 && st.unknown_outcome_epoch() == cur_owned);
+        st.mark_unknown_outcome();
+        if claim {
+            self.owned_unknown_epoch.store(
+                st.unknown_outcome_epoch().saturating_add(1),
+                Ordering::Release,
+            );
+        } else {
+            self.owned_unknown_epoch.store(0, Ordering::Release);
+        }
+    }
+
     pub(super) fn commit_persist_state(
         &self,
         req: &TxRequest,
@@ -12,6 +74,11 @@ impl ProfileTxEngine {
         degraded: bool,
         force_durability_unknown: bool,
     ) -> (bool, bool) {
+        let all_unresolved_cleared = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let mut pending = false;
         let mut dur_unknown = degraded || force_durability_unknown;
         self.state_store.commit_transition(|st| {
@@ -45,20 +112,57 @@ impl ProfileTxEngine {
                 ) {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if any_hw_applied {
+            } else if any_hw_applied && all_unresolved_cleared {
                 st.applied.mode_reapply_pending = false;
             }
+            let tx_owned_epoch = self.owned_unknown_epoch.load(Ordering::Acquire);
+            let own_unknown_reconciled = all_unresolved_cleared
+                && any_hw_applied
+                && tx_owned_epoch > 0
+                && st.unknown_outcome_epoch() == tx_owned_epoch;
+            let prev_durability_unknown = st.applied.durability_unknown;
             if force_durability_unknown {
                 st.applied.durability_unknown = true;
-                st.mark_unknown_outcome();
-            } else if any_hw_applied && is_newest_desired && is_newest_committed {
+                self.mark_tx_unknown_outcome(st);
+            } else if any_hw_applied
+                && is_newest_desired
+                && is_newest_committed
+                && all_unresolved_cleared
+                && (!prev_durability_unknown || own_unknown_reconciled)
+            {
                 st.applied.durability_unknown = degraded;
             } else {
                 st.applied.durability_unknown |= degraded;
             }
+            if !force_durability_unknown
+                && !prev_durability_unknown
+                && st.applied.durability_unknown
+            {
+                // StateStore::commit_transition will advance unknown_outcome_epoch by +1 on false->true.
+                let claim = !st.has_latched_unknown()
+                    || (tx_owned_epoch > 0 && st.unknown_outcome_epoch() == tx_owned_epoch);
+                if claim {
+                    self.owned_unknown_epoch.store(
+                        st.unknown_outcome_epoch().saturating_add(1),
+                        Ordering::Release,
+                    );
+                } else {
+                    self.owned_unknown_epoch.store(0, Ordering::Release);
+                }
+            }
             pending = st.applied.mode_reapply_pending;
             dur_unknown = st.applied.durability_unknown;
-            if !force_durability_unknown && dur_unknown {
+            let thermal_unhealthy = matches!(
+                st.observed.thermal_safety,
+                crate::state::ThermalSafetyState::SensorInvalid
+                    | crate::state::ThermalSafetyState::Emergency
+            );
+            let domain_unhealthy = st
+                .observed
+                .domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded));
+            if !force_durability_unknown && (dur_unknown || thermal_unhealthy || domain_unhealthy) {
                 if matches!(
                     *st.transition_status,
                     TransitionStatus::Converged | TransitionStatus::InProgress
@@ -67,6 +171,7 @@ impl ProfileTxEngine {
                 }
             } else if !force_durability_unknown
                 && !pending
+                && (!st.has_latched_unknown() || own_unknown_reconciled)
                 && (any_hw_applied
                     || matches!(
                         *st.transition_status,
@@ -74,6 +179,9 @@ impl ProfileTxEngine {
                     ))
             {
                 *st.transition_status = TransitionStatus::Converged;
+                if own_unknown_reconciled {
+                    self.owned_unknown_epoch.store(0, Ordering::Release);
+                }
             }
         });
         (pending, dur_unknown)
@@ -157,6 +265,14 @@ impl ProfileTxEngine {
             outcome
         };
         let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !entries.is_empty(),
+                journal_write_degraded,
+            );
+        }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         if mode_reapply_pending
@@ -180,7 +296,7 @@ impl ProfileTxEngine {
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
                 }
                 if outcome == TxOutcome::Unknown {
-                    st.mark_unknown_outcome();
+                    self.mark_tx_unknown_outcome(st);
                 } else if any_mutated
                     && matches!(
                         *st.transition_status,
@@ -316,6 +432,14 @@ impl ProfileTxEngine {
             || has_reconcile_work
             || prior_uncompensated_superseded
             || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !steps.is_empty(),
+                journal_write_degraded,
+            );
+        }
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         if mode_reapply_pending
@@ -345,7 +469,7 @@ impl ProfileTxEngine {
                             HardwareHealth::Unknown,
                         );
                     }
-                    st.mark_unknown_outcome();
+                    self.mark_tx_unknown_outcome(st);
                 } else if (prior_comp_failure
                     || has_reconcile_work
                     || prior_uncompensated_superseded)

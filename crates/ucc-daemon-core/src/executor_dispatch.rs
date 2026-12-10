@@ -3,7 +3,8 @@
 //!
 //! `dispatch_lock` is acquired ONLY for short in-memory admission/CAS checks and is released
 //! BEFORE any blocking `ActionHardwarePort` I/O (`F-11`, `C02`). Domain serialization is
-//! provided by `HardwareArbiter` and per-domain I/O locks (`profile_io_lock`, `fan_curves_io_lock`).
+//! provided by `HardwareArbiter` and per-domain I/O locks (`profile_io_lock`,
+//! `fan_curves_io_lock`, `display_io_lock`, `misc_io_lock`).
 
 #[path = "executor_leases.rs"]
 mod executor_leases;
@@ -12,59 +13,21 @@ use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, AuthContext,
-    CallerPrincipal, CoreCommand, LeaseResource, PrivilegeLevel, TrustZone,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
+    LeaseResource,
 };
 use ucc_core::clock::BootTimestamp;
 
-use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
+pub(crate) use self::executor_leases::DispatchContext;
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
-    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
+    journal_recovery_blocked_error, lease_temp_profile_id, maybe_mark_converged, stale_rev_outcome,
+    unbound_hw_error, ActionDispatchScope, DispatchInFlightGuard, ReconcileProfileOutcome,
 };
 use crate::state::{Observation, TransitionStatus};
 
-/// Returns `true` only for error codes that can arise from an ambiguous/partial hardware I/O
-/// failure (`R5-1`). Deterministic pre-execution rejections (`ValidationError`,
-/// `CapabilityUnavailable`, `AuthDenied`, `StaleRevision`, `QueueFull`, `SafetyRejected`,
-/// `UnsupportedInVersion`, etc.) MUST NEVER be promoted to `ActionOutcome::OutcomeUnknown`.
-#[inline]
-pub(crate) fn is_ambiguous_io_error(err: &ActionError) -> bool {
-    matches!(
-        err.code,
-        ActionErrorCode::HardwareUnavailable
-            | ActionErrorCode::DeadlineExceeded
-            | ActionErrorCode::Unknown
-    )
-}
-
-struct CasGuard<'a> {
-    exec: &'a ActionExecutor,
-    reserved_rev: u64,
-}
-
-impl Drop for CasGuard<'_> {
-    fn drop(&mut self) {
-        let mut cas = self
-            .exec
-            .dispatch_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *cas == Some(self.reserved_rev) {
-            *cas = None;
-        }
-    }
-}
-
 impl ActionExecutor {
-    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`).
-    #[inline]
-    pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_unknown_epoch: u64) -> bool {
-        is_ambiguous_io_error(err)
-            && self.state_store.load().unknown_outcome_epoch > prev_unknown_epoch
-    }
-
     /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
     /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
@@ -72,7 +35,7 @@ impl ActionExecutor {
         mut now_ns: u64,
         mut now_boot: BootTimestamp,
         degrade_on_error: bool,
-    ) -> Result<Option<String>, ActionError> {
+    ) -> Result<ReconcileProfileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut applied_any: Option<String> = None;
         for _ in 0..MAX_PASSES {
@@ -97,7 +60,10 @@ impl ActionExecutor {
                     return if degrade_on_error {
                         Err(err)
                     } else {
-                        Ok(applied_any)
+                        Ok(ReconcileProfileOutcome {
+                            applied: applied_any,
+                            degraded: true,
+                        })
                     };
                 }
                 return Err(err);
@@ -111,7 +77,10 @@ impl ActionExecutor {
             let target_profile =
                 effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
             if snap.desired.active_profile_id == target_profile {
-                return Ok(applied_any);
+                return Ok(ReconcileProfileOutcome {
+                    applied: applied_any,
+                    degraded: false,
+                });
             }
             let target_profile = target_profile.to_owned();
             drop(snap);
@@ -126,7 +95,10 @@ impl ActionExecutor {
                     return if degrade_on_error {
                         Err(err)
                     } else {
-                        Ok(applied_any)
+                        Ok(ReconcileProfileOutcome {
+                            applied: applied_any,
+                            degraded: true,
+                        })
                     };
                 }
                 return Err(err);
@@ -141,7 +113,10 @@ impl ActionExecutor {
                     self.mark_reconcile_partial_degraded();
                 }
                 return if applied_any.is_some() && !degrade_on_error {
-                    Ok(applied_any)
+                    Ok(ReconcileProfileOutcome {
+                        applied: applied_any,
+                        degraded: true,
+                    })
                 } else {
                     Err(err)
                 };
@@ -163,9 +138,7 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
-                    if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                        *st.transition_status = TransitionStatus::Converged;
-                    }
+                    maybe_mark_converged(st);
                     committed = true;
                 }
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -174,86 +147,19 @@ impl ActionExecutor {
             applied_any = Some(target_profile.clone());
             if committed {
                 self.publish_profile_applied(target_profile.clone(), rev);
-                return Ok(Some(target_profile));
+                return Ok(ReconcileProfileOutcome {
+                    applied: Some(target_profile),
+                    degraded: false,
+                });
             }
             now_ns = post_io_now_ns;
             now_boot = post_io_now_boot;
         }
         self.mark_reconcile_partial_degraded();
-        Ok(applied_any)
-    }
-
-    pub(crate) fn reconcile_temp_fan_curves_io(
-        &self,
-        now_ns: u64,
-        now_boot: BootTimestamp,
-        degrade_on_error: bool,
-    ) -> Result<(), ActionError> {
-        let _fan_io = self
-            .fan_curves_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.read_only_preview.load(Ordering::Acquire) {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::ReadOnlyPreview,
-                "TempFanCurves reconciliation blocked in ReadOnlyPreview mode",
-            ));
-        }
-        let snap = self.state_store.load();
-        if self.is_exec_blocked(&snap) {
-            return Err(hardware_unavailable_error());
-        }
-        drop(snap);
-
-        let next_fan = self.lease_manager.effective_lease_dual(
-            &LeaseResource::TempFanCurves,
-            now_ns,
-            now_boot,
-        );
-        let cmd = if let Some(eff) = next_fan.as_ref() {
-            CoreCommand::ApplyFanProfiles {
-                fan_profiles_json: fan_profiles_json_from_lease(eff),
-            }
-        } else {
-            CoreCommand::RevertFanProfiles
-        };
-        let Some(port) = self.hardware_port.as_ref() else {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::CapabilityUnavailable,
-                "ActionHardwarePort is not bound on ActionExecutor",
-            ));
-        };
-        let internal_auth = AuthContext {
-            principal: CallerPrincipal::internal("lease_reconciler"),
-            granted: PrivilegeLevel::ManageHardware,
-            trust_zone: TrustZone::Zone1Core,
-        };
-        if let Err(err) = port.execute_domain_command(&cmd, &internal_auth, None, None, now_ns) {
-            if degrade_on_error {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    if matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    ) {
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    }
-                });
-                self.event_bus.notify_stream(rev);
-            }
-            return Err(err);
-        }
-
-        let post_io_now_ns = self.clock.awake_now().as_nanos();
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-            if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                *st.transition_status = TransitionStatus::Converged;
-            }
-        });
-        self.event_bus.notify_stream(rev);
-        Ok(())
+        Ok(ReconcileProfileOutcome {
+            applied: applied_any,
+            degraded: true,
+        })
     }
 
     pub(crate) fn dispatch_command(
@@ -261,50 +167,110 @@ impl ActionExecutor {
         env: ActionEnvelope,
         deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
-        // Short in-memory admission & atomic CAS reservation under dispatch_lock,
-        // released BEFORE hardware I/O (F-11, R5-4).
-        let (now_ns, prev_unknown_epoch, reserved_cas) = {
-            let mut cas_in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
-                return ActionOutcome::Rejected(err);
-            }
-            if self.read_only_preview.load(Ordering::Acquire)
-                && !env.request.payload.is_read_only_preview_exempt()
-            {
-                return ActionOutcome::Rejected(ActionError::non_retryable(
-                    ActionErrorCode::ReadOnlyPreview,
-                    "mutations are blocked in ReadOnlyPreview mode",
-                ));
-            }
-
-            let now_ns = self.clock.awake_now().as_nanos();
+        // Short in-memory admission & atomic CAS/non-CAS barrier reservation under dispatch_lock,
+        // released BEFORE hardware I/O (F-11, R5-4, R3-02).
+        let (now_ns, reserved_cas) = {
+            let wait_deadline_ns = deadline_awake_ns.unwrap_or_else(|| {
+                self.clock
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(ucc_contracts::MAX_ACTION_DEADLINE_MS.saturating_mul(1_000_000))
+            });
             let expected_rev = env.request.expected_revision;
-            let snap = self.state_store.load();
-            if let Some(exp) = expected_rev {
-                if snap.published_revision != exp || *cas_in_flight == Some(exp) {
-                    return stale_rev_outcome(exp, snap.published_revision);
+            let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
+                    return ActionOutcome::Rejected(err);
+                }
+                if self.read_only_preview.load(Ordering::Acquire)
+                    && !env.request.payload.is_read_only_preview_exempt()
+                {
+                    return ActionOutcome::Rejected(ActionError::non_retryable(
+                        ActionErrorCode::ReadOnlyPreview,
+                        "mutations are blocked in ReadOnlyPreview mode",
+                    ));
+                }
+
+                let snap = self.state_store.load();
+                if self.is_exec_blocked(&snap) {
+                    return ActionOutcome::Rejected(hardware_unavailable_error());
+                }
+                if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
+                    return ActionOutcome::Rejected(journal_recovery_blocked_error());
+                }
+
+                if let Some(exp) = expected_rev {
+                    if in_flight.active_cas_rev.is_some() {
+                        return stale_rev_outcome(exp, snap.published_revision);
+                    }
+                    if in_flight.active_non_cas > 0 {
+                        drop(snap);
+                        let now_ns = self.clock.awake_now().as_nanos();
+                        if now_ns >= wait_deadline_ns {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight mutations before CAS",
+                            ));
+                        }
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        in_flight.waiters = in_flight.waiters.saturating_add(1);
+                        let (mut next_guard, wait_res) = self
+                            .dispatch_cv
+                            .wait_timeout(in_flight, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        next_guard.waiters = next_guard.waiters.saturating_sub(1);
+                        in_flight = next_guard;
+                        if wait_res.timed_out() && in_flight.active_non_cas > 0 {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight mutations before CAS",
+                            ));
+                        }
+                        continue;
+                    }
+                    if snap.published_revision != exp {
+                        return stale_rev_outcome(exp, snap.published_revision);
+                    }
+                    let now_ns = self.clock.awake_now().as_nanos();
+                    in_flight.active_cas_rev = Some(exp);
+                    break (now_ns, Some(exp));
+                } else {
+                    if in_flight.active_cas_rev.is_some() {
+                        drop(snap);
+                        let now_ns = self.clock.awake_now().as_nanos();
+                        if now_ns >= wait_deadline_ns {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight CAS operation",
+                            ));
+                        }
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        in_flight.waiters = in_flight.waiters.saturating_add(1);
+                        let (mut next_guard, wait_res) = self
+                            .dispatch_cv
+                            .wait_timeout(in_flight, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        next_guard.waiters = next_guard.waiters.saturating_sub(1);
+                        in_flight = next_guard;
+                        if wait_res.timed_out() && in_flight.active_cas_rev.is_some() {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting for in-flight CAS operation",
+                            ));
+                        }
+                        continue;
+                    }
+                    let now_ns = self.clock.awake_now().as_nanos();
+                    in_flight.active_non_cas = in_flight.active_non_cas.saturating_add(1);
+                    break (now_ns, None);
                 }
             }
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
-            let prev_unknown_epoch = snap.unknown_outcome_epoch;
-            let reserved_cas = if let Some(exp) = expected_rev {
-                *cas_in_flight = Some(exp);
-                Some(exp)
-            } else {
-                None
-            };
-            (now_ns, prev_unknown_epoch, reserved_cas)
         };
-        let _cas_guard = reserved_cas.map(|reserved_rev| CasGuard {
+        let _dispatch_guard = DispatchInFlightGuard {
             exec: self,
-            reserved_rev,
-        });
-
+            reserved_cas,
+        };
+        let _dispatch_scope = ActionDispatchScope::enter();
         let ctx = DispatchContext {
             correlation_id: env.correlation_id,
             action_id: env.request.id.as_str().to_owned(),
@@ -312,7 +278,6 @@ impl ActionExecutor {
             auth: env.auth,
             session: env.session,
             lease: env.request.lease,
-            prev_unknown_epoch,
         };
 
         match env.request.payload {
@@ -320,6 +285,11 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -327,7 +297,7 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -347,10 +317,18 @@ impl ActionExecutor {
                     data: json!({ "sensor_data_collection": enabled }),
                 }
             }
-            ActionPayload::Core(cmd @ CoreCommand::SetModeButtonAction { .. }) => {
+            ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
+                let cmd = CoreCommand::SetModeButtonAction {
+                    action: action.clone(),
+                };
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -358,17 +336,13 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
                     }
                     return ActionOutcome::Rejected(err);
                 }
-                let action = match cmd {
-                    CoreCommand::SetModeButtonAction { action } => action,
-                    _ => unreachable!(),
-                };
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     st.desired.mode_button_action = action.clone();
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -386,8 +360,16 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _display_io = self
+                    .display_io_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_display_brightness(percent) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -417,8 +399,13 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_webcam(enabled) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -448,8 +435,13 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _misc_io = self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                    return rej;
+                }
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.set_fn_lock_status(enabled) {
-                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -476,22 +468,29 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
-                self.dispatch_set_temp_profile(ctx, profile_id)
+                self.dispatch_set_temp_profile(ctx, profile_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                self.dispatch_clear_temp_profile(ctx)
+                self.dispatch_clear_temp_profile(ctx, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::AcquireLease {
                 resource,
                 scope,
                 ttl_ms,
                 payload,
-            }) => self.dispatch_acquire_lease(ctx, resource, scope, ttl_ms, payload),
+            }) => self.dispatch_acquire_lease(
+                ctx,
+                resource,
+                scope,
+                ttl_ms,
+                payload,
+                deadline_awake_ns,
+            ),
             ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
-                self.dispatch_release_lease(ctx, lease_id)
+                self.dispatch_release_lease(ctx, lease_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::SetActiveProfile { profile_id }) => {
-                self.dispatch_set_active_profile(ctx, profile_id)
+                self.dispatch_set_active_profile(ctx, profile_id, deadline_awake_ns)
             }
             ActionPayload::Core(CoreCommand::ManagePluginReserved { .. }) => {
                 ActionOutcome::Rejected(ActionError::non_retryable(
@@ -499,6 +498,9 @@ impl ActionExecutor {
                     "ManagePlugins is reserved in v1.1/v1.2",
                 ))
             }
+            ActionPayload::Core(
+                cmd @ (CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles),
+            ) => self.dispatch_fan_profiles_command(ctx, cmd, deadline_awake_ns),
             ActionPayload::Core(
                 cmd @ (CoreCommand::ApplyProfile { .. }
                 | CoreCommand::AddCustomProfile { .. }
@@ -508,8 +510,6 @@ impl ActionExecutor {
                 | CoreCommand::SetManualPowerMode { .. }
                 | CoreCommand::SetStateMap { .. }
                 | CoreCommand::SetBatchStateMap { .. }
-                | CoreCommand::ApplyFanProfiles { .. }
-                | CoreCommand::RevertFanProfiles
                 | CoreCommand::SetNvidiaPowerOffset { .. }
                 | CoreCommand::SetMuxBootMode { .. }
                 | CoreCommand::SetChargeThresholds { .. }
@@ -528,26 +528,18 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 let _profile_io = if matches!(cmd, CoreCommand::ApplyProfile { .. }) {
-                    Some(
-                        self.profile_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    )
+                    let guard = self
+                        .profile_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                        return rej;
+                    }
+                    Some(guard)
                 } else {
                     None
                 };
-                let _fan_io = if matches!(
-                    cmd,
-                    CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles
-                ) {
-                    Some(
-                        self.fan_curves_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    )
-                } else {
-                    None
-                };
+                let prev_unknown = self.snapshot_unknown_cursor();
                 match port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -576,7 +568,7 @@ impl ActionExecutor {
                         }
                     }
                     Err(err) => {
-                        if self.is_outcome_unknown(&err, prev_unknown_epoch) {
+                        if self.is_outcome_unknown(&err, prev_unknown) {
                             ActionOutcome::OutcomeUnknown {
                                 correlation_id: ctx.correlation_id,
                             }
@@ -597,6 +589,7 @@ impl ActionExecutor {
         &self,
         ctx: DispatchContext,
         profile_id: String,
+        deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
         let Some(port) = self.hardware_port.as_ref() else {
             return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
@@ -608,13 +601,10 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, cur_active, revoked_profile_bound, overriding_temp_id) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+                return rej;
+            }
             let snap = self.state_store.load();
-            if self.is_exec_blocked(&snap) {
-                return ActionOutcome::Rejected(hardware_unavailable_error());
-            }
-            if snap.applied.durability_unknown {
-                return ActionOutcome::Rejected(journal_recovery_blocked_error());
-            }
             let cur_active = snap.desired.active_profile_id.clone();
             drop(snap);
 
@@ -637,17 +627,56 @@ impl ActionExecutor {
         if let Some(temp_id) = overriding_temp_id {
             let needs_hw_apply = cur_active != temp_id;
             if needs_hw_apply {
+                let prev_unknown = self.snapshot_unknown_cursor();
                 if let Err(err) = port.apply_temp_profile(&temp_id) {
-                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    if self.is_outcome_unknown(&err, prev_unknown) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
                     }
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
                     return ActionOutcome::Rejected(err);
                 }
+            }
+            let prev_unknown_persist = self.snapshot_unknown_cursor();
+            if let Err(err) = port.persist_deferred_base_profile(&profile_id) {
+                if self.is_outcome_unknown(&err, prev_unknown_persist) {
+                    return ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    };
+                }
+                if !needs_hw_apply {
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
+                    return ActionOutcome::Rejected(err);
+                }
+                let post_ns = self.clock.awake_now().as_nanos();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    st.desired.active_profile_id = temp_id.clone();
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                });
+                self.mark_reconcile_partial_degraded();
+                let post_snap = self.state_store.load();
+                return ActionOutcome::PartiallyApplied {
+                    details: json!({
+                        "generation": rev,
+                        "active_profile_id": temp_id,
+                        "persist_error": err.message,
+                        "transition_status": post_snap.transition_status.as_str(),
+                    }),
+                };
             }
             let post_io_now_ns = self.clock.awake_now().as_nanos();
             let post_io_now_boot = self.clock.boot_now();
@@ -669,9 +698,7 @@ impl ActionExecutor {
                     if matches_target {
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
-                        if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
-                            *st.transition_status = TransitionStatus::Converged;
-                        }
+                        maybe_mark_converged(st);
                         committed_profile = true;
                     }
                 } else if st.desired.active_profile_id.is_empty() {
@@ -680,33 +707,50 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
             });
+            let mut reconcile_failed = false;
             if committed_profile {
                 self.publish_profile_applied(temp_id.clone(), rev);
-            } else if needs_hw_apply
-                && self
-                    .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
-                    .is_err()
-            {
-                self.mark_reconcile_partial_degraded();
+            } else if needs_hw_apply {
+                match self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
+                {
+                    Err(_) => {
+                        reconcile_failed = true;
+                        self.mark_reconcile_partial_degraded();
+                    }
+                    Ok(rec_out) if rec_out.degraded => reconcile_failed = true,
+                    Ok(_) => {}
+                }
             }
+            let post_snap = self.state_store.load();
+            let (final_rev, final_effective_id) = if !committed_profile && needs_hw_apply {
+                (
+                    post_snap.published_revision,
+                    post_snap.desired.active_profile_id.clone(),
+                )
+            } else {
+                (rev, temp_id)
+            };
             let data = json!({
                 "profile_id": profile_id,
-                "effective_profile_id": temp_id,
+                "effective_profile_id": final_effective_id,
                 "deferred_by_temp_lease": true,
             });
-            let post_snap = self.state_store.load();
-            if needs_hw_apply && post_snap.applied.mode_reapply_pending {
+            let partial_degraded = !committed_profile
+                && needs_hw_apply
+                && (reconcile_failed
+                    || post_snap.transition_status == TransitionStatus::PartialDegraded);
+            if needs_hw_apply && (post_snap.applied.mode_reapply_pending || partial_degraded) {
                 return ActionOutcome::PartiallyApplied {
                     details: json!({
-                        "generation": rev,
-                        "mode_reapply_pending": true,
+                        "generation": final_rev,
+                        "mode_reapply_pending": post_snap.applied.mode_reapply_pending,
                         "transition_status": post_snap.transition_status.as_str(),
                         "data": data,
                     }),
                 };
             }
             return ActionOutcome::Applied {
-                generation: rev,
+                generation: final_rev,
                 data,
             };
         }
@@ -715,6 +759,7 @@ impl ActionExecutor {
         let cmd = CoreCommand::SetActiveProfile {
             profile_id: profile_id.clone(),
         };
+        let prev_unknown = self.snapshot_unknown_cursor();
         match port.execute_domain_command(
             &cmd,
             &ctx.auth,
@@ -723,7 +768,7 @@ impl ActionExecutor {
             now_ns,
         ) {
             Ok(data) => {
-                self.set_base_profile_id(profile_id);
+                self.set_base_profile_id_inner(profile_id);
                 let post_snap = self.state_store.load();
                 if post_snap.applied.mode_reapply_pending {
                     ActionOutcome::PartiallyApplied {
@@ -742,14 +787,18 @@ impl ActionExecutor {
                 }
             }
             Err(err) => {
-                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                if self.is_outcome_unknown(&err, prev_unknown) {
                     ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     }
                 } else {
-                    let post_io_now_ns = self.clock.awake_now().as_nanos();
-                    self.lease_manager
-                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    let (post_ns, post_boot) =
+                        (self.clock.awake_now().as_nanos(), self.clock.boot_now());
+                    self.lease_manager.restore_removed_snapshots_at_dual(
+                        revoked_profile_bound,
+                        Some(post_ns),
+                        Some(post_boot),
+                    );
                     ActionOutcome::Rejected(err)
                 }
             }

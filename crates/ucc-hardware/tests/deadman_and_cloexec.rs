@@ -72,8 +72,9 @@ fn open_with_cloexec_sets_fd_cloexec_and_dup_preserves_original_control() {
         "OpenOptions with O_CLOEXEC must set FD_CLOEXEC"
     );
 
-    // 2. UwccDevice::open sets FD_CLOEXEC on its file descriptor.
-    let dev = UwccDevice::open(tmp.path()).expect("open UwccDevice on temp file");
+    // 2. UwccDevice::open rejects regular files and sets FD_CLOEXEC on a character device.
+    assert!(UwccDevice::open(tmp.path()).is_err());
+    let dev = UwccDevice::open("/dev/null").expect("open UwccDevice on /dev/null");
     let dev_fd = dev.as_raw_fd();
     let dev_flags = unsafe { libc::fcntl(dev_fd, libc::F_GETFD) };
     assert!(dev_flags >= 0, "fcntl(F_GETFD) on UwccDevice must succeed");
@@ -244,7 +245,15 @@ fn real_uwcc_device_on_regular_file_fails_closed_on_enotty() {
     use ucc_hardware::uwcc::uapi::UwccDevice;
 
     let tmp = NamedTempFile::new().expect("temp file");
-    let dev = UwccDevice::open(tmp.path()).expect("open temp file as UwccDevice");
+    assert!(
+        UwccDevice::open(tmp.path()).is_err(),
+        "UwccDevice::open must reject non-char regular files"
+    );
+    assert!(
+        ucc_hardware::uwcc::wmi_events::LinuxUinputEmitter::open(tmp.path()).is_err(),
+        "LinuxUinputEmitter::open must reject non-char regular files"
+    );
+    let dev = UwccDevice::open("/dev/null").expect("open /dev/null as UwccDevice");
 
     // ioctl(UWCC_IOC_GET_INFO) on a regular file returns ENOTTY -> has_deadman() == false.
     assert!(!dev.has_deadman());

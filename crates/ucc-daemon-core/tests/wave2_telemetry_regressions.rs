@@ -323,3 +323,46 @@ fn r6_2_recovery_sensor_invalid_to_normal_updates_boot_deadline_before_publishin
         base_boot_ns = rec_b_ns;
     }
 }
+
+/// W1-21 (R3-04, RC-P03): `CapabilityRegistry::upsert` and `mark_degraded` must saturate at
+/// `u64::MAX` instead of panicking on generation overflow.
+#[test]
+fn w1_21_capability_registry_saturates_generation_at_u64_max() {
+    use ucc_contracts::{
+        CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
+        CapabilityId, CapabilitySnapshot, CONTRACT_VERSION,
+    };
+    use ucc_daemon_core::telemetry::CapabilityRegistry;
+
+    let reg = CapabilityRegistry::new(CapabilitySnapshot {
+        generation: u64::MAX,
+        ..CapabilitySnapshot::default()
+    });
+
+    let gen_after_upsert = reg.upsert(CapabilityDescriptor {
+        id: CapabilityId::new("display.brightness"),
+        version: CONTRACT_VERSION,
+        domain: CapabilityDomain::Display,
+        supported: true,
+        availability: CapabilityAvailability::Available,
+        constraints: CapabilityConstraints::Range {
+            min: 0,
+            max: 100,
+            step: 1,
+            unit: "%".to_string(),
+        },
+        read_only: false,
+    });
+    assert_eq!(gen_after_upsert, u64::MAX);
+    assert_eq!(reg.snapshot().generation, u64::MAX);
+    assert!(reg.snapshot().entries.contains_key("display.brightness"));
+
+    let gen_after_degraded = reg.mark_degraded("display.brightness", "backlight i2c fault");
+    assert_eq!(gen_after_degraded, Some(u64::MAX));
+    let snap = reg.snapshot();
+    assert_eq!(snap.generation, u64::MAX);
+    assert!(matches!(
+        snap.entries.get("display.brightness").map(|d| &d.availability),
+        Some(CapabilityAvailability::Degraded { reason }) if reason == "backlight i2c fault"
+    ));
+}

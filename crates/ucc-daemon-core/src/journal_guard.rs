@@ -50,6 +50,50 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens an existing file at `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (Unix), verifies
+/// via `fstat` that it is a regular file (`meta.is_file()`), enforces `meta.len() <= max_bytes`,
+/// and performs a bounded read (`take(max_bytes + 1)`) rejecting files exceeding `max_bytes`
+/// (`W1-07`, `RC-P04`).
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path '{}' must be a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Shared RAII durable journal transaction lifecycle guard (`A1-RC-002`).
 pub struct JournalTransactionGuard<'a> {
     journal: &'a TxJournal,
@@ -148,6 +192,18 @@ impl<'a> JournalTransactionGuard<'a> {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "terminal journal entry mutated immutable intent identity",
+                ));
+            }
+            if matches!(
+                term.state,
+                WriteState::NotStarted | WriteState::Dispatched | WriteState::CompensationPending
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "JournalTransactionGuard::finish requires terminal WriteState, got {:?}",
+                        term.state
+                    ),
                 ));
             }
         }

@@ -1554,3 +1554,175 @@ fn lightbar_glint_prevention_and_animation_error_resilience() {
         "on_resume must re-apply brightness"
     );
 }
+
+#[test]
+fn w16_05_cross_subsystem_reenum_invalidates_peer_without_ping_pong() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ucc_lighting::HidDeviceTransport;
+
+    struct DualReenumHid {
+        reenumerated: AtomicBool,
+        enum_calls: AtomicUsize,
+        written_paths: Mutex<Vec<String>>,
+    }
+
+    impl DualReenumHid {
+        fn kbd_path(&self) -> &'static str {
+            if self.reenumerated.load(Ordering::SeqCst) {
+                "/dev/hidraw10"
+            } else {
+                "/dev/hidraw1"
+            }
+        }
+        fn lb_path(&self) -> &'static str {
+            if self.reenumerated.load(Ordering::SeqCst) {
+                "/dev/hidraw11"
+            } else {
+                "/dev/hidraw2"
+            }
+        }
+    }
+
+    impl HidDeviceTransport for DualReenumHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            self.enum_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: ITE_KEYBOARD_PRODUCT_ID,
+                    path: self.kbd_path().to_string(),
+                },
+                HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                    path: self.lb_path().to_string(),
+                },
+            ])
+        }
+        fn send_feature_report(&self, path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            self.written_paths.lock().unwrap().push(path.to_string());
+            if path == self.kbd_path() || path == self.lb_path() {
+                Ok(())
+            } else {
+                Err(LightingError::WriteFailed(format!("stale path {path}")))
+            }
+        }
+        fn send_output_report(&self, path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            self.written_paths.lock().unwrap().push(path.to_string());
+            if path == self.kbd_path() {
+                Ok(())
+            } else {
+                Err(LightingError::WriteFailed(format!("stale path {path}")))
+            }
+        }
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0u8; len])
+        }
+    }
+
+    let hid = Arc::new(DualReenumHid {
+        reenumerated: AtomicBool::new(false),
+        enum_calls: AtomicUsize::new(0),
+        written_paths: Mutex::new(Vec::new()),
+    });
+    let transport = UniwillHidTransport::new(Arc::clone(&hid) as _);
+    transport.detect_keyboard().expect("detect kbd");
+    transport.detect_lightbar().expect("detect lb");
+    let after_detect = hid.enum_calls.load(Ordering::SeqCst);
+
+    // Alternating keyboard and lightbar writes in steady state must NOT ping-pong re-enumerations.
+    transport.write_keyboard_brightness(128).expect("kbd 1");
+    transport.write_lightbar_brightness(128).expect("lb 1");
+    transport.write_keyboard_brightness(200).expect("kbd 2");
+    transport.write_lightbar_brightness(200).expect("lb 2");
+    assert_eq!(
+        hid.enum_calls.load(Ordering::SeqCst),
+        after_detect,
+        "alternating kbd/lb writes must not ping-pong enumerate_devices()"
+    );
+
+    // Simulate replug: lightbar write triggers retry re-enumeration, updating snapshot to hidraw10/11.
+    hid.reenumerated.store(true, Ordering::SeqCst);
+    hid.written_paths.lock().unwrap().clear();
+    transport
+        .write_lightbar_brightness(150)
+        .expect("lb replug retry");
+    let after_lb_retry = hid.enum_calls.load(Ordering::SeqCst);
+    assert_eq!(after_lb_retry, after_detect + 1);
+
+    // Next keyboard write must adopt /dev/hidraw10 directly from the latest snapshot
+    // WITHOUT writing to stale /dev/hidraw1 and WITHOUT calling enumerate_devices() again!
+    hid.written_paths.lock().unwrap().clear();
+    transport
+        .write_keyboard_brightness(180)
+        .expect("kbd adopts new path");
+    assert_eq!(hid.enum_calls.load(Ordering::SeqCst), after_lb_retry);
+    let paths = hid.written_paths.lock().unwrap().clone();
+    assert!(
+        paths.iter().all(|p| p == "/dev/hidraw10"),
+        "keyboard must write directly to new /dev/hidraw10, got {paths:?}"
+    );
+}
+
+#[test]
+fn w16_06_ite7001_lid_logo_off_zone2_restore_error_rolls_back_ec_power() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_lighting::HidDeviceTransport;
+
+    struct FailZone2RestoreHid {
+        fail_zone2_on: AtomicBool,
+    }
+    impl HidDeviceTransport for FailZone2RestoreHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(vec![HidDeviceInfo {
+                vendor_id: ITE_VENDOR_ID,
+                product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                path: "/dev/hidraw0".to_string(),
+            }])
+        }
+        fn send_feature_report(&self, _path: &str, report: &[u8]) -> Result<(), LightingError> {
+            // 0x1A 0x02 ... is Zone 2 power-on during restore after Zone 3 off
+            if self.fail_zone2_on.load(Ordering::SeqCst)
+                && report.len() >= 2
+                && report[0] == 0x1A
+                && report[1] == 0x02
+            {
+                return Err(LightingError::WriteFailed("zone2 restore failed".into()));
+            }
+            Ok(())
+        }
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0u8; len])
+        }
+    }
+
+    let hid = Arc::new(FailZone2RestoreHid {
+        fail_zone2_on: AtomicBool::new(false),
+    });
+    let ec_power_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec_cb = Arc::clone(&ec_power_events);
+    let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+        .with_ec_lightbar_power_hook(Arc::new(move |enabled| {
+            ec_cb.lock().unwrap().push(enabled);
+            Ok(())
+        }))
+        .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+    // Turn on front lightbar (Zone 2) so cached_7001_zone2_colors + brightness are active.
+    transport
+        .write_lightbar_color(RgbColor::new(10, 20, 30))
+        .expect("zone2 on");
+    transport.write_lightbar_brightness(200).expect("zone2 br");
+
+    // Now fail Zone 2 power-on during lid-logo OFF restore; EC power rail must roll back to false.
+    ec_power_events.lock().unwrap().clear();
+    hid.fail_zone2_on.store(true, Ordering::SeqCst);
+    let err = transport.write_lid_logo(false, RgbColor::new(0, 0, 0), 0);
+    assert!(err.is_err());
+    let events = ec_power_events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![false, true, false],
+        "EC power rail must roll back to false when Zone 2 restore fails after lid-logo off"
+    );
+}

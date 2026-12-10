@@ -31,6 +31,13 @@ pub const WMI_METHOD_ID_EC_RW: u32 = 0x04;
 /// Bit 24 in the 64-bit `GetSetULong` argument selects an EC read (`1`) vs. EC write (`0`).
 pub const WMI_EC_READ_FLAG: u64 = 1u64 << 24;
 
+/// Per-call timeout for `IEnumWbemClassObject::Next` (strictly less than `WMI_WORKER_RECV_TIMEOUT_MS`
+/// so a slow WMI enumeration timeout does not detach a healthy worker thread).
+pub const WBEM_NEXT_TIMEOUT_MS: i32 = 2_000;
+
+/// Timeout for waiting on a reply from the persistent Windows WMI worker thread.
+pub const WMI_WORKER_RECV_TIMEOUT_MS: u64 = 5_000;
+
 /// Minimum allowed battery charge threshold percentage (`20..=100`).
 pub const MIN_CHARGE_THRESHOLD_PERCENT: u8 = 20;
 
@@ -261,6 +268,7 @@ pub struct MockWmiEcTransport {
     available: Mutex<bool>,
     regs: Mutex<BTreeMap<u16, u8>>,
     ops: Mutex<Vec<WmiEcOp>>,
+    fail_read_reg: Mutex<Option<u16>>,
     fail_write_reg: Mutex<Option<u16>>,
 }
 
@@ -270,6 +278,7 @@ impl MockWmiEcTransport {
             available: Mutex::new(available),
             regs: Mutex::new(BTreeMap::new()),
             ops: Mutex::new(Vec::new()),
+            fail_read_reg: Mutex::new(None),
             fail_write_reg: Mutex::new(None),
         }
     }
@@ -291,6 +300,11 @@ impl MockWmiEcTransport {
 
     pub fn set_available(&self, avail: bool) {
         *self.available.lock().unwrap_or_else(|e| e.into_inner()) = avail;
+    }
+
+    /// Injects a read failure whenever `read_ec_byte` targets `addr`.
+    pub fn set_fail_read_reg(&self, addr: Option<u16>) {
+        *self.fail_read_reg.lock().unwrap_or_else(|e| e.into_inner()) = addr;
     }
 
     /// Injects a write failure whenever `write_ec_byte` targets `addr`.
@@ -323,6 +337,9 @@ impl WmiEcTransport for MockWmiEcTransport {
 
     fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
         if !self.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        if *self.fail_read_reg.lock().unwrap_or_else(|e| e.into_inner()) == Some(addr) {
             return Err(PlatformError::Unavailable);
         }
         self.ops
@@ -403,6 +420,7 @@ struct CustomMode0x1aSnapshot {
     prev_ap_oem: Option<u8>,
     prev_ctrl: Option<u8>,
     prev_cume: Option<u8>,
+    prev_ac_shadow: Option<u8>,
     prev_0706: Option<u8>,
     prev_fan_mode: Option<u8>,
 }
@@ -550,6 +568,16 @@ impl WindowsWmiEcBackend {
                 .transport
                 .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706, prev);
         }
+        if let Some(prev) = snapshot.prev_ac_shadow {
+            let mask = uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+            let set_bits = prev & mask;
+            let _ = self.rmw_ec_bits_locked(
+                guard,
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                set_bits,
+                mask & !set_bits,
+            );
+        }
         if let Some(prev) = snapshot.prev_cume {
             let mask = ec_reg::CUSTOM_MODE_CUME_BIT;
             let set_bits = prev & mask;
@@ -610,6 +638,16 @@ impl WindowsWmiEcBackend {
                 snap.prev_cume = Some(prev_cume);
             }
 
+            let prev_ac_shadow = self
+                .transport
+                .read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)?;
+            let next_ac_shadow = prev_ac_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+            if next_ac_shadow != prev_ac_shadow {
+                self.transport
+                    .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, next_ac_shadow)?;
+                snap.prev_ac_shadow = Some(prev_ac_shadow);
+            }
+
             let prev_0706 = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706)?;
             if prev_0706 != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
                 self.transport.write_ec_byte(
@@ -619,9 +657,20 @@ impl WindowsWmiEcBackend {
                 snap.prev_0706 = Some(prev_0706);
             }
 
-            if latch_ufme {
+            // M16.WIN-PREVIEW-SAFETY: never latch 0x0751 BIT(7) (UFME) when
+            // `caps.device.fan_control` is false (no signed KMDF kernel dead-man).
+            if latch_ufme && self.caps.device.fan_control {
                 let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
                 let next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
+                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                if next_fan_mode != prev_fan_mode {
+                    self.transport
+                        .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
+                    snap.prev_fan_mode = Some(prev_fan_mode);
+                }
+            } else {
+                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let next_fan_mode = prev_fan_mode
                     & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
                 if next_fan_mode != prev_fan_mode {
                     self.transport
@@ -643,19 +692,25 @@ impl WindowsWmiEcBackend {
         &self,
         guard: &MutexGuard<'_, ()>,
     ) -> Result<(), PlatformError> {
-        self.rmw_ec_bits_locked(
-            guard,
-            ec_reg::CUSTOM_MODE_ENABLE,
-            0,
-            ec_reg::CUSTOM_MODE_CUME_BIT,
-        )?;
-        self.rmw_ec_bits_locked(
-            guard,
-            uwcc_ec_reg::CUSTOM_MODE_CTRL,
-            0,
-            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-        )?;
-        Ok(())
+        let mut first_err: Option<PlatformError> = None;
+        for (addr, clear_bits) in [
+            (ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_CUME_BIT),
+            (
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+            ),
+            (
+                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+            ),
+        ] {
+            if let Err(err) = self.rmw_ec_bits_locked(guard, addr, 0, clear_bits) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     fn decode_charge_end(raw: u8) -> u8 {
@@ -891,8 +946,8 @@ impl WindowsWmiEcBackend {
             ));
         }
         let guard = self.lock_ec();
-        let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS).ok();
-        let wrote_offset = if prev_offset != Some(watts) {
+        let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)?;
+        let wrote_offset = if prev_offset != watts {
             self.transport
                 .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)?;
             true
@@ -906,11 +961,9 @@ impl WindowsWmiEcBackend {
             0,
         ) {
             if wrote_offset {
-                if let Some(prev) = prev_offset {
-                    let _ = self
-                        .transport
-                        .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, prev);
-                }
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, prev_offset);
             }
             return Err(err);
         }
@@ -937,28 +990,25 @@ impl WindowsWmiEcBackend {
         }
         let guard = self.lock_ec();
         let tpp_target: u8 = if watts > 0 { 0xFF } else { 0x00 };
-        let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET).ok();
-        let prev_db = self
-            .transport
-            .read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
-            .ok();
+        let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET)?;
+        let prev_db = self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)?;
 
-        let wrote_tpp = if prev_tpp != Some(tpp_target) {
+        let wrote_tpp = if prev_tpp != tpp_target {
             self.transport
                 .write_ec_byte(ec_reg::DB_TPP_TARGET, tpp_target)?;
             true
         } else {
             false
         };
-        let wrote_db = if prev_db != Some(watts) {
+        let wrote_db = if prev_db != watts {
             if let Err(err) = self
                 .transport
                 .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, watts)
             {
                 if wrote_tpp {
-                    if let Some(prev) = prev_tpp {
-                        let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
-                    }
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::DB_TPP_TARGET, prev_tpp);
                 }
                 return Err(err);
             }
@@ -983,16 +1033,14 @@ impl WindowsWmiEcBackend {
         };
         if let Err(err) = ctrl_res {
             if wrote_db {
-                if let Some(prev) = prev_db {
-                    let _ = self
-                        .transport
-                        .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, prev);
-                }
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, prev_db);
             }
             if wrote_tpp {
-                if let Some(prev) = prev_tpp {
-                    let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
-                }
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::DB_TPP_TARGET, prev_tpp);
             }
             return Err(err);
         }
@@ -1081,13 +1129,16 @@ impl PlatformBackend for WindowsWmiEcBackend {
         let guard = self.lock_ec();
         let is_0x1a = self.is_chassis_0x1a_locked(&guard)?;
         if is_0x1a {
-            self.rmw_ec_bits_locked(
+            let mut first_err: Option<PlatformError> = None;
+            if let Err(err) = self.rmw_ec_bits_locked(
                 &guard,
                 uwcc_ec_reg::AP_OEM_6,
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-            )?;
-            self.rmw_ec_bits_locked(
+            ) {
+                first_err = Some(err);
+            }
+            match self.rmw_ec_bits_locked(
                 &guard,
                 ec_reg::FAN_MANUAL_MODE,
                 0,
@@ -1095,9 +1146,24 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     | ec_reg::FAN_BOOST_BIT
                     | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                     | uwcc_ec_reg::FAN_MODE_TURBO_BIT,
-            )?;
-            self.explicit_fan_boost.store(false, Ordering::Release);
-            self.disable_custom_mode_0x1a_locked(&guard)?;
+            ) {
+                Ok(_) => {
+                    self.explicit_fan_boost.store(false, Ordering::Release);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Err(err) = self.disable_custom_mode_0x1a_locked(&guard) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         } else {
             self.rmw_ec_bits_locked(
                 &guard,
@@ -1105,8 +1171,8 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 0,
                 ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
             )?;
+            self.explicit_fan_boost.store(false, Ordering::Release);
         }
-        self.explicit_fan_boost.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1148,14 +1214,31 @@ impl PlatformBackend for WindowsWmiEcBackend {
             PlatformError::InvalidArgument("TDP watts exceeds 8-bit EC register range")
         })?;
         if self.is_chassis_0x1a_locked(&guard)? {
-            let snap = self.enable_custom_mode_0x1a_locked(&guard, true)?;
+            let snap = self.enable_custom_mode_0x1a_locked(&guard, self.caps.device.fan_control)?;
             if let Err(err) = self.transport.write_ec_byte(reg, watts_u8) {
                 self.rollback_custom_mode_0x1a_locked(&guard, &snap);
                 return Err(err);
             }
             return Ok(());
         }
-        self.transport.write_ec_byte(reg, watts_u8)
+        let prev_ap_oem = self.transport.read_ec_byte(ec_reg::AP_OEM)?;
+        let next_ap_oem = prev_ap_oem | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
+        let mutated_ap_oem = next_ap_oem != prev_ap_oem;
+        if mutated_ap_oem {
+            self.transport.write_ec_byte(ec_reg::AP_OEM, next_ap_oem)?;
+        }
+        if let Err(err) = self.transport.write_ec_byte(reg, watts_u8) {
+            if mutated_ap_oem {
+                let _ = self.rmw_ec_bits_locked(
+                    &guard,
+                    ec_reg::AP_OEM,
+                    0,
+                    ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
@@ -1171,12 +1254,16 @@ impl PlatformBackend for WindowsWmiEcBackend {
             if (fan_ctrl & uwcc_ec_reg::FAN_MODE_TURBO_BIT) != 0 {
                 return Ok(3);
             }
-            if (fan_ctrl & ec_reg::FAN_MANUAL_MODE_BIT) != 0 {
+            if (fan_ctrl & (ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT)) != 0 {
                 return Ok(1);
             }
             return Ok(2);
         }
-        Ok(i32::from(self.transport.read_ec_byte(ec_reg::PERF_MODE)?))
+        let code = i32::from(self.transport.read_ec_byte(ec_reg::PERF_MODE)?);
+        if !(1..=3).contains(&code) {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(code)
     }
 
     fn set_perf_profile(&self, value: i32) -> Result<(), PlatformError> {
@@ -1195,7 +1282,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
                 1 | 2 => {
-                    let mut mutated = [(0u16, 0u8, 0u8); 4];
+                    let mut mutated = [(0u16, 0u8, 0u8); 5];
                     let mut mutated_len = 0usize;
                     let mut rmw_tracked =
                         |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
@@ -1225,15 +1312,31 @@ impl PlatformBackend for WindowsWmiEcBackend {
                                 ec_reg::CUSTOM_MODE_CUME_BIT,
                             )?;
                             rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                            )?;
+                            rmw_tracked(
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL,
                                 0,
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
                             )?;
-                            rmw_tracked(
-                                ec_reg::FAN_MANUAL_MODE,
-                                ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
-                                uwcc_ec_reg::FAN_MODE_TURBO_BIT | ec_reg::FAN_BOOST_BIT,
-                            )?;
+                            let (set_bits, clear_bits) = if self.caps.device.fan_control {
+                                (
+                                    ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                                    uwcc_ec_reg::FAN_MODE_TURBO_BIT | ec_reg::FAN_BOOST_BIT,
+                                )
+                            } else {
+                                // M16.WIN-PREVIEW-SAFETY: never set 0x0751 BIT(7) (UFME) when
+                                // `caps.device.fan_control` is false (no signed KMDF dead-man).
+                                (
+                                    uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                                    ec_reg::FAN_MANUAL_MODE_BIT
+                                        | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                                        | ec_reg::FAN_BOOST_BIT,
+                                )
+                            };
+                            rmw_tracked(ec_reg::FAN_MANUAL_MODE, set_bits, clear_bits)?;
                         } else {
                             rmw_tracked(
                                 ec_reg::FAN_MANUAL_MODE,
@@ -1247,6 +1350,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
                                 uwcc_ec_reg::CUSTOM_MODE_ENABLE,
                                 0,
                                 ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
                             )?;
                             rmw_tracked(
                                 uwcc_ec_reg::CUSTOM_MODE_CTRL,
@@ -1272,7 +1380,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     return Ok(());
                 }
                 3 => {
-                    self.enable_custom_mode_0x1a_locked(&guard, true)?;
+                    self.enable_custom_mode_0x1a_locked(&guard, self.caps.device.fan_control)?;
                     return Ok(());
                 }
                 _ => {
@@ -1387,8 +1495,8 @@ impl PlatformBackend for WindowsWmiEcBackend {
 mod win32_wmi {
     use super::{
         decode_ec_read_byte, encode_ec_read_arg, encode_ec_write_arg, PlatformError,
-        WmiEcTransport, WMI_CLASS_ACPI_TEST, WMI_METHOD_GET_SET_ULONG, WMI_METHOD_ID_EC_RW,
-        WMI_NAMESPACE,
+        WmiEcTransport, WBEM_NEXT_TIMEOUT_MS, WMI_CLASS_ACPI_TEST, WMI_METHOD_GET_SET_ULONG,
+        WMI_METHOD_ID_EC_RW, WMI_NAMESPACE, WMI_WORKER_RECV_TIMEOUT_MS,
     };
     use std::ffi::c_void;
     use std::ptr::{self, NonNull};
@@ -1411,7 +1519,6 @@ mod win32_wmi {
     const EOAC_NONE: u32 = 0;
     const WBEM_FLAG_FORWARD_ONLY: i32 = 0x20;
     const WBEM_FLAG_RETURN_IMMEDIATELY: i32 = 0x10;
-    const WBEM_NEXT_TIMEOUT_MS: i32 = 5_000;
 
     const VT_I4: u16 = 3;
     const VT_BSTR: u16 = 8;
@@ -2316,7 +2423,7 @@ mod win32_wmi {
                 .as_ref()
                 .ok_or(PlatformError::Unavailable)?
                 .reply_rx
-                .recv_timeout(std::time::Duration::from_secs(5));
+                .recv_timeout(std::time::Duration::from_millis(WMI_WORKER_RECV_TIMEOUT_MS));
             match recv_res {
                 Ok(val) => Ok(val),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -2447,7 +2554,15 @@ mod tests {
         assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE + 1), None);
         assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE + 1), None);
 
-        // set_fans_auto clears 0x07C6 BIT(2), 0x0751 BIT(7)|BIT(6), and 0x1A Custom mode flags.
+        // Preview set_tdp must never latch 0x0751 BIT(7) when fan_control == false (W3-02).
+        assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), None);
+
+        // Seed 0x0751 BIT(7)|BIT(6) and verify set_fans_auto clears them along with 0x07C6 BIT(2)
+        // and 0x1A Custom mode flags.
+        transport.set_reg(
+            ec_reg::FAN_MANUAL_MODE,
+            ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
+        );
         backend.set_fans_auto().unwrap();
         assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM_6), Some(0x40));
         assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x00));
@@ -2588,5 +2703,114 @@ mod tests {
             0
         );
         ramfan_transport.set_fail_write_reg(None);
+    }
+
+    #[test]
+    fn windows_wmi_0x1a_preview_never_sets_ufme_or_boost_bits() {
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0x00);
+
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+        assert!(!backend.capabilities().device.fan_control);
+
+        transport.clear_ops();
+        backend.set_tdp(0, 55).unwrap();
+        backend.set_perf_profile(3).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 3);
+        backend.set_perf_profile(2).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 2);
+        backend.set_perf_profile(1).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 1);
+        assert!(matches!(
+            backend.set_fan_boost(true),
+            Err(PlatformError::Unsupported(msg)) if msg == WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG
+        ));
+
+        let forbidden_mask = ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT;
+        assert_eq!(
+            transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap_or(0) & forbidden_mask,
+            0,
+            "0x0751 BIT(7)/BIT(6) must remain clear when fan_control == false"
+        );
+        for op in transport.ops() {
+            if let WmiEcOp::WriteByte { addr, val } = op {
+                if addr == ec_reg::FAN_MANUAL_MODE {
+                    assert_eq!(
+                        val & forbidden_mask,
+                        0,
+                        "M16.WIN-PREVIEW-SAFETY: write to 0x0751 must never set UFME or BOOST (got 0x{val:02X})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_wmi_ctgp_and_dynamic_boost_fail_closed_on_snapshot_read_error() {
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(ec_reg::CTGP_OFFSET_WATTS, 10);
+        transport.set_reg(ec_reg::DB_TPP_TARGET, 0x00);
+        transport.set_reg(ec_reg::DYNAMIC_BOOST_WATTS, 5);
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, 0x00);
+
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+        // cTGP pre-write read failure must abort before mutating any EC register.
+        transport.clear_ops();
+        transport.set_fail_read_reg(Some(ec_reg::CTGP_OFFSET_WATTS));
+        assert!(matches!(
+            backend.set_ctgp_offset_watts(25),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(
+            !transport
+                .ops()
+                .iter()
+                .any(|op| matches!(op, WmiEcOp::WriteByte { .. })),
+            "set_ctgp_offset_watts must not write EC registers when pre-write read fails"
+        );
+        assert_eq!(transport.get_reg(ec_reg::CTGP_OFFSET_WATTS), Some(10));
+        assert_eq!(transport.get_reg(ec_reg::CTGP_DB_CTRL), Some(0x00));
+
+        // Dynamic Boost pre-write read failure on DB_TPP_TARGET must abort with zero writes.
+        transport.clear_ops();
+        transport.set_fail_read_reg(Some(ec_reg::DB_TPP_TARGET));
+        assert!(matches!(
+            backend.set_dynamic_boost_watts(20),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(
+            !transport
+                .ops()
+                .iter()
+                .any(|op| matches!(op, WmiEcOp::WriteByte { .. })),
+            "set_dynamic_boost_watts must not write EC registers when DB_TPP_TARGET read fails"
+        );
+        assert_eq!(transport.get_reg(ec_reg::DB_TPP_TARGET), Some(0x00));
+        assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(5));
+
+        // Dynamic Boost pre-write read failure on DYNAMIC_BOOST_WATTS must abort with zero writes.
+        transport.clear_ops();
+        transport.set_fail_read_reg(Some(ec_reg::DYNAMIC_BOOST_WATTS));
+        assert!(matches!(
+            backend.set_dynamic_boost_watts(20),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(
+            !transport
+                .ops()
+                .iter()
+                .any(|op| matches!(op, WmiEcOp::WriteByte { .. })),
+            "set_dynamic_boost_watts must not write EC registers when DYNAMIC_BOOST_WATTS read fails"
+        );
+        assert_eq!(transport.get_reg(ec_reg::DB_TPP_TARGET), Some(0x00));
+        assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(5));
+        transport.set_fail_read_reg(None);
     }
 }

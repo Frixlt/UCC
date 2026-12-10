@@ -498,8 +498,13 @@ impl CpuVendor {
     }
 
     /// Reads CPU vendor from `/proc/cpuinfo` via [`Sysfs`].
+    ///
+    /// Uses [`Sysfs::read_prefix`] so systems with 32+ logical CPUs (where `/proc/cpuinfo`
+    /// exceeds the 64 KiB `SysfsRoot` full-read limit) still resolve `vendor_id` reliably.
     pub fn read_from_sysfs(sysfs: &dyn Sysfs) -> Self {
-        let Ok(raw) = sysfs.read(Path::new("/proc/cpuinfo")) else {
+        const CPUINFO_VENDOR_PREFIX_BYTES: usize = 8 * 1024;
+        let Ok(raw) = sysfs.read_prefix(Path::new("/proc/cpuinfo"), CPUINFO_VENDOR_PREFIX_BYTES)
+        else {
             return Self::Unknown;
         };
         for line in raw.lines() {

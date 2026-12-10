@@ -2744,14 +2744,66 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
     let rb_tx = Arc::new(FailGpuPowerTransport(rb_inner));
     let rb_backend = UwccBackend::new(Arc::clone(&rb_tx) as _, None, None);
 
-    assert!(rb_backend.set_ctgp_watts(165).is_err());
+    rb_tx.0.clear_journal();
+    assert!(matches!(
+        rb_backend.set_ctgp_watts(140),
+        Err(PlatformError::Unavailable)
+    ));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(10));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
+    let ctgp_ec_writes: Vec<(u16, u8)> = rb_tx
+        .0
+        .journal()
+        .into_iter()
+        .filter_map(|w| match w {
+            UwccTransportWrite::EcWrite { addr, val } => Some((addr, val)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ctgp_ec_writes,
+        vec![
+            (uwcc_ec_reg::CTGP_WATTS, 60),
+            (
+                uwcc_ec_reg::CTGP_DB_CTRL,
+                0x01 | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
+            ),
+            (uwcc_ec_reg::CTGP_DB_CTRL, 0x01),
+            (uwcc_ec_reg::CTGP_WATTS, 10),
+        ]
+    );
 
-    assert!(rb_backend.set_dynamic_boost_watts(20).is_err());
+    rb_tx.0.clear_journal();
+    assert!(matches!(
+        rb_backend.set_dynamic_boost_watts(20),
+        Err(PlatformError::Unavailable)
+    ));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0x00));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS), Some(5));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
+    let db_ec_writes: Vec<(u16, u8)> = rb_tx
+        .0
+        .journal()
+        .into_iter()
+        .filter_map(|w| match w {
+            UwccTransportWrite::EcWrite { addr, val } => Some((addr, val)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        db_ec_writes,
+        vec![
+            (uwcc_ec_reg::DB_TPP_TARGET, 0xFF),
+            (uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 20),
+            (
+                uwcc_ec_reg::CTGP_DB_CTRL,
+                0x01 | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT,
+            ),
+            (uwcc_ec_reg::CTGP_DB_CTRL, 0x01),
+            (uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 5),
+            (uwcc_ec_reg::DB_TPP_TARGET, 0x00),
+        ]
+    );
 }
 
 #[test]
@@ -3322,6 +3374,472 @@ fn round6_set_charge_thresholds_from_zero_charge_ctrl_lowers_start_before_end() 
     );
 }
 
+#[test]
+fn write_tcc_reg_compat_clears_stale_deadman_lease_when_reclaim_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    struct TccDeadmanFailureTransport {
+        inner: MockUwccTransport,
+        reject_tcc_write: AtomicBool,
+        fail_claim: AtomicBool,
+    }
+
+    impl UwccTransport for TccDeadmanFailureTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::TCC_OFFSET_C && self.reject_tcc_write.load(Ordering::SeqCst) {
+                return Err(PlatformError::Io {
+                    context: "ec_write",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dead-man lease expired",
+                    ),
+                });
+            }
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 && self.fail_claim.load(Ordering::SeqCst) {
+                return Err(PlatformError::Unavailable);
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    let transport = Arc::new(TccDeadmanFailureTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        reject_tcc_write: AtomicBool::new(false),
+        fail_claim: AtomicBool::new(false),
+    });
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+    // Establish an active dead-man lease first via manual fan control.
+    backend.set_fan_speed_percent(0, 50).unwrap();
+    assert!(backend.is_deadman_lease_claimed());
+    assert_eq!(backend.deadman_owner_generation(), Some(1));
+
+    // Simulate kernel rejecting TCC write due to expired/revoked lease while reclaim also fails.
+    transport.reject_tcc_write.store(true, Ordering::SeqCst);
+    transport.fail_claim.store(true, Ordering::SeqCst);
+
+    let err = backend.set_tcc_offset(10);
+    assert!(
+        matches!(err, Err(PlatformError::Unavailable)),
+        "expected Unavailable from failed claim_fan_owner, got {err:?}"
+    );
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "stale dead-man lease must be cleared when write_tcc_reg_compat reclaim fails"
+    );
+    assert_eq!(backend.deadman_owner_generation(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_tcc_reg_compat_does_not_treat_eperm_as_lease_loss() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    struct TccEpermTransport {
+        inner: MockUwccTransport,
+        fail_tcc_with_eperm: AtomicBool,
+        claim_calls: AtomicUsize,
+    }
+
+    impl UwccTransport for TccEpermTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::TCC_OFFSET_C && self.fail_tcc_with_eperm.load(Ordering::SeqCst)
+            {
+                return Err(PlatformError::Io {
+                    context: "ec_write",
+                    source: std::io::Error::from_raw_os_error(libc::EPERM),
+                });
+            }
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 {
+                self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    let transport = Arc::new(TccEpermTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        fail_tcc_with_eperm: AtomicBool::new(false),
+        claim_calls: AtomicUsize::new(0),
+    });
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+    backend.set_fan_speed_percent(0, 50).unwrap();
+    assert!(backend.is_deadman_lease_claimed());
+    assert_eq!(backend.deadman_owner_generation(), Some(1));
+    let claims_before = transport.claim_calls.load(Ordering::SeqCst);
+
+    transport.fail_tcc_with_eperm.store(true, Ordering::SeqCst);
+    let res = backend.set_tcc_offset(10);
+    assert!(
+        matches!(res, Err(PlatformError::Io { ref source, .. }) if source.raw_os_error() == Some(libc::EPERM)),
+        "expected EPERM to propagate directly, got {res:?}"
+    );
+    assert_eq!(
+        transport.claim_calls.load(Ordering::SeqCst),
+        claims_before,
+        "EPERM must not trigger dead-man re-claim"
+    );
+    assert!(
+        backend.is_deadman_lease_claimed(),
+        "EPERM must not invalidate an active dead-man lease"
+    );
+    assert_eq!(backend.deadman_owner_generation(), Some(1));
+}
+
+#[test]
+fn write_tcc_reg_compat_preserves_lease_on_retry_eacces_and_restores_on_ebusy() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    // mode 0 = normal, 1 = EACCES/PermissionDenied, 2 = ESTALE (unix)
+    struct TccLeaseEdgeTransport {
+        inner: MockUwccTransport,
+        tcc_err_mode: AtomicU8,
+        claim_busy: std::sync::atomic::AtomicBool,
+    }
+
+    impl UwccTransport for TccLeaseEdgeTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::TCC_OFFSET_C {
+                match self.tcc_err_mode.load(Ordering::SeqCst) {
+                    1 => {
+                        #[cfg(unix)]
+                        let source = std::io::Error::from_raw_os_error(libc::EACCES);
+                        #[cfg(not(unix))]
+                        let source =
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EACCES");
+                        return Err(PlatformError::Io {
+                            context: "ec_write",
+                            source,
+                        });
+                    }
+                    #[cfg(unix)]
+                    2 => {
+                        return Err(PlatformError::Io {
+                            context: "ec_write",
+                            source: std::io::Error::from_raw_os_error(libc::ESTALE),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 && self.claim_busy.load(Ordering::SeqCst) {
+                #[cfg(unix)]
+                let source = std::io::Error::from_raw_os_error(libc::EBUSY);
+                #[cfg(not(unix))]
+                let source = std::io::Error::new(std::io::ErrorKind::ResourceBusy, "EBUSY");
+                return Err(PlatformError::Io {
+                    context: "heartbeat_claim",
+                    source,
+                });
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    // (b) When retry after a fresh claim fails with EACCES, keep the newly issued lease.
+    let transport = Arc::new(TccLeaseEdgeTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        tcc_err_mode: AtomicU8::new(1),
+        claim_busy: std::sync::atomic::AtomicBool::new(false),
+    });
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    assert!(!backend.is_deadman_lease_claimed());
+    assert!(backend.set_tcc_offset(10).is_err());
+    assert!(
+        backend.is_deadman_lease_claimed(),
+        "retry EACCES must not invalidate the newly issued dead-man lease"
+    );
+    assert_eq!(backend.deadman_owner_generation(), Some(1));
+
+    // (c) When prev_gen is active, initial error is EACCES (not ESTALE/EPIPE), and
+    // claim_fan_owner(0) returns -EBUSY, restore lease.claimed = true.
+    transport.claim_busy.store(true, Ordering::SeqCst);
+    assert!(backend.set_tcc_offset(12).is_err());
+    assert!(
+        backend.is_deadman_lease_claimed(),
+        "-EBUSY from claim_fan_owner after EACCES confirms the kernel lease is still active"
+    );
+    assert_eq!(backend.deadman_owner_generation(), Some(1));
+
+    // Control on Unix: ESTALE + EBUSY does NOT restore the lost lease; retry ESTALE invalidates it.
+    #[cfg(unix)]
+    {
+        transport.tcc_err_mode.store(2, Ordering::SeqCst);
+        assert!(backend.set_tcc_offset(14).is_err());
+        assert!(
+            !backend.is_deadman_lease_claimed(),
+            "ESTALE indicates the lease was genuinely lost even if reclaim returned EBUSY"
+        );
+
+        transport.claim_busy.store(false, Ordering::SeqCst);
+        assert!(backend.set_tcc_offset(15).is_err());
+        assert!(
+            !backend.is_deadman_lease_claimed(),
+            "retry ESTALE must invalidate the newly issued dead-man lease"
+        );
+    }
+}
+
+#[test]
+fn set_fan_speed_percent_and_apply_ramfan_curve_claim_deadman_inside_manual_targets_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    struct BlockingAutoTransport {
+        inner: MockUwccTransport,
+        block_next_ap_oem6_write: AtomicBool,
+        entered_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        claim_calls: AtomicUsize,
+    }
+
+    impl UwccTransport for BlockingAutoTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::AP_OEM_6
+                && self.block_next_ap_oem6_write.swap(false, Ordering::SeqCst)
+            {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 {
+                self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    for test_curve in [false, true] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = Arc::new(BlockingAutoTransport {
+            inner: MockUwccTransport::chassis_0x1a_default(),
+            block_next_ap_oem6_write: AtomicBool::new(true),
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            claim_calls: AtomicUsize::new(0),
+        });
+        // Enable RamFan 1.5 capability (0x078E BIT(6)) and seed AP_OEM_6 so set_fans_auto writes it.
+        transport.inner.set_reg(0x078E, 0x40);
+        transport.inner.set_reg(
+            uwcc_ec_reg::AP_OEM_6,
+            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+        );
+        let backend = Arc::new(UwccBackend::new(Arc::clone(&transport) as _, None, None));
+
+        let b_auto = Arc::clone(&backend);
+        let auto_thread = std::thread::spawn(move || b_auto.set_fans_auto().unwrap());
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("set_fans_auto must hold manual_fan_targets lock");
+
+        let b_manual = Arc::clone(&backend);
+        let manual_thread = std::thread::spawn(move || {
+            if test_curve {
+                let curve = RamFanCurve::balanced_default();
+                b_manual.apply_ramfan_curve(&curve).unwrap();
+            } else {
+                b_manual.set_fan_speed_percent(0, 60).unwrap();
+            }
+        });
+
+        // Give the manual thread time to reach manual_fan_targets.lock(); it must NOT
+        // claim the dead-man lease before acquiring that lock.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            transport.claim_calls.load(Ordering::SeqCst),
+            0,
+            "ensure_deadman_claimed must happen after manual_fan_targets.lock() (test_curve={test_curve})"
+        );
+
+        let _ = release_tx.send(());
+        auto_thread.join().unwrap();
+        manual_thread.join().unwrap();
+
+        assert_eq!(transport.claim_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            backend.is_deadman_lease_claimed(),
+            "dead-man lease must remain claimed after serialized manual fan op (test_curve={test_curve})"
+        );
+    }
+}
+
+#[test]
+fn set_fan_boost_false_in_ufme_mode_does_not_claim_deadman_lease() {
+    use std::sync::atomic::Ordering;
+    use ucc_hardware::uwcc::{UwccHeartbeat, UWCC_HB_CLAIM};
+
+    struct ClaimCountingTransport {
+        inner: MockUwccTransport,
+        claim_calls: AtomicUsize,
+    }
+
+    impl UwccTransport for ClaimCountingTransport {
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.inner.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.inner.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            self.inner.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.inner.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
+        }
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
+            if (req.flags & UWCC_HB_CLAIM) != 0 {
+                self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.heartbeat(req)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.inner.poll_event()
+        }
+    }
+
+    let transport = Arc::new(ClaimCountingTransport {
+        inner: MockUwccTransport::chassis_0x1a_default(),
+        claim_calls: AtomicUsize::new(0),
+    });
+    // Simulate Custom/UFME mode with Fan Boost active (0x80 | 0x40 = 0xC0).
+    transport.inner.set_reg(
+        uwcc_ec_reg::FAN_MANUAL_MODE,
+        uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+    );
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    assert!(!backend.is_deadman_lease_claimed());
+
+    backend.set_fan_boost(false).unwrap();
+
+    assert_eq!(
+        transport.inner.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+        Some(uwcc_ec_reg::FAN_MODE_USER_BIT),
+        "disabling boost must clear BIT(6) while preserving UFME BIT(7)"
+    );
+    assert_eq!(
+        transport.claim_calls.load(Ordering::SeqCst),
+        0,
+        "set_fan_boost(false) in UFME mode must not claim the 15s dead-man lease"
+    );
+    assert!(!backend.is_deadman_lease_claimed());
+}
+
 #[cfg(unix)]
 #[test]
 fn deadman_claim_retries_transient_eagain_and_fails_fast_on_ebusy() {
@@ -3352,6 +3870,9 @@ fn deadman_claim_retries_transient_eagain_and_fails_fast_on_ebusy() {
         }
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
+            self.inner.set_gpu_power(op, value)
         }
         fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
             if (req.flags & UWCC_HB_CLAIM) != 0 {

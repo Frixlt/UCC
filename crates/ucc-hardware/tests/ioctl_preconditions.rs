@@ -4,6 +4,7 @@ use ucc_hardware::ioctl::{
     read_uniwill_fan_speed, read_uniwill_fan_temp, read_uniwill_tdp_limits, requests,
     set_clevo_fan_speed, set_clevo_fans_auto, set_perf_profile, set_uniwill_fan_speed,
     set_uniwill_fans_auto, set_uniwill_mode, set_uniwill_mode_enable, set_uniwill_tdp, IoctlError,
+    TuxedoIoDevice,
 };
 use ucc_hardware::traits::{HardwareIoWrite, MockHardwareIo};
 
@@ -318,4 +319,33 @@ fn test_read_helpers_and_device_unavailable_guarantees() {
 
     // Absolutely zero writes recorded when device unavailable
     assert!(mock.journal().is_empty());
+}
+
+#[test]
+fn test_is_device_available_rejects_regular_file_dir_and_symlink() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+
+    let regular_file = tmp.path().join("regular_file");
+    std::fs::write(&regular_file, b"not a char device").expect("write regular file");
+    assert!(
+        !TuxedoIoDevice::is_device_available(&regular_file),
+        "regular file must not be treated as an available character device"
+    );
+
+    let subdir = tmp.path().join("subdir");
+    std::fs::create_dir(&subdir).expect("create subdir");
+    assert!(
+        !TuxedoIoDevice::is_device_available(&subdir),
+        "directory must not be treated as an available character device"
+    );
+
+    #[cfg(unix)]
+    {
+        let symlink_path = tmp.path().join("symlink_to_dev_null");
+        std::os::unix::fs::symlink("/dev/null", &symlink_path).expect("create symlink");
+        assert!(
+            !TuxedoIoDevice::is_device_available(&symlink_path),
+            "symlink must not be treated as an available character device"
+        );
+    }
 }

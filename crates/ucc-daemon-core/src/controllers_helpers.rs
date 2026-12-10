@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arbiter::{ArbiterError, HardwareArbiter, HardwareDomain};
+use crate::arbiter::{ArbiterError, HardwareArbiter, HardwareDomain, PhysicalConflictSet};
 use crate::state::{HardwareHealth, StateStore, StateTransition, TransitionStatus};
 
 pub(crate) fn arbiter_error_domain_health(
@@ -55,12 +55,29 @@ pub(crate) fn commit_arbiter_error<F>(
             return Err(());
         }
         mark_failed(st);
-        st.observed
-            .set_domain_health_preserving_poison(domain.as_str(), health);
-        if domain == HardwareDomain::Ec && health == HardwareHealth::Poisoned {
-            let (own, epoch) = arbiter.ownership_and_epoch();
-            st.observed.ownership = own;
-            st.observed.arbiter_epoch = st.observed.arbiter_epoch.max(epoch);
+        if health == HardwareHealth::Poisoned {
+            for peer in HardwareDomain::ALL {
+                if peer == domain
+                    || (PhysicalConflictSet::conflicts_with(domain, peer)
+                        && arbiter.domain_health(peer) == HardwareHealth::Poisoned)
+                {
+                    st.observed.set_domain_health_preserving_poison(
+                        peer.as_str(),
+                        HardwareHealth::Poisoned,
+                    );
+                }
+            }
+            if domain == HardwareDomain::Ec
+                || (PhysicalConflictSet::conflicts_with(domain, HardwareDomain::Ec)
+                    && arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned)
+            {
+                let (own, epoch) = arbiter.ownership_and_epoch();
+                st.observed.ownership = own;
+                st.observed.arbiter_epoch = st.observed.arbiter_epoch.max(epoch);
+            }
+        } else {
+            st.observed
+                .set_domain_health_preserving_poison(domain.as_str(), health);
         }
         degrade_transition_status(st.transition_status);
         let floor = if health == HardwareHealth::Poisoned {

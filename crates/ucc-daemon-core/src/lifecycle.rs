@@ -175,6 +175,16 @@ impl LifecycleCoordinator {
         inner.resume_safety_check = Some(check);
     }
 
+    /// Returns the most recently verified C02 [`ResumePreconditions`] for the current resume
+    /// cycle, or `None` if not yet verified or already consumed by transitioning to `Running`.
+    #[must_use]
+    pub fn resume_preconditions_verified(&self) -> Option<ResumePreconditions> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_preconditions_verified
+    }
+
     /// Validates all C02 resume preconditions (`AutoVerified`/`NotApplicable`, `Boot` leases
     /// expired, non-zero & monotonic `BootTimestamp`/`AwakeInstant`, healthy thermal safety)
     /// without mutating lifecycle phase (`F-13`).
@@ -267,6 +277,11 @@ impl LifecycleCoordinator {
     ///
     /// Preserves any existing `TransitionStatus::Unknown` or `TransitionStatus::PartialDegraded`
     /// state until explicit full reconciliation via [`Self::mark_reconciled`] (`F-13`).
+    ///
+    /// # Note on C02 Resume Preconditions
+    /// For strict C02 resume validation (`AutoVerified`/`NotApplicable`, expired `Boot`-axis
+    /// leases, and monotonic `BootTimestamp`/`AwakeInstant`), callers transitioning from
+    /// `Resuming -> Running` should prefer [`Self::mark_running_from_resume`].
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::is_valid_transition(inner.phase, LifecycleState::Running) {
@@ -769,7 +784,29 @@ impl LifecycleCoordinator {
             st.observed.ownership = ownership;
             st.observed.arbiter_epoch = arbiter_epoch;
             if let Some(h) = ec_health {
-                st.observed.set_domain_health_preserving_poison("ec", h);
+                let effective_h = if h == HardwareHealth::Healthy {
+                    self.arbiter.domain_health(HardwareDomain::Ec)
+                } else {
+                    h
+                };
+                st.observed
+                    .set_domain_health_preserving_poison("ec", effective_h);
+                if effective_h == HardwareHealth::Poisoned {
+                    for peer in HardwareDomain::ALL {
+                        if peer != HardwareDomain::Ec
+                            && crate::arbiter::PhysicalConflictSet::conflicts_with(
+                                HardwareDomain::Ec,
+                                peer,
+                            )
+                            && self.arbiter.domain_health(peer) == HardwareHealth::Poisoned
+                        {
+                            st.observed.set_domain_health_preserving_poison(
+                                peer.as_str(),
+                                HardwareHealth::Poisoned,
+                            );
+                        }
+                    }
+                }
             }
             if let Some(ts) = transition_status {
                 if ts == TransitionStatus::Unknown {

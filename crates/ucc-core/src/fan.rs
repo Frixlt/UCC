@@ -9,6 +9,7 @@ pub struct FanPoint {
     #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Fan speed percentage (0..=100)
+    #[serde(deserialize_with = "deserialize_fan_speed")]
     pub speed: u8,
 }
 
@@ -105,12 +106,12 @@ impl FanCurve {
 
         let first = &points[0];
         if temp <= first.temp {
-            return first.speed as i32;
+            return first.speed.min(100) as i32;
         }
 
         let last = &points[points.len() - 1];
         if temp >= last.temp {
-            return last.speed as i32;
+            return last.speed.min(100) as i32;
         }
 
         for window in points.windows(2) {
@@ -118,24 +119,26 @@ impl FanCurve {
             let entry = &window[1];
 
             if entry.temp == temp {
-                return entry.speed as i32;
+                return entry.speed.min(100) as i32;
             }
 
             if temp > prev.temp && temp < entry.temp {
-                if prev.speed == entry.speed {
-                    return prev.speed as i32;
+                let prev_speed = prev.speed.min(100);
+                let entry_speed = entry.speed.min(100);
+                if prev_speed == entry_speed {
+                    return prev_speed as i32;
                 }
                 let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
                 let dt = i64::from(temp) - i64::from(prev.temp);
-                let ds = i64::from(entry.speed) - i64::from(prev.speed);
-                // Exact non-negative rational value: (prev.speed * temp_diff + dt * ds) / temp_diff.
+                let ds = i64::from(entry_speed) - i64::from(prev_speed);
+                // Exact non-negative rational value: (prev_speed * temp_diff + dt * ds) / temp_diff.
                 // Round half away from zero: (2 * total_num + temp_diff) / (2 * temp_diff).
-                let total_num = i64::from(prev.speed) * temp_diff + dt * ds;
-                return ((total_num * 2 + temp_diff) / (2 * temp_diff)) as i32;
+                let total_num = i64::from(prev_speed) * temp_diff + dt * ds;
+                return (((total_num * 2 + temp_diff) / (2 * temp_diff)).clamp(0, 100)) as i32;
             }
         }
 
-        last.speed as i32
+        last.speed.min(100) as i32
     }
 
     /// Computes fan speed percentage (0..=100) for a given temperature via linear interpolation.
@@ -152,6 +155,7 @@ impl FanCurve {
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
+    #[deprecated(note = "V12 (0x01) is forbidden on production hardware; use SafePumpVoltage")]
     V12 = 0x01, // Reserved/forbidden on LCT coolers in production
     V7 = 0x02,
     V8 = 0x03,
@@ -380,6 +384,19 @@ impl TryFrom<i32> for SafePumpVoltage {
 
 /// Deserializes an integer or finite floating-point temperature (rounded half-away-from-zero
 /// to `i32`), preserving compatibility with legacy Qt curve editors that emit float coordinates.
+fn deserialize_fan_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = u8::deserialize(deserializer)?;
+    if speed > 100 {
+        return Err(serde::de::Error::custom(format!(
+            "fan speed {speed} exceeds maximum 100%"
+        )));
+    }
+    Ok(speed)
+}
+
 pub(crate) fn deserialize_rounded_temp<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -416,12 +433,26 @@ where
     deserializer.deserialize_any(RoundedTempVisitor)
 }
 
+fn deserialize_safe_pump_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = u8::deserialize(deserializer)?;
+    if speed > 3 {
+        return Err(serde::de::Error::custom(format!(
+            "pump speed level {speed} exceeds safe maximum 3 (V12 is hardware-forbidden)"
+        )));
+    }
+    Ok(speed)
+}
+
 /// Single temperature/pump speed level coordinate point in a pump curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
     #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
+    #[serde(deserialize_with = "deserialize_safe_pump_speed")]
     pub speed: u8,
 }
 

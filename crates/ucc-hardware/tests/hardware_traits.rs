@@ -334,3 +334,38 @@ fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
         std::io::ErrorKind::PermissionDenied
     );
 }
+
+#[test]
+fn test_real_process_runner_rejects_unlisted_and_relative_paths() {
+    use std::io::ErrorKind;
+
+    let runner = RealProcessRunner::default();
+
+    // Relative path is rejected before spawn on all platforms.
+    let rel_err = runner.run("nvidia-smi", &["--version"]).unwrap_err();
+    assert_eq!(rel_err.kind(), ErrorKind::InvalidInput);
+
+    // Unlisted absolute path (/bin/true on Unix, cmd.exe on Windows) is rejected with PermissionDenied.
+    #[cfg(unix)]
+    {
+        let err = runner.run("/bin/true", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let arbitrary = runner.run("/tmp/evil-nvidia-smi", &[]).unwrap_err();
+        assert_eq!(arbitrary.kind(), ErrorKind::PermissionDenied);
+
+        // Empty explicit allowlist denies even default trusted paths.
+        let strict = RealProcessRunner::with_allowlist(&[]);
+        let denied = strict.run("/usr/bin/nvidia-smi", &[]).unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(windows)]
+    {
+        let err = runner.run(r"C:\Windows\System32\cmd.exe", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let unix_path = runner.run("/bin/true", &[]).unwrap_err();
+        assert_eq!(unix_path.kind(), ErrorKind::InvalidInput);
+    }
+}

@@ -469,6 +469,24 @@ impl UwccDevice {
                     source,
                 })
             })?;
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let meta = file.metadata().map_err(|source| {
+                PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf.clone(),
+                    source,
+                })
+            })?;
+            if !meta.file_type().is_char_device() {
+                return Err(PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "device path is not a character device",
+                    ),
+                }));
+            }
+        }
         Ok(Self {
             cached_info: OnceLock::new(),
             file,
@@ -488,7 +506,16 @@ impl UwccDevice {
 
     /// Checks whether `/dev/uwcc` exists on the filesystem.
     pub fn default_device_exists() -> bool {
-        std::fs::symlink_metadata(UWCC_DEVICE_PATH).is_ok()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            std::fs::symlink_metadata(UWCC_DEVICE_PATH)
+                .is_ok_and(|m| m.file_type().is_char_device())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 
@@ -1109,6 +1136,22 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn open_unchecked_for_test(path: impl AsRef<Path>) -> UwccDevice {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(UWCC_DEVICE_OPEN_FLAGS)
+            .open(&path_buf)
+            .expect("open test file");
+        UwccDevice {
+            cached_info: OnceLock::new(),
+            file,
+            path: path_buf,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn poll_event_rejects_partial_read_and_decodes_full_event() {
         use std::io::Write;
@@ -1120,7 +1163,7 @@ mod tests {
             .write_all(&[1, 2, 3, 4])
             .expect("write partial");
         partial_file.flush().expect("flush");
-        let dev = UwccDevice::open(partial_file.path()).expect("open partial file");
+        let dev = open_unchecked_for_test(partial_file.path());
         let err = dev
             .poll_event()
             .expect_err("partial read must return error instead of Ok(None)");
@@ -1131,7 +1174,7 @@ mod tests {
 
         // 2. Empty file (EOF, 0 bytes) returns Ok(None)
         let empty_file = NamedTempFile::new().expect("empty file");
-        let empty_dev = UwccDevice::open(empty_file.path()).expect("open empty file");
+        let empty_dev = open_unchecked_for_test(empty_file.path());
         assert_eq!(empty_dev.poll_event().expect("eof poll"), None);
 
         // 3. Full 16-byte UwccWmiEvent decodes cleanly
@@ -1149,7 +1192,7 @@ mod tests {
         };
         full_file.write_all(raw_bytes).expect("write event");
         full_file.flush().expect("flush");
-        let full_dev = UwccDevice::open(full_file.path()).expect("open full file");
+        let full_dev = open_unchecked_for_test(full_file.path());
         assert_eq!(full_dev.poll_event().expect("full poll"), Some(expected));
     }
 }

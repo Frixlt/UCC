@@ -285,3 +285,85 @@ fn f44_ssot_charging_threshold_constants_and_validator() {
         );
     }
 }
+
+#[test]
+fn w7_02_thermal_safety_policy_floor_normalizes_struct_literals() {
+    use ucc_core::ThermalSafetyPolicy;
+
+    let unnormalized = ThermalSafetyPolicy {
+        critical_temp_c: 99,
+        emergency_temp_c: 50,
+        critical_min_speed_percent: 0,
+        emergency_min_speed_percent: 0,
+        hysteresis_deg: 255,
+    };
+    assert_eq!(unnormalized.evaluate_raw_emergency_floor(99), Some(50));
+    assert_eq!(unnormalized.evaluate_raw_emergency_floor(100), Some(80));
+    assert_eq!(unnormalized.apply_emergency_floor(100, 100, 10), 80);
+
+    let overflow_speed = ThermalSafetyPolicy {
+        critical_temp_c: 85,
+        emergency_temp_c: 95,
+        critical_min_speed_percent: 200,
+        emergency_min_speed_percent: 250,
+        hysteresis_deg: 2,
+    };
+    assert_eq!(overflow_speed.evaluate_raw_emergency_floor(85), Some(100));
+    assert_eq!(overflow_speed.evaluate_raw_emergency_floor(95), Some(100));
+}
+
+#[test]
+fn w7_03_pump_point_serde_rejects_forbidden_v12_level() {
+    use ucc_core::{FanProfile, TemporaryFanCurves};
+
+    assert!(serde_json::from_str::<PumpPoint>(r#"{"temp":50,"speed":4}"#).is_err());
+    assert!(serde_json::from_str::<PumpPoint>(r#"{"temp":50,"speed":255}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<PumpPoint>(r#"{"temp":50,"speed":3}"#).unwrap(),
+        PumpPoint::new(50, 3)
+    );
+
+    assert!(serde_json::from_str::<FanProfile>(
+        r#"{"name":"bad","tableCPU":[],"tableGPU":[],"tablePump":[{"temp":50,"speed":4}]}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<TemporaryFanCurves>(
+        r#"{"cpu":[],"gpu":[],"pump":[{"temp":50,"speed":4}]}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn w16_11_fan_point_serde_rejects_speed_over_100_and_slice_clamps() {
+    use ucc_core::{FanCurve, FanPoint, FanProfile, TemporaryFanCurves};
+
+    assert!(serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":101}"#).is_err());
+    assert!(serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":255}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<FanPoint>(r#"{"temp":50,"speed":100}"#).unwrap(),
+        FanPoint::new(50, 100)
+    );
+    assert!(serde_json::from_str::<FanProfile>(
+        r#"{"name":"bad","tableCPU":[{"temp":50,"speed":150}],"tableGPU":[],"tablePump":[]}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<TemporaryFanCurves>(
+        r#"{"cpu":[{"temp":50,"speed":120}],"gpu":[],"pump":[]}"#
+    )
+    .is_err());
+
+    // Programmatically constructed out-of-range FanPoint must still clamp to 100%.
+    let raw = [
+        FanPoint {
+            temp: 40,
+            speed: 150,
+        },
+        FanPoint {
+            temp: 80,
+            speed: 255,
+        },
+    ];
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 40), 100);
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 60), 100);
+    assert_eq!(FanCurve::get_speed_for_temp_slice(&raw, 90), 100);
+}

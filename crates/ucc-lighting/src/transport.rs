@@ -257,8 +257,9 @@ impl SysfsLedTransport {
                 };
                 led_entries.sort();
 
-                let mut found: Vec<(PathBuf, Option<u32>, u32)> = Vec::new();
-                for (fallback_idx, led_path) in led_entries.into_iter().enumerate() {
+                let mut matched: Vec<(PathBuf, Option<u32>)> = Vec::new();
+                let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                for led_path in led_entries {
                     let Some(name) = led_path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
@@ -266,7 +267,26 @@ impl SysfsLedTransport {
                         continue;
                     }
                     let explicit = Self::parse_explicit_zone_id(name);
-                    let zone_id = explicit.unwrap_or(fallback_idx as u32);
+                    if let Some(id) = explicit {
+                        used_ids.insert(id);
+                    }
+                    matched.push((led_path, explicit));
+                }
+                let mut next_fallback = 0u32;
+                let mut found: Vec<(PathBuf, Option<u32>, u32)> = Vec::with_capacity(matched.len());
+                for (led_path, explicit) in matched {
+                    let zone_id = match explicit {
+                        Some(id) => id,
+                        None => {
+                            while used_ids.contains(&next_fallback) {
+                                next_fallback = next_fallback.saturating_add(1);
+                            }
+                            let assigned = next_fallback;
+                            used_ids.insert(assigned);
+                            next_fallback = next_fallback.saturating_add(1);
+                            assigned
+                        }
+                    };
                     found.push((led_path, explicit, zone_id));
                 }
 

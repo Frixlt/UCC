@@ -27,7 +27,7 @@ use ucc_core::clock::{
 use ucc_daemon_core::lifecycle::{ResumePreconditions, ResumeSafetyCheck};
 use ucc_daemon_core::{
     ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
-    HardwareArbiter, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
+    HardwareArbiter, LeaseError, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
     P0SafetyHardwarePort, StateSnapshot, StateStore, TelemetrySampleInput, TelemetryStore,
     ThermalSafetyState, TransitionStatus, MAX_IDEMPOTENCY_PER_PRINCIPAL,
     SENSOR_WATCHDOG_TIMEOUT_NS,
@@ -300,6 +300,9 @@ fn f12_lease_revisions_temp_fan_curves_hw_port_and_zero_double_write_set_active_
         clear_count: AtomicUsize,
     }
     impl ActionHardwarePort for RecordingPort {
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
         fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
             self.applied_temps
                 .lock()
@@ -1033,6 +1036,9 @@ fn r5_2_set_active_profile_reapplies_underlying_session_lease_and_rolls_back_on_
         fail_temp: AtomicBool,
     }
     impl ActionHardwarePort for ProfilePort {
+        fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
         fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
             if self.fail_temp.load(Ordering::SeqCst) {
                 return Err(ActionError::non_retryable(
@@ -1490,7 +1496,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(5_000),
-            payload: json!({ "fan_profiles_json": "curve_ttl" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_ttl\"}" }),
         }),
         None,
         None,
@@ -1503,7 +1509,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
     assert_eq!(store.load().desired.revisions.cooling_gen, cg1 + 1);
     assert_eq!(
         port.cmds.lock().unwrap().as_slice(),
-        &["apply:curve_ttl", "revert"]
+        &["apply:{\"name\":\"curve_ttl\"}", "revert"]
     );
 
     // 2. Session disconnect -> falls back to next eligible TempFanCurves lease!
@@ -1515,7 +1521,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "curve_base" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_base\"}" }),
         }),
         None,
         None,
@@ -1528,7 +1534,7 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::SessionBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "curve_sess" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"curve_sess\"}" }),
         }),
         None,
         Some(sess.clone()),
@@ -1542,7 +1548,10 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
     let cg2 = store.load().desired.revisions.cooling_gen;
     assert_eq!(exec.on_session_disconnected(&sess).expect("disconnect"), 1);
     assert_eq!(store.load().desired.revisions.cooling_gen, cg2 + 1);
-    assert_eq!(port.cmds.lock().unwrap().as_slice(), &["apply:curve_base"]);
+    assert_eq!(
+        port.cmds.lock().unwrap().as_slice(),
+        &["apply:{\"name\":\"curve_base\"}"]
+    );
 
     // 3. Power state change -> revokes remaining TempFanCurves lease and calls RevertFanProfiles.
     port.cmds.lock().unwrap().clear();
@@ -1790,5 +1799,649 @@ fn r6_w5_1_partial_boot_sample_after_s3_does_not_flap_sensor_invalid() {
         store.load().observed.thermal_safety,
         ThermalSafetyState::Normal,
         "fresh post-trip boot samples for both sensors must recover to Normal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1-02 (RC-P02): Boot-axis lease fail-closed renewal & zero boot_id rejection
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_02_boot_lease_awake_renew_rejected_and_zero_boot_id_fail_closed() {
+    let boot_a = [0x55; 16];
+    let mgr = LeaseManager::new(LeaseQuotas::default());
+    let auth = make_auth(1000, ":1.88");
+    let start_awake = 10_000_000_000u64;
+    let start_boot = BootTimestamp::new(boot_a, 10_000_000_000);
+
+    // (a) acquire_boot -> S3 sleep (60s elapsed on boot clock, awake clock paused) ->
+    //     awake-only renew() MUST be rejected fail-closed and MUST preserve OpDeadline::Boot.
+    let boot_lease = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "performance" }),
+            },
+            start_awake,
+            start_boot,
+        )
+        .expect("acquire boot lease");
+
+    let original_deadline = mgr
+        .lease_deadline(boot_lease.lease_id)
+        .expect("boot deadline recorded");
+    assert!(matches!(original_deadline, OpDeadline::Boot(_)));
+
+    // Simulate S3 sleep: awake_ns is still 10s, while boot_ns jumped to 70s (> 40s deadline).
+    let renew_err = mgr
+        .renew(boot_lease.lease_id, &auth, 30_000, start_awake)
+        .unwrap_err();
+    assert_eq!(
+        renew_err,
+        LeaseError::BootClockRequired {
+            lease_id: boot_lease.lease_id
+        },
+        "awake-only renew() must reject OpDeadline::Boot leases fail-closed"
+    );
+    assert_eq!(
+        mgr.lease_deadline(boot_lease.lease_id),
+        Some(original_deadline),
+        "failed awake-only renew() must NOT overwrite OpDeadline::Boot with OpDeadline::Awake"
+    );
+
+    // Dual-clock expiration after S3 sleep still expires the boot lease cleanly.
+    let expired = mgr.expire_due_dual(start_awake, BootTimestamp::new(boot_a, 70_000_000_000));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].lease_id, boot_lease.lease_id);
+
+    // (b) acquire_boot and renew_dual with boot_id == [0u8; 16] MUST fail closed.
+    let zero_boot = BootTimestamp::new([0u8; 16], 10_000_000_000);
+    let acq_zero_err = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "zero" }),
+            },
+            start_awake,
+            zero_boot,
+        )
+        .unwrap_err();
+    assert_eq!(
+        acq_zero_err,
+        LeaseError::InvalidBootClock,
+        "acquire_boot with all-zero boot_id must fail closed instead of downgrading to Awake"
+    );
+
+    let active_boot = mgr
+        .acquire_boot(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: auth.principal.clone(),
+                session: None,
+                ttl_ms: Some(30_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "valid" }),
+            },
+            start_awake,
+            start_boot,
+        )
+        .expect("acquire valid boot lease");
+    let valid_deadline = mgr.lease_deadline(active_boot.lease_id);
+    assert!(matches!(valid_deadline, Some(OpDeadline::Boot(_))));
+
+    let renew_zero_err = mgr
+        .renew_dual(
+            active_boot.lease_id,
+            &auth,
+            30_000,
+            start_awake + 1_000_000_000,
+            BootTimestamp::new([0u8; 16], 11_000_000_000),
+        )
+        .unwrap_err();
+    assert_eq!(
+        renew_zero_err,
+        LeaseError::InvalidBootClock,
+        "renew_dual on Boot lease with all-zero boot_id must fail closed"
+    );
+    assert_eq!(
+        mgr.lease_deadline(active_boot.lease_id),
+        valid_deadline,
+        "failed renew_dual with zero boot_id must preserve existing OpDeadline::Boot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1-03 (R2-02): LifecycleCoordinator::resume_preconditions_verified() getter
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_03_resume_preconditions_verified_tracks_c02_verification_state() {
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let lc = LifecycleCoordinator::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&store),
+        Duration::from_millis(100),
+    );
+
+    assert_eq!(lc.resume_preconditions_verified(), None);
+    lc.mark_running(false).expect("Starting -> Running");
+
+    let boot_id = [0x66; 16];
+    lc.record_suspend_clock(
+        AwakeInstant::from_nanos(2_000_000_000),
+        BootTimestamp::new(boot_id, 2_000_000_000),
+    );
+    let rep = lc.suspend(Arc::new(NoopP0Hw)).expect("suspend");
+    assert!(rep.all_ok());
+    lc.begin_resume().expect("Suspended -> Resuming");
+    assert_eq!(lc.resume_preconditions_verified(), None);
+
+    let pre = ResumePreconditions {
+        safety_check: ResumeSafetyCheck::AutoVerified,
+        boot_leases_expired: true,
+        awake_now: AwakeInstant::from_nanos(2_000_000_000),
+        boot_now: BootTimestamp::new(boot_id, 32_000_000_000),
+    };
+    lc.verify_resume_preconditions(pre)
+        .expect("verify C02 preconditions");
+    assert_eq!(lc.resume_preconditions_verified(), Some(pre));
+
+    lc.mark_running_from_resume(false, pre)
+        .expect("Resuming -> Running");
+    assert_eq!(
+        lc.resume_preconditions_verified(),
+        None,
+        "verified preconditions must clear once Running ownership is claimed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W1-04 (RC-P03): StateStore::new with published_revision: u64::MAX saturates without panic
+// ---------------------------------------------------------------------------
+#[test]
+fn w1_04_state_store_published_revision_u64_max_saturates_without_panic() {
+    let initial = StateSnapshot {
+        published_revision: u64::MAX,
+        ..StateSnapshot::default()
+    };
+    let store = StateStore::new(initial);
+
+    let (rev, snap) = store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+    });
+    assert_eq!(rev, u64::MAX);
+    assert_eq!(snap.published_revision, u64::MAX);
+    assert_eq!(store.load().observed.lifecycle, LifecycleState::Running);
+
+    let outcome = store.patch_observed(
+        1_000_000,
+        0,
+        false,
+        |obs| {
+            obs.thermal_safety = ThermalSafetyState::Normal;
+        },
+        |_obs| {},
+    );
+    assert!(matches!(
+        outcome,
+        ucc_daemon_core::TelemetryPatchOutcome::PublishedFull {
+            published_revision: u64::MAX
+        }
+    ));
+    assert_eq!(store.load().published_revision, u64::MAX);
+}
+
+// ---------------------------------------------------------------------------
+// W2-02: Per-thread unknown_outcome_epoch prevents cross-thread false promotion
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_02_concurrent_unknown_outcome_does_not_promote_unrelated_command() {
+    struct CrossThreadUnknownPort {
+        store: Arc<StateStore>,
+        both_in_io: Arc<Barrier>,
+        a_marked_unknown: Arc<Barrier>,
+        use_barriers: AtomicBool,
+        fail_temp: AtomicBool,
+        temp_calls: AtomicUsize,
+    }
+    impl ActionHardwarePort for CrossThreadUnknownPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.both_in_io.wait();
+            self.store.commit_transition(|st| {
+                st.mark_unknown_outcome();
+            });
+            self.a_marked_unknown.wait();
+            Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "command A ambiguous EC timeout",
+            ))
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            self.temp_calls.fetch_add(1, Ordering::SeqCst);
+            if self.use_barriers.load(Ordering::SeqCst) {
+                self.both_in_io.wait();
+                self.a_marked_unknown.wait();
+            }
+            if self.fail_temp.load(Ordering::SeqCst) {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "command B deterministic pre-write failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x70; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(CrossThreadUnknownPort {
+        store: Arc::clone(&store),
+        both_in_io: Arc::new(Barrier::new(2)),
+        a_marked_unknown: Arc::new(Barrier::new(2)),
+        use_barriers: AtomicBool::new(true),
+        fail_temp: AtomicBool::new(true),
+        temp_calls: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let exec_a = Arc::clone(&exec);
+    let handle_a = std::thread::spawn(move || {
+        exec_a.execute(make_env(
+            9201,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+            None,
+            None,
+        ))
+    });
+
+    let resp_b = exec.execute(make_env(
+        9202,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some("w2-02-cmd-b"),
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    ));
+    let resp_a = handle_a.join().expect("join command A");
+
+    assert!(
+        matches!(
+            resp_a.outcome,
+            ActionOutcome::OutcomeUnknown {
+                correlation_id: 9201
+            }
+        ),
+        "Command A must be OutcomeUnknown, got {:?}",
+        resp_a.outcome
+    );
+    assert!(store.load().unknown_outcome_epoch >= 1);
+
+    assert!(
+        matches!(
+            resp_b.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
+        ),
+        "Command B must be Rejected(HardwareUnavailable), not promoted to OutcomeUnknown: {:?}",
+        resp_b.outcome
+    );
+    assert!(
+        exec.get_active_leases_dto().leases.is_empty(),
+        "Command B's TempProfile lease must be rolled back on Rejected"
+    );
+    assert_eq!(
+        exec.unresolved_idempotency_count(),
+        0,
+        "Command B's idempotency key must NOT be pinned"
+    );
+
+    // Replaying the same idempotency key after recovery must execute normally (not pinned).
+    port.use_barriers.store(false, Ordering::SeqCst);
+    port.fail_temp.store(false, Ordering::SeqCst);
+    let replay_b = exec.execute(make_env(
+        9203,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "gaming".to_string(),
+        }),
+        Some("w2-02-cmd-b"),
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    ));
+    assert!(
+        matches!(replay_b.outcome, ActionOutcome::Applied { .. }),
+        "unpinned idempotency key must succeed on retry, got {:?}",
+        replay_b.outcome
+    );
+    assert_eq!(port.temp_calls.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------
+// W2-03: reconcile_expired_leases & set_base_profile_id respect CAS barrier
+//        and CAS SetActiveProfile does not self-deadlock
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_03_reconcile_and_set_base_profile_respect_cas_barrier_and_no_self_deadlock() {
+    struct CasBarrierPort {
+        entered_cas: Arc<Barrier>,
+        release_cas: Arc<Barrier>,
+        hold_brightness: AtomicBool,
+        clear_calls: AtomicUsize,
+    }
+    impl ActionHardwarePort for CasBarrierPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            if self.hold_brightness.swap(false, Ordering::SeqCst) {
+                self.entered_cas.wait();
+                self.release_cas.wait();
+            }
+            Ok(())
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            self.clear_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            _cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x71; 16],
+        10_000_000_000,
+        10_000_000_000,
+        0,
+    ));
+    let entered_cas = Arc::new(Barrier::new(2));
+    let release_cas = Arc::new(Barrier::new(2));
+    let port = Arc::new(CasBarrierPort {
+        entered_cas: Arc::clone(&entered_cas),
+        release_cas: Arc::clone(&release_cas),
+        hold_brightness: AtomicBool::new(false),
+        clear_calls: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    // Acquire a short-lived TempProfile lease so reconcile_expired_leases() has real work to do.
+    let temp_resp = exec.execute(make_env(
+        9301,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "boost".to_string(),
+        }),
+        None,
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(5_000),
+        }),
+    ));
+    assert!(matches!(temp_resp.outcome, ActionOutcome::Applied { .. }));
+
+    let cas_expected_rev = store.load().published_revision;
+    port.hold_brightness.store(true, Ordering::SeqCst);
+
+    let mut cas_env = make_env(
+        9302,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 80 }),
+        None,
+        None,
+        None,
+    );
+    cas_env.request.expected_revision = Some(cas_expected_rev);
+    cas_env.request.deadline_ms = None;
+
+    let exec_cas = Arc::clone(&exec);
+    let handle_cas = std::thread::spawn(move || exec_cas.execute(cas_env));
+
+    // Wait until CAS command is executing inside mock ActionHardwarePort.
+    entered_cas.wait();
+
+    // Expire the TempProfile lease while CAS is in flight.
+    clock.advance_awake(Duration::from_secs(10));
+    clock.advance_boot(Duration::from_secs(10));
+
+    let reconcile_done = Arc::new(AtomicBool::new(false));
+    let set_base_done = Arc::new(AtomicBool::new(false));
+
+    let exec_rec = Arc::clone(&exec);
+    let rec_flag = Arc::clone(&reconcile_done);
+    let handle_rec = std::thread::spawn(move || {
+        let res = exec_rec.reconcile_expired_leases();
+        rec_flag.store(true, Ordering::SeqCst);
+        res
+    });
+
+    let exec_base = Arc::clone(&exec);
+    let base_flag = Arc::clone(&set_base_done);
+    let handle_base = std::thread::spawn(move || {
+        exec_base.set_base_profile_id("base-after-cas");
+        base_flag.store(true, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert!(
+        !reconcile_done.load(Ordering::SeqCst),
+        "reconcile_expired_leases() must wait for in-flight CAS"
+    );
+    assert!(
+        !set_base_done.load(Ordering::SeqCst),
+        "set_base_profile_id() must wait for in-flight CAS"
+    );
+    assert_eq!(
+        store.load().published_revision,
+        cas_expected_rev,
+        "published_revision must not advance before in-flight CAS commits"
+    );
+
+    // Release CAS and verify it commits at cas_expected_rev + 1, then waiters complete.
+    release_cas.wait();
+
+    let cas_resp = handle_cas.join().expect("join CAS");
+    assert!(
+        matches!(
+            cas_resp.outcome,
+            ActionOutcome::Applied { generation, .. } if generation == cas_expected_rev + 1
+        ),
+        "CAS command must commit at expected_revision + 1, got {:?}",
+        cas_resp.outcome
+    );
+    handle_rec
+        .join()
+        .expect("join reconcile")
+        .expect("reconcile ok");
+    handle_base.join().expect("join set_base_profile_id");
+
+    assert!(reconcile_done.load(Ordering::SeqCst));
+    assert!(set_base_done.load(Ordering::SeqCst));
+    assert_eq!(store.load().desired.base_profile_id, "base-after-cas");
+    assert_eq!(port.clear_calls.load(Ordering::SeqCst), 1);
+
+    // Separately verify CAS SetActiveProfile does NOT self-deadlock on set_base_profile_id_inner.
+    let rev_before_active = store.load().published_revision;
+    let mut active_env = make_env(
+        9303,
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "cas-profile".to_string(),
+        }),
+        None,
+        None,
+        None,
+    );
+    active_env.request.expected_revision = Some(rev_before_active);
+    active_env.request.deadline_ms = None;
+
+    let active_resp = exec.execute(active_env);
+    assert!(
+        matches!(
+            active_resp.outcome,
+            ActionOutcome::Applied { generation, .. } if generation > rev_before_active
+        ),
+        "CAS SetActiveProfile must complete without self-deadlock, got {:?}",
+        active_resp.outcome
+    );
+    assert_eq!(store.load().desired.base_profile_id, "cas-profile");
+    assert_eq!(store.load().desired.active_profile_id, "cas-profile");
+}
+
+// ---------------------------------------------------------------------------
+// W2-04: Per-domain display_io_lock serializes concurrent SetDisplayBrightness
+//        I/O + StateStore commit so StateStore matches last applied HW value
+// ---------------------------------------------------------------------------
+#[test]
+fn w2_04_concurrent_display_brightness_serialized_with_state_store_commit() {
+    struct RecordingBrightnessPort {
+        applied_order: Mutex<Vec<u8>>,
+        in_flight: AtomicUsize,
+        max_concurrent: AtomicUsize,
+    }
+    impl ActionHardwarePort for RecordingBrightnessPort {
+        fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            if percent == 100 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.applied_order.lock().unwrap().push(percent);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x72; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(RecordingBrightnessPort {
+        applied_order: Mutex::new(Vec::new()),
+        in_flight: AtomicUsize::new(0),
+        max_concurrent: AtomicUsize::new(0),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    for iter in 0..20u64 {
+        let start = Arc::new(Barrier::new(2));
+
+        let exec_a = Arc::clone(&exec);
+        let start_a = Arc::clone(&start);
+        let t_a = std::thread::spawn(move || {
+            start_a.wait();
+            exec_a.execute(make_env(
+                9400 + iter * 2,
+                ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 100 }),
+                None,
+                None,
+                None,
+            ))
+        });
+
+        let exec_b = Arc::clone(&exec);
+        let start_b = Arc::clone(&start);
+        let t_b = std::thread::spawn(move || {
+            start_b.wait();
+            exec_b.execute(make_env(
+                9401 + iter * 2,
+                ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 20 }),
+                None,
+                None,
+                None,
+            ))
+        });
+
+        let r_a = t_a.join().expect("join brightness 100");
+        let r_b = t_b.join().expect("join brightness 20");
+        assert!(matches!(r_a.outcome, ActionOutcome::Applied { .. }));
+        assert!(matches!(r_b.outcome, ActionOutcome::Applied { .. }));
+
+        let last_hw = *port
+            .applied_order
+            .lock()
+            .unwrap()
+            .last()
+            .expect("recorded brightness");
+        let snap = store.load();
+        assert_eq!(
+            snap.desired.display_brightness_overlay,
+            Some(last_hw),
+            "iter {iter}: desired.display_brightness_overlay must match last applied HW value"
+        );
+        assert_eq!(
+            snap.observed.ec_live.display_brightness.value(),
+            Some(&last_hw),
+            "iter {iter}: observed.ec_live.display_brightness must match last applied HW value"
+        );
+    }
+
+    assert_eq!(
+        port.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "display_io_lock must strictly serialize concurrent SetDisplayBrightness I/O"
     );
 }

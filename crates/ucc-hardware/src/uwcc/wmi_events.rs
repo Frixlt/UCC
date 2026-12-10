@@ -295,10 +295,28 @@ impl LinuxUinputEmitter {
             .open(&path_buf)
             .map_err(|source| {
                 PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
-                    path: path_buf,
+                    path: path_buf.clone(),
                     source,
                 })
             })?;
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let meta = file.metadata().map_err(|source| {
+                PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf.clone(),
+                    source,
+                })
+            })?;
+            if !meta.file_type().is_char_device() {
+                return Err(PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {
+                    path: path_buf,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "device path is not a character device",
+                    ),
+                }));
+            }
+        }
 
         let fd = file.as_raw_fd();
         let ioctl_int = |req: u64, val: libc::c_int| -> Result<(), PlatformError> {
