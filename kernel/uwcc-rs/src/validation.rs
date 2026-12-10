@@ -4,14 +4,15 @@
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
 pub(crate) use super::validation_gen::{
-    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS,
-    UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
+    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
+    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
     UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
     UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL, UWCC_SMRW_MAX_LEN,
     UWCC_SMRW_TABLE_LIMIT,
 };
 
 const _: () = assert!(EC_READ_ADDR_MIN <= EC_READ_ADDR_MAX);
+const _: () = assert!(UWCC_DEADMAN_MAX_GEN_JUMP >= 1);
 
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

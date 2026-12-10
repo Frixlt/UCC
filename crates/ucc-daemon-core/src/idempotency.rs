@@ -1119,7 +1119,7 @@ mod tests {
 
         // 3. persist_sidecar without sidecar, reserve duplicate, abort_in_flight, commit_completed non-in-flight
         let mut cache = IdempotencyCache::default();
-        assert!(cache.persist_sidecar().is_ok());
+        assert!(cache.persist_sidecar_excluding(None).is_ok());
         let (p, k) = cache
             .reserve_in_flight("p1", "k1".to_string(), digest)
             .unwrap();
