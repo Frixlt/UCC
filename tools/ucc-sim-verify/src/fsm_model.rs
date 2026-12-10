@@ -95,7 +95,32 @@ impl PartialOrd for FsmState {
 
 impl Ord for FsmState {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.pack().cmp(&other.pack())
+        let deadman_key = |dm: DeadmanState| match dm {
+            DeadmanState::Disarmed => (0u8, 0u8, 0u8, 0u8),
+            DeadmanState::Expired => (1u8, 0u8, 0u8, 0u8),
+            DeadmanState::Armed {
+                armed_gen,
+                armed_boot_id,
+                ttl,
+            } => (2u8, armed_gen, armed_boot_id, ttl),
+        };
+        let structural_key = |s: &Self| {
+            (
+                s.tx as u8,
+                encode_core_write_state(s.write_state),
+                s.lifecycle as u8,
+                s.owner_gen,
+                s.last_seq,
+                s.boot_id,
+                deadman_key(s.deadman),
+                s.hw_fan_mode as u8,
+                s.tx_had_uncertain,
+                s.reconcile_attempts,
+            )
+        };
+        self.pack()
+            .cmp(&other.pack())
+            .then_with(|| structural_key(self).cmp(&structural_key(other)))
     }
 }
 

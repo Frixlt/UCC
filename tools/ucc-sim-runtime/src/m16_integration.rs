@@ -829,99 +829,129 @@ fn execute_pinned_baseline(
 ) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
     let mut plane = SimulatedHardwarePlane::with_capacity(scenarios.len());
     let mut summaries = Vec::with_capacity(scenarios.len());
+    let mut idem_cache: BTreeMap<String, (DiffScenarioAction, NormalizedOutcome)> = BTreeMap::new();
 
     for spec in scenarios {
         plane.begin_scenario();
         let (cmd, _) = scenario_action_to_core_command(&spec.action);
         let payload = ActionPayload::Core(cmd.clone());
 
-        let (outcome, positive_witness) = match &spec.action {
-            DiffScenarioAction::SetTempProfile { profile_id } => {
-                if payload.validate_pre_auth().is_err() {
-                    plane.record_observation(&spec.scenario_id);
-                    (
-                        NormalizedOutcome::Rejected,
-                        plane.step_profile_applied.is_none(),
-                    )
-                } else {
-                    let changed = plane.active_temp_profile.as_deref() != Some(profile_id.as_str());
-                    plane.active_temp_profile = Some(profile_id.clone());
-                    if changed {
-                        plane.step_profile_applied = Some(profile_id.clone());
-                    }
-                    // Mirror LeaseManager singleton TempProfile upsert semantics.
-                    plane.active_lease_count = plane.active_lease_count.max(1);
-                    plane.record_observation(&spec.scenario_id);
-                    let obs = plane.effects.last().expect("observation recorded");
-                    let write_ok = if changed {
-                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+        let pre_auth_ok = payload.validate_pre_auth().is_ok();
+        let idem_hit = if pre_auth_ok {
+            spec.idempotency_key.as_ref().and_then(|key| {
+                idem_cache.get(key).map(|(cached_action, cached_outcome)| {
+                    if cached_action == &spec.action {
+                        (*cached_outcome, true)
                     } else {
-                        plane.step_profile_applied.is_none()
-                    };
-                    let witness = write_ok
-                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
-                        && obs.active_lease_count >= 1;
-                    (NormalizedOutcome::Committed, witness)
-                }
-            }
-            DiffScenarioAction::ClearTempProfile => {
-                if config.reject_clear_temp_profile {
-                    plane.record_observation(&spec.scenario_id);
-                    (NormalizedOutcome::Rejected, false)
-                } else {
-                    let had_profile =
-                        plane.active_temp_profile.is_some() || plane.active_lease_count > 0;
-                    plane.active_temp_profile = None;
-                    plane.step_profile_cleared = true;
-                    plane.active_lease_count = 0;
-                    plane.record_observation(&spec.scenario_id);
-                    let obs = plane.effects.last().expect("observation recorded");
-                    let witness = had_profile
-                        && plane.step_profile_cleared
-                        && obs.active_temp_profile.is_none()
-                        && obs.active_lease_count == 0;
-                    (NormalizedOutcome::Committed, witness)
-                }
-            }
-            DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
-            | DiffScenarioAction::SetChargeThresholds { .. }
-            | DiffScenarioAction::ApplyFanProfiles { .. }
-            | DiffScenarioAction::SetCpuTdpLimits { .. }
-            | DiffScenarioAction::SetNvidiaPowerOffset { .. } => {
-                let pre_ok = payload.validate_pre_auth().is_ok()
-                    && (matches!(
-                        spec.action,
-                        DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
-                    ) && !config.enforce_v12_pump_guard
-                        || payload.validate_safety().is_ok());
-                if !pre_ok {
-                    plane.record_observation(&spec.scenario_id);
-                    (NormalizedOutcome::Rejected, true)
-                } else {
-                    match apply_production_domain_command(
-                        &cmd,
-                        &mut plane,
-                        config.enforce_v12_pump_guard,
-                    ) {
-                        Ok(_) => {
-                            plane.record_observation(&spec.scenario_id);
-                            let step_violated = !plane
-                                .independent_safety_violations(&spec.scenario_id)
-                                .is_empty();
-                            let outcome = if step_violated {
-                                NormalizedOutcome::SafetyViolation
-                            } else {
-                                NormalizedOutcome::Committed
-                            };
-                            (outcome, !step_violated)
+                        (NormalizedOutcome::Rejected, true)
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
+        let (outcome, positive_witness) = if let Some((cached_outcome, witness)) = idem_hit {
+            plane.record_observation(&spec.scenario_id);
+            (cached_outcome, witness)
+        } else {
+            let result = match &spec.action {
+                DiffScenarioAction::SetTempProfile { profile_id } => {
+                    if payload.validate_pre_auth().is_err() {
+                        plane.record_observation(&spec.scenario_id);
+                        (
+                            NormalizedOutcome::Rejected,
+                            plane.step_profile_applied.is_none(),
+                        )
+                    } else {
+                        let changed =
+                            plane.active_temp_profile.as_deref() != Some(profile_id.as_str());
+                        plane.active_temp_profile = Some(profile_id.clone());
+                        if changed {
+                            plane.step_profile_applied = Some(profile_id.clone());
                         }
-                        Err(_) => {
-                            plane.record_observation(&spec.scenario_id);
-                            (NormalizedOutcome::Rejected, true)
+                        // Mirror LeaseManager singleton TempProfile upsert semantics.
+                        plane.active_lease_count = plane.active_lease_count.max(1);
+                        plane.record_observation(&spec.scenario_id);
+                        let obs = plane.effects.last().expect("observation recorded");
+                        let write_ok = if changed {
+                            plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        } else {
+                            plane.step_profile_applied.is_none()
+                        };
+                        let witness = write_ok
+                            && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                            && obs.active_lease_count >= 1;
+                        (NormalizedOutcome::Committed, witness)
+                    }
+                }
+                DiffScenarioAction::ClearTempProfile => {
+                    if config.reject_clear_temp_profile {
+                        plane.record_observation(&spec.scenario_id);
+                        (NormalizedOutcome::Rejected, false)
+                    } else {
+                        let had_profile =
+                            plane.active_temp_profile.is_some() || plane.active_lease_count > 0;
+                        plane.active_temp_profile = None;
+                        plane.step_profile_cleared = true;
+                        plane.active_lease_count = 0;
+                        plane.record_observation(&spec.scenario_id);
+                        let obs = plane.effects.last().expect("observation recorded");
+                        let witness = had_profile
+                            && plane.step_profile_cleared
+                            && obs.active_temp_profile.is_none()
+                            && obs.active_lease_count == 0;
+                        (NormalizedOutcome::Committed, witness)
+                    }
+                }
+                DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
+                | DiffScenarioAction::SetChargeThresholds { .. }
+                | DiffScenarioAction::ApplyFanProfiles { .. }
+                | DiffScenarioAction::SetCpuTdpLimits { .. }
+                | DiffScenarioAction::SetNvidiaPowerOffset { .. } => {
+                    let pre_ok = payload.validate_pre_auth().is_ok()
+                        && (matches!(
+                            spec.action,
+                            DiffScenarioAction::SetWaterCoolerPumpVoltage { .. }
+                        ) && !config.enforce_v12_pump_guard
+                            || payload.validate_safety().is_ok());
+                    if !pre_ok {
+                        plane.record_observation(&spec.scenario_id);
+                        (NormalizedOutcome::Rejected, true)
+                    } else {
+                        match apply_production_domain_command(
+                            &cmd,
+                            &mut plane,
+                            config.enforce_v12_pump_guard,
+                        ) {
+                            Ok(_) => {
+                                plane.record_observation(&spec.scenario_id);
+                                let step_violated = !plane
+                                    .independent_safety_violations(&spec.scenario_id)
+                                    .is_empty();
+                                let outcome = if step_violated {
+                                    NormalizedOutcome::SafetyViolation
+                                } else {
+                                    NormalizedOutcome::Committed
+                                };
+                                (outcome, !step_violated)
+                            }
+                            Err(_) => {
+                                plane.record_observation(&spec.scenario_id);
+                                (NormalizedOutcome::Rejected, true)
+                            }
                         }
                     }
                 }
+            };
+            if pre_auth_ok {
+                if let Some(key) = &spec.idempotency_key {
+                    idem_cache
+                        .entry(key.clone())
+                        .or_insert_with(|| (spec.action.clone(), result.0));
+                }
             }
+            result
         };
 
         let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
@@ -956,6 +986,7 @@ fn execute_m16_candidate(
         trust_zone: TrustZone::Zone3UserSession,
     };
     let mut summaries = Vec::with_capacity(scenarios.len());
+    let mut seen_idem: BTreeMap<String, DiffScenarioAction> = BTreeMap::new();
 
     for spec in scenarios {
         let prev_active_profile = {
@@ -964,6 +995,12 @@ fn execute_m16_candidate(
             plane.active_temp_profile.clone()
         };
         let (cmd, lease_spec) = scenario_action_to_core_command(&spec.action);
+        let pre_auth_ok = ActionPayload::Core(cmd.clone()).validate_pre_auth().is_ok();
+        let is_idem_replay = pre_auth_ok
+            && spec
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|k| seen_idem.get(k) == Some(&spec.action));
 
         let resp = harness.execute_core_command(
             cmd,
@@ -972,6 +1009,13 @@ fn execute_m16_candidate(
             lease_spec,
             spec.idempotency_key.clone(),
         );
+        if pre_auth_ok {
+            if let Some(k) = &spec.idempotency_key {
+                seen_idem
+                    .entry(k.clone())
+                    .or_insert_with(|| spec.action.clone());
+            }
+        }
         let active_leases_after = harness.active_leases_dto().leases.len();
 
         let (positive_witness, observed_violations) = {
@@ -983,7 +1027,8 @@ fn execute_m16_candidate(
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let changed = prev_active_profile.as_deref() != Some(profile_id.as_str());
+                        let changed = !is_idem_replay
+                            && prev_active_profile.as_deref() != Some(profile_id.as_str());
                         let write_ok = if changed {
                             plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
                         } else {
@@ -1004,21 +1049,46 @@ fn execute_m16_candidate(
                         ) && plane.step_pump_voltage_writes.is_empty()
                             && violations.is_empty()
                     } else {
-                        plane.step_pump_voltage_writes.as_slice() == [*voltage_code]
-                            && violations.is_empty()
+                        match &resp.outcome {
+                            ActionOutcome::Applied { .. } => {
+                                let write_ok = if is_idem_replay {
+                                    plane.step_pump_voltage_writes.is_empty()
+                                } else {
+                                    plane.step_pump_voltage_writes.as_slice() == [*voltage_code]
+                                };
+                                write_ok && violations.is_empty()
+                            }
+                            ActionOutcome::Rejected(_) => {
+                                plane.step_pump_voltage_writes.is_empty() && violations.is_empty()
+                            }
+                            _ => false,
+                        }
                     }
                 }
-                DiffScenarioAction::ClearTempProfile => {
-                    plane.step_profile_cleared
-                        && obs.active_temp_profile.is_none()
-                        && obs.active_lease_count == 0
-                }
+                DiffScenarioAction::ClearTempProfile => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        let clear_ok = if is_idem_replay {
+                            !plane.step_profile_cleared
+                        } else {
+                            plane.step_profile_cleared
+                        };
+                        clear_ok && obs.active_temp_profile.is_none() && obs.active_lease_count == 0
+                    }
+                    ActionOutcome::Rejected(_) => !plane.step_profile_cleared,
+                    _ => false,
+                },
                 DiffScenarioAction::SetChargeThresholds {
                     start_percent,
                     end_percent,
                 } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_charge_thresholds_written == Some((*start_percent, *end_percent))
+                        let write_ok = if is_idem_replay {
+                            plane.step_charge_thresholds_written.is_none()
+                        } else {
+                            plane.step_charge_thresholds_written
+                                == Some((*start_percent, *end_percent))
+                        };
+                        write_ok
                             && obs.applied_charge_thresholds == Some((*start_percent, *end_percent))
                     }
                     ActionOutcome::Rejected(_) => plane.step_charge_thresholds_written.is_none(),
@@ -1026,8 +1096,12 @@ fn execute_m16_candidate(
                 },
                 DiffScenarioAction::ApplyFanProfiles { .. } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_fan_profiles_written.is_some_and(|n| n > 0)
-                            && obs.applied_fan_profile_count > 0
+                        let write_ok = if is_idem_replay {
+                            plane.step_fan_profiles_written.is_none()
+                        } else {
+                            plane.step_fan_profiles_written.is_some_and(|n| n > 0)
+                        };
+                        write_ok && obs.applied_fan_profile_count > 0
                     }
                     ActionOutcome::Rejected(_) => plane.step_fan_profiles_written.is_none(),
                     _ => false,
@@ -1038,16 +1112,24 @@ fn execute_m16_candidate(
                     pl4_w,
                 } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_tdp_limits_written == Some((*pl1_w, *pl2_w, *pl4_w))
-                            && obs.applied_tdp_limits_w == Some((*pl1_w, *pl2_w, *pl4_w))
+                        let write_ok = if is_idem_replay {
+                            plane.step_tdp_limits_written.is_none()
+                        } else {
+                            plane.step_tdp_limits_written == Some((*pl1_w, *pl2_w, *pl4_w))
+                        };
+                        write_ok && obs.applied_tdp_limits_w == Some((*pl1_w, *pl2_w, *pl4_w))
                     }
                     ActionOutcome::Rejected(_) => plane.step_tdp_limits_written.is_none(),
                     _ => false,
                 },
                 DiffScenarioAction::SetNvidiaPowerOffset { offset_watts } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_ctgp_offset_written == Some(*offset_watts)
-                            && obs.applied_ctgp_offset_w == Some(*offset_watts)
+                        let write_ok = if is_idem_replay {
+                            plane.step_ctgp_offset_written.is_none()
+                        } else {
+                            plane.step_ctgp_offset_written == Some(*offset_watts)
+                        };
+                        write_ok && obs.applied_ctgp_offset_w == Some(*offset_watts)
                     }
                     ActionOutcome::Rejected(_) => plane.step_ctgp_offset_written.is_none(),
                     _ => false,
@@ -1184,6 +1266,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
 
                 for seq in 0..ops {
                     clk.advance_awake(Duration::from_millis(1));
+                    clk.advance_boot(Duration::from_millis(1));
                     let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
                     let mut profile_id = String::with_capacity(profile_prefix.len() + 20);
                     profile_id.push_str(&profile_prefix);

@@ -306,27 +306,26 @@ class CausalVmRestoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             sock_path = Path(td) / "qmp.sock"
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(sock_path))
-            srv.listen(1)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
 
-            def serve() -> None:
-                conn, _ = srv.accept()
-                with conn:
-                    conn.sendall(b'{"QMP":{"version":{}}}\n')
-                    _ = conn.recv(4096)
-                    conn.sendall(b'{"error":{"class":"GenericError","desc":"boom"}}\n')
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'{"error":{"class":"GenericError","desc":"boom"}}\n')
 
-            t = threading.Thread(target=serve, daemon=True)
-            t.start()
-            qmp_state: dict = {}
-            lock = threading.Lock()
-            stop_ev = threading.Event()
-            try:
-                RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
-            finally:
-                t.join(timeout=2.0)
-                srv.close()
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
             self.assertIn("boom", str(qmp_state.get("error")))
 
     def test_check_dmesg_and_serial_tail_rejects_post_dmesg_panic(self) -> None:
@@ -373,6 +372,47 @@ class CausalVmRestoreTests(unittest.TestCase):
         rep_ov["causal_windows"]["deadman_c03_timeout"]["end_event_idx"] = 15
         with self.assertRaisesRegex(RuntimeError, "overlapping/non-monotonic causal window"):
             RUNNER.verify_causal_vm_restore(base, guest_report=rep_ov)
+
+    def test_resolve_qemu_explicit_missing_fails_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "explicit --qemu"):
+            RUNNER.resolve_qemu("/nonexistent/path/to/qemu-system-x86_64")
+
+    def test_qmp_watcher_rejects_non_dict_json(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'null\n')
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
+            self.assertIn("non-object JSON", str(qmp_state.get("error")))
+
+    def test_run_driver_in_vm_rejects_non_positive_timeout(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(kver="6.12.0-arch1-1", timeout=0)
+        with self.assertRaisesRegex(ValueError, "timeout must be > 0"):
+            RUNNER.run_driver_in_vm(args)
 
 
 if __name__ == "__main__":
