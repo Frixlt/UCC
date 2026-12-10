@@ -881,6 +881,16 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
     {
         let rig = build_rig(true);
         let facade = rig.backend.facade();
+        let wait_caller_started = |started: &AtomicBool, gate: &Gate, label: &str| {
+            for _ in 0..500 {
+                if started.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            gate.release();
+            panic!("{label} thread failed to start within timeout");
+        };
 
         // C1: Line 917 (inner epoch mismatch after outer check passed).
         facade.state_store().commit_transition(|st| {
@@ -900,7 +910,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         gate.wait_until_entered();
         let facade_c = Arc::clone(facade);
         let epoch_c = Arc::clone(&epoch);
+        let caller_started = Arc::new(AtomicBool::new(false));
+        let caller_started_c = Arc::clone(&caller_started);
         let caller = std::thread::spawn(move || {
+            caller_started_c.store(true, Ordering::Release);
             facade_c.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
                 PROFILE_ID_OFFICE,
@@ -908,6 +921,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
                 Some((epoch_c.as_ref(), 10)),
             )
         });
+        wait_caller_started(&caller_started, &gate, "C1 caller");
         std::thread::sleep(Duration::from_millis(25));
         gate.release();
         holder.join().unwrap();
@@ -936,7 +950,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         });
         gate2.wait_until_entered();
         let facade_c2 = Arc::clone(facade);
+        let caller2_started = Arc::new(AtomicBool::new(false));
+        let caller2_started_c = Arc::clone(&caller2_started);
         let caller2 = std::thread::spawn(move || {
+            caller2_started_c.store(true, Ordering::Release);
             facade_c2.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
                 PROFILE_ID_OFFICE,
@@ -944,6 +961,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
                 None,
             )
         });
+        wait_caller_started(&caller2_started, &gate2, "C2 caller");
         std::thread::sleep(Duration::from_millis(25));
         gate2.release();
         holder2.join().unwrap();
@@ -964,7 +982,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         gate3.wait_until_entered();
         let facade_c3 = Arc::clone(facade);
         let epoch_c3 = Arc::clone(&epoch3);
+        let caller3_started = Arc::new(AtomicBool::new(false));
+        let caller3_started_c = Arc::clone(&caller3_started);
         let caller3 = std::thread::spawn(move || {
+            caller3_started_c.store(true, Ordering::Release);
             facade_c3.sync_committed_base_profile_at_epoch_with_emission(
                 PROFILE_ID_QUIET,
                 false,
@@ -972,6 +993,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
                 Some((epoch_c3.as_ref(), 20)),
             )
         });
+        wait_caller_started(&caller3_started, &gate3, "C3 caller");
         std::thread::sleep(Duration::from_millis(25));
         gate3.release();
         holder3.join().unwrap();

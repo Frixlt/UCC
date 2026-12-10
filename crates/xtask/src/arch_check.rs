@@ -763,7 +763,12 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
                                 violations.push(format!("{rel_src}: {err}"));
                             }
                         }
-                        Ok(_) => {}
+                        Ok(Some(_)) => {
+                            violations.push(format!(
+                                "{rel_src}: expected directory, found non-directory"
+                            ));
+                        }
+                        Ok(None) => {}
                         Err(err) => violations.push(format!("{rel_src}: {err}")),
                     }
                 }
@@ -1034,8 +1039,12 @@ const MAX_CFG_DEPTH: usize = 64;
 fn collect_local_real_clock_vars(
     code: &str,
     real_clock_names: &std::collections::BTreeSet<String>,
-) -> std::collections::BTreeSet<String> {
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
     let mut vars = std::collections::BTreeSet::new();
+    let mut ref_vars = std::collections::BTreeSet::new();
     let bytes = code.as_bytes();
     let mut i = 0usize;
     while let Some(rel) = code[i..].find("let") {
@@ -1101,6 +1110,7 @@ fn collect_local_real_clock_vars(
             rhs_end += 1;
         }
         let mut rhs = code[eq_pos + 1..rhs_end].trim();
+        let mut is_ref = false;
         loop {
             let prev = rhs;
             rhs = rhs.trim();
@@ -1108,6 +1118,7 @@ fn collect_local_real_clock_vars(
                 rhs = rhs[1..rhs.len() - 1].trim();
             }
             if let Some(rest) = rhs.strip_prefix('&') {
+                is_ref = true;
                 rhs = rest.trim();
                 if let Some(mrest) = rhs.strip_prefix("mut") {
                     if mrest.is_empty()
@@ -1122,17 +1133,22 @@ fn collect_local_real_clock_vars(
             }
         }
         // Check if RHS is a path (e.g. `RealClock` or `ucc_hardware::traits::RealClock`)
-        // whose final segment is in `real_clock_names` (excludes `Arc::new(RealClock)` and `RealClock::monotonic_now()`).
+        // whose final segment is in `real_clock_names` or a previously bound local RealClock var
+        // (excludes `Arc::new(RealClock)` and `RealClock::monotonic_now()`).
         let compact: String = rhs.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         if !compact.is_empty() && compact.bytes().all(|b| is_ident_continue(b) || b == b':') {
             if let Some(last_seg) = compact.rsplit("::").next() {
-                if real_clock_names.contains(last_seg) {
+                if real_clock_names.contains(last_seg) || vars.contains(last_seg) {
+                    let propagates_ref = is_ref || ref_vars.contains(last_seg);
                     vars.insert(var_name.to_string());
+                    if propagates_ref {
+                        ref_vars.insert(var_name.to_string());
+                    }
                 }
             }
         }
     }
-    vars
+    (vars, ref_vars)
 }
 
 fn scan_rust_source_for_direct_real_clock(
@@ -1198,7 +1214,7 @@ fn scan_rust_source_for_direct_real_clock(
         }
     };
 
-    let local_vars = collect_local_real_clock_vars(code, real_clock_names);
+    let (local_vars, local_ref_vars) = collect_local_real_clock_vars(code, real_clock_names);
     let mut effective_real_clocks = real_clock_names.clone();
     effective_real_clocks.extend(local_vars);
 
@@ -1243,6 +1259,9 @@ fn scan_rust_source_for_direct_real_clock(
                 cursor += 1;
                 while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                     cursor += 1;
+                }
+                if code[cursor..].starts_with("r#") {
+                    cursor += 2;
                 }
                 if code[cursor..].starts_with("now") {
                     let after_now = cursor + "now".len();
@@ -1294,6 +1313,9 @@ fn scan_rust_source_for_direct_real_clock(
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
+            if code[cursor..].starts_with("r#") {
+                cursor += 2;
+            }
             if !code[cursor..].starts_with("now") {
                 continue;
             }
@@ -1328,11 +1350,15 @@ fn scan_rust_source_for_direct_real_clock(
             let arg_slice = &code[open_paren + 1..close_idx];
             let trimmed_arg =
                 arg_slice.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '(');
-            if trimmed_arg.starts_with('&')
+            let is_ref_arg = trimmed_arg.starts_with('&')
                 && effective_real_clocks
                     .iter()
-                    .any(|rc| code_contains_ident(arg_slice, rc))
-            {
+                    .any(|rc| code_contains_ident(arg_slice, rc));
+            let is_local_ref_arg = !trimmed_arg.starts_with('&')
+                && local_ref_vars
+                    .iter()
+                    .any(|rv| code_contains_ident(arg_slice, rv));
+            if is_ref_arg || is_local_ref_arg {
                 let start_line = byte_offset_to_line(pos);
                 let end_line = byte_offset_to_line(close_idx);
                 record_violation(start_line, end_line);
@@ -3348,8 +3374,26 @@ fn expand_workspace_member_pattern_inner(
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
             let manifest = base.join("Cargo.toml");
-            if check_file_not_symlink(&manifest)? {
-                out.push(base.to_path_buf());
+            match fs::symlink_metadata(&manifest) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!("symlink is forbidden: {}", manifest.display()));
+                }
+                Ok(m) if m.is_file() => {
+                    out.push(base.to_path_buf());
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "non-regular file is forbidden: {}",
+                        manifest.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "symlink_metadata failed for {}: {e}",
+                        manifest.display()
+                    ));
+                }
             }
         }
         return Ok(());
@@ -3511,8 +3555,24 @@ fn split_toml_inline_commas(s: &str) -> Vec<&str> {
 /// paths and globs) as well as all recursively walked `tools/**/Cargo.toml` directories.
 pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
     let tools_dir = repo_root.join("tools");
-    if !check_dir_not_symlink(&tools_dir)? {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&tools_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("symlink is forbidden: {}", tools_dir.display()));
+        }
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "expected directory at {}, found non-directory",
+                tools_dir.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "symlink_metadata failed for {}: {e}",
+                tools_dir.display()
+            ));
+        }
     }
     let mut dirs = Vec::new();
     collect_tools_manifest_dirs(&tools_dir, &mut dirs)?;

@@ -1801,21 +1801,28 @@ fn r2_f1_f2_f3_rejects_fifo_build_rs_non_utf8_preload_collision_and_glob_entry()
 fn r2_01_02_clock_hygiene_rejects_string_literal_marker_multiline_and_method_realclock() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();
+    seed_all_clock_targets_clean(root);
 
-    // R2-01: string literal containing allow marker must NOT suppress RealClock in core or uccd
+    // R2-01 / R2-F5: string literal containing exact `// CLOCK_HYGIENE: RealClock adapter`
+    // must NOT suppress RealClock in core or uccd
     write_file(
         root,
         "crates/ucc-daemon-core/src/core_bypass.rs",
-        "pub fn bypass() {\n    let _ = \"CLOCK_HYGIENE: RealClock adapter\";\n    let _ = ucc_hardware::traits::RealClock;\n}\n",
+        "pub fn bypass() {\n    let _ = \"// CLOCK_HYGIENE: RealClock adapter\";\n    let _ = ucc_hardware::traits::RealClock;\n}\n",
     );
     // R2-02: multiline Clock::now(&RealClock) and method-call RealClock.now() in uccd
     write_file(
         root,
         "crates/uccd/src/multiline_and_method.rs",
-        "use ucc_hardware::traits::{Clock, RealClock};\npub fn a() {\n    let _ = Clock::now(\n        &RealClock,\n    );\n}\npub fn b() {\n    let _ = \"CLOCK_HYGIENE: RealClock adapter\";\n    let _ = RealClock.now();\n}\n",
+        "use ucc_hardware::traits::{Clock, RealClock};\npub fn a() {\n    let _ = Clock::now(\n        &RealClock,\n    );\n}\npub fn b() {\n    let _ = \"// CLOCK_HYGIENE: RealClock adapter\";\n    let _ = RealClock.now();\n}\n",
     );
 
     let res = check_clock_hygiene(root);
+    assert!(
+        res.error.is_none(),
+        "CLOCK_HYGIENE scan must not error: {:?}",
+        res.error
+    );
     assert!(
         !res.passed,
         "CLOCK_HYGIENE must fail on R2-01 and R2-02 bypasses"
@@ -1962,5 +1969,81 @@ fn r2_003_no_sim_deps_discovers_root_package_in_non_virtual_tools_manifest() {
                 .iter()
                 .any(|v| v.crate_name == "ucc-root-sim-tool"),
         "root [package] in tools/Cargo.toml must be forbidden in prod Cargo.lock, got {rep:?}"
+    );
+}
+
+#[test]
+fn r2_f1_no_sim_deps_fails_closed_when_tools_is_regular_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    write_file(root, "tools", "not a directory\n");
+    write_file(root, "Cargo.lock", "version = 4\n");
+    let rep = check_no_sim_deps_in_prod_lock(root);
+    assert!(
+        !rep.passed && rep.error.is_some(),
+        "regular file replacing tools/ must fail closed, got {rep:?}"
+    );
+}
+
+#[test]
+fn r2_f2_f3_clock_hygiene_rejects_local_ref_ufcs_and_raw_ident_now() {
+    let cases = [
+        (
+            "local_ref_ufcs",
+            "crates/uccd/src/local_ref.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let r = &RealClock; let _ = Clock::now(r); }\n",
+        ),
+        (
+            "local_ref_qualified_ufcs",
+            "crates/uccd/src/local_ref_qual.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let r = &RealClock; let _ = <RealClock as Clock>::now(r); }\n",
+        ),
+        (
+            "transitive_local_ref_ufcs",
+            "crates/uccd/src/transitive_ref.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let c = RealClock; let r = &c; let _ = Clock::now(r); }\n",
+        ),
+        (
+            "raw_ident_method_now",
+            "crates/uccd/src/raw_method.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = RealClock.r#now(); }\n",
+        ),
+        (
+            "raw_ident_ufcs_now",
+            "crates/uccd/src/raw_ufcs.rs",
+            "use ucc_hardware::traits::{Clock, RealClock};\npub fn f() { let _ = Clock::r#now(&RealClock); }\n",
+        ),
+    ];
+    for (label, rel_path, src) in cases {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(root, rel_path, src);
+        let rep = check_clock_hygiene(root);
+        assert!(
+            rep.error.is_none(),
+            "case `{label}` must not error: {:?}",
+            rep.error
+        );
+        assert!(
+            !rep.passed && !rep.violations.is_empty(),
+            "case `{label}` must be rejected by CLOCK_HYGIENE, got {rep:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_f4_no_hardcoded_o_nofollow_fails_closed_when_crate_src_is_regular_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    write_file(root, "crates/ucc-fake/src", "not a directory\n");
+    let rep = check_no_hardcoded_o_nofollow_octal(root);
+    assert!(
+        !rep.passed
+            && rep
+                .violations
+                .iter()
+                .any(|v| v.contains("crates/ucc-fake/src") && v.contains("non-directory")),
+        "regular file replacing crates/<crate>/src must fail closed, got {rep:?}"
     );
 }

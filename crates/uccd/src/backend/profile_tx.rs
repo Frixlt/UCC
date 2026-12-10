@@ -3598,13 +3598,16 @@ impl LiveUccdBackend {
         let cpu_overlay_pending =
             *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, side_effect_mode));
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
-            if (force_apply || effective_changed_for_side_effects || pd_changed)
-                && !self.write_aborted_by_shutdown()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-                && lifecycle_allows()
-                && !self.facade.is_profile_journal_blocked()
-            {
+            if force_apply || effective_changed_for_side_effects || pd_changed {
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !lifecycle_allows()
+                    || self.facade.is_profile_journal_blocked()
+                {
+                    *self.lock_mutex(&self.last_power_device_revision) = None;
+                    return applied_profile_now;
+                }
                 self.power_devices.apply(side_effect_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
                 if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
