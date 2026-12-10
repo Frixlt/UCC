@@ -353,14 +353,14 @@ class CausalVmRestoreTests(unittest.TestCase):
         too_few = _baseline_events()
         last_c6 = max(i for i, e in enumerate(too_few) if e == _ev("W", "07C6", "0000"))
         del too_few[last_c6 : last_c6 + 2]
-        with self.assertRaisesRegex(RuntimeError, "4..=6|4\.\.=6|restore"):
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
             RUNNER.verify_causal_vm_restore(too_few)
 
         # Append 3 extra restore pairs so 7 restore pairs exist (> 6).
         too_many = _baseline_events()
         for _ in range(3):
             too_many.extend([_ev("W", "07C6", "0000"), _ev("W", "0751", "0000")])
-        with self.assertRaisesRegex(RuntimeError, "4..=6|4\.\.=6|restore"):
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
             RUNNER.verify_causal_vm_restore(too_many)
 
         base = _baseline_events()
