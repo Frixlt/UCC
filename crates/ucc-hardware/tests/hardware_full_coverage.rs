@@ -419,7 +419,8 @@ fn traits_retry_eintr_bounded_handles_retries_and_exhaustion() {
 #[cfg(unix)]
 #[test]
 fn traits_real_process_runner_validation_capture_non_utf8_and_output_cap() {
-    let runner = RealProcessRunner;
+    let runner =
+        RealProcessRunner::with_allowlist(&["/bin/sh", "/nonexistent/ucc_missing_binary_9999"]);
 
     // Relative program path rejected with InvalidInput
     let err = runner
@@ -470,7 +471,7 @@ fn traits_real_process_runner_validation_capture_non_utf8_and_output_cap() {
 #[cfg(unix)]
 #[test]
 fn traits_real_process_runner_times_out_and_kills_child_tree() {
-    let runner = RealProcessRunner;
+    let runner = RealProcessRunner::with_allowlist(&["/bin/sleep"]);
     let err = runner
         .run("/bin/sleep", &["15"])
         .expect_err("sleep 15 must time out at 5s");
@@ -480,7 +481,7 @@ fn traits_real_process_runner_times_out_and_kills_child_tree() {
 #[cfg(unix)]
 #[test]
 fn traits_real_process_runner_times_out_when_grandchild_holds_pipe_open() {
-    let runner = RealProcessRunner;
+    let runner = RealProcessRunner::with_allowlist(&["/bin/sh"]);
     // Parent /bin/sh exits immediately (status.is_some()), while background sleep holds stdout open
     let err = runner
         .run("/bin/sh", &["-c", "sleep 15 &"])
@@ -1089,11 +1090,18 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     assert!(!backend.is_deadman_lease_claimed());
     transport.set_heartbeat_fault(None);
 
-    // 3. write_tcc_reg_compat: EACCES triggers claim + retry; retry PermissionDenied invalidates lease
+    // 3. write_tcc_reg_compat: EACCES triggers claim + retry; retry PermissionDenied preserves lease,
+    //    while retry ESTALE invalidates it.
     transport.set_reg(uwcc_ec_reg::TCC_OFFSET_C, 10);
     transport.queue_write_faults(
         uwcc_ec_reg::TCC_OFFSET_C,
         vec![Some(FaultKind::Eacces), Some(FaultKind::PermissionDeniedIo)],
+    );
+    assert!(backend.clear_tcc_override().is_err());
+    assert!(backend.is_deadman_lease_claimed());
+    transport.queue_write_faults(
+        uwcc_ec_reg::TCC_OFFSET_C,
+        vec![Some(FaultKind::Eacces), Some(FaultKind::Estale)],
     );
     assert!(backend.clear_tcc_override().is_err());
     assert!(!backend.is_deadman_lease_claimed());
