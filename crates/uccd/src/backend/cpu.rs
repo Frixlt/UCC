@@ -1101,7 +1101,7 @@ impl LiveUccdBackend {
     pub fn validate_and_reapply_cpu_once(&self) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || self.is_vendor_unsupported()
             || ucc_config::is_read_only_preview()
@@ -1114,7 +1114,7 @@ impl LiveUccdBackend {
         };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return;
@@ -1267,7 +1267,7 @@ impl LiveUccdBackend {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
                 || self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
                 || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0

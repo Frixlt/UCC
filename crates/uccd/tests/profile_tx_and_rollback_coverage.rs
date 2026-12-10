@@ -2621,4 +2621,78 @@ fn ucc_05_and_ucc_23_journal_commit_waits_for_fan_device_and_blocks_confirmed_on
 
         let _ = std::fs::remove_dir(&bak_path);
     }
+
+    // Part D (UCC-23 / R4-P2 #4): Exercise the real `Err(err) if err.is_durability_uncertain()`
+    // branch in Phase 3 (`PersistOutcome::AppliedButDurabilityUnknown`): must never publish
+    // ConfirmedApplied, must NOT roll back already-applied hardware, and must block subsequent
+    // profile mutations via `is_profile_journal_blocked()`.
+    {
+        let rig = build_rig(true);
+
+        let mut prof_a = default_office_profile();
+        prof_a.id = "ucc23-tdp-a".into();
+        prof_a.name = "UCC23 TDP A".into();
+        prof_a.odm_power_limits = vec![30, 50, 70];
+        let prof_a_json = serde_json::to_string(&prof_a).expect("serialize prof_a");
+        assert!(rig.backend.save_custom_profile(&prof_a_json));
+
+        let mut prof_b = default_office_profile();
+        prof_b.id = "ucc23-tdp-b".into();
+        prof_b.name = "UCC23 TDP B".into();
+        prof_b.odm_power_limits = vec![50, 70, 90];
+        let prof_b_json = serde_json::to_string(&prof_b).expect("serialize prof_b");
+        assert!(rig.backend.save_custom_profile(&prof_b_json));
+
+        assert!(rig.backend.set_active_profile(&prof_a.id));
+        assert_eq!(rig.platform.read_tdp(0).ok(), Some(30));
+
+        // Inject a post-rename `ConfigError::DurabilityUncertain` from `save_with_gate`.
+        rig.backend
+            .inject_next_settings_durability_uncertain_for_test();
+        assert!(!rig.backend.set_active_profile(&prof_b.id));
+
+        // Hardware applied in Phase 2 MUST NOT be rolled back when durability is uncertain.
+        assert_eq!(
+            rig.platform.read_tdp(0).ok(),
+            Some(50),
+            "DurabilityUncertain after atomic replace must NOT roll back already-applied hardware"
+        );
+        assert_eq!(rig.platform.read_tdp(1).ok(), Some(70));
+        assert_eq!(rig.platform.read_tdp(2).ok(), Some(90));
+
+        // Durability-unknown fence must be latched and block subsequent mutations.
+        assert!(rig.backend.facade().is_profile_journal_blocked());
+        assert!(
+            rig.backend
+                .facade()
+                .state_store()
+                .load()
+                .applied
+                .durability_unknown
+        );
+
+        let replay = rig
+            .backend
+            .tx_journal()
+            .replay_and_recover()
+            .expect("replay journal after DurabilityUncertain");
+        let tx_id = replay.max_tx_id;
+        assert!(replay.unresolved_tx_ids.contains(&tx_id));
+        for res in ["profile:active", "profile:settings", "profile:fan_device"] {
+            let state = latest_resource_state(&replay.valid_entries, tx_id, res);
+            assert_ne!(
+                state,
+                Some(WriteState::ConfirmedApplied),
+                "DurabilityUncertain must never publish ConfirmedApplied for {res}"
+            );
+            assert_eq!(state, Some(WriteState::OutcomeUnknown));
+        }
+
+        // Follow-up mutations must remain blocked and must not modify hardware.
+        assert!(
+            !rig.backend.set_active_profile(&prof_a.id),
+            "subsequent mutations must be blocked while is_profile_journal_blocked() is true"
+        );
+        assert_eq!(rig.platform.read_tdp(0).ok(), Some(50));
+    }
 }

@@ -361,6 +361,7 @@ struct FacadeAtomics {
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
     dbus_watcher_state: AtomicU8,
+    dbus_watcher_epoch: AtomicU64,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -482,6 +483,7 @@ impl UccdFacade {
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
                 dbus_watcher_state: AtomicU8::new(DbusWatcherState::Unattached as u8),
+                dbus_watcher_epoch: AtomicU64::new(0),
             },
         }
     }
@@ -590,11 +592,22 @@ impl UccdFacade {
         }
     }
 
-    /// Updates the D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
+    /// Updates the D-Bus `NameOwnerChanged` watcher state (`UCC-27`, `R7`).
     pub fn set_dbus_watcher_state(&self, state: DbusWatcherState) {
-        self.atomics
+        let prev = self
+            .atomics
             .dbus_watcher_state
-            .store(state as u8, Ordering::SeqCst);
+            .swap(state as u8, Ordering::SeqCst);
+        if prev != state as u8
+            || matches!(
+                state,
+                DbusWatcherState::Degraded | DbusWatcherState::Healthy
+            )
+        {
+            self.atomics
+                .dbus_watcher_epoch
+                .fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
@@ -603,11 +616,35 @@ impl UccdFacade {
         DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::Acquire))
     }
 
+    /// Returns the current D-Bus watcher state paired with its monotonic transition epoch (`R7`).
+    #[must_use]
+    pub fn dbus_watcher_state_and_epoch(&self) -> (DbusWatcherState, u64) {
+        let epoch = self.atomics.dbus_watcher_epoch.load(Ordering::SeqCst);
+        let state =
+            DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::SeqCst));
+        let epoch_after = self.atomics.dbus_watcher_epoch.load(Ordering::SeqCst);
+        if epoch_after != epoch {
+            let state_after =
+                DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::SeqCst));
+            (state_after, epoch_after)
+        } else {
+            (state, epoch)
+        }
+    }
+
+    /// Returns `Some(epoch)` when D-Bus `SessionBound` leases may be admitted (`Healthy` or
+    /// `Unattached`), or `None` (fail-closed) while the D-Bus watcher is `Degraded` (`R7`).
+    #[must_use]
+    pub fn is_dbus_session_lease_admitted_with_epoch(&self) -> Option<u64> {
+        let (state, epoch) = self.dbus_watcher_state_and_epoch();
+        (!matches!(state, DbusWatcherState::Degraded)).then_some(epoch)
+    }
+
     /// Returns `true` when D-Bus `SessionBound` leases may be admitted (`Healthy` or `Unattached`).
     /// Returns `false` (fail-closed) while the D-Bus watcher is `Degraded` (`UCC-27`).
     #[must_use]
     pub fn is_dbus_session_lease_admitted(&self) -> bool {
-        !matches!(self.dbus_watcher_state(), DbusWatcherState::Degraded)
+        self.is_dbus_session_lease_admitted_with_epoch().is_some()
     }
 
     /// Returns deduplicated D-Bus unique names (`:1.x`) currently holding active `SessionBound`
@@ -656,7 +693,8 @@ impl UccdFacade {
     }
 
     /// Returns `true` when internal system-resume reconciliation may re-apply hardware state
-    /// (`allows_mutation()` or `LifecycleState::Resuming` while not fenced/revoking) (`W3-R2 P1-1`).
+    /// (`allows_mutation()` or `LifecycleState::Resuming` while not fenced/revoking and without an
+    /// active P0 safety latch) (`W3-R2 P1-1`, `R5`).
     #[must_use]
     pub fn allows_resume_reconcile(&self) -> bool {
         let snap = self.state_store.load();
@@ -669,7 +707,60 @@ impl UccdFacade {
         ) && !matches!(
             self.arbiter.ownership(),
             ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
-        )
+        ) && !self.arbiter.p0_latch_active()
+    }
+
+    /// Returns `Some(epoch)` strictly when resume reconciliation is permitted AND hardware
+    /// ownership is actively `Claimed` without an active P0 safety latch (`R5`).
+    #[must_use]
+    pub fn allows_claimed_resume_reconcile(&self) -> Option<u64> {
+        if !self.allows_resume_reconcile() {
+            return None;
+        }
+        let (ownership, epoch) = self.arbiter.ownership_and_epoch();
+        if matches!(ownership, ucc_contracts::OwnershipState::Claimed(_))
+            && !self.arbiter.p0_latch_active()
+        {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when runtime mutation is permitted given whether hardware has already been
+    /// activated (`R5`): once startup activation has transitioned out of `Starting`, requires
+    /// `Running` + `Claimed` + `!p0_latch_active()`.
+    #[must_use]
+    pub fn allows_runtime_mutation(&self, hardware_activated: bool) -> bool {
+        if !self.allows_mutation() {
+            return false;
+        }
+        if hardware_activated
+            && self.state_store.load().observed.lifecycle != ucc_contracts::LifecycleState::Starting
+        {
+            self.allows_claimed_runtime_mutation().is_some()
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` when resume reconciliation is permitted given whether hardware has already
+    /// been activated (`R5`): outside `Starting`/`Resuming`, requires `allows_claimed_resume_reconcile()`.
+    #[must_use]
+    pub fn allows_runtime_resume_reconcile(&self, hardware_activated: bool) -> bool {
+        if !self.allows_resume_reconcile() {
+            return false;
+        }
+        if hardware_activated
+            && !matches!(
+                self.state_store.load().observed.lifecycle,
+                ucc_contracts::LifecycleState::Starting | ucc_contracts::LifecycleState::Resuming
+            )
+        {
+            self.allows_claimed_resume_reconcile().is_some()
+        } else {
+            true
+        }
     }
 
     /// Parses, authorizes, and wraps an `ExecuteActionJSON` request into an `ActionEnvelope`.
@@ -1484,10 +1575,27 @@ impl UccdFacade {
         deg > rec
     }
 
-    /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
-    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`).
+    /// Attempts to transition `Starting -> Running` and claim hardware ownership,
+    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`, `R6-P1`).
+    ///
+    /// `Resuming -> Running` is strictly rejected here and must use [`Self::try_mark_running_from_resume`].
     pub fn try_mark_running(&self, degraded: bool) -> bool {
+        if self.state_store.load().observed.lifecycle == ucc_contracts::LifecycleState::Resuming {
+            tracing::warn!(
+                "UccdFacade::try_mark_running rejected Resuming -> Running transition; use try_mark_running_from_resume"
+            );
+            return false;
+        }
         self.try_mark_running_with(degraded, "mark_running", || {
+            if self.state_store.load().observed.lifecycle == ucc_contracts::LifecycleState::Resuming
+            {
+                return Err(
+                    ucc_daemon_core::lifecycle::LifecycleError::InvalidTransition {
+                        from: ucc_contracts::LifecycleState::Resuming,
+                        to: ucc_contracts::LifecycleState::Running,
+                    },
+                );
+            }
             self.lifecycle.mark_running(degraded)
         })
     }

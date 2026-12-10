@@ -5943,3 +5943,164 @@ fn ucc_27_degraded_dbus_watcher_rejects_and_revokes_session_bound_leases() {
         "Named Pipe SessionBound leases must survive D-Bus fail-closed revocation"
     );
 }
+
+#[test]
+fn r5_allows_resume_reconcile_blocks_p0_latch_and_post_activation_free() {
+    use ucc_contracts::OwnershipState;
+    use uccd::backend::MutationGatePolicy;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+    assert!(backend.was_hardware_activated());
+
+    let facade = backend.facade();
+    assert!(facade.allows_resume_reconcile());
+    assert!(facade.allows_claimed_resume_reconcile().is_some());
+    assert!(facade.allows_runtime_mutation(true));
+    assert!(facade.allows_runtime_resume_reconcile(true));
+    assert!(backend
+        .check_mutation_gate(MutationGatePolicy::PreLock)
+        .is_ok());
+
+    // Post-activation Free ownership must fail closed for runtime mutations and resume reconcile.
+    let (own_free, _) = facade.arbiter().release_ownership(OwnershipState::Free);
+    assert_eq!(own_free, OwnershipState::Free);
+    assert!(facade.allows_claimed_runtime_mutation().is_none());
+    assert!(facade.allows_claimed_resume_reconcile().is_none());
+    assert!(!facade.allows_runtime_mutation(true));
+    assert!(!facade.allows_runtime_resume_reconcile(true));
+    assert!(backend
+        .check_mutation_gate(MutationGatePolicy::PreLock)
+        .is_err());
+    assert!(backend
+        .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+        .is_err());
+
+    // Active P0 safety latch must block allows_resume_reconcile() even if ownership is Free.
+    let _ = facade.arbiter().engage_p0_fence(OwnershipState::Fenced(0));
+    let _ = facade.arbiter().release_ownership(OwnershipState::Free);
+    assert!(facade.arbiter().p0_latch_active());
+    assert!(!facade.allows_resume_reconcile());
+    assert!(facade.allows_claimed_resume_reconcile().is_none());
+    assert!(!facade.allows_runtime_resume_reconcile(false));
+    assert!(!facade.allows_runtime_resume_reconcile(true));
+}
+
+#[test]
+fn r6_try_mark_running_rejects_resuming_to_running_transition() {
+    use ucc_daemon_core::lifecycle::ResumeSafetyCheck;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    backend.on_system_suspend();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Suspended
+    );
+
+    backend.facade().mark_resuming();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Resuming
+    );
+
+    assert!(
+        !backend.facade().try_mark_running(false),
+        "try_mark_running(false) must reject Resuming -> Running"
+    );
+    assert!(
+        !backend.facade().try_mark_running(true),
+        "try_mark_running(true) must reject Resuming -> Running"
+    );
+    backend.mark_startup_degraded(true);
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Resuming,
+        "mark_startup_degraded must not transition Resuming -> Running"
+    );
+
+    assert!(
+        backend
+            .facade()
+            .try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true,),
+        "try_mark_running_from_resume must remain the sole Resuming -> Running path"
+    );
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Running
+    );
+}
+
+#[test]
+fn r7_dbus_watcher_epoch_aba_protection_and_power_request_degraded_gate() {
+    use uccd::backend::DbusWatcherState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+    let (st1, ep1) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st1, DbusWatcherState::Healthy);
+    assert!(ep1 > 0);
+    assert_eq!(
+        backend.is_dbus_session_lease_admitted_with_epoch(),
+        Some(ep1)
+    );
+
+    // Transition Healthy -> Degraded: epoch advances and admission fails closed.
+    backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+    let (st_deg, ep_deg) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st_deg, DbusWatcherState::Degraded);
+    assert!(ep_deg > ep1);
+    assert_eq!(backend.is_dbus_session_lease_admitted_with_epoch(), None);
+
+    // While Degraded, D-Bus power request registration must fail closed while local succeeds.
+    assert!(
+        !backend.register_power_request_with_sender(":1.701", "aba-app", "render", "ac"),
+        "D-Bus power request must be rejected while watcher is Degraded"
+    );
+    assert!(
+        !backend
+            .active_dbus_session_owners()
+            .contains(&":1.701".to_string()),
+        "rejected D-Bus sender must not appear in active_dbus_session_owners"
+    );
+    assert!(
+        backend.register_power_request_with_sender("local", "local-app", "render", "ac"),
+        "non-D-Bus local power request must remain admitted while watcher is Degraded"
+    );
+
+    // Transition Degraded -> Healthy (ABA): epoch strictly advances beyond ep1 so in-flight
+    // post-commit checks detect the intervening Degraded window.
+    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+    let (st2, ep2) = backend.facade().dbus_watcher_state_and_epoch();
+    assert_eq!(st2, DbusWatcherState::Healthy);
+    assert!(ep2 > ep_deg);
+    assert_ne!(ep1, ep2);
+    assert_eq!(
+        backend.is_dbus_session_lease_admitted_with_epoch(),
+        Some(ep2)
+    );
+
+    // Re-registering once Healthy succeeds, and subsequent Degraded + fail-closed revoke clears it.
+    assert!(backend.register_power_request_with_sender(":1.701", "aba-app", "render", "ac"));
+    assert!(backend
+        .active_dbus_session_owners()
+        .contains(&":1.701".to_string()));
+    backend.set_dbus_watcher_state(DbusWatcherState::Degraded);
+    assert!(backend.revoke_all_dbus_session_leases_fail_closed());
+    assert!(
+        !backend
+            .active_dbus_session_owners()
+            .contains(&":1.701".to_string()),
+        "D-Bus power request must be revoked fail-closed on Degraded"
+    );
+    assert!(
+        !backend.register_power_request_with_sender(":1.701", "aba-app", "render", "ac"),
+        "D-Bus power request must stay rejected after Degraded revocation"
+    );
+}

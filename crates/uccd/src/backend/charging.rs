@@ -1437,7 +1437,7 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return false;
@@ -1450,12 +1450,12 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && field_seq.seq.load(Ordering::SeqCst) == my_seq
             {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
@@ -1628,7 +1628,7 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return false;
@@ -1642,12 +1642,12 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && field_seq.seq.load(Ordering::SeqCst) == my_seq
             {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
@@ -1804,6 +1804,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.facade.is_profile_journal_blocked()
+            || !self.allows_runtime_resume_reconcile()
         {
             return;
         }

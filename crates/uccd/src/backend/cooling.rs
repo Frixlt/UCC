@@ -1117,6 +1117,7 @@ impl LiveUccdBackend {
         }
         if recovered {
             self.notify_power_event();
+            self.wake_lightbar_worker();
         }
         if matches!(
             thermal_safety,
@@ -1151,7 +1152,8 @@ impl LiveUccdBackend {
             && !self.shutting_down.load(Ordering::SeqCst)
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && !self.is_ec_poisoned()
-            && self.facade.allows_mutation()
+            && !epoch_invalidated()
+            && self.allows_runtime_mutation()
             && thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
             && Self::cooling_cycle_confirms_deadman_renewal(
                 false,
@@ -1162,7 +1164,14 @@ impl LiveUccdBackend {
         {
             let heartbeat_failed = {
                 let _hb_guard = self.lock_mutex(&self.deadman_heartbeat_lock);
-                if let Some(owner_gen) = self.platform.deadman_owner_generation() {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || epoch_invalidated()
+                    || !self.allows_runtime_mutation()
+                {
+                    false
+                } else if let Some(owner_gen) = self.platform.deadman_owner_generation() {
                     let last_proof = self.platform.deadman_last_proof_cycle_seq();
                     let current = self
                         .deadman_cycle_seq
@@ -1243,7 +1252,8 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
-                    && (self.facade.allows_mutation()
+                    && !epoch_invalidated()
+                    && (self.allows_runtime_mutation()
                         || self.thermal_watchdog_fenced.load(Ordering::SeqCst))
                 {
                     let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
@@ -1457,8 +1467,22 @@ impl LiveUccdBackend {
 
     /// Re-applies active WC fan, pump, and RGB targets onto the controller queue (`M5.9`).
     pub fn replay_active_cooler_profile(&self) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.allows_runtime_mutation()
+        {
+            return;
+        }
         let active = self.read_rw(&self.active_profile).clone();
         let mut cooler = self.lock_mutex(&self.cooler_controller);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.allows_runtime_mutation()
+        {
+            return;
+        }
         self.apply_active_cooler_targets_locked(&mut cooler, &active);
     }
 
@@ -2694,7 +2718,11 @@ pub async fn run_water_cooler_ble_loop(
                     }
                 }
 
-                let packets = backend.drain_cooler_commands();
+                let packets = if backend.allows_runtime_mutation() {
+                    backend.drain_cooler_commands()
+                } else {
+                    Vec::new()
+                };
                 let mut failed = false;
                 let mut aborted = false;
                 if let Some(ref sess) = active_session {
@@ -2715,6 +2743,7 @@ pub async fn run_water_cooler_ble_loop(
                         }
                         if backend.cooler_suspending.load(Ordering::SeqCst)
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                            || !backend.allows_runtime_mutation()
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
@@ -2766,7 +2795,7 @@ pub async fn run_water_cooler_ble_loop(
         let sleep_dur = if had_activity || active_session.is_some() {
             backoff_idx = 0;
             let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
-            if active_session.is_some() {
+            if active_session.is_some() && backend.allows_runtime_mutation() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0 {
                     let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
