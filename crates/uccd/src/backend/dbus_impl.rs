@@ -1918,55 +1918,57 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(
-            HardwareDomain::SysfsDevice,
-            ArbiterPriority::P2Interactive,
-            || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
-                    return false;
-                };
-                let desc = profile_descriptor.trim();
-                if desc.is_empty() {
+        let paths = self.charging_profile_paths();
+        let domain = if paths.is_some() {
+            HardwareDomain::SysfsDevice
+        } else {
+            HardwareDomain::Ec
+        };
+        self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            let desc = profile_descriptor.trim();
+            if desc.is_empty() {
+                return false;
+            }
+            let Some((avail_path, current_path)) = paths else {
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLock)
+                    .is_err()
+                {
                     return false;
                 }
-                let Some((avail_path, current_path)) = self.charging_profile_paths() else {
-                    if self
-                        .check_mutation_gate(MutationGatePolicy::PreLock)
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    let avail = self.platform.charging_profiles_available();
-                    if !avail.iter().any(|p| p == desc) {
-                        return false;
-                    }
-                    let (inflight_prof, live_prof) =
-                        self.snapshot_platform_charging_profile_baseline(None);
-                    let Some(prev_hw) = inflight_prof.or(live_prof) else {
-                        return false;
-                    };
-                    return self.commit_platform_charging_profile(desc, &prev_hw);
-                };
-                let avail = self.read_whitespace_tokens(&avail_path);
+                let avail = self.platform.charging_profiles_available();
                 if !avail.iter().any(|p| p == desc) {
                     return false;
                 }
-                let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
-                    &current_path,
-                    super::charging::ChargingTokenKind::ChargingProfile,
-                    None,
-                );
+                let (inflight_prof, live_prof) =
+                    self.snapshot_platform_charging_profile_baseline(None);
                 let Some(prev_hw) = inflight_prof.or(live_prof) else {
                     return false;
                 };
-                self.commit_direct_charging_token(
-                    &current_path,
-                    super::charging::ChargingTokenKind::ChargingProfile,
-                    desc,
-                    &prev_hw,
-                )
-            },
-        )
+                return self.commit_platform_charging_profile(desc, &prev_hw);
+            };
+            let avail = self.read_whitespace_tokens(&avail_path);
+            if !avail.iter().any(|p| p == desc) {
+                return false;
+            }
+            let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
+                &current_path,
+                super::charging::ChargingTokenKind::ChargingProfile,
+                None,
+            );
+            let Some(prev_hw) = inflight_prof.or(live_prof) else {
+                return false;
+            };
+            self.commit_direct_charging_token(
+                &current_path,
+                super::charging::ChargingTokenKind::ChargingProfile,
+                desc,
+                &prev_hw,
+            )
+        })
         .unwrap_or(false)
     }
 
@@ -2255,98 +2257,99 @@ impl UccdBackend for LiveUccdBackend {
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
         self.check_mutation_gate(MutationGatePolicy::PreLock)
             .map_err(str::to_string)?;
-        self.run_arbited_write(
-            HardwareDomain::SysfsDevice,
-            ArbiterPriority::P2Interactive,
-            || {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return Err("Hardware control is unavailable".to_string());
-        };
         let path = self.discover_fn_lock_path();
-        if path.is_none() && !self.platform.is_available() {
-            return Err("Fn-Lock control is not supported on this device".to_string());
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .map_err(str::to_string)?;
-        if let Some(path) = path {
-            let prev_val = self
-                .sysfs
-                .read(&path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
-                .map_err(str::to_string)?;
-            self.sysfs
-                .write(&path, if status { "1" } else { "0" })
-                .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-            let persisted = self
-                .update_settings(|s| {
-                    s.fn_lock_enabled = Some(status);
-                    Some(())
-                })
-                .is_some();
-            if !persisted {
-                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.is_ec_poisoned()
-                {
-                    if let Some(prev) = prev_val {
-                        if let Err(err) = self.sysfs.write(&path, &prev) {
-                            tracing::warn!(
-                                path = %path.display(),
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back sysfs value"
-                            );
-                        }
-                    }
-                }
-                return Err("Failed to persist Fn-Lock status".to_string());
-            }
-            self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
+        let domain = if path.is_some() {
+            HardwareDomain::SysfsDevice
         } else {
-            let prev_val = self.platform.read_fn_lock().ok();
+            HardwareDomain::Ec
+        };
+        self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return Err("Hardware control is unavailable".to_string());
+            };
+            if path.is_none() && !self.platform.is_available() {
+                return Err("Fn-Lock control is not supported on this device".to_string());
+            }
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .map_err(str::to_string)?;
-            self.platform.set_fn_lock(status).map_err(|e| match e {
-                ucc_hardware::PlatformError::Unsupported(_) => {
-                    "Fn-Lock control is not supported on this device".to_string()
-                }
-                other => format!("Failed to write Fn-Lock status: {other}"),
-            })?;
-            let persisted = self
-                .update_settings(|s| {
-                    s.fn_lock_enabled = Some(status);
-                    Some(())
-                })
-                .is_some();
-            if !persisted {
-                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.is_ec_poisoned()
-                {
-                    if let Some(prev) = prev_val {
-                        if let Err(err) = self.platform.set_fn_lock(prev) {
-                            tracing::warn!(
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back platform fn_lock value"
-                            );
+            if let Some(path) = path {
+                let prev_val = self
+                    .sysfs
+                    .read(&path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .map_err(str::to_string)?;
+                self.sysfs
+                    .write(&path, if status { "1" } else { "0" })
+                    .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+                let persisted = self
+                    .update_settings(|s| {
+                        s.fn_lock_enabled = Some(status);
+                        Some(())
+                    })
+                    .is_some();
+                if !persisted {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
+                        if let Some(prev) = prev_val {
+                            if let Err(err) = self.sysfs.write(&path, &prev) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back sysfs value"
+                                );
+                            }
                         }
                     }
+                    return Err("Failed to persist Fn-Lock status".to_string());
                 }
-                return Err("Failed to persist Fn-Lock status".to_string());
+                self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
+            } else {
+                let prev_val = self.platform.read_fn_lock().ok();
+                self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .map_err(str::to_string)?;
+                self.platform.set_fn_lock(status).map_err(|e| match e {
+                    ucc_hardware::PlatformError::Unsupported(_) => {
+                        "Fn-Lock control is not supported on this device".to_string()
+                    }
+                    other => format!("Failed to write Fn-Lock status: {other}"),
+                })?;
+                let persisted = self
+                    .update_settings(|s| {
+                        s.fn_lock_enabled = Some(status);
+                        Some(())
+                    })
+                    .is_some();
+                if !persisted {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
+                        if let Some(prev) = prev_val {
+                            if let Err(err) = self.platform.set_fn_lock(prev) {
+                                tracing::warn!(
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back platform fn_lock value"
+                                );
+                            }
+                        }
+                    }
+                    return Err("Failed to persist Fn-Lock status".to_string());
+                }
+                self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
             }
-            self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
-        }
-        if self.facade.is_profile_journal_blocked() {
-            return Err("Fn-Lock settings durability uncertain".to_string());
-        }
-        Ok(())
-            },
-        )
+            if self.facade.is_profile_journal_blocked() {
+                return Err("Fn-Lock settings durability uncertain".to_string());
+            }
+            Ok(())
+        })
         .unwrap_or_else(|| Err("Hardware control is unavailable".to_string()))
     }
 

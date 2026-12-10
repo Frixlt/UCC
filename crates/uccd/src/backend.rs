@@ -2794,7 +2794,13 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
-            || !self.facade.needs_temp_fan_curves_reconcile()
+        {
+            return;
+        }
+        let needs_fan = self.facade.needs_temp_fan_curves_reconcile();
+        if !needs_fan
+            && self.facade.state_store().load().transition_status
+                != ucc_daemon_core::TransitionStatus::PartialDegraded
         {
             return;
         }

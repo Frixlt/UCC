@@ -225,8 +225,8 @@ void ProfileManager::refreshAsync( bool reloadSettings )
                 {
                   const double d = obj[QStringLiteral( "max" )].toDouble();
                   if ( std::isfinite( d ) && std::trunc( d ) == d
-                       && d >= static_cast< double >( std::numeric_limits< int >::min() )
-                       && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
+                       && d > 0.0
+                       && d <= 500.0 )
                   {
                     limits.push_back( static_cast< int >( d ) );
                   }

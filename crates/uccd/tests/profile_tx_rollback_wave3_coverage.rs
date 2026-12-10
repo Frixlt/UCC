@@ -2319,7 +2319,15 @@ fn custom_profile_limit_journal_blocked_and_delete_edge_cases() {
         *rig.platform.on_set_tdp.lock().unwrap() = Some(Box::new(move |_, _| {
             b.mark_suspending_immediate();
         }));
-        let _ = rig.backend.delete_custom_profile(&p_active.id);
+        assert!(rig.backend.delete_custom_profile(&p_active.id));
+        assert!(
+            rig.backend
+                .facade()
+                .state_store()
+                .load()
+                .applied
+                .mode_reapply_pending
+        );
 
         // Delete while shutting down -> enter_hardware_op returns None -> returns false.
         rig.backend.begin_shutdown();

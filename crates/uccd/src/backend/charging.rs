@@ -2438,12 +2438,14 @@ impl LiveUccdBackend {
             // W-R3 P2-3 / W2-R3 P2-7 / R13-CC-01: Clear PartialDegraded back to Converged only if
             // no newer pair superseded us and all Converged preconditions hold.
             self.facade.state_store().commit_transition(|st| {
-                let temp_profile_lease_diverges = self
-                    .facade
-                    .active_temp_profile_lease_target()
-                    .is_some_and(|lease_target| lease_target != st.desired.active_profile_id);
+                let active_lease = self.facade.active_temp_profile_lease_target();
+                let effective_target = active_lease
+                    .as_deref()
+                    .unwrap_or(st.desired.base_profile_id.as_str());
+                let temp_profile_diverges = !effective_target.is_empty()
+                    && st.desired.active_profile_id != effective_target;
                 if !st.applied.mode_reapply_pending
-                    && !temp_profile_lease_diverges
+                    && !temp_profile_diverges
                     && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
                     && self.facade.can_converge_status_preconditions(
                         st.observed.lifecycle,

@@ -794,9 +794,28 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     .await
     .expect("register denied service");
 
-    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["status"]);
-    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["charging"]);
-    let _ = run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "list"]);
+    let denied_status = run_cli_on_bus(&daemon.address, &svc_deny, &["status"]);
+    let denied_status_stdout = String::from_utf8_lossy(&denied_status.stdout);
+    assert!(
+        denied_status.status.success()
+            && !denied_status_stdout.contains("__ucc_default_performance__")
+            && !denied_status_stdout.contains("Performance"),
+        "denied status must not leak active profile data: stdout={denied_status_stdout}"
+    );
+    let denied_charging = run_cli_on_bus(&daemon.address, &svc_deny, &["charging"]);
+    let denied_charging_stdout = String::from_utf8_lossy(&denied_charging.stdout);
+    assert!(
+        denied_charging.status.success() && !denied_charging_stdout.contains("stationary"),
+        "denied charging must not leak backend charging profiles: stdout={denied_charging_stdout}"
+    );
+    let denied_fan_list = run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "list"]);
+    let denied_fan_stdout = String::from_utf8_lossy(&denied_fan_list.stdout);
+    assert!(
+        denied_fan_list.status.success()
+            && !denied_fan_stdout.contains("balanced")
+            && !denied_fan_stdout.contains("silent"),
+        "denied fan list must not leak backend fan profiles: stdout={denied_fan_stdout}"
+    );
     assert!(
         !run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "get", "balanced"])
             .status

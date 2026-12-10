@@ -927,7 +927,10 @@ class UccIndicator extends PanelMenu.Button {
                     s.activeProfileFanId = id;
                 }
                 if (seq !== this._fanProfileReqSeq) {
-                    if (drained) this._pollSlowState();
+                    if (drained) {
+                        this._rebuildFanProfileButtons();
+                        this._pollSlowState();
+                    }
                     return;
                 }
                 this._rebuildFanProfileButtons();
@@ -965,7 +968,10 @@ class UccIndicator extends PanelMenu.Button {
                     s.activeKeyboardProfileId = id;
                 }
                 if (seq !== this._kbProfileReqSeq) {
-                    if (drained) this._pollSlowState();
+                    if (drained) {
+                        this._rebuildKeyboardProfileButtons();
+                        this._pollSlowState();
+                    }
                     return;
                 }
                 this._rebuildKeyboardProfileButtons();

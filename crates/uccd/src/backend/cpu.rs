@@ -802,9 +802,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                 {
                     if self.cooler_suspending.load(Ordering::SeqCst) {
-                        *self.lock_mutex(&self.last_applied_profile_state) = None;
-                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
-                        self.set_mode_reapply_pending(true);
+                        self.mark_rollback_dirty_if_live_abort();
                     }
                     return Err((err, Vec::new()));
                 }
@@ -815,9 +813,7 @@ impl LiveUccdBackend {
                     if !self.cooler_suspending.load(Ordering::SeqCst) {
                         self.sync_active_profile_from_hw_readback();
                     }
-                    *self.lock_mutex(&self.last_applied_profile_state) = None;
-                    *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
-                    self.set_mode_reapply_pending(true);
+                    self.mark_rollback_dirty_if_live_abort();
                 }
                 Err((err, Vec::new()))
             }

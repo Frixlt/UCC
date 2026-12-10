@@ -2141,29 +2141,34 @@ impl LiveUccdBackend {
             {
                 false
             } else {
+                let lease_active = self.has_active_temp_fan_curves_lease();
                 let has_temporary_override = self
                     .lock_mutex(&self.temporary_saved_fan_profile_id)
                     .is_some();
                 if has_temporary_override {
-                    let matches_active = {
-                        let active = self.read_rw(&self.active_profile);
-                        let key = active.fan.fan_profile.trim();
-                        key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
-                    };
-                    if matches_active {
-                        let curves = TemporaryFanCurves {
-                            cpu: fp.table_cpu.clone(),
-                            gpu: fp.table_gpu.clone(),
-                            water_cooler_fan: fp.table_water_cooler_fan.clone(),
-                            pump: fp.table_pump.clone(),
-                        };
-                        let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
-                        *temp_guard = Some(curves.clone());
-                        self.lock_mutex(&self.fan_controller)
-                            .apply_temporary_curves(curves);
-                        true
-                    } else {
+                    if lease_active {
                         false
+                    } else {
+                        let matches_active = {
+                            let active = self.read_rw(&self.active_profile);
+                            let key = active.fan.fan_profile.trim();
+                            key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
+                        };
+                        if matches_active {
+                            let curves = TemporaryFanCurves {
+                                cpu: fp.table_cpu.clone(),
+                                gpu: fp.table_gpu.clone(),
+                                water_cooler_fan: fp.table_water_cooler_fan.clone(),
+                                pump: fp.table_pump.clone(),
+                            };
+                            let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+                            *temp_guard = Some(curves.clone());
+                            self.lock_mutex(&self.fan_controller)
+                                .apply_temporary_curves(curves);
+                            true
+                        } else {
+                            false
+                        }
                     }
                 } else {
                     let updated_active = {
@@ -2178,7 +2183,7 @@ impl LiveUccdBackend {
                     };
                     if let Some(updated) = updated_active {
                         self.sync_latest_committed_profile(&updated);
-                        {
+                        if !lease_active {
                             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
                             *temp_guard = None;
                             self.lock_mutex(&self.fan_controller)
@@ -2187,11 +2192,11 @@ impl LiveUccdBackend {
                         }
                         let resolved = self.fan_profile_from_ucc_profile(&updated);
                         self.lock_mutex(&self.fan_controller).set_profile(resolved);
-                        if self.water_cooler_enabled.load(Ordering::SeqCst) {
+                        if !lease_active && self.water_cooler_enabled.load(Ordering::SeqCst) {
                             self.replay_active_cooler_profile();
                         }
                         self.emit_profile_changed(&updated);
-                        true
+                        !lease_active
                     } else {
                         false
                     }
