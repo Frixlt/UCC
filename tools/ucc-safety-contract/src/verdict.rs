@@ -317,6 +317,12 @@ impl OracleOriginProof {
             }
         }
         for (channel, src) in &self.channel_sources {
+            let ch_trimmed = channel.trim();
+            if ch_trimmed.is_empty() || ch_trimmed != channel.as_str() {
+                return Err(format!(
+                    "oracle origin proof contains empty or padded channel key '{channel}'"
+                ));
+            }
             let trimmed = src.trim();
             if trimmed.is_empty() || trimmed == sut {
                 return Err(format!(

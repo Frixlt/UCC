@@ -426,6 +426,9 @@ impl SimRuntime {
     /// Call [`Self::evaluate_run_verdict`] with an independent [`ucc_safety_contract::OracleTrace`]
     /// and [`ucc_safety_contract::RunCompletenessSpec`] to certify a run-level verdict.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
+        if matches!(self.oracle.verdict, Verdict::InfrastructureError { .. }) {
+            return self.oracle.verdict.clone();
+        }
         while self
             .scheduler
             .peek_next_time()
@@ -450,7 +453,9 @@ impl SimRuntime {
         trace: &ucc_safety_contract::OracleTrace,
         spec: &ucc_safety_contract::RunCompletenessSpec,
     ) -> ucc_safety_contract::RunVerdictAssessment {
-        let assessment = ucc_safety_contract::FourWayOracle::default().evaluate_scoped(trace, spec);
+        self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
+        let mut assessment =
+            ucc_safety_contract::FourWayOracle::default().evaluate_scoped(trace, spec);
 
         let contract_reasons: Vec<String> = assessment
             .report
@@ -476,17 +481,35 @@ impl SimRuntime {
         match &mut self.oracle.verdict {
             Verdict::Violation { reasons } => {
                 if assessment.overall_verdict == ucc_safety_contract::Verdict::Violation {
-                    reasons.extend(contract_reasons);
+                    for r in contract_reasons {
+                        if reasons.len() < 128 {
+                            reasons.push(r);
+                        }
+                    }
                 }
+                assessment.overall_verdict = ucc_safety_contract::Verdict::Violation;
+                assessment.run_level_pass_eligible = false;
+                assessment.reasons.push(
+                    "prior runtime safety violation is latched in SimRuntime (C11 dominance)"
+                        .to_owned(),
+                );
             }
             Verdict::InfrastructureError { .. } => {
                 if assessment.overall_verdict == ucc_safety_contract::Verdict::Violation {
                     let reasons = if contract_reasons.is_empty() {
                         vec!["scoped FourWayOracle reported safety violation".to_owned()]
                     } else {
-                        contract_reasons
+                        contract_reasons.into_iter().take(128).collect()
                     };
                     self.oracle.verdict = Verdict::Violation { reasons };
+                    assessment.run_level_pass_eligible = false;
+                } else {
+                    assessment.overall_verdict = ucc_safety_contract::Verdict::InfrastructureError;
+                    assessment.run_level_pass_eligible = false;
+                    assessment.reasons.push(
+                        "prior runtime infrastructure error is latched in SimRuntime (C11 dominance)"
+                            .to_owned(),
+                    );
                 }
             }
             _ => match assessment.overall_verdict {
@@ -600,8 +623,9 @@ impl SimRuntime {
         match Self::try_restore(snapshot) {
             Ok(rt) => rt,
             Err(reason) => {
-                let (scheduler, clock) =
-                    DeterministicScheduler::from_state(&snapshot.scheduler_state);
+                let (_, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
+                // Do not execute unvalidated scheduler events from a corrupt snapshot (R6-P3-1).
+                let scheduler = DeterministicScheduler::default();
                 let mut hardware = snapshot.hardware_state.canonicalized();
                 hardware
                     .resources
@@ -898,5 +922,75 @@ mod tests {
             rt_contra.oracle.verdict,
             Verdict::Inconclusive { .. }
         ));
+    }
+
+    #[test]
+    fn round1_r6_p1_1_latched_violation_cannot_return_pass_assessment() {
+        let mut rt = SimRuntime::new(0x0611_0001, "r6_p1_1_latched");
+        rt.oracle.verdict = Verdict::Violation {
+            reasons: vec!["prior latched safety violation".to_owned()],
+        };
+        let mut trace = ucc_safety_contract::OracleTrace::default();
+        trace.metadata.platform_supported = true;
+        trace.metadata.clock_sync_verified = true;
+        trace.metadata.positive_witnesses = 1;
+        trace.samples.push(ucc_safety_contract::PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(45.0),
+            gpu_temp_c: Some(40.0),
+            fan_manual_mode: false,
+            fan_duty_pct: Some(40),
+            pump_voltage: None,
+            thermal_safety_fallback_active: false,
+        });
+        let mut channels = std::collections::BTreeMap::new();
+        channels.insert("plant_samples".to_owned(), "obs::adc".to_owned());
+        let spec = ucc_safety_contract::RunCompletenessSpec {
+            scope: ucc_safety_contract::VerdictScope::RunLevel,
+            required_invariants: std::collections::BTreeSet::from([
+                ucc_safety_contract::InvariantId::from(
+                    ucc_safety_contract::INV_HW_CPU_TEMP_CEILING,
+                ),
+            ]),
+            required_witnesses: std::collections::BTreeSet::from(["plant_samples".to_owned()]),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: ucc_safety_contract::bind_origin_proof(
+                "oracle::rt",
+                "sut::rt",
+                &trace,
+                channels,
+            ),
+        };
+        let before_audits = rt.oracle.audits_performed;
+        let assessment = rt.evaluate_run_verdict(&trace, &spec);
+        assert_eq!(rt.oracle.audits_performed, before_audits + 1);
+        assert_eq!(
+            assessment.overall_verdict,
+            ucc_safety_contract::Verdict::Violation
+        );
+        assert!(!assessment.run_level_pass_eligible);
+        assert!(matches!(rt.oracle.verdict, Verdict::Violation { .. }));
+    }
+
+    #[test]
+    fn round1_r6_p2_3_duplicate_resource_key_in_tx_rejected_cleanly() {
+        let mut rt = SimRuntime::new(0x0623_0001, "r6_p2_3_dup_key");
+        let rep = rt.execute_profile_tx(
+            &[
+                ProfileTxStep {
+                    resource: ResourceKey::FanDuty(0),
+                    target_value: ResourceValue::Int(40),
+                },
+                ProfileTxStep {
+                    resource: ResourceKey::FanDuty(0),
+                    target_value: ResourceValue::Int(60),
+                },
+            ],
+            OpDeadline::Awake(AwakeInstant(1_000_000)),
+        );
+        assert_eq!(rep.outcome, crate::controller::TxOutcome::RolledBack);
+        assert!(rep.entries.is_empty());
     }
 }

@@ -31,6 +31,7 @@ EXPECTED_GUEST_TESTS = (
     "ioctl_ec_smrw_pwup_wmi_gpu_mux",
     "deadman_c03_timeout",
     "deadman_sigkill_restore",
+    "deadman_foreign_tgid_rejected",
     "pm_suspend_resume_restore",
     "f14_non_boost_and_tcc_no_deadman",
 )
@@ -744,8 +745,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
     kver = args.kver
     if not KVER_RE.fullmatch(kver) or ".." in kver:
         raise ValueError(f"invalid kernel version string: {kver!r}")
-    if args.timeout <= 0:
-        raise ValueError(f"timeout must be > 0, got {args.timeout!r}")
+    if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECS:
+        raise ValueError(
+            f"timeout must be in 1..={MAX_TIMEOUT_SECS}, got {args.timeout!r}"
+        )
     kdir = pathlib.Path(f"/usr/lib/modules/{kver}/build")
     vmlinuz = pathlib.Path(f"/usr/lib/modules/{kver}/vmlinuz")
     wmi_zst = pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst")

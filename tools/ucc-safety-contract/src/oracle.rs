@@ -1148,20 +1148,35 @@ impl FourWayOracle {
         )
     }
 
-    /// Resolves the active `DeadmanObservation` covering a `sample_ts` with `fan_manual_mode == true`.
-    ///
-    /// - For multi-observation timelines (or observations at/before `sample_ts`), selects the latest
-    ///   observation with `obs.timestamp_ns <= sample_ts` and checks that its remaining lease has
-    ///   not elapsed by `sample_ts`.
-    /// - Supports a single end-of-window summary observation (`len == 1 && obs.timestamp_ns >= sample_ts`)
-    ///   as produced by post-run plant/oracle E2E harnesses.
+    /// Picks the fail-closed (most conservative) observation among all entries sharing
+    /// the exact boundary timestamp so `[Tripped, Armed]` at the same `timestamp_ns` can
+    /// never mask a `Tripped`/`Disarmed` state (`R4-P1-3`).
+    fn deadman_conservatism_rank(obs: &DeadmanObservation) -> (u8, u64, u8) {
+        match obs.deadman_state {
+            DeadmanState::Tripped | DeadmanState::Expired | DeadmanState::Unsupported => (0, 0, 0),
+            DeadmanState::Disarmed => (1, 0, 0),
+            DeadmanState::Armed { lease_remaining_ms } => {
+                let budget_rank = u8::from(obs.budget.is_some());
+                (2, lease_remaining_ms, budget_rank)
+            }
+        }
+    }
+
     fn resolve_covering_deadman_sorted<'a>(
         observations: &'a [&'a DeadmanObservation],
         sample_ts: u64,
     ) -> Option<&'a DeadmanObservation> {
         let idx = observations.partition_point(|obs| obs.timestamp_ns <= sample_ts);
         if idx > 0 {
-            return Some(observations[idx - 1]);
+            let target_ts = observations[idx - 1].timestamp_ns;
+            let mut start = idx - 1;
+            while start > 0 && observations[start - 1].timestamp_ns == target_ts {
+                start -= 1;
+            }
+            return observations[start..idx]
+                .iter()
+                .copied()
+                .min_by_key(|obs| Self::deadman_conservatism_rank(obs));
         }
         if observations.len() == 1 && observations[0].timestamp_ns >= sample_ts {
             return Some(observations[0]);
@@ -1175,7 +1190,14 @@ impl FourWayOracle {
     ) -> Option<&DeadmanObservation> {
         let idx = observations.partition_point(|obs| obs.timestamp_ns <= sample_ts);
         if idx > 0 {
-            return Some(&observations[idx - 1]);
+            let target_ts = observations[idx - 1].timestamp_ns;
+            let mut start = idx - 1;
+            while start > 0 && observations[start - 1].timestamp_ns == target_ts {
+                start -= 1;
+            }
+            return observations[start..idx]
+                .iter()
+                .min_by_key(|obs| Self::deadman_conservatism_rank(obs));
         }
         if observations.len() == 1 && observations[0].timestamp_ns >= sample_ts {
             return Some(&observations[0]);
@@ -2806,10 +2828,41 @@ impl FourWayOracle {
             }
         }
 
+        const KNOWN_WITNESS_CHANNELS: &[&str] = &[
+            "plant_samples",
+            "tx_records",
+            "ownership_events",
+            "deadman_observations",
+            "boot_leases",
+            "ec_writes",
+            "power_limits",
+            "battery_thresholds",
+            "compensation_orders",
+            "state_consistency",
+            "heartbeat_sequences",
+            "suspend_lifecycle",
+        ];
         let trace_digest = trace_observation_digest_sha256(trace);
         let origin_check = spec
             .origin_proof
-            .verify_provenance(&trace_digest, &spec.required_witnesses);
+            .verify_provenance(&trace_digest, &spec.required_witnesses)
+            .and_then(|()| {
+                for ch in spec.origin_proof.channel_sources.keys() {
+                    if !KNOWN_WITNESS_CHANNELS.contains(&ch.as_str()) {
+                        return Err(format!(
+                            "oracle origin proof references unrecognized witness channel '{ch}'"
+                        ));
+                    }
+                }
+                for ch in &spec.required_witnesses {
+                    if !KNOWN_WITNESS_CHANNELS.contains(&ch.as_str()) {
+                        return Err(format!(
+                            "run completeness spec references unrecognized witness channel '{ch}'"
+                        ));
+                    }
+                }
+                Ok(())
+            });
         let positive_control_present = report.positive_witnesses > 0 && !trace.samples.is_empty();
         let negative_control_verified = self.run_negative_control_self_check();
         let independent_oracle_origin_verified = origin_check.is_ok();
@@ -2906,6 +2959,10 @@ impl FourWayOracle {
             reasons.push("run-level spec declares zero required invariants".to_owned());
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
+        if spec.required_witnesses.is_empty() {
+            reasons.push("run-level spec declares zero required witnesses".to_owned());
+            overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+        }
         if !missing_required_invariants.is_empty() {
             reasons.push(format!(
                 "missing or non-passing required invariants: {:?}",
@@ -2926,8 +2983,10 @@ impl FourWayOracle {
             );
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
-        if spec.require_negative_control && !negative_control_verified {
-            reasons.push("built-in negative control self-check failed".to_owned());
+        if !negative_control_verified {
+            reasons.push(
+                "built-in negative control self-check failed (mandatory for RunLevel)".to_owned(),
+            );
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
         if let Err(err) = origin_check {
@@ -3025,6 +3084,39 @@ impl FourWayOracle {
                         reasons.push(format!(
                             "contradictory plant_samples observation at t={}ns",
                             s.timestamp_ns
+                        ));
+                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+                        break;
+                    }
+                }
+            }
+            let mut seen_dm: BTreeMap<u64, (DeadmanState, Option<crate::DeadmanBudget>)> =
+                BTreeMap::new();
+            for dm in &trace.deadman_observations {
+                let tuple = (dm.deadman_state, dm.budget);
+                if let Some(prev) = seen_dm.insert(dm.timestamp_ns, tuple) {
+                    if prev != tuple {
+                        reasons.push(format!(
+                            "contradictory deadman_observations at t={}ns",
+                            dm.timestamp_ns
+                        ));
+                        overall_verdict = overall_verdict.max(Verdict::Inconclusive);
+                        break;
+                    }
+                }
+            }
+            let mut seen_bl: BTreeMap<u64, ([u8; 16], [u8; 16], bool)> = BTreeMap::new();
+            for bl in &trace.boot_lease_observations {
+                let tuple = (
+                    bl.current_boot_id,
+                    bl.persisted_boot_id,
+                    bl.lease_honored_without_reconcile,
+                );
+                if let Some(prev) = seen_bl.insert(bl.timestamp_ns, tuple) {
+                    if prev != tuple {
+                        reasons.push(format!(
+                            "contradictory boot_lease_observations at t={}ns",
+                            bl.timestamp_ns
                         ));
                         overall_verdict = overall_verdict.max(Verdict::Inconclusive);
                         break;

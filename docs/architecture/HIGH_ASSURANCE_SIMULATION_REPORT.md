@@ -1,7 +1,7 @@
 # High-Assurance Simulation & Hardware Verification Report (Wave HA — Agent 3)
 
 - **Repository**: `Frixlt/UCC`
-- **Branch**: `polish/v1.2.1-agent3` (synced with `origin/polish/1.2.0` @ `754ff1f5`)
+- **Branch**: `polish/v1.2.1-agent3` (synced with `origin/polish/1.2.0` @ `b554f72a`)
 - **Agent Scope**: Agent 3 (`tools/ucc-sim-runtime/**`, `tools/ucc-sim-cal/**`, `tools/ucc-sim-periph/**`, `tools/ucc-sim-verify/**`, `tools/ucc-safety-contract/**`, `tools/ucc-cleanroom-sim/**`, `tools/ucc-spec-gen/**`, `tools/cleanroom-stubs/**`, `tools/driver-in-vm/**`, `kernel/uwcc-rs/**`, `specs/hardware/**`, `docs/hardware/N133MRO62_GEN.md`, `docs/architecture/HIGH_ASSURANCE_SIMULATION_REPORT.md`)
 - **Engineering Rigor Standard**: Oriented toward DO-178C DAL A / DO-333 / DO-330 / ARP4754B / ARP4761A / IEC 61508 SIL 4 engineering practices (**explicitly no claim of formal certification or third-party qualification**).
 - **Evidence Integrity Rule**: Every verification claim below is backed by direct test execution, measured benchmarks, or explicit `BLOCKED` / `UNVERIFIED` classification where container/hardware prerequisites (QEMU, KVM, kernel headers, HIL, Kani, Syzkaller, 7-day real canary) are absent.
@@ -18,7 +18,7 @@
 | `tools/ucc-cleanroom-sim` | Tier 0/1/2 IT5571 EC & ACPI `INOU0000` bridge | Fixed MCS-51 Timer 1 free-running under Timer 0 Mode 3 (including `tick_timers` fast-path guard), fixed SMFI SPI Follow Mode CS# deassert (`0xFE`) on `ECINDDR` reads, rejected empty ROM in `It5571Vm::from_rom`, added `step_thermal_autonomous_priority`, capped `tier2-oem-runner` ROM read (`256 KiB`) and `--max-steps` (`100M`), checked `0x0455` in `ver_ok`, capped `MAX_SSDT_COUNT = 64`, added differential `It5571Vm` vs `Tier2It5571Vm` + SMFI/Timer/ALU tests. |
 | `tools/ucc-sim-periph` | Virtual HID/BLE & 8000 Hz input pipeline | Added `BoundedInputPipeline::forget_device()` to prevent hotplug soak exhaustion (`MAX_TRACKED_DEVICES = 1024`) + zero-dep `periph_perf_bench`. |
 | `tools/ucc-sim-verify` | Property tests, exhaustive FSM, bug corpus, verifier fault-injection | Added `tests/ha3_09_verifier_mutation.rs` covering **15/15 HA3-09 negative-input / fault-injection categories** across all **3 classes (`Production`, `Simulator`, `Oracle`)** with **0 undetected scenarios** (deterministic fault-injection suite; not automated AST mutation testing via `cargo-mutants`). |
-| `kernel/uwcc-rs` & `tools/driver-in-vm` | Linux kernel driver (`no_std` Rust + C ACPI shim) & QEMU VM harness | Fixed modular `u64` wraparound in `WmiRingBuffer`, returned `-22` (`-EINVAL`) on null pointers in `uwcc_rs_wmi_peek`, silenced standalone test warning in `validation.rs`, switched suspend bounded-restore retry to `system_freezable_wq`, replaced unaligned `readw(tpnv + 0x31)` with bytewise `readb`, hardened `run_driver_in_vm.py` (`MAX_TIMEOUT_SECS`, `MAX_SERIAL_LINES`, `MAX_OBS_LOG_BYTES`, `--require-debug-kernel`, expanded `DMESG_BAD_PATTERNS`). |
+| `kernel/uwcc-rs` & `tools/driver-in-vm` | Linux kernel driver (`no_std` Rust + C ACPI shim) & QEMU VM harness | Fixed modular `u64` wraparound in `WmiRingBuffer`, returned `-22` (`-EINVAL`) on null pointers in `uwcc_rs_wmi_peek`, silenced standalone test warning in `validation.rs`, kept `uwcc_deadman_work` pinned exclusively to `UWCC_SYSTEM_WQ` (deferring while `suspending=true` and re-arming on `PM_POST_*` to eliminate cross-workqueue `dwork->wq` races), replaced unaligned `readw(tpnv + 0x31)` with bytewise `readb`, hardened `run_driver_in_vm.py` (`MAX_TIMEOUT_SECS`, `MAX_SERIAL_LINES`, `MAX_OBS_LOG_BYTES`, `--require-debug-kernel`, expanded `DMESG_BAD_PATTERNS`). |
 
 ---
 
@@ -30,7 +30,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 2. **Elimination of `m16_integration.rs` B6 Leak**: `SimulatedHardwarePlane::independent_safety_violations` previously checked `ucc_contracts::FORBIDDEN_PUMP_VOLTAGE_CODE` directly; it now evaluates `ucc_safety_contract::FourWayOracle` on `ObservedPumpVoltage::RawCode`.
 3. **Elimination of Thermal Calibration Inverse Crime**: `ucc-sim-cal` previously validated Backward Euler only against Backward Euler synthetic trajectories. Added `ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction` using an independent 4th-order Runge-Kutta (`h = 10 ms`) ODE integrator.
 4. **Remaining Known Circularity / Refinement Gaps** (documented honestly):
-   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on **15/16** bugs (`BUG-01`..`BUG-08`, `BUG-10`..`BUG-16`); only **1/16** (`BUG-09`, kernel `fan_writers` TOCTOU) remains a userspace shadow model.
+   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on **13/16** bugs; **3/16** (`BUG-09` kernel `fan_writers` TOCTOU, plus `BUG-11` and `BUG-14` whose target mechanisms remain userspace shadow models) are explicitly tracked as shadow-modeled.
    - `SimRuntime` maintains both a 1-node legacy `ThermalPlantStep` and the 3-node `AdversarialPlantEnvelope`; all high-assurance thermal margin evaluations (`evaluate_thermal_margin`, `ucc-sim-cal`) use the 3-node coupled model.
 
 ---
@@ -147,9 +147,9 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 13. Requirements Closure (`REQUIREMENTS_TRACEABILITY.toml`) & Residual Risks (`HA3-14`)
 
 - **Traceability Inventory (`1.2.0` release: 47 total requirements = `11 M16.*` + `36 STAND.*`)**:
-  - **Current `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` status: `2` `verified` + `45` `open` (`evidence_status = "required"`):**
+  - **Current `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` status: `0` `verified` (all 75 TOML entries currently `status = "open"`); `2` standalone evidence files (`evidence/STAND.TIER2.evidence.json`, `evidence/STAND.DRIVER.evidence.json`) carry `status = "passed"`:**
   - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **23 automated** (13 Agent 3 `G-SIM`/`G-NUM`/`G-ORACLE`/`G-PROCESS` suites: `STAND.MODE-A`, `STAND.MODE-B`, `STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.FAULTS`, `STAND.REPLAY`, `STAND.SNAPSHOT`, `STAND.TIME-TRAVEL`, `STAND.TRACE`, `STAND.DIFF`, `STAND.COVERAGE`, `STAND.INTEGRATION`; 6 Agent 1/2 `M16.*` core/contract/daemon-core checks: `M16.CORE`, `M16.STATE`, `M16.PORTS`, `M16.TRANS`, `M16.LEASES`, `M16.IPC`; plus 4 out-of-scope UI/CLI/migration items owned by Agent 1/2: `STAND.GUI`, `STAND.TUI`, `M16.MIGRATE`, `M16.CLI`) + **2 `G-RELEASE` CI/reproducibility items** (`STAND.GRAPH`, `STAND.TOOLS`, verified via `reproducibility / native packages` in Agent 4 release CI) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
-  - **Verified Signed E6 Artifacts (`status = "verified"`)**: 2 (`STAND.TIER2` and `STAND.DRIVER`, both re-attested at `release_revision = "a468d5155331ca6b9f09cdd80e69857b32746407"`, `target_release = "1.2.0"`, `status = "passed"`; will require final re-attestation on final release HEAD).
+  - **Passed Standalone Evidence Artifacts (`evidence/STAND.*.evidence.json`, `status = "passed"`; TOML rows still `status = "open"`)**: 2 (`STAND.TIER2` and `STAND.DRIVER`, recorded at `release_revision = "a468d5155331ca6b9f09cdd80e69857b32746407"`, `target_release = "1.2.0"`; require final re-attestation and TOML promotion on final release HEAD).
   - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (7 pure/numerical/workload HIL [`STAND.MODE-C`, `STAND.PM`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`, `STAND.PERIPH`, `STAND.INPUT`] + 2 kernel/driver+HIL [`M16.ARBITER`, `M16.LINUX-DEADMAN`] + 5 VM/Windows/7-day canary [`STAND.LINUX`, `STAND.ISOLATION`, `STAND.WINDOWS`, `M16.WIN-PREVIEW-SAFETY`, `STAND.CANARY`]).
 - **Residual Risks**:
   1. Unverified IT5571 SoC peripherals (`INTC`, `SMBus`, `eSPI/PECI`, `MPAGE`) outside `0x0400..=0x0FFF`.
@@ -161,11 +161,11 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 14. Structured Handoffs (Agent 1, Agent 2, Agent 4) & v1.3.0–v2.0.0 Roadmap
 
 ### Handoff for Agent 1 (Core / Contracts / Safety Invariants)
-1. **Production Bug Corpus Wiring**: `15/16` bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` are now wired to real production crates; only `BUG-09` (kernel `fan_writers` TOCTOU) remains a userspace shadow model until KUnit/KCSAN harness support lands.
+1. **Production Bug Corpus Wiring**: `13/16` bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` are wired directly to production crates; `BUG-09` (kernel `fan_writers` TOCTOU), `BUG-11`, and `BUG-14` remain shadow-modeled until kernel/target-mechanism harnesses land.
 2. **Formal Proof Targets**: Add Kani harnesses for `ucc-core` `WriteState` / `BootTimestamp` fencing and Loom concurrency tests for `ucc-daemon-core` `LeaseManager` / `HardwareArbiter`.
 
 ### Handoff for Agent 2 (Daemon / Hardware / UI / Packaging)
-1. **Fail-Closed Backend Selection (`A2-RC-007`)**: `crates/uccd/src/backend.rs` now implements fail-closed `resolve_platform_backend_choice_checked`; audit the remaining legacy fallback in `crates/uccd/src/backend/system_info.rs:644`.
+1. **Fail-Closed Backend Selection (`A2-RC-007`)**: `crates/uccd/src/backend.rs` now implements fail-closed `resolve_platform_backend_choice_checked`; audit the remaining legacy fallback in `crates/uccd/src/backend/system_info.rs:681`.
 2. **Legacy EC PWM Window Parity**: Align `specs/hardware/uniwill/n133mro62.toml` legacy PWM registers (`0x1804`, `0x1809`) with runtime backend validation and document whether they are deprecated or active on target Uniwill SKUs.
 
 ### Handoff for Agent 4 (CI / Release / E6 Evidence / Cross-Component Verification)
@@ -173,7 +173,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
    - **DONE in `phase3/v1.2.0`** (`.github/workflows/build.yml` & `.github/workflows/release.yml`): `ha3_09_verifier_mutation`, `ha3_high_assurance_tests`, and `-D warnings` on `kernel/uwcc-rs` host tests are already wired as CI gates.
    - Upgrade existing `.github/workflows/formal-and-assurance.yml` `driver-in-vm-check` job to run on a KVM+KASAN+Lockdep runner with `--require-debug-kernel` (`STAND.DRIVER`).
    - Add regression-threshold comparison to existing nightly `.github/workflows/formal-and-assurance.yml` `perf-benchmarks` job (`ha3_perf_bench` and `periph_perf_bench`, `HA3-13`).
-2. **E6 Evidence Re-Signing & Closure**: Re-attest `STAND.TIER2` & `STAND.DRIVER` (currently verified @ `a468d515`) on the final release HEAD, generate signed E6 attestations for the 23 automated + 2 `G-RELEASE` code-ready `1.2.0` requirements, and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml`.
+2. **E6 Evidence Re-Signing & Closure**: Re-attest `STAND.TIER2` & `STAND.DRIVER` (evidence files `status = "passed"` @ `a468d515`, TOML rows `status = "open"`) on the final release HEAD, generate signed E6 attestations for the 23 automated + 2 `G-RELEASE` code-ready `1.2.0` requirements, and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml`.
 
 ### v1.3.0–v2.0.0 High-Assurance Roadmap
 - **v1.3.0**: Ingest real HIL thermal step-response captures into `ucc-sim-cal`, run full KASAN/KCSAN/Lockdep `driver-in-vm` CI gate, and add Kani proofs for `uwcc-rs` `no_std` modules.
@@ -188,7 +188,7 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, base
 1. **`UCC-06` (`kernel/uwcc-rs/src/acpi_shim.c`) — Write-Dispatch Authority Frontier & `OutcomeUnknown` Accounting**:
    - Added `uwcc_ec_write_dispatch_frontier_locked()` under `uwcc_ec_lock`, executed **after** any blocking RMW read (`uwcc_ec_read_locked`) and **immediately before every `acpi_evaluate_object(uwcc_ecrw_handle, ...)` attempt** (including retries).
    - Tracks `dispatched_any` across retry attempts; any post-dispatch fence/failure increments `uwcc_deadman.unknown_outcome_writes` and invalidates the fan cache via `uwcc_invalidate_fan_cache_locked()` so callers treat the in-flight write conservatively as `OutcomeUnknown` until retired.
-   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (22/22 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
+   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (25/25 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
 2. **`UCC-07` (`tools/ucc-safety-contract`, `tools/ucc-sim-runtime`) — Scoped Verdict Authority, Provenance & Contradiction Enforcement**:
    - `SimEventPayload::OracleAudit` is now strictly diagnostic and never promotes `self.oracle.verdict` to `Verdict::Pass`; added `SimRuntime::evaluate_run_verdict()` and wired `FourWayOracle::evaluate_scoped()` into `tools/ucc-sim-runtime/src/m16_integration.rs`.
    - Strengthened `OracleOriginProof` with zero-dependency pure-Rust SHA-256 `trace_observation_digest_sha256` / `bind_origin_proof`, per-channel non-SUT observer provenance (`channel_sources`), and same-timestamp cross/within-channel contradiction checks in `evaluate_scoped` while preserving `B6`/`C12` source hygiene (zero new dependencies, zero `macro_rules!`/`std::fs`/`include_str!`).
@@ -199,7 +199,7 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, base
 
 4. **`UCC-02` (`kernel/uwcc-rs/src/acpi_shim.c`, `tools/driver-in-vm/test_driver_in_vm.py`) — Kernel IOCTL Origin Verification (`owner_tgid`) & HIL Thermal Ceiling**:
    - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_HB_CLAIM` and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
-   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (23/23 pass). Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
+   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (25/25 pass). Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
 5. **`UCC-14` (dGPU D3cold / Power Rail Hardware Validation)**:
    - Userspace Linux PCI `power/runtime_status == "active"` pre-`dlopen` guard is closed in Agent 1 (`41b088f7`), and `kernel/uwcc-rs` strictly reads EC registers via ACPI `ECRR` without touching PCI GPU config space. Physical dGPU power-rail attribution and positive-control hardware validation on target Uniwill hardware remain **`VERIFICATION BLOCKED`** until HIL execution.
 
