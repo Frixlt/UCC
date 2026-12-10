@@ -484,7 +484,7 @@ impl LiveUccdBackend {
                 return false;
             }
             if let Some(prev) = prev_webcam {
-                if !self.set_webcam_internal(prev) {
+                if !self.set_webcam_internal_checked(prev, true) {
                     warn!(prev, "Failed restoring webcam state during rollback");
                     ok = false;
                 }
@@ -983,7 +983,7 @@ impl LiveUccdBackend {
         // Reconcile display brightness & webcam if overwritten and unmanaged by latest
         if undo.wrote_webcam && !latest.profile.webcam.use_status {
             if let Some(prev) = latest.hw_webcam.or(undo.prev_webcam) {
-                if !self.set_webcam_internal(prev) {
+                if !self.set_webcam_internal_checked(prev, allow_during_shutdown_rollback) {
                     repair_ok = false;
                 }
             } else {

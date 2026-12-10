@@ -366,8 +366,12 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
 
             let mut dst = serde_json::Map::new();
             for &(legacy_key, modern_key, _) in FAN_CURVE_FIELDS {
-                let legacy_val = src_map.remove(legacy_key).filter(|v| !v.is_null());
-                let modern_val = src_map.remove(modern_key).filter(|v| !v.is_null());
+                let legacy_val = src_map
+                    .remove(legacy_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                let modern_val = src_map
+                    .remove(modern_key)
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
                 if let Some(v) = legacy_val.or(modern_val) {
                     dst.insert(modern_key.into(), v);
                 }

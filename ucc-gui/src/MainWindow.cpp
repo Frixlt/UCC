@@ -234,7 +234,7 @@ void MainWindow::hideEvent(QHideEvent *event)
 void MainWindow::closeEvent(QCloseEvent *event)
 {
   m_closing = true;
-  resetAllAsyncOpsOnDisconnect();
+  resetAllAsyncOps();
   if ( m_fanControlTab )
     m_fanControlTab->resetAllAsyncOpsOnDisconnect();
   QMainWindow::closeEvent( event );
@@ -349,13 +349,13 @@ void MainWindow::setupUI()
   connect(m_UccdClient.get(), &UccdClient::connectionStatusChanged, this,
     [this, powerModeGuard, refreshPowerPolicy](bool connected) {
       if (m_closing || !powerModeGuard) return;
+      m_powerModeOp.reset();
       if (!connected) {
-        m_powerModeOp.reset();
         powerModeGuard->setEnabled(false);
         return;
       }
-      powerModeGuard->setEnabled(!readOnlyPreview && !m_powerModeOp.busy);
-      if (!m_powerModeOp.busy) refreshPowerPolicy();
+      powerModeGuard->setEnabled(!readOnlyPreview);
+      refreshPowerPolicy();
     });
   connect(powerMode, QOverload<int>::of(&QComboBox::activated), this,
     [this, powerModeGuard, refreshPowerPolicy](int index) {
@@ -1725,8 +1725,12 @@ void MainWindow::connectSignals()
   connect( m_UccdClient.get(), &UccdClient::connectionStatusChanged,
            this, &MainWindow::onUccdConnectionChanged );
 
-  // Update connection status label when active profile changes
+  // Update connection status label when active profile changes (including unapplied/renamed profiles)
   connect( m_profileManager.get(), &ProfileManager::activeProfileIndexChanged,
+           this, &MainWindow::updateConnectionStatusLabel );
+  connect( m_profileManager.get(), &ProfileManager::activeProfileChanged,
+           this, &MainWindow::updateConnectionStatusLabel );
+  connect( m_profileManager.get(), &ProfileManager::allProfilesChanged,
            this, &MainWindow::updateConnectionStatusLabel );
 
   connectKeyboardBacklightPageWidgets();
@@ -2786,12 +2790,12 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   const bool isActiveProfile = ( profileId == m_profileManager->activeProfileId() );
   const std::optional< bool > cachedAutoControlWC =
     ( m_initializing && isActiveProfile ) ? m_profileManager->activeAutoControlWC() : std::nullopt;
-  if ( isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
+  if ( m_waterCoolerSupported && isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
   {
     const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
@@ -2930,7 +2934,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       if ( m_dashboardTab )
         m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
     }
-    if ( m_UccdClient && m_UccdClient->isConnected() )
+    if ( m_waterCoolerSupported && m_UccdClient && m_UccdClient->isConnected() )
     {
       const quint64 wcGen = ++m_wcEnableReadGen;
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
@@ -3380,7 +3384,10 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
 
 void MainWindow::applyWaterCoolerSupported( bool supported )
 {
+  const bool becameSupported = supported && !m_waterCoolerSupported;
   m_waterCoolerSupported = supported;
+  if ( !supported )
+    ++m_wcAutoControlReadGen;
   if ( m_systemMonitor )
     m_systemMonitor->setWaterCoolerSupported( supported );
   if ( m_fanControlTab )
@@ -3422,6 +3429,31 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     m_dashboardTab->setWaterCoolerSupported( supported );
     if ( supported )
       m_dashboardTab->refreshWaterCoolerStatus();
+  }
+  if ( becameSupported && !m_initializing && !m_profileChanged && !m_saveOp.busy
+       && m_profileManager && !m_currentLoadedProfile.isEmpty()
+       && m_currentLoadedProfile == m_profileManager->activeProfileId()
+       && m_UccdClient && m_UccdClient->isConnected() )
+  {
+    const quint64 loadGen = m_profileLoadGen;
+    const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
+    readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
+      [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
+        if ( m_closing || !m_waterCoolerSupported || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
+          return;
+        const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
+        if ( runtimeFan.contains( "autoControlWC" ) )
+        {
+          const bool autoControl = runtimeFan["autoControlWC"].toBool( true );
+          if ( m_autoWaterControlCheckBox )
+          {
+            const QSignalBlocker blocked( m_autoWaterControlCheckBox );
+            m_autoWaterControlCheckBox->setChecked( autoControl );
+          }
+          if ( m_fanControlTab )
+            m_fanControlTab->setWaterCoolerAutoControl( autoControl );
+        }
+      } );
   }
 }
 
@@ -4701,7 +4733,7 @@ void MainWindow::reloadFanProfiles( bool notifyCurrent )
 
 
 
-void MainWindow::resetAllAsyncOpsOnDisconnect()
+void MainWindow::resetAllAsyncOps( bool includePowerMode )
 {
   ++m_capabilitiesGen;
   m_capabilitiesInFlight = false;
@@ -4737,7 +4769,8 @@ void MainWindow::resetAllAsyncOpsOnDisconnect()
 
   m_muxOp.reset();
   m_modeButtonOp.reset();
-  m_powerModeOp.reset();
+  if ( includePowerMode || m_powerModeOp.busy )
+    m_powerModeOp.reset();
 }
 
 void MainWindow::onUccdConnectionChanged( bool connected )
@@ -4768,7 +4801,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   {
     const bool wasMuxBusy = m_muxOp.busy;
     const bool wasModeButtonBusy = m_modeButtonOp.busy;
-    resetAllAsyncOpsOnDisconnect();
+    resetAllAsyncOps();
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
     m_cpuFreqLimitsLoaded = false;
@@ -4812,9 +4845,9 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     return;
   }
 
-  // Reset in-flight mutations on reconnect (including owner-change reconnects without a disconnect signal)
-  m_saveOp.reset();
-  m_keyboardMutationOp.reset();
+  // Reset all in-flight async ops on reconnect (including owner-change reconnects
+  // without a disconnect signal) so no AsyncOpSlot stays stuck in busy == true.
+  resetAllAsyncOps( /*includePowerMode=*/false );
 
   // Re-query capabilities that are only set at startup
   fetchStartupCapabilities();

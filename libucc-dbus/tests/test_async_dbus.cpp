@@ -11,6 +11,7 @@
 #include <QDBusContext>
 #include <QDBusError>
 #include <QDBusMessage>
+#include <QDBusVirtualObject>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
@@ -832,6 +833,176 @@ private slots:
       QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
       QCOMPARE( server.object()->lastModeButtonCaller(), sysBaseService );
     }
+  }
+
+  void asyncCallsDoNotTriggerIntrospect()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    class IntrospectSpyObject : public QDBusVirtualObject
+    {
+    public:
+      mutable std::atomic< int > introspectCalls{ 0 };
+      std::atomic< int > getCalls{ 0 };
+      std::atomic< int > setCalls{ 0 };
+
+      QString introspect( const QString & ) const override
+      {
+        ++introspectCalls;
+        return QStringLiteral(
+          "<interface name=\"com.uniwill.uccd\">"
+          "<method name=\"IsDeviceSupported\"><arg type=\"b\" direction=\"out\"/></method>"
+          "<method name=\"GetModeButtonAction\"><arg type=\"s\" direction=\"out\"/></method>"
+          "<method name=\"SetModeButtonAction\">"
+          "<arg type=\"s\" direction=\"in\"/>"
+          "<arg type=\"b\" direction=\"out\"/>"
+          "</method>"
+          "</interface>" );
+      }
+
+      bool handleMessage( const QDBusMessage &msg, const QDBusConnection &bus ) override
+      {
+        const QString member = msg.member();
+        if ( member == QLatin1String( "GetModeButtonAction" ) )
+        {
+          ++getCalls;
+          bus.send( msg.createReply( QStringLiteral( "cycle_profiles" ) ) );
+          return true;
+        }
+        if ( member == QLatin1String( "SetModeButtonAction" ) )
+        {
+          ++setCalls;
+          bus.send( msg.createReply( true ) );
+          return true;
+        }
+        if ( member == QLatin1String( "IsDeviceSupported" ) )
+        {
+          bus.send( msg.createReply( true ) );
+          return true;
+        }
+        return false;
+      }
+    };
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString spyService = QStringLiteral( "org.test.uccd.no_introspect_r7_4" );
+    const QString connName = QStringLiteral( "mock-uccd-nointrospect" );
+    auto thread = std::make_unique< QThread >();
+    thread->start();
+
+    IntrospectSpyObject *spyObj = nullptr;
+    bool started = false;
+    QObject *dispatcher = new QObject();
+    dispatcher->moveToThread( thread.get() );
+    QMetaObject::invokeMethod(
+      dispatcher,
+      [&]() {
+        auto conn = QDBusConnection::connectToBus( QDBusConnection::SystemBus, connName );
+        if ( conn.isConnected() )
+        {
+          spyObj = new IntrospectSpyObject();
+          const bool objOk = conn.registerVirtualObject( ucc::kDbusPathLatin1, spyObj );
+          const bool svcOk = objOk && conn.registerService( spyService );
+          if ( svcOk )
+          {
+            started = true;
+          }
+          else
+          {
+            conn.unregisterObject( ucc::kDbusPathLatin1 );
+            delete spyObj;
+            spyObj = nullptr;
+            QDBusConnection::disconnectFromBus( connName );
+          }
+        }
+        delete dispatcher;
+      },
+      Qt::BlockingQueuedConnection );
+
+    const auto stopSpy = qScopeGuard( [&]() {
+      if ( spyObj )
+      {
+        QMetaObject::invokeMethod(
+          spyObj,
+          [&]() {
+            QDBusConnection conn( connName );
+            if ( conn.isConnected() )
+            {
+              conn.unregisterService( spyService );
+              conn.unregisterObject( ucc::kDbusPathLatin1 );
+            }
+            delete spyObj;
+            spyObj = nullptr;
+          },
+          Qt::BlockingQueuedConnection );
+        QDBusConnection::disconnectFromBus( connName );
+      }
+      thread->quit();
+      thread->wait();
+    } );
+
+    QVERIFY( started );
+
+    qputenv( "UCCD_DBUS_SERVICE", spyService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    // Constructing UccdClient (connectToDaemon) must NOT perform synchronous Introspect.
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+    QCOMPARE( spyObj->introspectCalls.load(), 0 );
+
+    // Async string and bool calls must dispatch via QDBusMessage without QDBusInterface/Introspect.
+    bool getDone = false;
+    std::optional< std::string > getVal;
+    QString getErr;
+    QVERIFY(
+      client.getModeButtonActionAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          getDone = true;
+          getVal = v;
+          getErr = e;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( getDone, 3000 );
+    QVERIFY2( getErr.isEmpty(), qPrintable( getErr ) );
+    QCOMPARE( getVal, std::optional< std::string >( "cycle_profiles" ) );
+
+    bool setDone = false;
+    bool setOk = false;
+    QString setErr;
+    QVERIFY(
+      client.setModeButtonActionAsync(
+        "cycle_profiles",
+        nullptr,
+        [&]( bool ok, const QString &e ) {
+          setDone = true;
+          setOk = ok;
+          setErr = e;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( setDone, 3000 );
+    QVERIFY2( setErr.isEmpty(), qPrintable( setErr ) );
+    QVERIFY( setOk );
+
+    QCOMPARE( spyObj->getCalls.load(), 1 );
+    QCOMPARE( spyObj->setCalls.load(), 1 );
+    QCOMPARE( spyObj->introspectCalls.load(), 0 );
+
+    // Synchronous call still works by lazily creating QDBusInterface on demand.
+    QCOMPARE( client.isDeviceSupported(), std::optional< bool >( true ) );
   }
 };
 

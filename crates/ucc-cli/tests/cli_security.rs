@@ -463,3 +463,99 @@ async fn t_cli_08_version_subcommand_bools_negative_count_and_zero_timestamp_fan
         data["cpu"]
     );
 }
+
+#[tokio::test]
+async fn r5_3_local_pre_dbus_validation_rejects_oversized_json_and_unsafe_pump() {
+    // >256 KiB JSON payload must be rejected locally with exit code 1 before D-Bus.
+    let oversized = format!(
+        r#"{{"pad":"{}"}}"#,
+        "a".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 1)
+    );
+    assert!(ucc_cli::cli::parse_valid_json(&oversized).is_err());
+    assert_eq!(
+        ucc_cli::format::validate_json_payload_mode(&oversized, true),
+        Err(1)
+    );
+    assert_eq!(
+        ucc_cli::run_cli(["ucc-cli", "--json", "profile", "apply", oversized.as_str()]).await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli(["ucc-cli", "--json", "profile", "save", oversized.as_str()]).await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli(["ucc-cli", "--json", "fan", "apply", oversized.as_str()]).await,
+        1
+    );
+
+    // Forbidden 12V pump voltage (`manualPumpVoltage: 1`) must be rejected locally with code 1.
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "profile",
+            "apply",
+            r#"{"fan":{"manualPumpVoltage":1}}"#,
+        ])
+        .await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "profile",
+            "save",
+            r#"{"fan":{"manualPumpVoltage":1}}"#,
+        ])
+        .await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "fan",
+            "apply",
+            r#"{"manualPumpVoltage":1}"#,
+        ])
+        .await,
+        1
+    );
+
+    // Unsafe pump curve speed (`pump.speed: 4`) must be rejected locally with code 1.
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "profile",
+            "apply",
+            r#"{"fan":{"pump":[{"temp":40,"speed":4}]}}"#,
+        ])
+        .await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "profile",
+            "save",
+            r#"{"fan":{"pump":[{"temp":40,"speed":4}]}}"#,
+        ])
+        .await,
+        1
+    );
+    assert_eq!(
+        ucc_cli::run_cli([
+            "ucc-cli",
+            "--json",
+            "fan",
+            "apply",
+            r#"{"pump":[{"temp":40,"speed":4}]}"#,
+        ])
+        .await,
+        1
+    );
+}

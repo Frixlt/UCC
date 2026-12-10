@@ -48,6 +48,7 @@
 
 #include "AsyncOpSlot.hpp"
 #include "AsyncRead.hpp"
+#include "DashboardTab.hpp"
 #include "FanControlTab.hpp"
 #include "FanCurveEditorWidget.hpp"
 #include "FluentTheme.hpp"
@@ -70,6 +71,7 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   QString m_customProfiles;
   QString m_defaultProfiles;
   QString m_activeProfile;
+  QString m_powerState;
   QString m_settingsJson;
   QString m_keyboardInfoJson;
   QString m_customKeyboardProfilesJson;
@@ -129,6 +131,7 @@ public:
       m_customProfiles.clear();
       m_defaultProfiles.clear();
       m_activeProfile.clear();
+      m_powerState.clear();
       m_settingsJson.clear();
       m_keyboardInfoJson.clear();
       m_customKeyboardProfilesJson.clear();
@@ -183,6 +186,22 @@ public:
     }
     if (method == QStringLiteral("TestActiveProfile")) {
       m_activeProfile = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestPowerState")) {
+      m_powerState = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestEmitPowerStateChanged")) {
+      const QString state = msg.arguments().value(0).toString();
+      QDBusMessage sig = QDBusMessage::createSignal(
+          QStringLiteral("/com/uniwill/uccd"),
+          QStringLiteral("com.uniwill.uccd"),
+          QStringLiteral("PowerStateChanged"));
+      sig << state;
+      bus.send(sig);
       bus.send(msg.createReply(true));
       return true;
     }
@@ -511,7 +530,11 @@ public:
       bus.send(msg.createReply(QStringLiteral("[]")));
       return true;
     }
-    if (method.startsWith(QStringLiteral("GetCurrent")) || method == QStringLiteral("GetPowerState")) {
+    if (method == QStringLiteral("GetPowerState")) {
+      bus.send(msg.createReply(m_powerState));
+      return true;
+    }
+    if (method.startsWith(QStringLiteral("GetCurrent"))) {
       bus.send(msg.createReply(QString()));
       return true;
     }
@@ -1687,6 +1710,110 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(govCombo->count() >= 2 && eppCombo->count() >= 4, 3000);
     QCOMPARE(govCombo->currentData().toString(), QStringLiteral("powersave"));
     QCOMPARE(eppCombo->currentData().toString(), QStringLiteral("power"));
+  }
+
+  void testR7_1ActiveProfileJsonOverridesStateMap() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([
+              {"id":"powersave","name":"Power Save"},
+              {"id":"prof-b","name":"Profile B"}
+            ])")});
+    control(QStringLiteral("TestStateMap"),
+            {QStringLiteral(R"({"power_bat":"powersave","power_ac":"powersave"})")});
+    control(QStringLiteral("TestPowerState"), {QStringLiteral("power_bat")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"json({"id":"unapplied","name":"Hardware Baseline (Unapplied)"})json")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    QSignalSpy refreshSpy(&pm, &ucc::ProfileManager::refreshCompleted);
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    // Live GetActiveProfileJSON ("unapplied") must take precedence over stateMap ("powersave").
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("unapplied")).has_value());
+    QVERIFY(!pm.activeProfileSnapshot(QStringLiteral("powersave")).has_value());
+
+    // Synchronous refresh() must also preserve live GetActiveProfileJSON over stateMap.
+    pm.refresh(true);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("unapplied")).has_value());
+
+    // PowerStateChanged without ProfileChanged must NOT overwrite activeProfileId from stateMap.
+    control(QStringLiteral("TestEmitPowerStateChanged"), {QStringLiteral("power_bat")});
+    QTest::qWait(150);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+
+    // Separate case: GetActiveProfileJSON returns another profile B while stateMap still points to powersave.
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"prof-b","name":"Profile B"})")});
+    refreshSpy.clear();
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("prof-b"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Profile B"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("prof-b")).has_value());
+
+    control(QStringLiteral("TestEmitPowerStateChanged"), {QStringLiteral("power_bat")});
+    QTest::qWait(150);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("prof-b"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Profile B"));
+  }
+
+  void testR7_3DashboardActiveProfileLabelLifecycle() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([{"id":"powersave","name":"Power Save"}])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"json({"id":"unapplied","name":"Hardware Baseline (Unapplied)"})json")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    ucc::DashboardTab tab(nullptr, &pm, false);
+
+    auto *label = tab.findChild<QLabel *>(QStringLiteral("sectionTitle"));
+    QVERIFY(label != nullptr);
+
+    // At startup with deferInitialLoad=true (empty active profile), show em-dash instead of blank text.
+    QCOMPARE(label->text(), QStringLiteral("—"));
+
+    // Loading an unknown/unapplied profile leaves activeProfileIndex == -1, so DashboardTab
+    // must update via ProfileManager::activeProfileChanged.
+    pm.refreshAsync(true);
+    QTRY_COMPARE_WITH_TIMEOUT(label->text(), QStringLiteral("Hardware Baseline (Unapplied)"), 3000);
+
+    // On daemon disconnect, revert label to em-dash.
+    emit m_client->connectionStatusChanged(false);
+    QCOMPARE(label->text(), QStringLiteral("—"));
+
+    // On reconnect, ProfileManager reloads and DashboardTab restores the active profile name.
+    emit m_client->connectionStatusChanged(true);
+    QTRY_COMPARE_WITH_TIMEOUT(label->text(), QStringLiteral("Hardware Baseline (Unapplied)"), 3000);
+  }
+
+  void testR10_1SetActiveCustomProfileUsesSetActiveProfile() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([{"id":"powersave","name":"Power Save"}])")});
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([{"id":"custom-gaming","name":"Custom Gaming"}])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"powersave","name":"Power Save"})")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    QSignalSpy refreshSpy(&pm, &ucc::ProfileManager::refreshCompleted);
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    pm.setActiveProfile(QStringLiteral("custom-gaming"));
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value(QStringLiteral("writes")).toArray().contains(QStringLiteral("SetActiveProfile")),
+        3000);
+    const QJsonArray writes = stats().value(QStringLiteral("writes")).toArray();
+    QVERIFY(writes.contains(QStringLiteral("SetActiveProfile")));
+    QVERIFY(!writes.contains(QStringLiteral("ApplyProfile")));
   }
 };
 

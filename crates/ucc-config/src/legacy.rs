@@ -136,6 +136,7 @@ impl SettingsManager {
         // profiles
         if let Some(profiles) = parsed.get("profiles").and_then(|v| v.as_object()) {
             for (k, v) in profiles {
+                validate_legacy_profile_pump_safety(k, v).ok()?;
                 settings.profiles.insert(k.clone(), v.to_string());
             }
         }
@@ -155,6 +156,7 @@ impl SettingsManager {
         // customFanProfiles
         if let Some(fps) = parsed.get("customFanProfiles").and_then(|v| v.as_object()) {
             for (k, v) in fps {
+                validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
                 settings
                     .custom_fan_profiles
                     .insert(k.clone(), v.to_string());
@@ -205,20 +207,16 @@ impl SettingsManager {
         if let Some(s) = parsed.get("chargeType").and_then(|v| v.as_str()) {
             settings.charge_type = Some(s.to_string());
         }
-        if let Some(i) = parsed
-            .get("chargeStartThreshold")
-            .and_then(|v| v.as_i64())
-            .and_then(|v| i32::try_from(v).ok())
-        {
-            settings.charge_start_threshold = Some(i);
-        }
-        if let Some(i) = parsed
-            .get("chargeEndThreshold")
-            .and_then(|v| v.as_i64())
-            .and_then(|v| i32::try_from(v).ok())
-        {
-            settings.charge_end_threshold = Some(i);
-        }
+        settings.charge_start_threshold =
+            match parse_optional_i32_field(&parsed, "chargeStartThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
+        settings.charge_end_threshold =
+            match parse_optional_i32_field(&parsed, "chargeEndThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
         if validate_legacy_charging_thresholds(
             settings.charge_start_threshold,
             settings.charge_end_threshold,
@@ -303,6 +301,7 @@ impl SettingsManager {
         let mut profiles_json = serde_json::Map::new();
         for (k, v) in &settings.profiles {
             let val: serde_json::Value = serde_json::from_str(v)?;
+            validate_legacy_profile_pump_safety(k, &val)?;
             profiles_json.insert(k.clone(), val);
         }
         map.insert(
@@ -323,6 +322,7 @@ impl SettingsManager {
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
             let val: serde_json::Value = serde_json::from_str(v)?;
+            validate_legacy_fan_profile_pump_safety(k, &val, 0)?;
             fanp_json.insert(k.clone(), val);
         }
         map.insert(
@@ -390,7 +390,12 @@ impl SettingsManager {
     /// Atomically writes settings to disk with automatic backup retention and preview protection.
     pub fn write_settings(&self, settings: &TccSettings) -> Result<(), ConfigError> {
         let json = self.settings_to_json(settings)?;
-        crate::persistence::write_atomic(&self.settings_file, json.as_bytes())
+        crate::persistence::write_atomic_with_gate_nofollow(
+            &self.settings_file,
+            json.as_bytes(),
+            || true,
+        )
+        .map(|_| ())
     }
 
     /// Reads settings from disk (bounded to 8 MiB), falling back to `.bak`/`.backup`
@@ -508,4 +513,146 @@ fn validate_legacy_charging_thresholds(
         }
     }
     Ok(())
+}
+
+const MAX_LEGACY_PUMP_VALIDATION_DEPTH: usize = 32;
+const MAX_SAFE_LEGACY_PUMP_TABLE_SPEED: i64 = 3;
+
+fn parse_optional_i32_field(obj: &serde_json::Value, key: &str) -> Result<Option<i32>, ()> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+fn validate_legacy_manual_pump_voltage(
+    context: &str,
+    v: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Number(n) => {
+            let Some(code) = n.as_i64() else {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid {context}.manualPumpVoltage: expected integer code"
+                )));
+            };
+            if matches!(code, -1 | 0 | 2 | 3 | 4) {
+                Ok(())
+            } else {
+                Err(ConfigError::Validation(format!(
+                    "Invalid or forbidden {context}.manualPumpVoltage={code} (V12=1 is forbidden; valid codes are -1, 0, 2, 3, 4)"
+                )))
+            }
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context}.manualPumpVoltage: expected integer or null"
+        ))),
+    }
+}
+
+fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Array(arr) => {
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} pump curve entry: expected JSON object"
+                    )));
+                };
+                let Some(speed_val) = obj.get("speed") else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} pump curve entry: missing speed in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}"
+                    )));
+                };
+                let speed_ok = speed_val
+                    .as_i64()
+                    .is_some_and(|i| (0..=MAX_SAFE_LEGACY_PUMP_TABLE_SPEED).contains(&i));
+                if !speed_ok {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid or forbidden {context} pump curve speed (must be integer in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}; V12 speed > 3 is forbidden)"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context} pump curve: expected JSON array or null"
+        ))),
+    }
+}
+
+fn validate_legacy_profile_pump_safety(
+    profile_id: &str,
+    val: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    let Some(fan) = val.get("fan") else {
+        return Ok(());
+    };
+    if fan.is_null() {
+        return Ok(());
+    }
+    if !fan.is_object() {
+        return Err(ConfigError::Validation(format!(
+            "Invalid profiles.{profile_id}.fan: expected JSON object or null"
+        )));
+    }
+    validate_legacy_fan_profile_pump_safety(&format!("profiles.{profile_id}.fan"), fan, 0)
+}
+
+fn validate_legacy_fan_profile_pump_safety(
+    context: &str,
+    val: &serde_json::Value,
+    depth: usize,
+) -> Result<(), ConfigError> {
+    if depth > MAX_LEGACY_PUMP_VALIDATION_DEPTH {
+        return Err(ConfigError::Validation(format!(
+            "Fan profile JSON nesting exceeds {MAX_LEGACY_PUMP_VALIDATION_DEPTH} in {context}"
+        )));
+    }
+    match val {
+        serde_json::Value::Object(obj) => {
+            if let Some(mv) = obj.get("manualPumpVoltage") {
+                validate_legacy_manual_pump_voltage(context, mv)?;
+            }
+            for key in ["tablePump", "pump"] {
+                if let Some(tbl) = obj.get(key) {
+                    validate_legacy_pump_table(&format!("{context}.{key}"), tbl)?;
+                }
+            }
+            if let Some(serde_json::Value::String(nested_json)) = obj.get("json") {
+                let parsed_nested: serde_json::Value =
+                    serde_json::from_str(nested_json).map_err(|e| {
+                        ConfigError::Validation(format!("Invalid {context}.json string: {e}"))
+                    })?;
+                validate_legacy_fan_profile_pump_safety(
+                    &format!("{context}.json"),
+                    &parsed_nested,
+                    depth + 1,
+                )?;
+            }
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
+                    && (v.is_object() || v.is_array())
+                {
+                    validate_legacy_fan_profile_pump_safety(context, v, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    validate_legacy_fan_profile_pump_safety(context, item, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }

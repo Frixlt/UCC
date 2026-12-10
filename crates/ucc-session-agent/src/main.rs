@@ -705,12 +705,15 @@ impl SessionState {
 }
 
 fn rpc_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(ms.max(50));
+            }
         }
-    }
-    Duration::from_secs(12)
+        Duration::from_secs(12)
+    })
 }
 
 fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
@@ -723,7 +726,10 @@ fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
 }
 
 fn write_rpc_timeout_duration() -> Duration {
-    parse_write_rpc_timeout_duration(std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok().as_deref())
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_write_rpc_timeout_duration(std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok().as_deref())
+    })
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {

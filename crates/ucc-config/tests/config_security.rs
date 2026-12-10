@@ -211,24 +211,43 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
 #[cfg(unix)]
 #[test]
 fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
-    struct XdgEnvGuard(Option<std::ffi::OsString>);
-    impl Drop for XdgEnvGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(prev) => std::env::set_var("XDG_CONFIG_HOME", prev),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
+    const CHILD_ENV: &str = "UCC_TEST_SEC02_XDG_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = unique_temp_dir("resolve_read_euid");
+        let user_settings = dir.join("ucc").join("settings");
+        fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        fs::write(&user_settings, "{}\n").unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "t_sec_02_resolve_read_path_checks_euid_before_user_config",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("XDG_CONFIG_HOME", &dir)
+            .output()
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            out.status.success(),
+            "subprocess XDG_CONFIG_HOME test failed: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "subprocess XDG_CONFIG_HOME test did not execute expected test: {out:?}"
+        );
+        return;
     }
 
-    let dir = unique_temp_dir("resolve_read_euid");
+    let dir = PathBuf::from(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .expect("XDG_CONFIG_HOME must be set in child subprocess"),
+    );
     let user_settings = dir.join("ucc").join("settings");
-    fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
-    fs::write(&user_settings, "{}\n").unwrap();
-
-    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-    std::env::set_var("XDG_CONFIG_HOME", &dir);
-    let _env_guard = XdgEnvGuard(prev_xdg);
 
     let mgr = ConfigManager::new();
     let non_root_path = mgr.resolve_read_path_for_euid(1000);
@@ -244,8 +263,6 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
         Some(user_settings.as_path()),
         "root euid (0) must never resolve to an unprivileged user's config file"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -570,6 +587,37 @@ fn r5_4_legacy_settings_manager_enforces_charging_threshold_bounds() {
             "expected Validation error from write_settings, got {write_err:?}"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{ConfigError, SettingsManager, TccSettings};
+
+    let dir = unique_temp_dir("legacy_write_symlink");
+    let real_target = dir.join("real-settings.json");
+    let link_path = dir.join("settings.json");
+
+    fs::write(&real_target, "{}\n").unwrap();
+    symlink(&real_target, &link_path).unwrap();
+
+    let mgr = SettingsManager::new(&link_path);
+    let settings = TccSettings::default();
+    let err = mgr
+        .write_settings(&settings)
+        .expect_err("SettingsManager::write_settings must reject in-dir symlink");
+    assert!(
+        matches!(err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for SettingsManager::write_settings on in-dir symlink, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&real_target).unwrap(),
+        "{}\n",
+        "symlink target file must remain unmodified"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

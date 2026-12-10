@@ -37,6 +37,7 @@ pub enum M16HardwareDispatchReq {
     SetFnLockStatus(bool),
     ApplyTempProfile(String),
     ClearTempProfile,
+    PersistDeferredBaseProfile(String),
     DomainCommand(Box<CoreCommand>),
 }
 
@@ -132,6 +133,13 @@ impl ActionHardwarePort for ScopedLiveHardwarePort {
     fn clear_temp_profile(&self) -> Result<(), ActionError> {
         self.send_req(M16HardwareDispatchReq::ClearTempProfile)
             .map(|_| ())
+    }
+
+    fn persist_deferred_base_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::PersistDeferredBaseProfile(
+            profile_id.to_string(),
+        ))
+        .map(|_| ())
     }
 
     fn execute_domain_command(
@@ -549,8 +557,8 @@ impl UccdFacade {
             .atomics
             .next_correlation_id
             .fetch_add(1, Ordering::Relaxed);
-        self.executor
-            .set_read_only_preview(ucc_config::is_read_only_preview());
+        let read_only_preview = ucc_config::is_read_only_preview();
+        self.executor.set_read_only_preview(read_only_preview);
         let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
             ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
@@ -570,7 +578,7 @@ impl UccdFacade {
                 )),
             });
         }
-        if ucc_config::is_read_only_preview() && !request.payload.is_read_only_preview_exempt() {
+        if read_only_preview && !request.payload.is_read_only_preview_exempt() {
             return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
@@ -705,13 +713,14 @@ impl UccdFacade {
             return 0;
         }
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let service_auth = AuthContext {
             principal: CallerPrincipal::unix_uid(0, None),
             granted: PrivilegeLevel::ManageHardware,
             trust_zone: TrustZone::Zone2Extension,
         };
         self.lease_manager
-            .revoke_matching(&service_auth, now_ns, |h| {
+            .revoke_matching_dual(&service_auth, now_ns, now_boot, |h| {
                 if h.resource != LeaseResource::TempProfile
                     || h.priority == ucc_contracts::LeasePriority::Safety
                 {
@@ -890,6 +899,8 @@ impl UccdFacade {
                 snap.transition_status,
                 TransitionStatus::PartialDegraded | TransitionStatus::Unknown
             )
+            && !(snap.transition_status == TransitionStatus::Unknown
+                && snap.unknown_outcome_epoch > 0)
             && self.can_converge_status_preconditions(
                 snap.observed.lifecycle,
                 snap.observed.thermal_safety,
@@ -928,6 +939,7 @@ impl UccdFacade {
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
                 )
+                && !st.has_latched_unknown()
                 && self.can_converge_status_preconditions(
                     st.observed.lifecycle,
                     st.observed.thermal_safety,
@@ -1088,6 +1100,7 @@ impl UccdFacade {
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
                 )
+                && !st.has_latched_unknown()
                 && self.can_converge_status_preconditions(
                     st.observed.lifecycle,
                     st.observed.thermal_safety,
@@ -1236,6 +1249,43 @@ impl UccdFacade {
     /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
     /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`).
     pub fn try_mark_running(&self, degraded: bool) -> bool {
+        self.try_mark_running_with(degraded, "mark_running", || {
+            self.lifecycle.mark_running(degraded)
+        })
+    }
+
+    /// Attempts to transition `Resuming -> Running` via strict C02 `mark_running_from_resume`
+    /// precondition validation (`R13-CC-02`, `F-13`).
+    pub fn try_mark_running_from_resume(
+        &self,
+        degraded: bool,
+        safety_check: ucc_daemon_core::lifecycle::ResumeSafetyCheck,
+        boot_leases_expired: bool,
+    ) -> bool {
+        let awake_now = self.clock.awake_now();
+        let boot_now = self.clock.boot_now();
+        if boot_leases_expired {
+            let _ = self
+                .lease_manager
+                .expire_due_dual(awake_now.as_nanos(), boot_now);
+        }
+        let pre = ucc_daemon_core::lifecycle::ResumePreconditions {
+            safety_check,
+            boot_leases_expired,
+            awake_now,
+            boot_now,
+        };
+        self.try_mark_running_with(degraded, "mark_running_from_resume", || {
+            self.lifecycle.mark_running_from_resume(degraded, pre)
+        })
+    }
+
+    fn try_mark_running_with(
+        &self,
+        degraded: bool,
+        label: &str,
+        transition: impl FnOnce() -> Result<u64, ucc_daemon_core::lifecycle::LifecycleError>,
+    ) -> bool {
         struct PendingDegradedGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for PendingDegradedGuard<'_> {
             fn drop(&mut self) {
@@ -1253,7 +1303,7 @@ impl UccdFacade {
         } else {
             None
         };
-        match self.lifecycle.mark_running(degraded) {
+        match transition() {
             Ok(epoch) => {
                 let marker = epoch.max(1);
                 if degraded {
@@ -1269,16 +1319,14 @@ impl UccdFacade {
             }
             Err(err) => {
                 if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
-                    tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
+                    tracing::warn!("UccdFacade::{label} blocked by EC poisoned latch: {err}");
                 } else if matches!(
                     err,
                     ucc_daemon_core::lifecycle::LifecycleError::ResumePreconditionFailed { .. }
                 ) {
-                    tracing::warn!(
-                        "UccdFacade::mark_running blocked by resume precondition: {err}"
-                    );
+                    tracing::warn!("UccdFacade::{label} blocked by resume precondition: {err}");
                 } else {
-                    tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+                    tracing::debug!("UccdFacade::{label} transition skipped: {err}");
                 }
                 false
             }
@@ -1460,7 +1508,7 @@ impl UccdFacade {
         )
     }
 
-    fn can_converge_status_preconditions(
+    pub(crate) fn can_converge_status_preconditions(
         &self,
         lifecycle: ucc_contracts::LifecycleState,
         thermal_safety: ThermalSafetyState,

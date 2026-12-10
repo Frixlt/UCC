@@ -882,6 +882,9 @@ fn parse_merge_tcc_threshold(
         return Ok(None);
     };
     let n = require_strict_int(val, &format!("Invalid {context} {key}"))?;
+    if n == -1 {
+        return Ok(None);
+    }
     if !(min..=max).contains(&n) {
         return Err(ConfigError::Validation(format!(
             "Invalid {context} {key}: {n} not in {min}..={max}"

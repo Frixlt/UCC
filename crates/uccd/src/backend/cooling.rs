@@ -1004,10 +1004,20 @@ impl LiveUccdBackend {
             {
                 let lifecycle = self.facade.state_store().load().observed.lifecycle;
                 let recovered = match lifecycle {
-                    ucc_contracts::LifecycleState::Resuming => self.facade.try_mark_running(
-                        self.is_vendor_unsupported()
-                            || self.startup_degraded.load(Ordering::SeqCst),
-                    ),
+                    ucc_contracts::LifecycleState::Resuming => {
+                        let safety_check =
+                            if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+                            } else {
+                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+                            };
+                        self.facade.try_mark_running_from_resume(
+                            self.is_vendor_unsupported()
+                                || self.startup_degraded.load(Ordering::SeqCst),
+                            safety_check,
+                            true,
+                        )
+                    }
                     ucc_contracts::LifecycleState::Running => {
                         self.facade.arbiter().claim_ownership().is_ok()
                     }
@@ -1634,6 +1644,35 @@ impl LiveUccdBackend {
         !self.facade.is_profile_journal_blocked()
     }
 
+    /// Resolves base temporary fan curves under `hw_reconcile_lock` + `temporary_fan_curves`:
+    /// uses `resolved_named` when a named fan profile is requested, otherwise preserves existing
+    /// `temporary_fan_curves` if present, falling back to `active_profile` (`R10-3`).
+    fn resolve_base_temporary_fan_curves_locked(
+        &self,
+        existing: Option<TemporaryFanCurves>,
+        resolved_named: Option<&FanProfile>,
+    ) -> TemporaryFanCurves {
+        if let Some(fp) = resolved_named {
+            return TemporaryFanCurves {
+                cpu: fp.table_cpu.clone(),
+                gpu: fp.table_gpu.clone(),
+                water_cooler_fan: fp.table_water_cooler_fan.clone(),
+                pump: fp.table_pump.clone(),
+            };
+        }
+        if let Some(curves) = existing {
+            return curves;
+        }
+        let active = self.read_rw(&self.active_profile).clone();
+        let fallback = self.fan_profile_from_ucc_profile(&active);
+        TemporaryFanCurves {
+            cpu: fallback.table_cpu,
+            gpu: fallback.table_gpu,
+            water_cooler_fan: fallback.table_water_cooler_fan,
+            pump: fallback.table_pump,
+        }
+    }
+
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
         if self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
@@ -1661,21 +1700,9 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let existing = temp_curves.take().unwrap_or(TemporaryFanCurves {
-            cpu: fallback.table_cpu,
-            gpu: fallback.table_gpu,
-            water_cooler_fan: fallback.table_water_cooler_fan,
-            pump: fallback.table_pump,
-        });
-        let curves = TemporaryFanCurves {
-            cpu: points,
-            gpu: existing.gpu,
-            water_cooler_fan: existing.water_cooler_fan,
-            pump: existing.pump,
-        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        curves.cpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
@@ -1709,21 +1736,9 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
-        let existing = temp_curves.take().unwrap_or(TemporaryFanCurves {
-            cpu: fallback.table_cpu,
-            gpu: fallback.table_gpu,
-            water_cooler_fan: fallback.table_water_cooler_fan,
-            pump: fallback.table_pump,
-        });
-        let curves = TemporaryFanCurves {
-            cpu: existing.cpu,
-            gpu: points,
-            water_cooler_fan: existing.water_cooler_fan,
-            pump: existing.pump,
-        };
+        let mut curves = self.resolve_base_temporary_fan_curves_locked(temp_curves.take(), None);
+        curves.gpu = points;
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
@@ -1809,42 +1824,6 @@ impl LiveUccdBackend {
             None => None,
         };
 
-        let curves = if any_curve {
-            let fallback = if let Some(ref fp) = resolved_named {
-                fp.clone()
-            } else {
-                let active = self.read_rw(&self.active_profile).clone();
-                self.fan_profile_from_ucc_profile(&active)
-            };
-            TemporaryFanCurves {
-                cpu: dto
-                    .cpu
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_cpu),
-                gpu: dto
-                    .gpu
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_gpu),
-                water_cooler_fan: dto
-                    .water_cooler_fan
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_water_cooler_fan),
-                pump: dto
-                    .pump
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(fallback.table_pump),
-            }
-        } else if let Some(ref fp) = resolved_named {
-            TemporaryFanCurves {
-                cpu: fp.table_cpu.clone(),
-                gpu: fp.table_gpu.clone(),
-                water_cooler_fan: fp.table_water_cooler_fan.clone(),
-                pump: fp.table_pump.clone(),
-            }
-        } else {
-            return false;
-        };
-
         {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
@@ -1856,6 +1835,24 @@ impl LiveUccdBackend {
                 return false;
             }
             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+            let mut curves = self.resolve_base_temporary_fan_curves_locked(
+                temp_guard.take(),
+                resolved_named.as_ref(),
+            );
+            if any_curve {
+                if let Some(cpu) = dto.cpu.filter(|v| !v.is_empty()) {
+                    curves.cpu = cpu;
+                }
+                if let Some(gpu) = dto.gpu.filter(|v| !v.is_empty()) {
+                    curves.gpu = gpu;
+                }
+                if let Some(wc_fan) = dto.water_cooler_fan.filter(|v| !v.is_empty()) {
+                    curves.water_cooler_fan = wc_fan;
+                }
+                if let Some(pump) = dto.pump.filter(|v| !v.is_empty()) {
+                    curves.pump = pump;
+                }
+            }
             *temp_guard = Some(curves.clone());
             self.lock_mutex(&self.fan_controller)
                 .apply_temporary_curves(curves);
@@ -2114,52 +2111,70 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
         {
             return;
         }
-        let _cooler_guard = self.lock_mutex(&self.cooler_controller);
-        if self.is_ec_poisoned() {
-            return;
-        }
         if enabled
-            && (self.write_aborted_by_shutdown()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.water_cooler_connected.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+            && (!self.water_cooler_connected.load(Ordering::SeqCst)
                 || self.facade.is_profile_journal_blocked())
         {
             return;
         }
-        let level = if enabled {
-            match self.platform.read_pwup_level() {
-                Ok(raw) if raw > 0 => raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL),
-                Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
-                Err(err) => {
-                    debug!(
-                        "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
-                    );
-                    1
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let _cooler_guard = self.lock_mutex(&self.cooler_controller);
+                if self.is_ec_poisoned()
+                    || self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    return;
                 }
-            }
-        } else {
-            0
-        };
-        match self.platform.set_pwup(enabled, level) {
-            Ok(()) => {
-                self.invalidate_nvml_power_caches();
-                debug!(
-                    enabled,
-                    level, "Updated platform PWUP state for water cooler"
-                );
-            }
-            Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
-            Err(err) => {
-                warn!(
-                    enabled,
-                    level, "Failed to update platform PWUP state: {err}"
-                );
-            }
-        }
+                if enabled
+                    && (!self.water_cooler_connected.load(Ordering::SeqCst)
+                        || self.facade.is_profile_journal_blocked())
+                {
+                    return;
+                }
+                let level = if enabled {
+                    match self.platform.read_pwup_level() {
+                        Ok(raw) if raw > 0 => {
+                            raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL)
+                        }
+                        Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
+                        Err(err) => {
+                            debug!(
+                                "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
+                            );
+                            1
+                        }
+                    }
+                } else {
+                    0
+                };
+                match self.platform.set_pwup(enabled, level) {
+                    Ok(()) => {
+                        self.invalidate_nvml_power_caches();
+                        debug!(
+                            enabled,
+                            level, "Updated platform PWUP state for water cooler"
+                        );
+                    }
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        warn!(
+                            enabled,
+                            level, "Failed to update platform PWUP state: {err}"
+                        );
+                    }
+                }
+            },
+        );
     }
 
     pub fn set_cooler_connected_state(&self, connected: bool) {
@@ -2224,7 +2239,7 @@ async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     let b = Arc::clone(backend);
     if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
         if let Some(_guard) = b.enter_worker_hw_op() {
-            if !enabled || !b.cooler_suspending.load(Ordering::SeqCst) {
+            if !b.cooler_suspending.load(Ordering::SeqCst) {
                 b.sync_water_cooler_pwup(enabled);
             }
         }
@@ -2277,10 +2292,10 @@ pub async fn run_water_cooler_ble_loop(
                     cooler.on_disconnected();
                 }
             }
+            // P0 suspend handoff (`on_system_suspend_epoch`) already fenced EC and cleared
+            // PWUP via the P0 triad; never issue an extra EC write while `cooler_suspending`
+            // is active.
             let was_connected = backend.water_cooler_connected.swap(false, Ordering::SeqCst);
-            if was_connected || had_session {
-                sync_wc_pwup_blocking(&backend, false).await;
-            }
             if was_connected {
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),

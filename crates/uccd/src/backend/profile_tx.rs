@@ -103,7 +103,10 @@ impl LiveUccdBackend {
             }
             if profile.webcam.use_status
                 && self.webcam_sw_available_impl()
-                && !self.set_webcam_internal(profile.webcam.status)
+                && !self.set_webcam_internal_checked(
+                    profile.webcam.status,
+                    allow_during_shutdown_rollback,
+                )
             {
                 device_ok = false;
             }
@@ -471,8 +474,14 @@ impl LiveUccdBackend {
                     if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
                         *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
                     }
-                } else if !st.applied.durability_unknown
-                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                } else if *st.transition_status
+                    == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    && self.facade.can_converge_status_preconditions(
+                        st.observed.lifecycle,
+                        st.observed.thermal_safety,
+                        st.applied.durability_unknown,
+                        &st.observed.domain_health,
+                    )
                 {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }

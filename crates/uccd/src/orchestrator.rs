@@ -68,6 +68,68 @@ impl Drop for ShutdownHandoffGuard {
     }
 }
 
+fn run_shutdown_worker_body(
+    backend: &LiveUccdBackend,
+    drain_deadline: Instant,
+    join_deadline: Instant,
+    os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
+    handoff_guard: ShutdownHandoffGuard,
+    context_label: &'static str,
+) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shutdown_err = if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
+            backend.mark_shutdown_wait_expired();
+            warn!(
+                "Timed out draining in-flight hardware operations during {context_label}; forcing EC handoff"
+            );
+            backend.emergency_ec_handoff();
+            None
+        } else {
+            backend.shutdown_checked().err()
+        };
+        for (name, handle) in os_workers {
+            join_thread_with_deadline(name, handle, join_deadline, backend.clock.as_ref());
+        }
+        (shutdown_err, backend.take_unrestored_cpu_defaults())
+    }));
+    match res {
+        Ok((None, unrestored_cpu)) => handoff_guard.complete(unrestored_cpu),
+        Ok((Some(msg), _)) => {
+            error!("Hardware shutdown ({context_label}) reported P0 failure: {msg}");
+            handoff_guard.fail(format!("{context_label} failed: {msg}"));
+        }
+        Err(payload) => {
+            let msg = format_panic_payload(payload);
+            error!("Hardware shutdown ({context_label}) panicked: {msg}");
+            handoff_guard.fail(format!("{context_label} panicked: {msg}"));
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn run_shutdown_handoff_for_test(
+    bus_name: &str,
+    backend: Arc<LiveUccdBackend>,
+    os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
+) -> Result<(), String> {
+    let handoff_guard = register_in_flight_shutdown(bus_name);
+    let deadline = backend.clock.now() + Duration::from_secs(5);
+    run_shutdown_worker_body(
+        backend.as_ref(),
+        deadline,
+        deadline,
+        os_workers,
+        handoff_guard,
+        "predecessor cleanup",
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build test runtime: {e}"))?;
+    rt.block_on(wait_for_predecessor_shutdown(bus_name))
+        .map(|_| ())
+}
+
 fn register_in_flight_shutdown(bus_name: &str) -> ShutdownHandoffGuard {
     let id = NEXT_SHUTDOWN_ID.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = watch::channel(ShutdownOutcome::Pending);
@@ -283,6 +345,9 @@ async fn unregister_uccd_paths(connection: &zbus::Connection) {
 }
 
 async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignalEvent) {
+    if matches!(event, DbusSignalEvent::LockSessionsRequested) {
+        return;
+    }
     let server = connection.object_server();
     for path in [DBUS_PATH, DBUS_PATH_ALT] {
         if let Ok(iface) = server
@@ -533,26 +598,14 @@ impl DaemonRuntime {
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
-                            backend.mark_shutdown_wait_expired();
-                            warn!(
-                                "Timed out draining in-flight hardware operations during startup abort; forcing EC handoff"
-                            );
-                            backend.emergency_ec_handoff();
-                        } else {
-                            backend.shutdown();
-                        }
-                        backend.take_unrestored_cpu_defaults()
-                    }));
-                    match res {
-                        Ok(unrestored_cpu) => handoff_guard.complete(unrestored_cpu),
-                        Err(payload) => {
-                            let msg = format_panic_payload(payload);
-                            error!("Startup-abort hardware shutdown panicked: {msg}");
-                            handoff_guard.fail(format!("startup-abort cleanup panicked: {msg}"));
-                        }
-                    }
+                    run_shutdown_worker_body(
+                        backend.as_ref(),
+                        drain_deadline,
+                        drain_deadline,
+                        Vec::new(),
+                        handoff_guard,
+                        "startup-abort cleanup",
+                    );
                     let _ = done_tx.send(());
                 }) {
                 Ok(_) => {
@@ -1832,34 +1885,14 @@ impl DaemonRuntime {
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
-                        backend.mark_shutdown_wait_expired();
-                        warn!(
-                            "Timed out draining in-flight hardware operations; forcing EC handoff"
-                        );
-                        backend.emergency_ec_handoff();
-                    } else {
-                        backend.shutdown();
-                    }
-                    for (name, handle) in os_workers {
-                        join_thread_with_deadline(
-                            name,
-                            handle,
-                            join_deadline,
-                            backend.clock.as_ref(),
-                        );
-                    }
-                    backend.take_unrestored_cpu_defaults()
-                }));
-                match res {
-                    Ok(unrestored_cpu) => handoff_guard.complete(unrestored_cpu),
-                    Err(payload) => {
-                        let msg = format_panic_payload(payload);
-                        error!("Hardware shutdown thread panicked: {msg}");
-                        handoff_guard.fail(format!("predecessor cleanup panicked: {msg}"));
-                    }
-                }
+                run_shutdown_worker_body(
+                    backend.as_ref(),
+                    drain_deadline,
+                    join_deadline,
+                    os_workers,
+                    handoff_guard,
+                    "predecessor cleanup",
+                );
                 let _ = done_tx.send(());
             }) {
             Ok(_) => {

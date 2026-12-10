@@ -917,6 +917,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
