@@ -1886,3 +1886,308 @@ fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
     resume_sleep(&store, &ops).unwrap();
     assert!(ops.started.load(Ordering::SeqCst));
 }
+
+// ===========================================================================
+// SECTION 9: UCC-03 & UCC-13 audit regression tests
+// ===========================================================================
+
+struct UnsupportedFansAutoPlatform {
+    inner: MockPlatformBackend,
+}
+
+impl PlatformBackend for UnsupportedFansAutoPlatform {
+    fn kind(&self) -> PlatformBackendKind {
+        self.inner.kind()
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+        self.inner.read_fan_temp(fan_idx)
+    }
+
+    fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+        self.inner.read_fan_speed_percent(fan_idx)
+    }
+
+    fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, PlatformError> {
+        self.inner.read_fan_rpm(fan_idx)
+    }
+
+    fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+        self.inner.set_fan_speed_percent(fan_idx, percent)
+    }
+
+    fn set_fans_auto(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("set_fans_auto"))
+    }
+
+    fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+        self.inner.read_tdp(index)
+    }
+
+    fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+        self.inner.read_tdp_limits(index)
+    }
+
+    fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+        self.inner.set_tdp(index, watts)
+    }
+
+    fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+        self.inner.read_perf_profile()
+    }
+
+    fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+        self.inner.set_perf_profile(profile_code)
+    }
+
+    fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+        self.inner.set_mode_enable(enable)
+    }
+
+    fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+        self.inner.set_mode(mode)
+    }
+
+    fn read_webcam(&self) -> Result<bool, PlatformError> {
+        self.inner.read_webcam()
+    }
+
+    fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.inner.set_webcam(enabled)
+    }
+
+    fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+        self.inner.read_tcc_offset()
+    }
+
+    fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
+        self.inner.set_tcc_offset(offset_c)
+    }
+
+    fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+        self.inner.set_pwup(enable, level)
+    }
+
+    fn read_fn_lock(&self) -> Result<bool, PlatformError> {
+        self.inner.read_fn_lock()
+    }
+
+    fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.inner.set_fn_lock(enabled)
+    }
+}
+
+#[test]
+fn ucc03_failed_fans_auto_holds_resuming_and_fence_until_fresh_confirmation() {
+    use ucc_contracts::OwnershipState;
+    use ucc_daemon_core::lifecycle::P0SafetyHardwarePort;
+    use uccd::facade::PlatformP0SafetyPort;
+
+    // 1. PlatformP0SafetyPort must NOT coerce PlatformError::Unsupported into Ok(()) on
+    //    devices with fan_control == true, and must set ran_fans_auto only after Ok(Ok(()))
+    //    or skip_hardware.
+    let mut caps_with_fans = default_caps(DeviceVendor::Uniwill);
+    caps_with_fans.device.fan_control = true;
+    let unsup_platform: Arc<dyn PlatformBackend> = Arc::new(UnsupportedFansAutoPlatform {
+        inner: MockPlatformBackend::new(caps_with_fans),
+    });
+    let port_strict = PlatformP0SafetyPort::new(Arc::clone(&unsup_platform), false, true);
+    assert!(
+        port_strict.set_fans_auto().is_err(),
+        "UCC-03: Unsupported set_fans_auto must fail when has_fan_control == true"
+    );
+    assert!(
+        !port_strict.ran_fans_auto(),
+        "UCC-03: ran_fans_auto must remain false when set_fans_auto fails"
+    );
+
+    let port_no_fans = PlatformP0SafetyPort::new(Arc::clone(&unsup_platform), false, false);
+    assert!(
+        port_no_fans.set_fans_auto().is_ok(),
+        "Unsupported set_fans_auto is tolerated when has_fan_control == false"
+    );
+    assert!(
+        !port_no_fans.ran_fans_auto(),
+        "UCC-03: ran_fans_auto must remain false on Unsupported when not skip_hardware"
+    );
+
+    let port_skip = PlatformP0SafetyPort::new(unsup_platform, true, true);
+    assert!(port_skip.set_fans_auto().is_ok());
+    assert!(port_skip.ran_fans_auto());
+
+    // 2. Failed set_fans_auto during suspend + normal temperature on resume must keep
+    //    LifecycleState::Resuming and arbiter fence active until a fresh set_fans_auto()
+    //    succeeds at ThermalSafetyState::Normal.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
+    h.backend.activate_hardware();
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Running
+    );
+
+    h.platform.fail_set_fans_auto.store(true, Ordering::SeqCst);
+    h.backend.on_system_suspend();
+    h.backend.on_system_resume();
+
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Resuming,
+        "UCC-03: failed suspend set_fans_auto must hold Resuming with SafetyPending"
+    );
+    assert!(
+        !h.backend.facade().allows_mutation(),
+        "UCC-03: mutations must stay blocked while SafetyPending fence is active"
+    );
+    assert!(
+        matches!(
+            h.backend.facade().arbiter().ownership(),
+            OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
+        ),
+        "UCC-03: arbiter must remain fenced until set_fans_auto is confirmed"
+    );
+
+    // Normal temperature tick while set_fans_auto still fails -> must remain Resuming & fenced.
+    let _ = h.backend.tick_fans_once();
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Resuming,
+        "UCC-03: normal temperature alone must not clear SafetyPending while set_fans_auto fails"
+    );
+    assert!(!h.backend.facade().allows_mutation());
+
+    // Once set_fans_auto recovers at Normal temperature, the next tick confirms it and resumes Running.
+    h.platform.fail_set_fans_auto.store(false, Ordering::SeqCst);
+    let _ = h.backend.tick_fans_once();
+    assert_eq!(
+        h.backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle,
+        LifecycleState::Running,
+        "UCC-03: fresh set_fans_auto Ok(()) at Normal temp must recover to Running"
+    );
+    assert!(
+        h.backend.facade().allows_mutation(),
+        "UCC-03: arbiter ownership must be reclaimed after fresh set_fans_auto confirmation"
+    );
+    assert!(
+        matches!(
+            h.backend.facade().arbiter().ownership(),
+            OwnershipState::Claimed(_)
+        ),
+        "UCC-03: arbiter ownership must be Claimed after fresh set_fans_auto confirmation"
+    );
+}
+
+#[test]
+fn ucc13_lightbar_transient_resume_and_lid_open_retry_and_settings_cancel() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
+    h.backend.activate_hardware();
+
+    assert!(
+        h.backend.set_lightbar_settings_json(
+            r#"{"managed":true,"silent_mode":false,"welcome_anim":false}"#,
+        ),
+        "initial managed lightbar configuration must succeed"
+    );
+
+    // 1. Transient failure on resume -> pending recovery preserved -> next tick restores lightbar.
+    h.backend.on_system_suspend();
+    h.lighting.clear_ops();
+    h.lighting.set_fail_on_lightbar_write(true);
+    h.backend.on_system_resume();
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: transient error on resume must keep lightbar recovery pending"
+    );
+
+    h.lighting.set_fail_on_lightbar_write(false);
+    let mut started_at = None;
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: next tick after transient resume error must complete recovery"
+    );
+    assert!(
+        !h.lighting.ops().is_empty(),
+        "UCC-13: recovery tick must write lightbar idle state to transport"
+    );
+
+    // 2. Transient failure on lid-open after suspend/resume -> pending preserved -> next tick restores.
+    assert!(h.backend.on_lid_state_changed(true));
+    h.backend.on_system_suspend();
+    h.backend.on_system_resume();
+    h.lighting.clear_ops();
+    h.lighting.set_fail_on_lightbar_write(true);
+    assert!(h.backend.on_lid_state_changed(false));
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: transient error on lid-open must keep lightbar recovery pending"
+    );
+
+    h.lighting.set_fail_on_lightbar_write(false);
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: next tick after lid-open transient error must complete recovery"
+    );
+    assert!(
+        !h.lighting.ops().is_empty(),
+        "UCC-13: lid-open recovery tick must restore lightbar state"
+    );
+
+    // 3. Updating lightbar settings while recovery is pending increments lightbar_commit_seq
+    //    and cancels the stale retry so subsequent ticks do not overwrite the new settings.
+    h.backend.on_system_suspend();
+    h.lighting.set_fail_on_lightbar_write(true);
+    h.backend.on_system_resume();
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: resume error must arm pending recovery before settings update"
+    );
+
+    h.lighting.set_fail_on_lightbar_write(false);
+    assert!(
+        h.backend
+            .set_lightbar_settings_json(r#"{"managed":false,"silent_mode":true}"#),
+        "new lightbar settings commit must succeed"
+    );
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: committing new lightbar settings must cancel stale pending recovery"
+    );
+
+    h.lighting.clear_ops();
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        h.lighting.ops().is_empty(),
+        "UCC-13: cancelled stale retry must not overwrite newly committed lightbar settings"
+    );
+}

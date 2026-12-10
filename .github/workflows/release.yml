@@ -286,7 +286,8 @@ jobs:
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           BIN_ARCHIVE="ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz"
-          tar -czf "dist/${BIN_ARCHIVE}" -C dist/stage .
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - -C dist/stage . | gzip -n > "dist/${BIN_ARCHIVE}"
           (cd dist && sha256sum "${BIN_ARCHIVE}" > "${BIN_ARCHIVE}.sha256" && sha256sum -c "${BIN_ARCHIVE}.sha256")
           for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
                    "dist/${BIN_ARCHIVE}" "dist/${BIN_ARCHIVE}.sha256" \
@@ -443,6 +444,7 @@ jobs:
 
           suite_report = {
               "schema_version": 1,
+              "source_tree_sha": source_tree_sha,
               "suites": [
                   {
                       "name": str(s["suite"]),
@@ -501,21 +503,21 @@ jobs:
                   },
                   {
                       "name": suite_report_name,
-                      "kind": "package",
+                      "kind": "report",
                       "target": target_triple,
                       "sha256": sha256_file(suite_report_file),
                       "path": suite_report_name,
                   },
                   {
                       "name": "RELEASE_MANIFEST.json",
-                      "kind": "package",
+                      "kind": "report",
                       "target": target_triple,
                       "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/RELEASE_MANIFEST.json"),
                       "path": "stage/share/doc/ucc/RELEASE_MANIFEST.json",
                   },
                   {
                       "name": "SBOM.json",
-                      "kind": "package",
+                      "kind": "report",
                       "target": target_triple,
                       "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/SBOM.json"),
                       "path": "stage/share/doc/ucc/SBOM.json",
@@ -527,7 +529,7 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --enforce-suite-policy --require-payload-coverage
 
       - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -759,14 +761,21 @@ jobs:
 
       - name: Verify immutable candidate manifest before publication
         shell: bash
+        env:
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -s release-assets/candidate-manifest.json
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage)
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets "${EXTRA_GATE_FLAGS[@]}"
           VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -780,6 +789,35 @@ jobs:
               raise SystemExit(
                   f"candidate-manifest source_tree_sha {m.get('source_tree_sha')!r} != {os.environ['GITHUB_SHA']!r}"
               )
+          # UCC-19: Verify every promoted asset on disk matches an exact SHA-256 entry in candidate-manifest.json
+          by_path = {a["path"]: a["sha256"] for a in m.get("artifacts", []) if "path" in a and "sha256" in a}
+          target = m["target_triple"]
+          ver = os.environ["VERSION"]
+          promoted_rel_paths = [
+              f"ucc-{ver}.tar.gz",
+              f"ucc-binaries-{ver}-{target}.tar.gz",
+              "PKGBUILD",
+              "ucc.install",
+              "verify-suite-counts.json",
+              "stage/share/doc/ucc/RELEASE_MANIFEST.json",
+              "stage/share/doc/ucc/SBOM.json",
+          ]
+          for rel in promoted_rel_paths:
+              if rel not in by_path:
+                  raise SystemExit(f"Promoted release asset {rel!r} missing from candidate-manifest.json")
+              disk_path = Path("release-assets") / rel
+              with open(disk_path, "rb") as fh:
+                  actual = hashlib.file_digest(fh, "sha256").hexdigest()
+              if actual != by_path[rel]:
+                  raise SystemExit(f"Promoted asset {rel!r} SHA-256 mismatch: disk={actual} != manifest={by_path[rel]}")
+          for tarball_rel in (f"ucc-{ver}.tar.gz", f"ucc-binaries-{ver}-{target}.tar.gz"):
+              sidecar_path = Path("release-assets") / f"{tarball_rel}.sha256"
+              expected_line = f"{by_path[tarball_rel]}  {tarball_rel}\n"
+              actual_sidecar = sidecar_path.read_text(encoding="utf-8")
+              if actual_sidecar != expected_line:
+                  raise SystemExit(
+                      f"Promoted sidecar {sidecar_path.name!r} mismatch: got {actual_sidecar!r}, expected {expected_line!r}"
+                  )
           PY
 
       - name: Publish release assets to GitHub Release
@@ -850,7 +888,7 @@ jobs:
             echo "Skipping main PKGBUILD sync for prerelease ${VERSION}"
             exit 0
           fi
-          SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")"
+          SHA256="$(VERSION="$VERSION" python3 -c 'import json, os; m = json.load(open("release-assets/candidate-manifest.json", encoding="utf-8")); target = f"ucc-{os.environ["VERSION"]}.tar.gz"; print(next(a["sha256"] for a in m["artifacts"] if a.get("path") == target))')"
           if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "Invalid SHA-256 digest: $SHA256" >&2
             exit 1
@@ -1045,6 +1083,34 @@ jobs:
           if ! command -v zstd >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
           fi
+
+      - name: Download source-dist for candidate manifest gate (UCC-20)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: source-dist
+          path: arch-release-assets
+
+      - name: Download ucc-e6-verify binary for candidate manifest gate (UCC-20)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ucc-e6-verify-bin
+          path: ${{ runner.temp }}/arch-verify-artifact
+
+      - name: Verify candidate manifest & external trust floor before Arch signing (UCC-20)
+        shell: bash
+        env:
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          chmod +x "$RUNNER_TEMP/arch-verify-artifact/ucc-e6-verify"
+          test -x "$RUNNER_TEMP/arch-verify-artifact/ucc-e6-verify"
+          test -s arch-release-assets/candidate-manifest.json
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage)
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/arch-verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest arch-release-assets/candidate-manifest.json --artifacts-dir arch-release-assets "${EXTRA_GATE_FLAGS[@]}"
 
       - name: Sign Arch packages on protected ubuntu-24.04 host
         env:

@@ -24,7 +24,7 @@ const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
 const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
-    static IN_ARBITED_WRITE: std::cell::Cell<Option<HardwareDomain>> =
+    static IN_ARBITED_WRITE: std::cell::Cell<Option<(HardwareDomain, Option<u64>)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -33,26 +33,36 @@ impl LiveUccdBackend {
     /// as a non-blocking admission gate (`OwnershipState`, `HardwareHealth::Poisoned`,
     /// `StaleEpoch`, `P0` latch, and `PhysicalConflictSet` bus quiescence) without holding the
     /// arbiter slot in `TASK_STARTED` across software locks (`hw_reconcile_lock`,
-    /// `cooler_controller`) or slow BLE I/O (`R10-A2-01`).
+    /// `cooler_controller`) or slow BLE I/O (`R10-A2-01`, `UCC-24`).
     ///
-    /// Because `op` runs only after `execute_sync` returns `Ok(true)`, an arbiter rejection or
-    /// `TimedOut` never executes `op` in the background and never discards a completed mutation's
-    /// result. Same-domain re-entry on the same thread executes directly after checking domain
-    /// health and mutation admission; cross-domain re-entry returns `None` (fail-closed) to
-    /// prevent AB-BA deadlocks (`R10-W4-3`).
+    /// Because `op` runs only after `execute_sync` admits an active claimed epoch and the
+    /// post-admission check confirms the same `(OwnershipState::Claimed(_), admitted_epoch)` with
+    /// `!p0_latch_active()`, an arbiter rejection, fence, epoch change, or `TimedOut` never
+    /// executes `op`. Once hardware has been activated (`was_hardware_activated()`), `Free`
+    /// ownership never bypasses `execute_sync` and fails closed with `None`.
     pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,
         op: impl FnOnce() -> T,
     ) -> Option<T> {
-        if let Some(active_domain) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
+        if let Some((active_domain, admitted_epoch)) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
             if active_domain != domain
                 || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
             {
                 return None;
             }
-            return self.facade.allows_mutation().then(op);
+            let still_admitted = match admitted_epoch {
+                Some(epoch) => {
+                    matches!(
+                        self.facade.arbiter().ownership_and_epoch(),
+                        (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
+                    ) && !self.facade.arbiter().p0_latch_active()
+                        && self.facade.allows_mutation()
+                }
+                None => !self.was_hardware_activated() && self.facade.allows_mutation(),
+            };
+            return still_admitted.then(op);
         }
 
         struct ReentrancyGuard;
@@ -61,16 +71,18 @@ impl LiveUccdBackend {
                 IN_ARBITED_WRITE.with(|slot| slot.set(None));
             }
         }
-        IN_ARBITED_WRITE.with(|slot| slot.set(Some(domain)));
-        let _reentrancy_guard = ReentrancyGuard;
 
         if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
             return None;
         }
-        if matches!(
-            self.facade.arbiter().ownership(),
-            ucc_contracts::OwnershipState::Free
-        ) {
+        if !self.was_hardware_activated()
+            && matches!(
+                self.facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Free
+            )
+        {
+            IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, None))));
+            let _reentrancy_guard = ReentrancyGuard;
             return self.facade.allows_mutation().then(op);
         }
 
@@ -79,9 +91,21 @@ impl LiveUccdBackend {
             priority,
             None,
             ARBITER_WRITE_TIMEOUT,
-            |token| !token.is_cancelled(),
+            |token| (!token.is_cancelled()).then(|| token.issued_epoch()),
         ) {
-            Ok(true) => self.facade.allows_mutation().then(op),
+            Ok(Some(admitted_epoch)) => {
+                let still_admitted = matches!(
+                    self.facade.arbiter().ownership_and_epoch(),
+                    (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
+                ) && !self.facade.arbiter().p0_latch_active()
+                    && self.facade.allows_mutation();
+                if !still_admitted {
+                    return None;
+                }
+                IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, Some(admitted_epoch)))));
+                let _reentrancy_guard = ReentrancyGuard;
+                Some(op())
+            }
             _ => None,
         }
     }
@@ -1075,6 +1099,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_temp_profile(&self, profile_name: &str) -> bool {
+        if !profile_name.trim().is_empty() && !self.is_dbus_session_lease_admitted() {
+            return false;
+        }
         self.set_temp_profile_with_resume(profile_name, false)
     }
 
@@ -3005,6 +3032,18 @@ impl UccdBackend for LiveUccdBackend {
                 })
             );
         let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
+        if !is_named_pipe && acquires_session_bound && !self.is_dbus_session_lease_admitted() {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: env.correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher is degraded; refusing SessionBound lease admission",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
         if acquires_session_bound && already_disconnected {
             drop(pre_registered_tracker);
             let dto = ExecuteActionResponseDto {
@@ -3193,6 +3232,16 @@ impl UccdBackend for LiveUccdBackend {
                 self.reconcile_expired_temp_profile_leases();
                 revoked_disconnected_caller = true;
             }
+        }
+        if !revoked_disconnected_caller
+            && !is_named_pipe
+            && acquires_session_bound
+            && outcome_committed
+            && !self.is_dbus_session_lease_admitted()
+        {
+            let _ = self.revoke_all_dbus_session_leases_fail_closed();
+            self.reconcile_expired_temp_profile_leases();
+            revoked_disconnected_caller = true;
         }
 
         // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
@@ -3537,6 +3586,9 @@ impl LiveUccdBackend {
         mode_val: &str,
         ttl_ms: Option<u64>,
     ) -> bool {
+        if sender.starts_with(':') && ttl_ms.is_none() && !self.is_dbus_session_lease_admitted() {
+            return false;
+        }
         if self
             .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
@@ -3555,6 +3607,10 @@ impl LiveUccdBackend {
                 return false;
             }
             let owner = if sender.is_empty() { "local" } else { sender };
+            if owner.starts_with(':') && ttl_ms.is_none() && !self.is_dbus_session_lease_admitted()
+            {
+                return false;
+            }
             if self.expire_due_power_requests() {
                 self.notify_power_event();
             }

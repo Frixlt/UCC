@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::UNIX_EPOCH;
 
@@ -187,16 +187,22 @@ impl DeterministicClock for HardwareClockBridge {
 pub struct PlatformP0SafetyPort {
     platform: Arc<dyn PlatformBackend>,
     skip_hardware: bool,
+    has_fan_control: bool,
     ran_fans_auto: AtomicBool,
     panicked: AtomicBool,
 }
 
 impl PlatformP0SafetyPort {
     #[must_use]
-    pub fn new(platform: Arc<dyn PlatformBackend>, skip_hardware: bool) -> Self {
+    pub fn new(
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+        has_fan_control: bool,
+    ) -> Self {
         Self {
             platform,
             skip_hardware,
+            has_fan_control,
             ran_fans_auto: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
         }
@@ -212,12 +218,13 @@ impl PlatformP0SafetyPort {
         self.panicked.load(Ordering::Acquire)
     }
 
-    fn run_guarded<F>(&self, f: F) -> Result<(), String>
+    fn run_guarded<F>(&self, allow_unsupported: bool, f: F) -> Result<(), String>
     where
         F: FnOnce() -> Result<(), PlatformError>,
     {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-            Ok(Ok(())) | Ok(Err(PlatformError::Unsupported(_))) => Ok(()),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(PlatformError::Unsupported(_))) if allow_unsupported => Ok(()),
             Ok(Err(err)) => Err(err.to_string()),
             Err(_) => {
                 self.panicked.store(true, Ordering::Release);
@@ -232,22 +239,35 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
         if self.skip_hardware {
             return Ok(());
         }
-        self.run_guarded(|| self.platform.set_pwup(enable, u32::from(level)))
+        self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)))
     }
 
     fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
         if self.skip_hardware {
             return Ok(());
         }
-        self.run_guarded(|| self.platform.set_mode_enable(enable))
+        self.run_guarded(true, || self.platform.set_mode_enable(enable))
     }
 
     fn set_fans_auto(&self) -> Result<(), String> {
-        self.ran_fans_auto.store(true, Ordering::Release);
         if self.skip_hardware {
+            self.ran_fans_auto.store(true, Ordering::Release);
             return Ok(());
         }
-        self.run_guarded(|| self.platform.set_fans_auto())
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.platform.set_fans_auto()
+        })) {
+            Ok(Ok(())) => {
+                self.ran_fans_auto.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(PlatformError::Unsupported(_))) if !self.has_fan_control => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                Err("platform P0 callback panicked".to_string())
+            }
+        }
     }
 }
 
@@ -310,6 +330,29 @@ pub fn capability_snapshot_from_platform(caps: &PlatformCapabilities) -> Capabil
     }
 }
 
+/// Health state of the D-Bus `NameOwnerChanged` disconnect watcher (`UCC-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DbusWatcherState {
+    /// No D-Bus orchestrator attached (direct unit tests / non-D-Bus hosts).
+    Unattached = 0,
+    /// `NameOwnerChanged` watcher subscription is active and healthy.
+    Healthy = 1,
+    /// Watcher failed to subscribe or lost its stream; D-Bus `SessionBound` leases are blocked.
+    Degraded = 2,
+}
+
+impl DbusWatcherState {
+    #[must_use]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Unattached,
+            1 => Self::Healthy,
+            _ => Self::Degraded,
+        }
+    }
+}
+
 struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
@@ -317,6 +360,7 @@ struct FacadeAtomics {
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
+    dbus_watcher_state: AtomicU8,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -437,6 +481,7 @@ impl UccdFacade {
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
+                dbus_watcher_state: AtomicU8::new(DbusWatcherState::Unattached as u8),
             },
         }
     }
@@ -510,7 +555,7 @@ impl UccdFacade {
         self.state_store.load().applied.durability_unknown
     }
 
-    /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
+    /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`, `UCC-24`).
     #[must_use]
     pub fn allows_mutation(&self) -> bool {
         let snap = self.state_store.load();
@@ -524,7 +569,90 @@ impl UccdFacade {
         ) && !matches!(
             self.arbiter.ownership(),
             ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
-        )
+        ) && !self.arbiter.p0_latch_active()
+    }
+
+    /// Returns `Some(epoch)` strictly when runtime hardware mutation is admitted:
+    /// `lifecycle == LifecycleState::Running`, `ownership == OwnershipState::Claimed(_)`,
+    /// and `!self.arbiter.p0_latch_active()` (`UCC-24`).
+    #[must_use]
+    pub fn allows_claimed_runtime_mutation(&self) -> Option<u64> {
+        if self.state_store.load().observed.lifecycle != ucc_contracts::LifecycleState::Running {
+            return None;
+        }
+        let (ownership, epoch) = self.arbiter.ownership_and_epoch();
+        if matches!(ownership, ucc_contracts::OwnershipState::Claimed(_))
+            && !self.arbiter.p0_latch_active()
+        {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
+    pub fn set_dbus_watcher_state(&self, state: DbusWatcherState) {
+        self.atomics
+            .dbus_watcher_state
+            .store(state as u8, Ordering::SeqCst);
+    }
+
+    /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
+    #[must_use]
+    pub fn dbus_watcher_state(&self) -> DbusWatcherState {
+        DbusWatcherState::from_u8(self.atomics.dbus_watcher_state.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` when D-Bus `SessionBound` leases may be admitted (`Healthy` or `Unattached`).
+    /// Returns `false` (fail-closed) while the D-Bus watcher is `Degraded` (`UCC-27`).
+    #[must_use]
+    pub fn is_dbus_session_lease_admitted(&self) -> bool {
+        !matches!(self.dbus_watcher_state(), DbusWatcherState::Degraded)
+    }
+
+    /// Returns deduplicated D-Bus unique names (`:1.x`) currently holding active `SessionBound`
+    /// leases (excluding Named Pipe sessions) (`UCC-27`).
+    #[must_use]
+    pub fn active_dbus_session_owners(&self) -> Vec<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let mut owners = std::collections::BTreeSet::new();
+        for handle in self.lease_manager.active_leases_dual(now_ns, now_boot).1 {
+            if handle.scope != ucc_contracts::LeaseScope::SessionBound {
+                continue;
+            }
+            if let Some(session) = handle.session {
+                if session.connection_id.starts_with(':') {
+                    owners.insert(session.connection_id);
+                }
+            }
+        }
+        owners.into_iter().collect()
+    }
+
+    /// Fail-closed revokes all active D-Bus `SessionBound` leases (preserving Named Pipe and
+    /// non-`SessionBound` leases) when the `NameOwnerChanged` watcher cannot be restored (`UCC-27`).
+    #[must_use]
+    pub fn revoke_all_dbus_session_leases(&self) -> usize {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let service_auth = AuthContext {
+            principal: CallerPrincipal::unix_uid(0, None),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone2Extension,
+        };
+        let revoked =
+            self.lease_manager
+                .revoke_matching_dual(&service_auth, now_ns, now_boot, |h| {
+                    h.scope == ucc_contracts::LeaseScope::SessionBound
+                        && h.session
+                            .as_ref()
+                            .is_some_and(|s| s.connection_id.starts_with(':'))
+                });
+        if revoked > 0 {
+            self.atomics.session_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        revoked
     }
 
     /// Returns `true` when internal system-resume reconciliation may re-apply hardware state
@@ -622,6 +750,16 @@ impl UccdFacade {
             }
         };
         let needs_session_bound_gen = ucc_dbus::interface::acquires_session_bound(&request);
+        if !is_named_pipe && needs_session_bound_gen && !self.is_dbus_session_lease_admitted() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "D-Bus disconnect watcher is degraded; refusing SessionBound lease admission",
+                )),
+            });
+        }
         let gen = if needs_session_bound_gen {
             self.lease_manager
                 .active_leases_dual(self.clock.awake_now().as_nanos(), self.clock.boot_now())
@@ -1465,7 +1603,12 @@ impl UccdFacade {
     ) {
         self.lifecycle
             .record_suspend_clock(self.clock.awake_now(), self.clock.boot_now());
-        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let has_fan_control = platform.capabilities().device.fan_control;
+        let port = Arc::new(PlatformP0SafetyPort::new(
+            platform,
+            skip_hardware,
+            has_fan_control,
+        ));
         let res = self.lifecycle.suspend(Arc::clone(&port));
         let ran_p0_triad = port.ran_fans_auto();
         match &res {
@@ -1506,7 +1649,12 @@ impl UccdFacade {
         platform: Arc<dyn PlatformBackend>,
         skip_hardware: bool,
     ) -> (ucc_daemon_core::lifecycle::P0TriadReport, bool, bool) {
-        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let has_fan_control = platform.capabilities().device.fan_control;
+        let port = Arc::new(PlatformP0SafetyPort::new(
+            platform,
+            skip_hardware,
+            has_fan_control,
+        ));
         let report = self.lifecycle.shutdown(Arc::clone(&port));
         let ran_fans_auto = port.ran_fans_auto();
         let panicked = port.panicked();

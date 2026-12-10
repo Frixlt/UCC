@@ -15,6 +15,7 @@ mod profile_rollback;
 mod profile_tx;
 mod system_info;
 
+pub use crate::facade::DbusWatcherState;
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
     has_ite_sysfs_leds, lighting_transport_kind_for, select_lighting_transport,
@@ -551,6 +552,34 @@ pub(super) struct DisconnectedSendersState {
     pub(super) in_flight_session_calls: Vec<(u64, String, Arc<AtomicBool>)>,
 }
 
+/// Maximum bounded retry attempts for transient lightbar resume / lid-open recovery (`UCC-13`).
+pub(super) const LIGHTBAR_RECOVERY_MAX_ATTEMPTS: u8 = 5;
+
+/// Tracks pending lightbar resume and lid-open recovery across transient hardware errors
+/// scoped by `(sleep_epoch, commit_seq)` so stale retries never overwrite newer settings (`UCC-13`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct LightbarRecoveryState {
+    pub(super) sleep_epoch: u64,
+    pub(super) commit_seq: u64,
+    pub(super) needs_resume: bool,
+    pub(super) needs_lid_open: bool,
+    pub(super) attempts: u8,
+    pub(super) next_retry_at: Option<Instant>,
+}
+
+impl LightbarRecoveryState {
+    pub(super) fn is_pending(&self) -> bool {
+        (self.needs_resume || self.needs_lid_open) && self.attempts < LIGHTBAR_RECOVERY_MAX_ATTEMPTS
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.needs_resume = false;
+        self.needs_lid_open = false;
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+}
+
 pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
@@ -603,6 +632,8 @@ pub struct LiveUccdBackend {
     pub(super) water_cooler_connected: AtomicBool,
     pub(super) cooler_suspending: AtomicBool,
     pub(super) thermal_watchdog_fenced: AtomicBool,
+    pub(super) suspend_fans_auto_verified: AtomicBool,
+    pub(super) watchdog_auto_verified: AtomicBool,
     /// Leaf lock serializing P0 arbiter fence transitions (`mark_suspending_immediate`,
     /// thermal watchdog escalation/recovery, and post-resume fence reconciliation).
     /// Never held across blocking I/O (`R2-2`).
@@ -682,7 +713,7 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
-    pub(super) lightbar_resume_pending: AtomicBool,
+    pub(super) lightbar_recovery: Mutex<LightbarRecoveryState>,
     pub(super) keyboard_resume_pending: AtomicBool,
     pub(super) client_mutated_keyboard_backlight: AtomicBool,
     pub(super) client_mutated_lightbar: AtomicBool,
@@ -916,30 +947,16 @@ impl LiveUccdBackend {
 
         let seed_tx_id = match tx_journal.replay_and_recover() {
             Ok(r) => {
-                // F-05: Distinguish current-boot unresolved transactions (keep fail-closed) from
-                // confirmed prior-boot transactions (attributed to a previous boot_id, safely
-                // cleared on fresh boot). Legacy unattributed v1 records remain fail-closed.
-                let all_confirmed_prior_boot = r.unresolved_current_boot_tx_ids.is_empty()
-                    && !r.unresolved_prior_boot_tx_ids.is_empty()
-                    && r.unresolved_prior_boot_tx_ids
-                        .iter()
-                        .all(|id| r.tx_boot_ids.contains_key(id));
-                if !r.unresolved_current_boot_tx_ids.is_empty() {
+                // UCC-04: Preserve all unresolved journal records (including prior-boot records)
+                // on disk so `ProfileTxEngine::new` latches fail-closed durability/reapply state.
+                // Startup compaction runs strictly when `r.unresolved_tx_ids.is_empty()`.
+                if !r.unresolved_tx_ids.is_empty() {
                     tracing::warn!(
+                        unresolved_tx_ids = ?r.unresolved_tx_ids,
                         current_boot_tx_ids = ?r.unresolved_current_boot_tx_ids,
                         prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
-                        "TxJournal replay found unresolved transactions from current boot; mutations remain blocked"
+                        "TxJournal replay found unresolved transactions; preserving journal fail-closed"
                     );
-                } else if all_confirmed_prior_boot {
-                    tracing::info!(
-                        prior_boot_tx_ids = ?r.unresolved_prior_boot_tx_ids,
-                        "TxJournal replay cleared stale unresolved transactions from prior boot"
-                    );
-                    if !ucc_config::is_read_only_preview() {
-                        if let Err(err) = tx_journal.compact(&[]) {
-                            tracing::warn!(%err, "TxJournal compact failed after prior-boot cleanup");
-                        }
-                    }
                 } else if !ucc_config::is_read_only_preview()
                     && r.unresolved_tx_ids.is_empty()
                     && std::fs::metadata(tx_journal.path())
@@ -1003,6 +1020,8 @@ impl LiveUccdBackend {
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
             thermal_watchdog_fenced: AtomicBool::new(false),
+            suspend_fans_auto_verified: AtomicBool::new(true),
+            watchdog_auto_verified: AtomicBool::new(true),
             fence_transition_lock: Mutex::new(()),
             sleep_op_lock: Mutex::new(()),
             sleep_epoch: AtomicU64::new(0),
@@ -1074,7 +1093,7 @@ impl LiveUccdBackend {
             lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
-            lightbar_resume_pending: AtomicBool::new(false),
+            lightbar_recovery: Mutex::new(LightbarRecoveryState::default()),
             keyboard_resume_pending: AtomicBool::new(false),
             client_mutated_keyboard_backlight: AtomicBool::new(false),
             client_mutated_lightbar: AtomicBool::new(false),
@@ -1220,14 +1239,88 @@ impl LiveUccdBackend {
         self.nvml.get().and_then(|opt| opt.clone())
     }
 
+    /// Wakes the lightbar worker thread immediately (animation or bounded recovery retry).
+    pub(super) fn wake_lightbar_worker(&self) {
+        let (lock, cvar) = &*self.lightbar_wake;
+        let mut seq = self.lock_mutex(lock);
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+
     /// Updates the lightbar animation state and wakes the lightbar worker thread immediately.
     pub(super) fn set_lightbar_animating(&self, animating: bool) {
         self.lightbar_animating.store(animating, Ordering::SeqCst);
         if animating {
-            let (lock, cvar) = &*self.lightbar_wake;
-            let mut seq = self.lock_mutex(lock);
-            *seq = seq.wrapping_add(1);
-            cvar.notify_all();
+            self.wake_lightbar_worker();
+        }
+    }
+
+    /// Records a pending lightbar resume and/or lid-open recovery for `(epoch, lightbar_commit_seq)`
+    /// and wakes the lightbar worker thread (`UCC-13`).
+    pub(super) fn schedule_lightbar_recovery(
+        &self,
+        epoch: u64,
+        needs_resume: bool,
+        needs_lid_open: bool,
+    ) {
+        if !needs_resume && !needs_lid_open {
+            return;
+        }
+        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        {
+            let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if st.sleep_epoch == epoch && st.commit_seq == commit_seq {
+                st.needs_resume |= needs_resume;
+                st.needs_lid_open |= needs_lid_open;
+                st.attempts = 0;
+                st.next_retry_at = None;
+            } else {
+                *st = LightbarRecoveryState {
+                    sleep_epoch: epoch,
+                    commit_seq,
+                    needs_resume,
+                    needs_lid_open,
+                    attempts: 0,
+                    next_retry_at: None,
+                };
+            }
+        }
+        self.wake_lightbar_worker();
+    }
+
+    pub(super) fn clear_lightbar_recovery(&self) {
+        self.lock_mutex(&self.lightbar_recovery).clear();
+    }
+
+    pub(super) fn clear_lightbar_recovery_if_matches(&self, epoch: u64, commit_seq: u64) {
+        let mut st = self.lock_mutex(&self.lightbar_recovery);
+        if st.sleep_epoch == epoch && st.commit_seq == commit_seq {
+            st.clear();
+        }
+    }
+
+    pub(super) fn clear_lightbar_lid_open_recovery(&self) {
+        let mut st = self.lock_mutex(&self.lightbar_recovery);
+        st.needs_lid_open = false;
+        if !st.needs_resume {
+            st.attempts = 0;
+            st.next_retry_at = None;
+        }
+    }
+
+    /// Computes the verified C02 `ResumeSafetyCheck` from actual `set_fans_auto()` confirmations
+    /// for the current sleep epoch and thermal watchdog state (`UCC-03`).
+    pub(super) fn current_resume_safety_check(
+        &self,
+    ) -> ucc_daemon_core::lifecycle::ResumeSafetyCheck {
+        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+            ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
+        } else if self.suspend_fans_auto_verified.load(Ordering::SeqCst)
+            && self.watchdog_auto_verified.load(Ordering::SeqCst)
+        {
+            ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
+        } else {
+            ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
         }
     }
 
@@ -2096,6 +2189,70 @@ impl LiveUccdBackend {
     /// Returns the shared `(dirty_flag, notify)` pair watched by `uccd-disc-rec`.
     pub fn disconnect_reconcile_handle(&self) -> Arc<(AtomicBool, tokio::sync::Notify)> {
         Arc::clone(&self.disconnect_reconcile)
+    }
+
+    /// Updates the D-Bus `NameOwnerChanged` watcher state (`UCC-27`).
+    pub fn set_dbus_watcher_state(&self, state: DbusWatcherState) {
+        self.facade.set_dbus_watcher_state(state);
+    }
+
+    /// Returns `true` when D-Bus `SessionBound` leases may be admitted (`Healthy` or `Unattached`),
+    /// and `false` (fail-closed) while the D-Bus watcher is `Degraded` (`UCC-27`).
+    #[must_use]
+    pub fn is_dbus_session_lease_admitted(&self) -> bool {
+        self.facade.is_dbus_session_lease_admitted()
+    }
+
+    /// Returns deduplicated D-Bus unique names (`:1.x`) holding active `SessionBound` leases
+    /// or active D-Bus `power_policy` requests (`UCC-27`).
+    #[must_use]
+    pub fn active_dbus_session_owners(&self) -> Vec<String> {
+        let mut owners: std::collections::BTreeSet<String> = self
+            .facade
+            .active_dbus_session_owners()
+            .into_iter()
+            .collect();
+        let policy = self.read_rw(&self.power_policy);
+        for (owner, _) in policy.requests().keys() {
+            if owner.starts_with(':') {
+                owners.insert(owner.clone());
+            }
+        }
+        owners.into_iter().collect()
+    }
+
+    /// Fail-closed revokes all active D-Bus `SessionBound` leases and D-Bus `power_policy`
+    /// requests (preserving Named Pipe, local, and non-`SessionBound` leases) and triggers
+    /// `notify_disconnect_reconcile()` when any state was revoked (`UCC-27`).
+    pub fn revoke_all_dbus_session_leases_fail_closed(&self) -> bool {
+        let revoked_leases = self.facade.revoke_all_dbus_session_leases() > 0;
+        let revoked_power = {
+            let mut policy = self.write_rw(&self.power_policy);
+            let dbus_owners: Vec<String> = policy
+                .requests()
+                .keys()
+                .filter(|(owner, _)| owner.starts_with(':'))
+                .map(|(owner, _)| owner.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            {
+                let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                expiries.retain(|(req_owner, _), _| !req_owner.starts_with(':'));
+                let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+                self.next_power_request_expiry_ns
+                    .store(next, Ordering::Release);
+            }
+            for owner in &dbus_owners {
+                policy.remove_owner(owner);
+            }
+            !dbus_owners.is_empty()
+        };
+        let changed = revoked_leases || revoked_power;
+        if changed {
+            self.notify_disconnect_reconcile();
+        }
+        changed
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -3119,6 +3276,7 @@ impl LiveUccdBackend {
         // R3-W3-1: Drop `hw_reconcile_lock` before `suspend_with_platform` so a mutator holding
         // `PhysicalBus::EcAcpi` and waiting on `hw_reconcile_lock` cannot AB-BA deadlock with
         // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
+        self.clear_lightbar_recovery();
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
         let (suspend_res, ran_p0_triad) = self
             .facade
@@ -3130,21 +3288,39 @@ impl LiveUccdBackend {
                 | ucc_contracts::LifecycleState::ShuttingDown
                 | ucc_contracts::LifecycleState::Stopped
         );
+        if skip_hw {
+            self.suspend_fans_auto_verified
+                .store(true, Ordering::SeqCst);
+            self.watchdog_auto_verified.store(true, Ordering::SeqCst);
+        } else if let Ok(ref report) = suspend_res {
+            self.suspend_fans_auto_verified
+                .store(report.fans_auto_ok, Ordering::SeqCst);
+            if report.fans_auto_ok {
+                self.watchdog_auto_verified.store(true, Ordering::SeqCst);
+            }
+        }
         // #64: If suspend arrives during startup before `LifecycleCoordinator` reaches `Running`,
         // `suspend_with_platform` declines the transition without running the P0 triad. Execute a
         // single panic-isolated direct P0 handoff (PWUP off -> mode_enable off -> fans auto).
         if !skip_hw
+            && suspend_res.is_err()
             && !ran_p0_triad
             && !suspend_ec_poisoned
             && !already_suspended_or_stopping
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
         {
-            let (degraded, panicked) = self.run_direct_p0_triad_guarded(false);
+            let (degraded, panicked, fans_auto_ok) = self.run_direct_p0_triad_guarded(false);
+            self.suspend_fans_auto_verified
+                .store(fans_auto_ok, Ordering::SeqCst);
+            if fans_auto_ok {
+                self.watchdog_auto_verified.store(true, Ordering::SeqCst);
+            }
             if degraded || panicked || suspend_res.is_err() {
                 tracing::warn!(
                     degraded,
                     panicked,
+                    fans_auto_ok,
                     lifecycle_rejected = suspend_res.is_err(),
                     "Executed startup-phase fallback P0 suspend handoff"
                 );
@@ -3192,12 +3368,7 @@ impl LiveUccdBackend {
                 && self.facade.state_store().snapshot().observed.lifecycle
                     == ucc_contracts::LifecycleState::Resuming
             {
-                let safety_check =
-                    if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
-                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
-                    } else {
-                        ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
-                    };
+                let safety_check = self.current_resume_safety_check();
                 let _ = self.facade.try_mark_running_from_resume(
                     self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
                     safety_check,
@@ -3229,7 +3400,8 @@ impl LiveUccdBackend {
         {
             self.replay_active_cooler_profile();
         }
-        self.lightbar_resume_pending.store(false, Ordering::SeqCst);
+        self.clear_lightbar_recovery();
+        let mut deferred_lightbar_resume = false;
         self.keyboard_resume_pending.store(false, Ordering::SeqCst);
         if !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
@@ -3255,16 +3427,28 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
-                    self.lightbar_resume_pending.store(true, Ordering::SeqCst);
+                    deferred_lightbar_resume = true;
+                    self.schedule_lightbar_recovery(epoch, true, !self.is_lid_closed());
                 }
             } else {
                 let lid_closed = self.is_lid_closed();
                 let _ = self.facade.display_controller().set_lid_closed(lid_closed);
-                let _ = lb.set_lid_closed(lid_closed);
+                let lid_res = lb.set_lid_closed(lid_closed);
                 if !lid_closed {
-                    let _ = lb.on_resume();
+                    let resume_res = lb.on_resume();
+                    let needs_lid_open = lid_res.is_err();
+                    let needs_resume = resume_res.is_err();
+                    if needs_lid_open || needs_resume {
+                        tracing::warn!(
+                            lid_err = ?lid_res.err(),
+                            resume_err = ?resume_res.err(),
+                            "Lightbar resume restore failed; scheduling bounded retry"
+                        );
+                        self.schedule_lightbar_recovery(epoch, needs_resume, needs_lid_open);
+                    }
                 } else {
-                    self.lightbar_resume_pending.store(true, Ordering::SeqCst);
+                    deferred_lightbar_resume = true;
+                    self.schedule_lightbar_recovery(epoch, true, false);
                 }
                 self.set_lightbar_animating(lb.is_animating());
             }
@@ -3400,23 +3584,19 @@ impl LiveUccdBackend {
                 {
                     false
                 } else {
-                    let safety_check =
-                        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
-                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
-                        } else {
-                            ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
-                        };
+                    let safety_check = self.current_resume_safety_check();
                     let marked_running = self.facade.try_mark_running_from_resume(
                         self.is_vendor_unsupported()
                             || self.startup_degraded.load(Ordering::SeqCst),
                         safety_check,
                         true,
                     );
-                    // F-28 / R2-1 / R2-2 / R2-4:
+                    // F-28 / R2-1 / R2-2 / R2-4 / UCC-03:
                     // 1. If `try_mark_running` left lifecycle in `Resuming` (e.g. blocked by
-                    //    `ResumePreconditionFailed` while thermal watchdog is active), arm
-                    //    `thermal_watchdog_fenced` so `tick_fans_once` continues polling sensors
-                    //    and completes `Resuming -> Running` recovery once `Normal`.
+                    //    `ResumePreconditionFailed` while thermal watchdog is active or
+                    //    `set_fans_auto()` is unverified), arm `thermal_watchdog_fenced` so
+                    //    `tick_fans_once` continues polling sensors and completes
+                    //    `Resuming -> Running` recovery once `Normal` and `set_fans_auto()` succeeds.
                     // 2. If lifecycle remained `Running` while arbiter is still `Revoking`/`Fenced`,
                     //    reclaim ownership when thermal safety permits, or arm
                     //    `thermal_watchdog_fenced` on claim failure or thermal override block so
@@ -3433,7 +3613,10 @@ impl LiveUccdBackend {
                                 | ucc_contracts::OwnershipState::Fenced(_)
                         )
                     {
-                        if !self.facade.is_manual_thermal_override_blocked() {
+                        if !self.facade.is_manual_thermal_override_blocked()
+                            && safety_check
+                                != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                        {
                             if self.facade.arbiter().claim_ownership().is_ok() {
                                 self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                             } else {
@@ -3467,7 +3650,8 @@ impl LiveUccdBackend {
                 .display_controller()
                 .set_lid_closed(self.is_lid_closed());
             if !self.is_lid_closed() {
-                if self.lightbar_resume_pending.load(Ordering::SeqCst)
+                if deferred_lightbar_resume
+                    && self.has_pending_lightbar_recovery()
                     && !ucc_config::is_read_only_preview()
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
@@ -3484,11 +3668,40 @@ impl LiveUccdBackend {
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
-                        && self.lightbar_resume_pending.swap(false, Ordering::SeqCst)
                     {
-                        let _ = lb.set_lid_closed(false);
-                        let _ = lb.on_resume();
-                        self.set_lightbar_animating(lb.is_animating());
+                        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+                        let (do_resume, do_lid_open) = {
+                            let st = self.lock_mutex(&self.lightbar_recovery);
+                            if st.is_pending()
+                                && st.sleep_epoch == epoch
+                                && st.commit_seq == commit_seq
+                            {
+                                (st.needs_resume, st.needs_lid_open)
+                            } else {
+                                (false, false)
+                            }
+                        };
+                        if do_resume || do_lid_open {
+                            let lid_res = lb.set_lid_closed(false);
+                            let resume_res = if do_resume { lb.on_resume() } else { Ok(()) };
+                            let needs_lid_open = lid_res.is_err();
+                            let needs_resume = resume_res.is_err();
+                            if needs_lid_open || needs_resume {
+                                tracing::warn!(
+                                    lid_err = ?lid_res.err(),
+                                    resume_err = ?resume_res.err(),
+                                    "Deferred lightbar resume restore failed; keeping bounded retry pending"
+                                );
+                                self.schedule_lightbar_recovery(
+                                    epoch,
+                                    needs_resume,
+                                    needs_lid_open,
+                                );
+                            } else {
+                                self.clear_lightbar_recovery_if_matches(epoch, commit_seq);
+                            }
+                            self.set_lightbar_animating(lb.is_animating());
+                        }
                     }
                 }
                 if self.keyboard_resume_pending.load(Ordering::SeqCst)
@@ -3620,9 +3833,9 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
-    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> (bool, bool) {
+    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> (bool, bool, bool) {
         if self.is_ec_poisoned() {
-            return (true, false);
+            return (true, false, false);
         }
         let mut degraded = false;
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3651,14 +3864,20 @@ impl LiveUccdBackend {
                 self.platform.set_fans_auto()
             }
         }));
-        if !matches!(
-            fans_res,
-            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
-        ) {
+        let fans_auto_ok = match &fans_res {
+            Ok(Ok(())) => true,
+            Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
+                if !self.capabilities.device.fan_control =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !fans_auto_ok {
             degraded = true;
         }
         let panicked = pwup_res.is_err() || mode_res.is_err() || fans_res.is_err();
-        (degraded, panicked)
+        (degraded, panicked, fans_auto_ok)
     }
 
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned
@@ -3683,7 +3902,7 @@ impl LiveUccdBackend {
         if lc == ucc_contracts::LifecycleState::ShuttingDown {
             let mut direct_panicked = false;
             if !self.is_ec_poisoned() && !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
-                let (_, panicked) = self.run_direct_p0_triad_guarded(false);
+                let (_, panicked, _) = self.run_direct_p0_triad_guarded(false);
                 direct_panicked = panicked;
             }
             self.platform.reset_deadman_lease();
@@ -3704,7 +3923,7 @@ impl LiveUccdBackend {
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
-            let (_, direct_panicked) = self.run_direct_p0_triad_guarded(false);
+            let (_, direct_panicked, _) = self.run_direct_p0_triad_guarded(false);
             p0_panicked |= direct_panicked;
         }
         self.platform.reset_deadman_lease();
@@ -3747,7 +3966,7 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
-                let (_, direct_panicked) = self.run_direct_p0_triad_guarded(true);
+                let (_, direct_panicked, _) = self.run_direct_p0_triad_guarded(true);
                 p0_panicked |= direct_panicked;
             }
             self.platform.reset_deadman_lease();
@@ -3758,6 +3977,7 @@ impl LiveUccdBackend {
                 let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
             }
             self.lightbar_animating.store(false, Ordering::SeqCst);
+            self.clear_lightbar_recovery();
         }
         if let Some(handle) = self.take_nvml_init_handle() {
             join_thread_with_deadline(

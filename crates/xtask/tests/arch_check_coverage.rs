@@ -1054,6 +1054,15 @@ fn safety_contract_citations_parser_escapes_and_contexts() {
     let src = r##"
 use std::borrow::Cow;
 
+pub enum SafetySource {
+    AcpiSpec,
+}
+
+pub struct SafetyInvariant {
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+
 pub struct CitationSpec<'a> {
     pub source: Cow<'a, str>,
     pub citation: std::borrow::Cow<'static, str>,
@@ -1074,10 +1083,10 @@ pub fn valid_citations<'a>() -> CitationSpec<'a> {
         _ => 2,
     };
     if true {
-        let _b = Wrapper::<Vec<u8>> { source: Cow::Borrowed("ACPI 6.5") };
+        let _b = Wrapper::<Vec<u8>> { citation: String::from("ACPI 6.5"), _m: core::marker::PhantomData };
     }
     for _x in [1, 2] {
-        let _c = Wrapper { source: Cow::Borrowed("ACPI 6.5") };
+        let _c = Wrapper { citation: String::from("ACPI 6.5"), _m: core::marker::PhantomData };
     }
     CitationSpec {
         source,
@@ -1087,13 +1096,13 @@ pub fn valid_citations<'a>() -> CitationSpec<'a> {
 }
 
 pub struct Wrapper<T = ()> {
-    pub source: Cow<'static, str>,
+    pub citation: String,
     pub _m: core::marker::PhantomData<T>,
 }
 
 pub fn bad_mutations(arr: &mut [Wrapper<()>]) {
-    arr[0].source.push_str("mutated");
-    let _p = core::ptr::addr_of_mut!(arr[0].source);
+    arr[0].citation.clear();
+    let _p = core::ptr::addr_of_mut!(arr[0].citation);
 }
 "##;
     write_file(root, "tools/ucc-safety-contract/src/lib.rs", src);
@@ -1101,8 +1110,16 @@ pub fn bad_mutations(arr: &mut [Wrapper<()>]) {
     let rep = check_safety_contract_citations(root);
     assert!(!rep.passed);
     assert!(
-        !rep.violations.is_empty(),
-        "expected citation mutation violations: {rep:?}"
+        rep.violations
+            .iter()
+            .any(|v| v.contains("mutating method") || v.contains("clear")),
+        "expected citation mutating method violation: {rep:?}"
+    );
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| v.contains("addr_of_mut") || v.contains("mut")),
+        "expected citation raw-mut borrow violation: {rep:?}"
     );
 
     // Non-UTF-8 file in src -> error.

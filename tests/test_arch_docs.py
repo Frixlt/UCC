@@ -7180,5 +7180,481 @@ UNBLOCKED only here
                     errs_with_bad_ext,
                 )
 
+
+    def test_ucc16_independent_suite_policy_and_skip_reasons(self) -> None:
+        """UCC-16: Candidate manifest must satisfy independent mandatory suite policy & skip allowlist."""
+        with tempfile.TemporaryDirectory(prefix="ucc16_suite_pol_") as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            root.mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+            rev = "a" * 40
+            pkg_file = art_dir / "ucc-1.2.0-rc.1.tar.gz"
+            pkg_file.write_bytes(b"tarball-bytes")
+            pkg_sha = hashlib.sha256(pkg_file.read_bytes()).hexdigest()
+
+            def _write_manifest(suites: list[dict], *, report_sha: str | None = rev) -> Path:
+                rep: dict = {
+                    "schema_version": 1,
+                    "suites": [
+                        {
+                            "name": s["suite"],
+                            "passed": s["passed"],
+                            "failed": s["failed"],
+                            "skipped": s["skipped"],
+                        }
+                        for s in suites
+                    ],
+                }
+                if report_sha is not None:
+                    rep["source_tree_sha"] = report_sha
+                rep_file = art_dir / "verify-suite-counts.json"
+                rep_file.write_text(json.dumps(rep), encoding="utf-8")
+                rep_sha_val = hashlib.sha256(rep_file.read_bytes()).hexdigest()
+                m = {
+                    "schema_version": 1,
+                    "release_version": "1.2.0-rc.1",
+                    "source_tree_sha": rev,
+                    "target_triple": "x86_64-unknown-linux-gnu",
+                    "features": ["default"],
+                    "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                    "artifacts": [
+                        {
+                            "name": pkg_file.name,
+                            "kind": "tarball",
+                            "target": "x86_64-unknown-linux-gnu",
+                            "sha256": pkg_sha,
+                            "path": pkg_file.name,
+                        },
+                        {
+                            "name": rep_file.name,
+                            "kind": "report",
+                            "target": "x86_64-unknown-linux-gnu",
+                            "sha256": rep_sha_val,
+                            "path": rep_file.name,
+                        },
+                    ],
+                    "required_suites": suites,
+                    "suite_report_path": rep_file.name,
+                    "evidence_refs": [],
+                }
+                mp = art_dir / "candidate-manifest.json"
+                mp.write_text(json.dumps(m), encoding="utf-8")
+                return mp
+
+            full_suites = [
+                {
+                    "suite": "workspace-release-tests",
+                    "executable": "cargo test --workspace --release --locked",
+                    "runner": "ubuntu-24.04",
+                    "passed": 2000,
+                    "failed": 0,
+                    "skipped": 2,
+                    "skip_reasons": [
+                        "ignored: ha08_reproducible_core_benchmarks",
+                        "ignored: ha_plus_06_long_running_soak_rss_and_thread_stability",
+                    ],
+                },
+                {
+                    "suite": "sim-mode-a-tests",
+                    "executable": "cargo test --manifest-path tools/Cargo.toml",
+                    "runner": "ubuntu-24.04",
+                    "passed": 359,
+                    "failed": 0,
+                    "skipped": 0,
+                    "skip_reasons": [],
+                },
+                {
+                    "suite": "uwcc-kernel-no-std-tests",
+                    "executable": "rustc --test",
+                    "runner": "ubuntu-24.04",
+                    "passed": 22,
+                    "failed": 0,
+                    "skipped": 0,
+                    "skip_reasons": [],
+                },
+                {
+                    "suite": "offline-tarball-smoke",
+                    "executable": "cargo check --workspace --offline --locked",
+                    "runner": "ubuntu-24.04",
+                    "passed": 12,
+                    "failed": 0,
+                    "skipped": 0,
+                    "skip_reasons": [],
+                },
+            ]
+            # 1. Full compliant manifest passes
+            mp_ok = _write_manifest(full_suites)
+            errs_ok = check_arch_docs.check_candidate_manifest(
+                root,
+                mp_ok,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+            )
+            self.assertEqual(errs_ok, [], errs_ok)
+
+            # 2. Two mutually consistent incomplete lists (missing sim-mode-a-tests) MUST fail
+            mp_incomplete = _write_manifest([s for s in full_suites if s["suite"] != "sim-mode-a-tests"])
+            errs_inc = check_arch_docs.check_candidate_manifest(
+                root,
+                mp_incomplete,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+            )
+            self.assertTrue(
+                any("missing mandatory policy suite" in e and "sim-mode-a-tests" in e for e in errs_inc),
+                errs_inc,
+            )
+
+            # 3. Unapproved ad-hoc skip reason MUST fail
+            bad_skip = [dict(s) for s in full_suites]
+            bad_skip[0] = dict(bad_skip[0], skipped=1, skip_reasons=["skipped because flaky on CI"])
+            mp_bad_skip = _write_manifest(bad_skip)
+            errs_skip = check_arch_docs.check_candidate_manifest(
+                root,
+                mp_bad_skip,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+            )
+            self.assertTrue(any("not permitted by suite policy" in e for e in errs_skip), errs_skip)
+
+            # 4. Missing source_tree_sha in suite_report MUST fail under enforce_suite_policy
+            mp_no_sha = _write_manifest(full_suites, report_sha=None)
+            errs_no_sha = check_arch_docs.check_candidate_manifest(
+                root,
+                mp_no_sha,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+            )
+            self.assertTrue(any("missing required `source_tree_sha`" in e for e in errs_no_sha), errs_no_sha)
+
+    def test_ucc20_external_monotone_trust_floor_enforcement(self) -> None:
+        """UCC-20: External monotone trust floor rejects checkout rollback and expired keys."""
+        with tempfile.TemporaryDirectory(prefix="ucc20_floor_") as td:
+            td_path = Path(td)
+            ta_path = td_path / "trust_anchors.json"
+            ed_pub = "11" * 32
+            ml_pub = "22" * 2592
+            fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pub, ml_pub)
+            ta_obj = {
+                "schema_version": 3,
+                "registry_epoch": 5,
+                "trust_floor_epoch": 5,
+                "signers": [
+                    {
+                        "key_id": "signer-v1",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "ed25519_public_key_hex": ed_pub,
+                        "ml_dsa_87_public_key_hex": ml_pub,
+                        "key_fingerprint_sha256": fp,
+                        "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 10,
+                    }
+                ],
+            }
+            ta_path.write_text(json.dumps(ta_obj), encoding="utf-8")
+
+            # 1. Up-to-date bundle with external floor <= registry_epoch passes
+            anchors, errs_ok = check_arch_docs._load_trust_anchors(ta_path, min_trust_floor_epoch=5)
+            self.assertEqual(errs_ok, [], errs_ok)
+            self.assertIn("signer-v1", anchors)
+
+            # 2. Old checkout rollback (registry_epoch=5 < external_floor=6) MUST fail closed
+            _, errs_rb = check_arch_docs._load_trust_anchors(ta_path, min_trust_floor_epoch=6)
+            self.assertTrue(
+                any("external trust floor rollback rejected" in e for e in errs_rb),
+                errs_rb,
+            )
+
+            # 3. Trust floor file (JSON and plain int) resolves monotonically
+            json_floor = td_path / "floor.json"
+            json_floor.write_text(json.dumps({"trust_floor_epoch": 7}), encoding="utf-8")
+            val, f_errs = check_arch_docs._resolve_external_trust_floor(
+                min_trust_floor_epoch=5, trust_floor_file=json_floor
+            )
+            self.assertEqual(f_errs, [], f_errs)
+            self.assertEqual(val, 7)
+
+            # 4. require_external_trust_floor=True without any floor MUST fail closed
+            _, req_errs = check_arch_docs._resolve_external_trust_floor(
+                require_external_trust_floor=True
+            )
+            self.assertTrue(any("external monotone trust floor is required" in e for e in req_errs), req_errs)
+
+    def test_ucc19_promoted_payload_coverage_enforcement(self) -> None:
+        """UCC-19: Promoted GA payloads uncovered by verified E6 evidence must be rejected."""
+        with tempfile.TemporaryDirectory(prefix="ucc19_payload_") as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            root.mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+            rev = "b" * 40
+            pkg_file = art_dir / "ucc-1.2.0.tar.gz"
+            pkg_file.write_bytes(b"promoted-payload")
+            pkg_sha = hashlib.sha256(pkg_file.read_bytes()).hexdigest()
+            rep_file = art_dir / "verify-suite-counts.json"
+            rep_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_tree_sha": rev,
+                        "suites": [{"name": "workspace-release-tests", "passed": 10, "failed": 0, "skipped": 0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_sha = hashlib.sha256(rep_file.read_bytes()).hexdigest()
+            manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0",
+                "source_tree_sha": rev,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": ["default"],
+                "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                "artifacts": [
+                    {
+                        "name": pkg_file.name,
+                        "kind": "tarball",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": pkg_sha,
+                        "path": pkg_file.name,
+                    },
+                    {
+                        "name": rep_file.name,
+                        "kind": "report",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": rep_sha,
+                        "path": rep_file.name,
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": "workspace-release-tests",
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 10,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    }
+                ],
+                "suite_report_path": rep_file.name,
+                "evidence_refs": [],
+            }
+            mp = art_dir / "candidate-manifest.json"
+            mp.write_text(json.dumps(manifest), encoding="utf-8")
+            errs = check_arch_docs.check_candidate_manifest(
+                root,
+                mp,
+                artifacts_dir=art_dir,
+                release_version="1.2.0",
+                expected_revision=rev,
+                gate_mode="release-gate",
+                require_payload_coverage=True,
+            )
+            self.assertTrue(
+                any("promoted payload `ucc-1.2.0.tar.gz`" in e and "not covered" in e for e in errs),
+                errs,
+            )
+
+    def test_r5_01_canonical_payload_binds_subject_digests_against_tampering(self) -> None:
+        """R5-01 / R10-001: Injecting tested_subject_sha256 or subject_digests must alter canonical payload."""
+        base_rec = {
+            "schema_version": 3,
+            "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+            "requirement_id": "STAND.DRIVER",
+            "target_release": "1.2.0",
+            "workflow": "formal-and-assurance.yml",
+            "status": "verified",
+            "release_revision": "a" * 40,
+            "artifact_path": "evidence/artifacts/report.json",
+            "artifact_sha256": "1" * 64,
+            "signer_key_id": "signer-v1",
+        }
+        p_base = check_arch_docs.canonical_evidence_payload(base_rec)
+        rec_ts = dict(base_rec, tested_subject_sha256="2" * 64)
+        self.assertNotEqual(p_base, check_arch_docs.canonical_evidence_payload(rec_ts))
+
+        rec_list = dict(base_rec, subject_digests=["2" * 64, "3" * 64])
+        rec_list_reordered = dict(base_rec, subject_digests=["3" * 64, "2" * 64])
+        self.assertNotEqual(p_base, check_arch_docs.canonical_evidence_payload(rec_list))
+        self.assertEqual(
+            check_arch_docs.canonical_evidence_payload(rec_list),
+            check_arch_docs.canonical_evidence_payload(rec_list_reordered),
+        )
+        rec_dict = dict(base_rec, subject_digests={"tarball": "2" * 64})
+        self.assertNotEqual(p_base, check_arch_docs.canonical_evidence_payload(rec_dict))
+        self.assertNotEqual(
+            check_arch_docs.canonical_evidence_payload(rec_list),
+            check_arch_docs.canonical_evidence_payload(rec_dict),
+        )
+
+        # Also verify live STAND.DRIVER.evidence.json rejects tampering if ucc-e6-verify is available
+        live_ev = Path("evidence/STAND.DRIVER.evidence.json")
+        live_ta = Path("evidence/trust_anchors.json")
+        if live_ev.is_file() and live_ta.is_file():
+            raw = json.loads(live_ev.read_text(encoding="utf-8"))
+            p_orig = check_arch_docs.canonical_evidence_payload(raw)
+            tampered = dict(raw, subject_digests=["f" * 64])
+            self.assertNotEqual(p_orig, check_arch_docs.canonical_evidence_payload(tampered))
+
+    def test_r5_02_rc_gate_and_empty_evidence_enforce_external_trust_floor(self) -> None:
+        """R5-02: rc-gate and empty evidence_refs must enforce external monotone trust floor."""
+        repo_root = Path(".")
+        # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
+        errs_req = check_arch_docs.check_repo_consistency(
+            repo_root, mode="rc-gate", require_external_trust_floor=True
+        )
+        self.assertTrue(
+            any("external monotone trust floor is required" in e for e in errs_req),
+            errs_req,
+        )
+        # 2. check_repo_consistency in rc-gate with floor > registry_epoch MUST fail rollback
+        errs_rb = check_arch_docs.check_repo_consistency(
+            repo_root,
+            mode="rc-gate",
+            min_trust_floor_epoch=999999,
+            require_external_trust_floor=True,
+        )
+        self.assertTrue(
+            any("external trust floor rollback rejected" in e for e in errs_rb),
+            errs_rb,
+        )
+        # 3. _resolve_external_trust_floor edge cases: bool, 0, -1, plain-int file, monotone max with env
+        with tempfile.TemporaryDirectory(prefix="r5_02_floor_") as td:
+            plain_f = Path(td) / "floor.txt"
+            plain_f.write_text("9\n", encoding="utf-8")
+            val, f_errs = check_arch_docs._resolve_external_trust_floor(trust_floor_file=plain_f)
+            self.assertEqual(f_errs, [], f_errs)
+            self.assertEqual(val, 9)
+
+            _, bool_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=True)  # type: ignore[arg-type]
+            self.assertTrue(bool_errs)
+            _, zero_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=0)
+            self.assertTrue(zero_errs)
+            _, neg_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=-1)
+            self.assertTrue(neg_errs)
+
+            old_env = os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH")
+            try:
+                os.environ["UCC_MIN_TRUST_FLOOR_EPOCH"] = "12"
+                val_max, m_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=5)
+                self.assertEqual(m_errs, [], m_errs)
+                self.assertEqual(val_max, 12)
+            finally:
+                if old_env is None:
+                    os.environ.pop("UCC_MIN_TRUST_FLOOR_EPOCH", None)
+                else:
+                    os.environ["UCC_MIN_TRUST_FLOOR_EPOCH"] = old_env
+
+    def test_r5_03_r5_05_r10_002_suite_policy_cardinality_types_and_design_route(self) -> None:
+        """R5-03, R5-05, R10-002: skip_reasons cardinality, non-string mandatory_suites, design route policy."""
+        with tempfile.TemporaryDirectory(prefix="r5_suite_pol_") as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            root.mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+            rev = "c" * 40
+            rep_file = art_dir / "verify-suite-counts.json"
+            suites_data = [
+                {"name": "workspace-release-tests", "passed": 10, "failed": 0, "skipped": 2},
+                {"name": "sim-mode-a-tests", "passed": 5, "failed": 0, "skipped": 0},
+                {"name": "uwcc-kernel-no-std-tests", "passed": 5, "failed": 0, "skipped": 0},
+                {"name": "offline-tarball-smoke", "passed": 1, "failed": 0, "skipped": 0},
+            ]
+            rep_file.write_text(
+                json.dumps({"schema_version": 1, "source_tree_sha": rev, "suites": suites_data}),
+                encoding="utf-8",
+            )
+            rep_sha = hashlib.sha256(rep_file.read_bytes()).hexdigest()
+            manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0-rc.1",
+                "source_tree_sha": rev,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": ["default"],
+                "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                "artifacts": [
+                    {
+                        "name": rep_file.name,
+                        "kind": "report",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": rep_sha,
+                        "path": rep_file.name,
+                    }
+                ],
+                "required_suites": [
+                    {
+                        "suite": s["name"],
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": s["passed"],
+                        "failed": s["failed"],
+                        "skipped": s["skipped"],
+                        "skip_reasons": (
+                            ["ignored: ha08_reproducible_core_benchmarks"]
+                            if s["skipped"] > 0
+                            else []
+                        ),
+                    }
+                    for s in suites_data
+                ],
+                "suite_report_path": rep_file.name,
+                "evidence_refs": [],
+            }
+            mp = art_dir / "candidate-manifest.json"
+            mp.write_text(json.dumps(manifest), encoding="utf-8")
+
+            # R5-03: skipped=2 with only 1 skip_reason MUST fail
+            errs_card = check_arch_docs.check_candidate_manifest(
+                root,
+                mp,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+            )
+            self.assertTrue(
+                any("unique skip_reasons" in e for e in errs_card),
+                errs_card,
+            )
+
+            # R5-05: non-string mandatory_suites in custom --suite-policy must return error, not TypeError
+            bad_pol = Path(td) / "bad_policy.json"
+            bad_pol.write_text(json.dumps({"rc-gate": {"mandatory_suites": [123]}}), encoding="utf-8")
+            errs_type = check_arch_docs.check_candidate_manifest(
+                root,
+                mp,
+                artifacts_dir=art_dir,
+                release_version="1.2.0-rc.1",
+                expected_revision=rev,
+                gate_mode="rc-gate",
+                enforce_suite_policy=True,
+                suite_policy_path=bad_pol,
+            )
+            self.assertTrue(
+                any("non-empty strings" in e for e in errs_type),
+                errs_type,
+            )
+
+            # R10-002: design route (< 1.2.0) has a defined default suite policy
+            pol_design, pol_errs = check_arch_docs._load_suite_policy("design", None)
+            self.assertEqual(pol_errs, [])
+            self.assertIsNotNone(pol_design)
+
 if __name__ == "__main__":
     unittest.main()

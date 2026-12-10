@@ -199,7 +199,7 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         engage_p0_fence(&tx_enq, &w_enq, target_revoking)
     });
 
-    // Worker thread: mirrors worker_loop wait -> pop -> in_flight=true -> run -> in_flight=false -> p0_pending.fetch_sub.
+    // Worker thread: mirrors worker_loop wait -> pop -> in_flight=true -> run -> p0_pending.fetch_sub -> in_flight=false (W20-08).
     let worker_thread = thread::spawn(move || {
         {
             let (lock, cvar) = &*q_wrk;
@@ -210,8 +210,8 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
             *q -= 1;
             if_wrk.store(true, Ordering::SeqCst);
         }
-        if_wrk.store(false, Ordering::SeqCst);
         pend_wrk.fetch_sub(1, Ordering::AcqRel);
+        if_wrk.store(false, Ordering::SeqCst);
     });
 
     // Concurrent P2 admission observer.
@@ -434,4 +434,21 @@ fn loom_f02_in_flight_quiescence_vs_claim_ownership() {
     for _ in 0..128 {
         run_f02_in_flight_quiescence_vs_claim_ownership_scenario();
     }
+}
+
+/// UCC-22: Machine-readable execution mode classifier so CI logs and promotion gates
+/// unambiguously distinguish exhaustive Loom weak-memory exploration (`BOUNDED_LOOM`)
+/// from the offline `std::thread` stress fallback (`STD_THREAD_STRESS_FALLBACK`).
+const CONCURRENCY_MODEL_MODE: &str = if cfg!(loom) {
+    "BOUNDED_LOOM"
+} else {
+    "STD_THREAD_STRESS_FALLBACK"
+};
+
+#[test]
+fn ucc22_concurrency_model_mode_is_explicitly_classified() {
+    #[cfg(loom)]
+    assert_eq!(CONCURRENCY_MODEL_MODE, "BOUNDED_LOOM");
+    #[cfg(not(loom))]
+    assert_eq!(CONCURRENCY_MODEL_MODE, "STD_THREAD_STRESS_FALLBACK");
 }

@@ -62,7 +62,19 @@ jobs:
             . -> target/llvm-cov-target
 
       - name: Generate LCOV coverage report
-        run: dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+        run: |
+          set -euo pipefail
+          dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_branch_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
+
+      - name: Upload coverage assurance status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-assurance-status
+          if-no-files-found: error
+          retention-days: 7
+          path: coverage-status.json
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5

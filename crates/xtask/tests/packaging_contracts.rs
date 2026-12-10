@@ -1429,19 +1429,63 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
 #[test]
 fn t_pkg_installed_version_marker_is_packaged() {
     let root = repo_root();
-    let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    let cmake =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap());
     assert!(
         cmake.contains("installed_version") && cmake.contains("DESTINATION share/ucc"),
-        "CMakeLists.txt must generate and install share/ucc/installed_version"
+        "CMakeLists.txt must actively generate and install share/ucc/installed_version"
     );
-    let deb_install = std::fs::read_to_string(root.join("debian/ucc.install")).unwrap();
+    let deb_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/ucc.install")).unwrap(),
+    );
     assert!(
         deb_install.contains("usr/share/ucc/installed_version"),
-        "debian/ucc.install must package usr/share/ucc/installed_version"
+        "debian/ucc.install must actively package usr/share/ucc/installed_version"
     );
-    let rpm_spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
+    let rpm_spec =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("ucc.spec")).unwrap());
     assert!(
         rpm_spec.contains("%{_datadir}/ucc/installed_version"),
-        "ucc.spec must package %{{_datadir}}/ucc/installed_version"
+        "ucc.spec must actively package %{{_datadir}}/ucc/installed_version"
     );
+}
+
+#[test]
+fn t_pkg_nixos_module_matches_uccd_service_hardening() {
+    let root = repo_root();
+    let uccd_svc = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("uccd/uccd.service")).unwrap(),
+    );
+    let nix_mod = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
+    );
+    let uccd_section = nix_mod
+        .split("systemd.services.uccd-sleep")
+        .next()
+        .expect("nix/nixos-module.nix must define systemd.services.uccd before uccd-sleep");
+
+    assert!(uccd_svc.contains("ProtectKernelTunables=yes"));
+    assert!(
+        uccd_section.contains("ProtectKernelTunables = true;"),
+        "nix/nixos-module.nix services.uccd must match ProtectKernelTunables = true"
+    );
+    assert!(
+        !uccd_section.contains("CAP_SYS_RAWIO"),
+        "nix/nixos-module.nix services.uccd must not grant CAP_SYS_RAWIO"
+    );
+    for required in [
+        "-/proc/acpi/wakeup",
+        "PrivateIPC = true;",
+        r#"KeyringMode = "private";"#,
+        "TasksMax = 128;",
+        r#"MemoryMax = "512M";"#,
+        r#"DevicePolicy = "closed";"#,
+        "SystemCallFilter = [",
+        r#"SystemCallErrorNumber = "EPERM";"#,
+    ] {
+        assert!(
+            uccd_section.contains(required),
+            "nix/nixos-module.nix services.uccd missing hardening directive: {required}"
+        );
+    }
 }

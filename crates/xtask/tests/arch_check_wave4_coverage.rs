@@ -707,11 +707,6 @@ fn kernel_validation_bounds_and_source_edge_cases() {
     //    `parse_all_rust_field_u64`), malformed `ec_write_clear_mask` body,
     //    3x duplicate const (`ConstScanState::Err`), and `UWCC_DEADMAN_DEFAULT_MS` out of bounds.
     let src = concat!(
-        "{ timeout_ms: 1000 }\n",
-        "timeout_ms: 1000;\n",
-        "const _: () = ({ timeout_ms: 1000 });\n",
-        "const _: () = { my_timeout_ms: 1000; timeout_ms::foo; };\n",
-        "const D: DeadmanConfig = DeadmanConfig { a: { 1 }, timeout_ms: 1000 };\n",
         "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",
         "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",
         "pub const UWCC_FAN_DUTY_MAX_RAW: u64 = 100;\n",

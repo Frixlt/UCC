@@ -244,12 +244,15 @@ impl PowerEventDispatcher {
                     std::time::Duration::from_secs(1);
                 const POWER_FALLBACK_TICKS: u32 = 3;
                 let (lock, cvar) = &*worker_queue;
-                let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
+                let mut next_tick =
+                    ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock)
+                        + PERIODIC_TICK_INTERVAL;
                 let mut ticks_since_power_reconcile: u32 = 0;
                 loop {
                     let (sleep_task, power_changed, periodic_tick) = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut now = std::time::Instant::now();
+                        let mut now =
+                            ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
                         while !state.closed
                             && state.sleep.is_none()
                             && !state.power_status_changed
@@ -260,7 +263,8 @@ impl PowerEventDispatcher {
                                 .wait_timeout(state, wait_dur)
                                 .unwrap_or_else(|e| e.into_inner());
                             state = guard;
-                            now = std::time::Instant::now();
+                            now =
+                                ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
                         }
                         if state.closed {
                             break;
@@ -441,6 +445,12 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
         self.power_dispatcher.take()
     }
 
+    fn begin_bound_backend_shutdown(&self) {
+        if let Some(dispatcher) = self.power_dispatcher.as_ref() {
+            dispatcher.backend.begin_shutdown();
+        }
+    }
+
     /// Detaches any bound [`LiveUccdBackend`] and joins the bounded power-event worker.
     pub fn detach_backend(&mut self) {
         drop(self.take_power_dispatcher());
@@ -574,6 +584,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             accepted_controls: 0,
         };
         self.stop_requested.store(true, Ordering::SeqCst);
+        self.begin_bound_backend_shutdown();
         self.reporter.report_status(&report)?;
         self.state = ServiceState::StopPending;
         self.checkpoint = 1;
@@ -636,6 +647,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                     }
                     ServiceState::StopPending | ServiceState::Stopped => {
                         self.stop_requested.store(true, Ordering::SeqCst);
+                        self.begin_bound_backend_shutdown();
                     }
                 }
                 Ok(self.state)
@@ -772,19 +784,21 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
             const PERIODIC_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
             const POWER_FALLBACK_TICKS: u32 = 3;
             let (lock, cvar) = &*worker_stop;
-            let mut next_tick = std::time::Instant::now() + PERIODIC_TICK_INTERVAL;
+            let mut next_tick = ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock)
+                + PERIODIC_TICK_INTERVAL;
             let mut ticks_since_power_reconcile: u32 = 0;
             loop {
                 {
                     let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut now = std::time::Instant::now();
+                    let mut now =
+                        ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
                     while !*closed && now < next_tick {
                         let wait_dur = next_tick.saturating_duration_since(now);
                         let (guard, _) = cvar
                             .wait_timeout(closed, wait_dur)
                             .unwrap_or_else(|e| e.into_inner());
                         closed = guard;
-                        now = std::time::Instant::now();
+                        now = ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
                     }
                     if *closed {
                         break;
@@ -1155,6 +1169,9 @@ mod win32_scm {
                 return ERROR_CALL_NOT_IMPLEMENTED;
             };
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(parsed, ServiceControl::Stop | ServiceControl::Shutdown) {
+                guard.begin_bound_backend_shutdown();
+            }
             match guard.handle_control(parsed) {
                 Ok(_) => NO_ERROR,
                 Err(ServiceError::ControlRejected { .. }) => ERROR_CALL_NOT_IMPLEMENTED,

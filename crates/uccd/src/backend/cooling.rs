@@ -871,15 +871,20 @@ impl LiveUccdBackend {
 
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
+        let lifecycle = self.facade.state_store().load().observed.lifecycle;
         let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
             && matches!(
-                self.facade.state_store().load().observed.lifecycle,
+                lifecycle,
                 ucc_contracts::LifecycleState::Running | ucc_contracts::LifecycleState::Resuming
             );
+        let require_claimed = !watchdog_fenced_recovery
+            && self.was_hardware_activated()
+            && lifecycle != ucc_contracts::LifecycleState::Starting;
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            || (require_claimed && self.facade.allows_claimed_runtime_mutation().is_none())
         {
             return self
                 .read_rw(&self.latest_fans)
@@ -915,10 +920,16 @@ impl LiveUccdBackend {
             return tick;
         }
         let mut ctrl = self.lock_mutex(&self.fan_controller);
+        let claimed_epoch = if require_claimed {
+            self.facade.allows_claimed_runtime_mutation()
+        } else {
+            None
+        };
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            || (require_claimed && claimed_epoch.is_none())
         {
             drop(ctrl);
             return self
@@ -932,6 +943,14 @@ impl LiveUccdBackend {
                     fallback_auto: true,
                 });
         }
+        let epoch_invalidated = || {
+            claimed_epoch.is_some_and(|expected_epoch| {
+                !matches!(
+                    self.facade.arbiter().ownership_and_epoch(),
+                    (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == expected_epoch
+                ) || self.facade.arbiter().p0_latch_active()
+            })
+        };
         let enabled = self.fan_control_enabled.load(Ordering::SeqCst)
             && self.capabilities.device.fan_control
             && !self.facade.is_manual_thermal_override_blocked()
@@ -940,6 +959,7 @@ impl LiveUccdBackend {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
+                || epoch_invalidated()
                 || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         });
         drop(ctrl);
@@ -947,6 +967,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || epoch_invalidated()
             || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
         {
             return tick;
@@ -976,6 +997,7 @@ impl LiveUccdBackend {
                         .arbiter()
                         .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                    self.watchdog_auto_verified.store(false, Ordering::SeqCst);
                     true
                 }
             };
@@ -983,17 +1005,37 @@ impl LiveUccdBackend {
                 tick.fallback_auto = true;
                 return;
             }
-            if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
-                warn!(
-                    %err,
-                    "Thermal watchdog (>3s sensor loss) failed restoring fans to firmware auto"
-                );
-                if let Err(fallback_err) = self.platform.set_fans_auto() {
-                    tracing::error!(
-                        %fallback_err,
-                        "Thermal watchdog fallback platform.set_fans_auto() also failed"
-                    );
+            let restored_ok = match fc.restore_auto(self.platform.as_ref()) {
+                Ok(()) => true,
+                Err(ucc_hardware::PlatformError::Unsupported(_))
+                    if !self.capabilities.device.fan_control =>
+                {
+                    true
                 }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "Thermal watchdog (>3s sensor loss) failed restoring fans to firmware auto"
+                    );
+                    match self.platform.set_fans_auto() {
+                        Ok(()) => true,
+                        Err(ucc_hardware::PlatformError::Unsupported(_))
+                            if !self.capabilities.device.fan_control =>
+                        {
+                            true
+                        }
+                        Err(fallback_err) => {
+                            tracing::error!(
+                                %fallback_err,
+                                "Thermal watchdog fallback platform.set_fans_auto() also failed"
+                            );
+                            false
+                        }
+                    }
+                }
+            };
+            if restored_ok {
+                self.watchdog_auto_verified.store(true, Ordering::SeqCst);
             }
             tick.fallback_auto = true;
         });
@@ -1001,6 +1043,42 @@ impl LiveUccdBackend {
         if thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
             && self.thermal_watchdog_fenced.load(Ordering::SeqCst)
         {
+            // UCC-03: If the prior suspend handoff or watchdog fence failed to confirm
+            // `set_fans_auto()`, require a fresh `Ok(())` confirmation in the current epoch at
+            // `ThermalSafetyState::Normal` before clearing `SafetyPending` or dropping the fence.
+            let mut fresh_auto_confirmed_epoch: Option<u64> = None;
+            if !self.is_vendor_unsupported()
+                && !ucc_config::is_read_only_preview()
+                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && !self.facade.is_manual_thermal_override_blocked()
+                && (!self.suspend_fans_auto_verified.load(Ordering::SeqCst)
+                    || !self.watchdog_auto_verified.load(Ordering::SeqCst))
+            {
+                let recovery_epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                let confirmed = match self
+                    .lock_mutex(&self.fan_controller)
+                    .restore_auto(self.platform.as_ref())
+                {
+                    Ok(()) => true,
+                    Err(ucc_hardware::PlatformError::Unsupported(_))
+                        if !self.capabilities.device.fan_control =>
+                    {
+                        true
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            "Thermal/resume safety recovery failed confirming set_fans_auto(); keeping fence active"
+                        );
+                        false
+                    }
+                };
+                if confirmed {
+                    fresh_auto_confirmed_epoch = Some(recovery_epoch);
+                }
+            }
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if self.thermal_watchdog_fenced.load(Ordering::SeqCst)
                 && !self.shutting_down.load(Ordering::SeqCst)
@@ -1008,15 +1086,17 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.facade.is_manual_thermal_override_blocked()
             {
+                if let Some(ep) = fresh_auto_confirmed_epoch {
+                    if self.sleep_epoch.load(Ordering::SeqCst) == ep {
+                        self.suspend_fans_auto_verified
+                            .store(true, Ordering::SeqCst);
+                        self.watchdog_auto_verified.store(true, Ordering::SeqCst);
+                    }
+                }
+                let safety_check = self.current_resume_safety_check();
                 let lifecycle = self.facade.state_store().load().observed.lifecycle;
                 recovered = match lifecycle {
                     ucc_contracts::LifecycleState::Resuming => {
-                        let safety_check =
-                            if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
-                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::NotApplicable
-                            } else {
-                                ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified
-                            };
                         self.facade.try_mark_running_from_resume(
                             self.is_vendor_unsupported()
                                 || self.startup_degraded.load(Ordering::SeqCst),
@@ -1025,7 +1105,8 @@ impl LiveUccdBackend {
                         )
                     }
                     ucc_contracts::LifecycleState::Running => {
-                        self.facade.arbiter().claim_ownership().is_ok()
+                        safety_check != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
+                            && self.facade.arbiter().claim_ownership().is_ok()
                     }
                     _ => false,
                 };
