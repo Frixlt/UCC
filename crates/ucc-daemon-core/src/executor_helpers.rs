@@ -406,7 +406,8 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let out = self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false))?;
+        let out =
+            self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false), false)?;
         if out.degraded {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
@@ -436,6 +437,7 @@ impl ActionExecutor {
         degrade_on_error: bool,
         mut force_io: bool,
         converge: Option<bool>,
+        had_prior_io: bool,
     ) -> Result<FanReconcileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
@@ -468,14 +470,14 @@ impl ActionExecutor {
                         self.clear_applied_temp_fan_lease();
                     }
                 }
-                if applied_any {
-                    self.commit_reconcile_fan_degraded(true, cur_now_ns);
+                if applied_any || had_prior_io {
+                    self.commit_reconcile_fan_degraded(applied_any, cur_now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
                         Ok(FanReconcileOutcome {
                             degraded: true,
-                            did_io: true,
+                            did_io: applied_any,
                         })
                     };
                 }
@@ -522,14 +524,14 @@ impl ActionExecutor {
                     ActionErrorCode::CapabilityUnavailable,
                     "ActionHardwarePort is not bound on ActionExecutor",
                 );
-                if applied_any {
-                    self.commit_reconcile_fan_degraded(true, cur_now_ns);
+                if applied_any || had_prior_io {
+                    self.commit_reconcile_fan_degraded(applied_any, cur_now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
                         Ok(FanReconcileOutcome {
                             degraded: true,
-                            did_io: true,
+                            did_io: applied_any,
                         })
                     };
                 }
@@ -547,7 +549,7 @@ impl ActionExecutor {
                 if force_io && target_key.is_some() && self.applied_temp_fan_key() == target_key {
                     self.clear_applied_temp_fan_lease();
                 }
-                if degrade_on_error || applied_any {
+                if degrade_on_error || applied_any || had_prior_io {
                     self.commit_reconcile_fan_degraded(applied_any, cur_now_ns);
                 }
                 return if applied_any && !degrade_on_error {
@@ -613,15 +615,10 @@ impl ActionExecutor {
         {
             return false;
         }
-        let (err, degraded) =
-            match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, Some(false)) {
-                Ok(out) => (false, out.degraded),
-                Err(_) => (true, true),
-            };
-        if err {
-            self.mark_reconcile_partial_degraded();
+        match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, Some(false), true) {
+            Ok(out) => out.degraded,
+            Err(_) => true,
         }
-        err || degraded
     }
 
     pub(crate) fn commit_lease_resource_outcome(
