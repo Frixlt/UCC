@@ -17,9 +17,10 @@ use tempfile::TempDir;
 use ucc_core::{FanPoint, FanProfile, UccProfile};
 use ucc_hardware::devices::is_valid_path;
 use ucc_hardware::ioctl::TuxedoIoDevice;
+#[cfg(unix)]
+use ucc_hardware::nvml::NvmlWrapper;
 use ucc_hardware::nvml::{
-    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, NvmlWrapper, WindowsD3ColdProbe,
-    WindowsGpuPowerEntry,
+    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
 };
 use ucc_hardware::telemetry::{
     igpu_to_legacy_json_string, read_intel_igpu_sysfs, CpuTelemetryReader, MetricId,
@@ -147,11 +148,8 @@ fn ioctl_is_device_available_checks_isolated_tempdir_only() {
     let absent = tmp.path().join("missing_dev");
     fs::write(&present, b"").expect("create fake dev");
 
-    // Regular file in tempdir is rejected because is_device_available requires a char device on Unix
-    #[cfg(unix)]
+    // Regular file in tempdir is rejected on Unix (requires char device) and stubbed false on non-Unix
     assert!(!TuxedoIoDevice::is_device_available(&present));
-    #[cfg(not(unix))]
-    assert!(TuxedoIoDevice::is_device_available(&present));
     assert!(!TuxedoIoDevice::is_device_available(&absent));
 }
 
@@ -366,9 +364,13 @@ impl UwccTransport for FaultingUwccTransport {
                 InjectedWriteFault::None => {}
                 InjectedWriteFault::EstaleOnce => {
                     *fault = InjectedWriteFault::None;
+                    #[cfg(unix)]
+                    let source = io::Error::from_raw_os_error(libc::ESTALE);
+                    #[cfg(not(unix))]
+                    let source = io::Error::new(io::ErrorKind::BrokenPipe, "stale lease");
                     return Err(PlatformError::Io {
                         context: "injected ESTALE",
-                        source: io::Error::from_raw_os_error(libc::ESTALE),
+                        source,
                     });
                 }
                 InjectedWriteFault::PermissionDeniedOnce => {
@@ -379,9 +381,13 @@ impl UwccTransport for FaultingUwccTransport {
                     });
                 }
                 InjectedWriteFault::EstaleAlways => {
+                    #[cfg(unix)]
+                    let source = io::Error::from_raw_os_error(libc::ESTALE);
+                    #[cfg(not(unix))]
+                    let source = io::Error::new(io::ErrorKind::BrokenPipe, "stale lease");
                     return Err(PlatformError::Io {
                         context: "injected ESTALE",
-                        source: io::Error::from_raw_os_error(libc::ESTALE),
+                        source,
                     });
                 }
             }
@@ -554,6 +560,7 @@ impl ScriptedWindowsProbe {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn set(&self, next: Result<Vec<WindowsGpuPowerEntry>, NvmlError>) {
         *self.state.lock().unwrap() = next;
     }

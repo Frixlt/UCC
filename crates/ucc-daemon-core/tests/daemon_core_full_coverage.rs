@@ -876,13 +876,13 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
     );
     fail_handler.store(false, Ordering::Release);
 
-    // 6. Handler panics -> ArbiterError::TaskPanicked -> Suspending
+    // 6. Handler panics after TASK_STARTED -> ArbiterError::TaskPanicked -> Ok(OpReceipt), not completed
     panic_handler.store(true, Ordering::Release);
-    assert_eq!(
-        port.dispatch(make_cmd(44, OffloadLane::Misc), tok.clone())
-            .unwrap_err(),
-        DispatchReject::Suspending
-    );
+    let panic_receipt = port
+        .dispatch(make_cmd(44, OffloadLane::Misc), tok.clone())
+        .expect("started task panic must return OpReceipt, not Suspending");
+    assert_eq!(panic_receipt.op_id, OpId(44));
+    assert_eq!(port.cancel(OpId(44)), CancelOutcome::NotFound);
     panic_handler.store(false, Ordering::Release);
 
     // 7. QueueFull -> Backpressure (p2_limit == 1)
@@ -906,15 +906,26 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
         });
         entered.wait();
 
-        // Fill the single P2 queue slot
-        let p_q = Arc::clone(&port);
+        // Fill the single P2 queue slot using a generous timeout port so t_queued cannot spuriously time out.
+        let bp_port = Arc::new(ArbiterCommandPort::new(
+            Arc::clone(&arbiter),
+            Duration::from_secs(2),
+            |_cmd| Ok(()),
+        ));
+        let p_q = Arc::clone(&bp_port);
         let tok_q = tok.clone();
         let t_queued =
             std::thread::spawn(move || p_q.dispatch(make_cmd(50, OffloadLane::Misc), tok_q));
-        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..2_000 {
+            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Third concurrent P2 dispatch hits QueueFull -> Backpressure
-        let bp = port
+        let bp = bp_port
             .dispatch(make_cmd(51, OffloadLane::Misc), tok.clone())
             .unwrap_err();
         assert!(matches!(
@@ -3102,10 +3113,11 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
             );
             Ok(())
         }));
-        let res = exec
+        let err = exec
             .reconcile_expired_leases()
-            .expect("max passes returns Ok");
-        assert!(res.is_some());
+            .expect_err("max passes exhaustion must return retryable HardwareUnavailable");
+        assert_eq!(err.code, ActionErrorCode::HardwareUnavailable);
+        assert!(err.retryable);
         assert_eq!(
             ss.load().transition_status,
             TransitionStatus::PartialDegraded

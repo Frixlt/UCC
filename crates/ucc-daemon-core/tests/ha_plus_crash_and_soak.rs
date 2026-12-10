@@ -6,14 +6,16 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use ucc_contracts::{
-    CallerPrincipal, JournalEntry, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
-    LifecycleState, OpId, ResourceKey, ResourceValue, SessionIdentity, WriteState,
+    CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, SessionIdentity,
 };
+use ucc_contracts::{JournalEntry, LifecycleState, OpId, ResourceKey, ResourceValue, WriteState};
 use ucc_daemon_core::arbiter::{
     ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
 };
 use ucc_daemon_core::journal::{TxJournal, MAX_JOURNAL_BYTES};
+#[cfg(target_os = "linux")]
 use ucc_daemon_core::lease::{LeaseManager, LeaseQuotas};
 use ucc_daemon_core::lifecycle::{LifecycleCoordinator, P0SafetyHardwarePort};
 use ucc_daemon_core::state::{StateSnapshot, StateStore};
@@ -37,6 +39,7 @@ impl P0SafetyHardwarePort for RecordingP0Port {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_metric_kib(prefix: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -284,6 +287,7 @@ fn ha_plus_05_tx_journal_crash_consistency_fault_injection_matrix() {
 
 /// HA+-06 Long-Running Stability & Resource Exhaustion Soak Test (measures VmRSS & Threads
 /// across 10 time checkpoints T0..T9; run with `--release -- --ignored --nocapture`).
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "HA+-06 long-running soak test; run with --release -- --ignored --nocapture"]
 fn ha_plus_06_long_running_soak_rss_and_thread_stability() {

@@ -478,7 +478,13 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         let disp_t = std::thread::spawn(move || {
             p2.dispatch(effect_cmd(3, OffloadLane::Display), auth_token(active_ep))
         });
-        std::thread::sleep(Duration::from_millis(25));
+        for _ in 0..2_000 {
+            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Engage P0 fence so epoch advances while disp_t is queued.
         let _ = arbiter.engage_p0_fence(OwnershipState::Revoking(0));

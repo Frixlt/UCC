@@ -855,16 +855,19 @@ fn sysfs_large_read_overflow_invalid_utf8_and_long_path_readlink_fallback() {
         .expect_err("invalid utf8 must fail");
     assert_eq!(io::Error::from(err).kind(), io::ErrorKind::InvalidData);
 
-    // 4. Deeply nested path >512 bytes triggers fs::read_link fallback in verify_fd_in_root
-    let mut deep_rel = PathBuf::new();
-    for i in 0..20 {
-        deep_rel.push(format!("segment_{i:02}_padding_for_long_path"));
+    // 4. Deeply nested path >512 bytes triggers Linux-only fs::read_link fallback in verify_fd_in_root
+    #[cfg(target_os = "linux")]
+    {
+        let mut deep_rel = PathBuf::new();
+        for i in 0..20 {
+            deep_rel.push(format!("segment_{i:02}_padding_for_long_path"));
+        }
+        let deep_file_rel = deep_rel.join("node.txt");
+        write_file(&tmp.path().join(&deep_file_rel), "deep-ok\n");
+        assert_eq!(
+            root.read_string(&deep_file_rel)
+                .expect("read deeply nested path"),
+            "deep-ok"
+        );
     }
-    let deep_file_rel = deep_rel.join("node.txt");
-    write_file(&tmp.path().join(&deep_file_rel), "deep-ok\n");
-    assert_eq!(
-        root.read_string(&deep_file_rel)
-            .expect("read deeply nested path"),
-        "deep-ok"
-    );
 }

@@ -479,20 +479,24 @@ impl ActionExecutor {
                         .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
                         .is_none()
                     {
-                        self.state_store.commit_transition(|st| {
+                        let mut new_active = String::new();
+                        let (rev, _) = self.state_store.commit_transition(|st| {
                             if st.desired.active_profile_id == cur_active {
                                 st.desired.active_profile_id = st.desired.base_profile_id.clone();
                             }
+                            new_active = st.desired.active_profile_id.clone();
                             st.desired.revisions.profile_gen =
                                 st.desired.revisions.profile_gen.saturating_add(1);
                             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                         });
+                        self.publish_profile_applied(new_active, rev);
                     }
                 }
                 drop(_profile_io);
-                let fan_degraded =
-                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, true);
+                let fan_degraded = self
+                    .reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, Some(false))
+                    .degraded;
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_degraded)
             }
@@ -549,6 +553,9 @@ impl ActionExecutor {
     /// a dedicated two-phase transaction path).
     pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
+        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
+        let was_partial_degraded =
+            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
         let needs_fan = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
@@ -558,11 +565,11 @@ impl ActionExecutor {
         if !needs_fan {
             return Ok(());
         }
-        let res = self.reconcile_temp_fan_curves_io(true);
-        if res.is_err() {
-            self.mark_reconcile_partial_degraded();
+        let did_io = self.reconcile_temp_fan_curves_io_with_flag(true)?;
+        if did_io {
+            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
-        res
+        Ok(())
     }
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
@@ -587,12 +594,7 @@ impl ActionExecutor {
     /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn mark_reconcile_partial_degraded(&self) {
         let (rev, _) = self.state_store.commit_transition(|st| {
-            if matches!(
-                *st.transition_status,
-                TransitionStatus::Converged | TransitionStatus::InProgress
-            ) {
-                *st.transition_status = TransitionStatus::PartialDegraded;
-            }
+            st.mark_reconcile_partial_degraded();
         });
         self.event_bus.notify_stream(rev);
     }
