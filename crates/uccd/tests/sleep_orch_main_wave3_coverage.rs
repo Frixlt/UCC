@@ -1297,6 +1297,14 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     )
     .await
     .expect("start predecessor");
+    struct ShutdownRegistryCleanupGuard(&'static str);
+    impl Drop for ShutdownRegistryCleanupGuard {
+        fn drop(&mut self) {
+            uccd::orchestrator::clear_shutdown_registry_for_test(self.0);
+        }
+    }
+    let _registry_cleanup = ShutdownRegistryCleanupGuard(DBUS_SERVICE);
+
     h1.platform
         .panic_on_set_fans_auto
         .store(true, Ordering::SeqCst);
@@ -1346,7 +1354,6 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
         err2.to_string().contains("predecessor cleanup failed"),
         "unexpected second error: {err2}"
     );
-    uccd::orchestrator::clear_shutdown_registry_for_test(DBUS_SERVICE);
 }
 
 #[cfg(unix)]

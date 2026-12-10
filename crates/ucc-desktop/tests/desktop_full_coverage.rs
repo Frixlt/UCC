@@ -418,7 +418,10 @@ fn telemetry_reader_marks_processes_unsampled_when_proc_dir_missing() {
 
 #[tokio::test]
 async fn tray_exits_with_code_2_when_session_bus_is_unreachable() {
+    let _env_lock = ENV_LOCK.lock().await;
     let proc = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+        .env_remove("UCC_READ_ONLY_PREVIEW")
+        .env_remove("UCC_GUI_PREVIEW_BIN")
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/nonexistent/ucc_desktop_tray_test_bus",
@@ -445,6 +448,7 @@ async fn tray_exits_with_code_2_when_session_bus_is_unreachable() {
 
 #[tokio::test]
 async fn tray_handles_sigint_and_sighup_cleanly() {
+    let _env_lock = ENV_LOCK.lock().await;
     for sig in [
         nix::sys::signal::Signal::SIGINT,
         nix::sys::signal::Signal::SIGHUP,
@@ -477,6 +481,8 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
             .unwrap();
 
         let mut tray = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+            .env_remove("UCC_READ_ONLY_PREVIEW")
+            .env_remove("UCC_GUI_PREVIEW_BIN")
             .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
             .env("UCCD_DBUS_SERVICE", svc)
             .env("UCCD_DBUS_SESSION", "1")
@@ -507,6 +513,7 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
 
 #[tokio::test]
 async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
+    let _env_lock = ENV_LOCK.lock().await;
     let dbus = DbusDaemonGuard::spawn();
     let tmp = TempDirGuard::new("ucc_tray_e2e");
     let fake_gui = tmp.path().join("fake-gui");
@@ -548,6 +555,8 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
         .unwrap();
 
     let mut tray = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+        .env_remove("UCC_READ_ONLY_PREVIEW")
+        .env_remove("UCC_GUI_PREVIEW_BIN")
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
         .env("UCCD_DBUS_SERVICE", svc)
         .env("UCCD_DBUS_SESSION", "1")
@@ -669,6 +678,7 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
 
 #[tokio::test]
 async fn tray_reconnects_on_late_uccd_appearance_and_handles_disconnect_error() {
+    let _env_lock = ENV_LOCK.lock().await;
     let dbus = DbusDaemonGuard::spawn();
     let svc = "org.test.uccd.tray.late";
 
@@ -680,6 +690,8 @@ async fn tray_reconnects_on_late_uccd_appearance_and_handles_disconnect_error() 
 
     // Start tray BEFORE uccd owns `svc` -> initial snapshot hits Disconnected path.
     let mut tray = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+        .env_remove("UCC_READ_ONLY_PREVIEW")
+        .env_remove("UCC_GUI_PREVIEW_BIN")
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
         .env("UCCD_DBUS_SERVICE", svc)
         .env("UCCD_DBUS_SESSION", "1")

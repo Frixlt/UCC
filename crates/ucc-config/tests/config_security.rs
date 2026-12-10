@@ -262,15 +262,8 @@ fn t_sec_08_dangling_symlink_parent_and_target_return_permission_denied() {
     use std::os::unix::fs::symlink;
     use ucc_config::{write_atomic, ConfigError, ConfigManager};
 
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_sec_dangling_symlink_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let _dir_guard = unique_temp_dir("dangling_symlink");
+    let dir = _dir_guard.path();
 
     // 1. Dangling symlink parent in write_atomic must return PermissionDenied (not Io(AlreadyExists)).
     let dangling_parent = dir.join("dangling_parent");

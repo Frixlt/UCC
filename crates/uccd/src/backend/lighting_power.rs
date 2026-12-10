@@ -12,6 +12,13 @@ pub(super) type KeyboardRollbackSnapshot = (
     ucc_lighting::KeyboardHardwareSnapshot,
     Option<Vec<ucc_core::KeyboardBacklightState>>,
 );
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyboardRollbackOutcome {
+    Restored,
+    SupersededOrAborted,
+    HardwareFailed,
+}
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -501,14 +508,17 @@ impl LiveUccdBackend {
         snap: &KeyboardRollbackSnapshot,
         start_epoch: Option<u64>,
     ) -> bool {
-        self.restore_keyboard_rollback_inner(snap, start_epoch, None)
+        matches!(
+            self.restore_keyboard_rollback_inner(snap, start_epoch, None),
+            KeyboardRollbackOutcome::Restored
+        )
     }
 
     pub(super) fn restore_keyboard_rollback_if_seq(
         &self,
         snap: KeyboardRollbackSnapshot,
         expected_seq: u64,
-    ) -> bool {
+    ) -> KeyboardRollbackOutcome {
         self.restore_keyboard_rollback_inner(&snap, None, Some(expected_seq))
     }
 
@@ -517,26 +527,31 @@ impl LiveUccdBackend {
         snap: &KeyboardRollbackSnapshot,
         start_epoch: Option<u64>,
         expected_seq: Option<u64>,
-    ) -> bool {
-        let superseded =
-            start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
+    ) -> KeyboardRollbackOutcome {
+        let superseded = start_epoch
+            .is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e)
+            || expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq);
         if self.shutdown_wait_expired.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || superseded
         {
-            return false;
+            return KeyboardRollbackOutcome::SupersededOrAborted;
+        }
+        if self.is_ec_poisoned() {
+            return KeyboardRollbackOutcome::HardwareFailed;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || expected_seq
                     .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
             {
-                return false;
+                return KeyboardRollbackOutcome::SupersededOrAborted;
+            }
+            if self.is_ec_poisoned() {
+                return KeyboardRollbackOutcome::HardwareFailed;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
@@ -549,7 +564,11 @@ impl LiveUccdBackend {
                 lb.keyboard_changed();
             }
         }
-        ok
+        if ok {
+            KeyboardRollbackOutcome::Restored
+        } else {
+            KeyboardRollbackOutcome::HardwareFailed
+        }
     }
 
     fn apply_keyboard_rollback_locked(
@@ -1258,8 +1277,9 @@ impl LiveUccdBackend {
             my_seq,
             my_settings_seq,
             rb_notify_lightbar,
+            rb_degraded,
         ) = if passive_mode {
-            (None, None, false, Ok(()), None, None, false)
+            (None, None, false, Ok(()), None, None, false, false)
         } else {
             let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -1320,9 +1340,11 @@ impl LiveUccdBackend {
                     Some(my_writer_seq),
                     my_settings_seq,
                     false,
+                    false,
                 )
             } else {
                 let mut rb_notify_lightbar = false;
+                let mut rb_degraded = false;
                 if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -1335,11 +1357,20 @@ impl LiveUccdBackend {
                             blank_kbd_on_lid_close,
                         );
                         rb_notify_lightbar = rb_ok && !rb_blanked;
+                        if !rb_ok {
+                            rb_degraded = true;
+                        }
                     } else {
                         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                         self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 } else {
+                    if self.is_ec_poisoned()
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        rb_degraded = true;
+                    }
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1351,6 +1382,7 @@ impl LiveUccdBackend {
                     None,
                     None,
                     rb_notify_lightbar,
+                    rb_degraded,
                 )
             }
         };
@@ -1367,6 +1399,22 @@ impl LiveUccdBackend {
                 {
                     lb.keyboard_changed();
                 }
+            }
+            drop(_reconcile_guard);
+            if rb_degraded
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                tracing::warn!(
+                    "set_keyboard_backlight_states_json immediate rollback failed or skipped due to EC poison; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
             }
             return false;
         }
@@ -1453,31 +1501,40 @@ impl LiveUccdBackend {
                 tracing::warn!(
                     "set_keyboard_backlight_states_json rejected: update_settings returned None"
                 );
+                let mut rollback_hw_failed = false;
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
-                    if self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
-                        for (_, existing) in
-                            self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
-                        {
-                            *existing = snap.clone();
-                        }
-                        *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
-                        self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
-                    } else if self.kb_hw_writer_seq.load(Ordering::SeqCst) == seq
-                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                    {
-                        tracing::warn!(
-                            "set_keyboard_backlight_states_json rollback failed; marking mode_reapply_pending and PartialDegraded"
-                        );
-                        self.set_mode_reapply_pending(true);
-                        self.facade.state_store().commit_transition(|st| {
-                            st.applied.mode_reapply_pending = true;
-                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                                *st.transition_status =
-                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    match self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
+                        KeyboardRollbackOutcome::Restored => {
+                            for (_, existing) in
+                                self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
+                            {
+                                *existing = snap.clone();
                             }
-                        });
+                            *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
+                            self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                        }
+                        KeyboardRollbackOutcome::HardwareFailed => {
+                            rollback_hw_failed = true;
+                        }
+                        KeyboardRollbackOutcome::SupersededOrAborted => {}
                     }
+                }
+                drop(_reconcile_guard);
+                if rollback_hw_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        "set_keyboard_backlight_states_json rollback failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
                 }
                 return false;
             }

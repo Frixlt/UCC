@@ -906,7 +906,10 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
 
     // Child traps SIGTERM, creates ready_file, and sleeps; ucc-cli forwards SIGTERM, waits 5s,
     // and escalates to child.start_kill() (lifecycle.rs:1044-1045).
-    let script = format!("trap '' TERM; touch '{}'; sleep 30", ready_file.display());
+    let script = format!(
+        "trap '' TERM; touch '{}'; exec sleep 30",
+        ready_file.display()
+    );
     let child = ChildGuard(
         cli_command_on_bus(&bus.address, &svc)
             .args(["run", "--", "sh", "-c", &script])
@@ -925,9 +928,14 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     assert!(ready_file.exists(), "wrapped child did not become ready");
 
     let pid = child.0.id().to_string();
-    let _ = std::process::Command::new("/bin/kill")
+    let status = std::process::Command::new("/bin/kill")
         .args(["-s", "TERM", &pid])
-        .status();
+        .status()
+        .expect("invoke /bin/kill");
+    assert!(
+        status.success(),
+        "failed to send SIGTERM to pid {pid}: {status}"
+    );
 
     let output = tokio::task::spawn_blocking(move || child.wait_with_output())
         .await

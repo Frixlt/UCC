@@ -1079,40 +1079,49 @@ impl LiveUccdBackend {
                 thermal_safety,
             )
         {
-            if let Some(owner_gen) = self.platform.deadman_owner_generation() {
-                let last_proof = self.platform.deadman_last_proof_cycle_seq();
-                let current = self
-                    .deadman_cycle_seq
-                    .fetch_max(last_proof, Ordering::SeqCst);
-                let next_seq = current.max(last_proof).saturating_add(1);
-                self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
-                if let Some(proof) = ucc_hardware::ThermalCycleProof::issue(owner_gen, next_seq) {
-                    if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
-                        warn!(
-                            owner_gen,
-                            cycle_seq = next_seq,
-                            error = %err,
-                            "heartbeat_deadman_with_proof failed during passive cooling tick"
-                        );
-                        let refreshed_last = self.platform.deadman_last_proof_cycle_seq();
-                        self.deadman_cycle_seq
-                            .fetch_max(refreshed_last, Ordering::SeqCst);
-                        if !self.shutting_down.load(Ordering::SeqCst)
-                            && !self.cooler_suspending.load(Ordering::SeqCst)
-                        {
-                            self.set_mode_reapply_pending(true);
-                            self.facade.state_store().commit_transition(|st| {
-                                st.applied.mode_reapply_pending = true;
-                                if *st.transition_status
-                                    != ucc_daemon_core::TransitionStatus::Unknown
-                                {
-                                    *st.transition_status =
-                                        ucc_daemon_core::TransitionStatus::PartialDegraded;
-                                }
-                            });
+            let heartbeat_failed = {
+                let _hb_guard = self.lock_mutex(&self.deadman_heartbeat_lock);
+                if let Some(owner_gen) = self.platform.deadman_owner_generation() {
+                    let last_proof = self.platform.deadman_last_proof_cycle_seq();
+                    let current = self
+                        .deadman_cycle_seq
+                        .fetch_max(last_proof, Ordering::SeqCst);
+                    let next_seq = current.max(last_proof).saturating_add(1);
+                    self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
+                    if let Some(proof) = ucc_hardware::ThermalCycleProof::issue(owner_gen, next_seq)
+                    {
+                        if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
+                            warn!(
+                                owner_gen,
+                                cycle_seq = next_seq,
+                                error = %err,
+                                "heartbeat_deadman_with_proof failed during passive cooling tick"
+                            );
+                            let refreshed_last = self.platform.deadman_last_proof_cycle_seq();
+                            self.deadman_cycle_seq
+                                .fetch_max(refreshed_last, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
+            };
+            if heartbeat_failed
+                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
             }
         }
 
@@ -1525,13 +1534,26 @@ impl LiveUccdBackend {
             warn!("Failed to persist water_cooler_led color preference to settings");
             return false;
         };
-        if !ok
-            && !self.write_aborted_by_shutdown()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.facade.is_profile_journal_blocked()
-            && self.facade.allows_mutation()
-        {
-            self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
+        if !ok && !self.write_aborted_by_shutdown() {
+            if !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.facade.is_profile_journal_blocked()
+                && self.facade.allows_mutation()
+            {
+                self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
+            } else if self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
+                warn!(
+                    "Skipped water_cooler_led settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
         }
         ok && !self.facade.is_profile_journal_blocked()
     }
@@ -1602,13 +1624,26 @@ impl LiveUccdBackend {
             warn!("Failed to persist water_cooler_led off preference to settings");
             return false;
         };
-        if !ok
-            && !self.write_aborted_by_shutdown()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.facade.is_profile_journal_blocked()
-            && self.facade.allows_mutation()
-        {
-            self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
+        if !ok && !self.write_aborted_by_shutdown() {
+            if !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.facade.is_profile_journal_blocked()
+                && self.facade.allows_mutation()
+            {
+                self.rollback_water_cooler_led_setting(&desired_led, &prev_led);
+            } else if self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
+                warn!(
+                    "Skipped water_cooler_led settings rollback due to suspend/lifecycle gate; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
         }
         ok && !self.facade.is_profile_journal_blocked()
     }

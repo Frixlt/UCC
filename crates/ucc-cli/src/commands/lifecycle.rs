@@ -641,6 +641,7 @@ fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> J
     let cfg_path = custom_config
         .cloned()
         .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let cfg_path = normalize_abs_path(&cfg_path);
     if let Some(parent) = cfg_path.parent() {
         candidates.push(parent.join("tx_journal.json"));
     }
@@ -693,6 +694,7 @@ fn resolve_downgrade_guard(
     let cfg_path = custom_config
         .cloned()
         .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let cfg_path = normalize_abs_path(&cfg_path);
     let mut floor_candidates = Vec::new();
     if let Some(parent) = cfg_path.parent() {
         floor_candidates.push(parent.join(ucc_config::REVOCATION_FLOOR_FILENAME));

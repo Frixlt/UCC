@@ -47,7 +47,6 @@ ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
 ReadOnlyPaths=-/sys/module -/sys/kernel -/sys/power -/sys/fs -/proc/acpi -/proc/irq
 ReadOnlyPaths=-/sys/bus -/sys/class -/sys/block -/proc/bus -/proc/fs
 ReadOnlyPaths=-/usr/lib/modules
-ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes

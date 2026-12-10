@@ -887,8 +887,8 @@ where
 
 /// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active
 /// Windows SCM power-event dispatcher *inside* the [`BackendShutdownGuard`] scope so
-/// `uccd-win-power` is always detached and joined before `begin_shutdown()` /
-/// `shutdown_checked()` executes (`R3-1`).
+/// `begin_shutdown()` fences `uccd-win-power` before it is detached and joined, and
+/// before `shutdown_checked()` executes (`R3-1`, `R5-R9-01`).
 #[cfg(windows)]
 pub fn run_named_pipe_server_lifecycle_with_power_binding<T, F>(
     server: &NamedPipeServer<T>,
@@ -933,13 +933,15 @@ where
 
     let mut ready_err: Option<ServiceError> = None;
     let serve_res = {
-        // Drop order: `_detach_guard` (stops and joins `uccd-win-power`) runs BEFORE
-        // `_shutdown_guard` (`begin_shutdown` -> `wait_in_flight_hw_ops_until` -> `shutdown_checked`).
+        // Drop order: `detach_guard` (`begin_shutdown`, then stops and joins `uccd-win-power`)
+        // runs BEFORE `_shutdown_guard` (`begin_shutdown` -> `wait_in_flight_hw_ops_until` -> `shutdown_checked`).
         struct LifecycleDetachGuard<'a, R: ServiceStatusReporter> {
             lifecycle: &'a mut ServiceLifecycle<R>,
+            backend: Arc<LiveUccdBackend>,
         }
         impl<R: ServiceStatusReporter> Drop for LifecycleDetachGuard<'_, R> {
             fn drop(&mut self) {
+                self.backend.begin_shutdown();
                 self.lifecycle.detach_backend();
             }
         }
@@ -948,7 +950,10 @@ where
             backend: backend.as_ref(),
         };
         lifecycle.attach_backend(Arc::clone(&backend));
-        let detach_guard = LifecycleDetachGuard { lifecycle };
+        let detach_guard = LifecycleDetachGuard {
+            lifecycle,
+            backend: Arc::clone(&backend),
+        };
         let server = NamedPipeServer::with_shutdown_flag(
             transport,
             Arc::clone(&backend) as Arc<dyn UccdBackend>,
@@ -1238,10 +1243,12 @@ mod win32_scm {
     /// for `SERVICE_CONTROL_POWEREVENT` dispatch and detaches it cleanly on drop (`R3-2`).
     pub struct ActiveServiceBackendGuard {
         lifecycle: Option<Arc<Mutex<ServiceLifecycle<Win32ServiceStatusReporter>>>>,
+        backend: Arc<LiveUccdBackend>,
     }
 
     impl Drop for ActiveServiceBackendGuard {
         fn drop(&mut self) {
+            self.backend.begin_shutdown();
             if let Some(lifecycle) = self.lifecycle.take() {
                 let dispatcher = {
                     let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1262,9 +1269,9 @@ mod win32_scm {
         };
         if let Some(ref lc) = lifecycle {
             let mut guard = lc.lock().unwrap_or_else(|e| e.into_inner());
-            guard.attach_backend(backend);
+            guard.attach_backend(Arc::clone(&backend));
         }
-        ActiveServiceBackendGuard { lifecycle }
+        ActiveServiceBackendGuard { lifecycle, backend }
     }
 
     struct ActiveServiceSlotGuard;

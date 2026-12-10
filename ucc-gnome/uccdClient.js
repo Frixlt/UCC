@@ -31,7 +31,6 @@ const IFACE_NAME  = 'com.uniwill.uccd';
 // (aligned with ucc-cli's 12 s timeout and DBUS_API.md).
 const READ_TIMEOUT_MS = 12000;
 const WRITE_TIMEOUT_MS = 35000;
-const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpeed']);
 const MAX_CONCURRENT_READS = 4;
 
 function parseEnvBool(raw) {
@@ -125,6 +124,7 @@ export class UccdClient {
                 this._cancellable = new Gio.Cancellable();
                 this._generation++;
                 this._cancelQueuedReads();
+                this._cancelPendingWrites();
                 this._connected = true;
                 cb?.(true);
             },
@@ -134,6 +134,7 @@ export class UccdClient {
                 this._generation++;
                 this._cancellable.cancel();
                 this._cancelQueuedReads();
+                this._cancelPendingWrites();
                 cb?.(false);
             },
         );
@@ -146,6 +147,16 @@ export class UccdClient {
         for (const entry of queued) {
             entry.resolve(null);
         }
+    }
+
+    _cancelPendingWrites() {
+        for (const state of this._pendingWrites.values()) {
+            if (state?.next) {
+                state.next.resolve(false);
+                state.next = null;
+            }
+        }
+        this._pendingWrites.clear();
     }
 
     _dispatchRequest(method, args, signature, voidResult, cancellable, generation, resolve, onComplete) {
@@ -251,24 +262,22 @@ export class UccdClient {
         return entry.promise;
     }
 
-    _callVoid(method, args = null, signature = null) {
-        // Slider motion may outpace BLE/sysfs writes. Keep one request in flight
-        // and only its latest replacement; do not coalesce profile saves/actions.
-        if (!COALESCED_WRITES.has(method))
-            return this._request(method, args, signature, true);
+    _callVoid(method, args = null, signature = null, queueKey = method) {
+        // Serialize mutations per queueKey (one active call + at most one latest pending)
+        // so rapid clicks or slider drags cannot apply out of order.
         return new Promise(resolve => {
-            let state = this._pendingWrites.get(method);
+            let state = this._pendingWrites.get(queueKey);
             if (state && state.generation === this._generation) {
                 state.next?.resolve(false); // superseded before it reached hardware
-                state.next = {args, signature, resolve};
+                state.next = {method, args, signature, resolve};
                 return;
             }
             if (state?.next) {
                 state.next.resolve(false);
                 state.next = null;
             }
-            state = {generation: this._generation, next: {args, signature, resolve}};
-            this._pendingWrites.set(method, state);
+            state = {generation: this._generation, next: {method, args, signature, resolve}};
+            this._pendingWrites.set(queueKey, state);
             const drain = async () => {
                 while (state.next) {
                     const command = state.next;
@@ -277,9 +286,9 @@ export class UccdClient {
                         command.resolve(false);
                         break;
                     }
-                    command.resolve(await this._request(method, command.args, command.signature, true));
+                    command.resolve(await this._request(command.method, command.args, command.signature, true));
                 }
-                if (this._pendingWrites.get(method) === state) this._pendingWrites.delete(method);
+                if (this._pendingWrites.get(queueKey) === state) this._pendingWrites.delete(queueKey);
             };
             drain();
         });
@@ -474,6 +483,8 @@ export class UccdClient {
     async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected'); }
     async isWaterCoolerEnabled()              { return await this._call('IsWaterCoolerEnabled'); }
     async isDeviceSupported()                 { return await this._call('IsDeviceSupported'); }
+    async getCapabilitiesJSON()               { return await this._call('GetCapabilitiesJSON'); }
+    async getSettingsJSON()                   { return await this._call('GetSettingsJSON'); }
     async getSystemInfoJSON()                 { return await this._call('GetSystemInfoJSON'); }
 
     async getFanProfile(name) { return await this._call('GetFanProfile', [name], 's'); }
@@ -517,11 +528,11 @@ export class UccdClient {
     }
 
     async setWaterCoolerLEDColor(r, g, b, mode) {
-        return await this._callVoid('SetWaterCoolerLEDColor', [r, g, b, mode], 'iiii');
+        return await this._callVoid('SetWaterCoolerLEDColor', [r, g, b, mode], 'iiii', 'WaterCoolerLED');
     }
 
     async turnOffWaterCoolerLED() {
-        return await this._callVoid('TurnOffWaterCoolerLED');
+        return await this._callVoid('TurnOffWaterCoolerLED', null, null, 'WaterCoolerLED');
     }
 
     // Cleanup
@@ -537,13 +548,7 @@ export class UccdClient {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
         }
-        for (const state of this._pendingWrites.values()) {
-            if (state?.next) {
-                state.next.resolve(false);
-                state.next = null;
-            }
-        }
-        this._pendingWrites.clear();
+        this._cancelPendingWrites();
         this._pendingReads.clear();
         this._bus = null;
         this._connected = false;

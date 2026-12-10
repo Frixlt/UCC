@@ -1588,6 +1588,7 @@ impl UccdFacade {
     ) -> bool {
         lifecycle == ucc_contracts::LifecycleState::Running
             && !self.is_started_degraded()
+            && !self.executor.needs_temp_fan_curves_reconcile()
             && !matches!(
                 thermal_safety,
                 ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency

@@ -79,6 +79,20 @@ QString formatFreqGHz(int freqKHz) {
   return QString::number(freqKHz / 1000000.0, 'f', 2) + QStringLiteral(" GHz");
 }
 
+bool parseValidCpuFrequencyLimits(const QString &jsonStr, int &minKHz, int &maxKHz) {
+  const QJsonDocument limDoc = QJsonDocument::fromJson(jsonStr.toUtf8());
+  if (!limDoc.isObject() || limDoc.object().isEmpty())
+    return false;
+  const QJsonObject limitsObj = limDoc.object();
+  const int parsedMinKHz = limitsObj.value(QStringLiteral("min")).toInt(-1);
+  const int parsedMaxKHz = limitsObj.value(QStringLiteral("max")).toInt(-1);
+  if (parsedMinKHz <= 0 || parsedMaxKHz < parsedMinKHz)
+    return false;
+  minKHz = parsedMinKHz;
+  maxKHz = parsedMaxKHz;
+  return true;
+}
+
 QString defaultHotkeyAction(const QString &key) {
   return (key == QLatin1String("mode_button")) ? QStringLiteral("firmware") : QStringLiteral("default");
 }
@@ -2973,6 +2987,23 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   // Load CPU settings (nested in cpu object)
   m_cpuCoreSelection->setProfile(obj["cpu"].toObject());
 
+  // Reset CPU sliders to safe defaults before reading the profile's cpu section
+  // so missing keys in incomplete JSON do not retain values from a previous profile.
+  if ( m_cpuCoresSlider )
+    m_cpuCoresSlider->setValue( m_cpuCoresSlider->maximum() );
+  if ( m_minFrequencySlider )
+  {
+    m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
+    m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+    m_minFrequencySlider->setValue( m_cpuMinFreqKHz );
+  }
+  if ( m_maxFrequencySlider )
+  {
+    m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
+    m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+    m_maxFrequencySlider->setValue( m_cpuMaxFreqKHz );
+  }
+
   if ( obj.contains( "cpu" ) && obj["cpu"].isObject() )
   {
     QJsonObject cpuObj = obj["cpu"].toObject();
@@ -3002,11 +3033,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( m_eppCombo && m_eppCombo->count() == 0 && !m_closing && m_UccdClient && m_UccdClient->isConnected() )
       populateEppCombo();
 
-    // Apply cached hardware frequency limits immediately (fetched asynchronously on startup)
-    m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-    m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-    m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-    m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     if ( !m_cpuFreqLimitsLoaded && !m_capabilitiesInFlight && m_UccdClient && m_UccdClient->isConnected() )
     {
       const int reqMinKHz = cpuObj.contains( "scalingMinFrequency" ) ? cpuObj["scalingMinFrequency"].toInt( -1 ) : -1;
@@ -3015,30 +3041,33 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         [this, loadGen, reqMinKHz, reqMaxKHz]( std::optional< QVariant > value ) {
           if ( m_closing || loadGen != m_profileLoadGen || !m_UccdClient || !m_UccdClient->isConnected() || !value )
             return;
-          const QJsonDocument limDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
-          if ( !limDoc.isObject() || limDoc.object().isEmpty() )
+          int minKHz = 0;
+          int maxKHz = 0;
+          if ( !parseValidCpuFrequencyLimits( value->toString(), minKHz, maxKHz ) )
             return;
-          const QJsonObject limitsObj = limDoc.object();
-          m_cpuMinFreqKHz = limitsObj["min"].toInt( 400000 );
-          m_cpuMaxFreqKHz = limitsObj["max"].toInt( 6000000 );
+          m_cpuMinFreqKHz = minKHz;
+          m_cpuMaxFreqKHz = maxKHz;
           m_cpuFreqLimitsLoaded = true;
-          const QSignalBlocker bMin( m_minFrequencySlider );
-          const QSignalBlocker bMax( m_maxFrequencySlider );
-          m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-          m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-          m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( !m_profileChanged && !m_saveOp.busy )
+          if ( m_minFrequencySlider && m_maxFrequencySlider )
           {
-            if ( reqMinKHz >= 0 )
-              m_minFrequencySlider->setValue( reqMinKHz );
-            if ( reqMaxKHz >= 0 )
-              m_maxFrequencySlider->setValue( reqMaxKHz );
+            const QSignalBlocker bMin( m_minFrequencySlider );
+            const QSignalBlocker bMax( m_maxFrequencySlider );
+            m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
+            m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+            m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
+            m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+            if ( !m_profileChanged && !m_saveOp.busy )
+            {
+              if ( reqMinKHz >= 0 )
+                m_minFrequencySlider->setValue( reqMinKHz );
+              if ( reqMaxKHz >= 0 )
+                m_maxFrequencySlider->setValue( reqMaxKHz );
+            }
+            if ( m_minFrequencyValue )
+              m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
+            if ( m_maxFrequencyValue )
+              m_maxFrequencyValue->setText( formatFreqGHz( m_maxFrequencySlider->value() ) );
           }
-          if ( m_minFrequencyValue )
-            m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
-          if ( m_maxFrequencyValue )
-            m_maxFrequencyValue->setText( formatFreqGHz( m_maxFrequencySlider->value() ) );
         } );
     }
 
@@ -3084,12 +3113,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   }
   else
   {
-    // Apply cached hardware frequency limits without blocking D-Bus
-    m_minFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-    m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-    m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
-    m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-
     if ( m_hwpDynamicBoostCheckBox )
       m_hwpDynamicBoostCheckBox->setChecked( false );
 
@@ -3700,13 +3723,13 @@ void MainWindow::fetchStartupCapabilities()
 
     if ( values.contains( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ) )
     {
-      const QJsonDocument limDoc = QJsonDocument::fromJson(
-        values.value( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ).toString().toUtf8() );
-      if ( limDoc.isObject() && !limDoc.object().isEmpty() )
+      int minKHz = 0;
+      int maxKHz = 0;
+      if ( parseValidCpuFrequencyLimits(
+             values.value( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ).toString(), minKHz, maxKHz ) )
       {
-        const QJsonObject limitsObj = limDoc.object();
-        m_cpuMinFreqKHz = limitsObj["min"].toInt( 400000 );
-        m_cpuMaxFreqKHz = limitsObj["max"].toInt( 6000000 );
+        m_cpuMinFreqKHz = minKHz;
+        m_cpuMaxFreqKHz = maxKHz;
         m_cpuFreqLimitsLoaded = true;
         if ( m_minFrequencySlider && m_maxFrequencySlider )
         {

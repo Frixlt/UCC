@@ -1816,13 +1816,28 @@ impl LiveUccdBackend {
         }
     }
 
+    fn write_platform_charging_profile_checked(&self, target: &str) -> bool {
+        self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        let ok = self.platform.set_charging_profile(target).is_ok()
+            && self.platform.read_charging_profile().ok().as_deref() == Some(target);
+        self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        ok
+    }
+
     fn reconcile_platform_charging_profile(&self, fallback: &str) {
         let field_seq = &self.charging_op_seq.charging_profile;
+        let mut last_ok = true;
         for _ in 0..4 {
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
             {
+                return;
+            }
+            if self.is_ec_poisoned() {
+                tracing::warn!(
+                    "reconcile_platform_charging_profile skipped due to EC poison; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.mark_charging_degraded();
                 return;
             }
             let seq = field_seq.seq.load(Ordering::SeqCst);
@@ -1836,12 +1851,30 @@ impl LiveUccdBackend {
             let target = committed
                 .or_else(|| self.read_rw(&self.settings).charging_profile.clone())
                 .unwrap_or_else(|| fallback.to_string());
-            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-            let _ = self.platform.set_charging_profile(&target);
-            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+            let ok = self.write_platform_charging_profile_checked(&target);
+            last_ok = ok;
             if field_seq.seq.load(Ordering::SeqCst) == seq {
+                if !ok
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        target = %target,
+                        "reconcile_platform_charging_profile failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                }
                 return;
             }
+        }
+        if !last_ok
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            tracing::warn!(
+                "reconcile_platform_charging_profile failed after retries; marking mode_reapply_pending and PartialDegraded"
+            );
+            self.mark_charging_degraded();
         }
     }
 
@@ -1850,16 +1883,31 @@ impl LiveUccdBackend {
         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
             {
+                if self.is_ec_poisoned() {
+                    tracing::warn!(
+                        "restore_platform_charging_or_reconcile skipped due to EC poison; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                    return;
+                }
                 let restore = self
                     .lock_mutex(&self.charging_commit_state)
                     .charging_profile
                     .clone()
                     .unwrap_or_else(|| prev_hw.to_string());
-                self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-                let _ = self.platform.set_charging_profile(&restore);
-                self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+                let ok = self.write_platform_charging_profile_checked(&restore);
+                if !ok
+                    && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        restore = %restore,
+                        "restore_platform_charging_or_reconcile rollback failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                }
             }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                 self.reconcile_platform_charging_profile(prev_hw);
@@ -1940,11 +1988,29 @@ impl LiveUccdBackend {
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
             && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.is_ec_poisoned()
         {
-            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-            let _ = self.platform.set_charging_profile(desc);
-            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+            if self.is_ec_poisoned() {
+                tracing::warn!(
+                    target = %desc,
+                    "commit_platform_charging_profile drift re-apply skipped due to EC poison; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.mark_charging_degraded();
+                return false;
+            }
+            if !self.write_platform_charging_profile_checked(desc) {
+                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_platform_charging_profile(prev_hw);
+                } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        target = %desc,
+                        "commit_platform_charging_profile drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                }
+                return false;
+            }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                 self.reconcile_platform_charging_profile(prev_hw);
             }
@@ -2372,7 +2438,12 @@ impl LiveUccdBackend {
             // W-R3 P2-3 / W2-R3 P2-7 / R13-CC-01: Clear PartialDegraded back to Converged only if
             // no newer pair superseded us and all Converged preconditions hold.
             self.facade.state_store().commit_transition(|st| {
+                let temp_profile_lease_diverges = self
+                    .facade
+                    .active_temp_profile_lease_target()
+                    .is_some_and(|lease_target| lease_target != st.desired.active_profile_id);
                 if !st.applied.mode_reapply_pending
+                    && !temp_profile_lease_diverges
                     && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
                     && self.facade.can_converge_status_preconditions(
                         st.observed.lifecycle,

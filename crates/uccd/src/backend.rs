@@ -593,6 +593,8 @@ pub struct LiveUccdBackend {
     pub(super) latest_fan_rpms: RwLock<Vec<Option<u32>>>,
     pub(super) fan_control_enabled: AtomicBool,
     pub(super) deadman_cycle_seq: AtomicU64,
+    /// Serializes passive deadman `next_seq` allocation and `heartbeat_deadman_with_proof` calls (`R5-R3-04`).
+    pub(super) deadman_heartbeat_lock: Mutex<()>,
 
     pub(super) cooler_controller: Arc<Mutex<CoolerController>>,
     pub(super) water_cooler_enabled: AtomicBool,
@@ -993,6 +995,7 @@ impl LiveUccdBackend {
             latest_fan_rpms: RwLock::new(Vec::new()),
             fan_control_enabled: AtomicBool::new(fan_enabled),
             deadman_cycle_seq: AtomicU64::new(0),
+            deadman_heartbeat_lock: Mutex::new(()),
             cooler_controller: Arc::new(Mutex::new(cooler_ctrl)),
             water_cooler_enabled: AtomicBool::new(initial_wc_enabled),
             water_cooler_user_disabled: AtomicBool::new(initial_wc_user_disabled),
