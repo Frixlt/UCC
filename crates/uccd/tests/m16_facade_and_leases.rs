@@ -5081,7 +5081,7 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
     let fan_payload = serde_json::json!({
         "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}]}"#
     });
-    let make_fan_lease_req = |ttl_ms: Option<u64>| {
+    let make_fan_lease_req = |scope: LeaseScope, ttl_ms: Option<u64>| {
         serde_json::to_string(&ActionRequest {
             id: ActionId::new("core.lease.acquire"),
             schema_version: CONTRACT_VERSION,
@@ -5090,7 +5090,7 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
             deadline_ms: None,
             payload: ActionPayload::Core(CoreCommand::AcquireLease {
                 resource: LeaseResource::TempFanCurves,
-                scope: LeaseScope::ExplicitOrProfileBound,
+                scope,
                 ttl_ms,
                 payload: fan_payload.clone(),
             }),
@@ -5099,33 +5099,55 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
         .unwrap()
     };
 
-    // 1) Expire a TempFanCurves lease while awake so `needs_temp_fan_curves_reconcile()` is
-    // genuinely true, then suspend BEFORE reconciling: `reconcile_temp_fan_curves_leases()`
-    // must bail out cleanly without degrading StateStore to PartialDegraded.
-    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
-        &make_fan_lease_req(Some(5_000)),
-        ":1.fan-w2",
-        Some(1000),
-        PrivilegeLevel::Control,
-        false,
-    ))
-    .unwrap();
-    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+    // 1) Suspend while an active (non-expired) TempFanCurves lease with
+    // `revoke_on_power_state_change = false` is held: on_system_suspend() clears
+    // applied_temp_fan_lease while effective_lease remains Some(...), so
+    // `needs_temp_fan_curves_reconcile()` stays genuinely true during suspend.
+    // `reconcile_temp_fan_curves_leases()` must bail out cleanly without degrading StateStore.
+    let _safety_fan_lease = backend
+        .facade()
+        .lease_manager()
+        .acquire_with_deadline(
+            ucc_contracts::LeaseRequest {
+                resource: LeaseResource::TempFanCurves,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: ucc_contracts::LeasePriority::Safety,
+                principal: ucc_contracts::CallerPrincipal::unix_uid(
+                    1000,
+                    Some(":1.fan-w2".to_string()),
+                ),
+                session: None,
+                ttl_ms: Some(5_000),
+                revoke_on_power_state_change: false,
+                is_active_console: true,
+                payload: fan_payload.clone(),
+            },
+            10_000_000_000,
+            ucc_core::clock::BootTimestamp::new([0; 16], 0),
+            false,
+        )
+        .expect("acquire non-power-bound TempFanCurves lease");
+    backend.reconcile_temp_fan_curves_leases();
+    assert!(!backend.facade().needs_temp_fan_curves_reconcile());
 
-    clock.set_awake_now(20_000_000_000);
+    backend.on_system_suspend();
     assert!(
         backend.facade().needs_temp_fan_curves_reconcile(),
-        "expired TempFanCurves lease must require reconciliation before suspend"
+        "active TempFanCurves lease must still need reconciliation after suspend clears applied state"
     );
-    backend.on_system_suspend();
     backend.reconcile_temp_fan_curves_leases();
     assert_ne!(
         backend.facade().state_store().snapshot().transition_status,
         ucc_daemon_core::TransitionStatus::PartialDegraded,
         "suspended reconcile_temp_fan_curves_leases must not mark StateStore PartialDegraded"
     );
+    assert!(
+        backend.facade().needs_temp_fan_curves_reconcile(),
+        "suspended reconcile_temp_fan_curves_leases must bail out without mutating lease state"
+    );
 
-    // Resume and verify reconciliation clears the expired lease cleanly.
+    // Expire the lease, resume, and verify reconciliation clears it cleanly.
+    clock.set_awake_now(20_000_000_000);
     let epoch = backend.begin_sleep_epoch();
     backend.on_system_resume_epoch(epoch);
     backend.reconcile_temp_fan_curves_leases();
@@ -5134,10 +5156,11 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
     assert!(leases_dto.leases.is_empty());
     assert!(!backend.facade().needs_temp_fan_curves_reconcile());
 
-    // 2) Syncing a new committed base profile with `revoke_profile_bound_leases = true` must
-    // also revoke ExplicitOrProfileBound TempFanCurves leases so they cannot resurrect later.
+    // 2) Both persistent base-profile switches (set_active_profile) and non-base profile
+    // switches (set_temp_profile) must revoke ExplicitOrProfileBound TempFanCurves leases
+    // so they cannot resurrect on subsequent telemetry polls.
     let resp2: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
-        &make_fan_lease_req(None),
+        &make_fan_lease_req(LeaseScope::ExplicitOrProfileBound, None),
         ":1.fan-w2",
         Some(1000),
         PrivilegeLevel::Control,
@@ -5156,8 +5179,33 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
         "set_active_profile must revoke ExplicitOrProfileBound TempFanCurves leases"
     );
 
-    // 3) CAS CoreCommand::DeleteCustomProfile must NOT 3-way deadlock when an expired
-    // TempFanCurves lease triggers post-delete lease reconciliation.
+    let resp2b: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &make_fan_lease_req(LeaseScope::ExplicitOrProfileBound, None),
+        ":1.fan-w2",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(resp2b.outcome, ActionOutcome::Applied { .. }));
+    assert!(backend.set_temp_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE));
+    let leases_after_temp: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.fan-w2", Some(1000))).unwrap();
+    assert!(
+        leases_after_temp
+            .leases
+            .iter()
+            .all(|l| l.resource != LeaseResource::TempFanCurves),
+        "set_temp_profile must revoke ExplicitOrProfileBound TempFanCurves leases"
+    );
+    assert!(backend.set_temp_profile(""));
+
+    // 3) CAS CoreCommand::DeleteCustomProfile must NOT 3-way deadlock when:
+    //    - an active TempProfile lease targets the deleted custom profile (so
+    //      revoke_temp_profile_leases_for_profile returns > 0 and sets reconcile_leases = true), AND
+    //    - an active SessionBound TempFanCurves lease survives the fallback profile switch (so
+    //      clear_applied_temp_fan_lease() leaves needs_temp_fan_curves_reconcile() == true and
+    //      forces reconcile_temp_fan_curves_only() -> enter_non_cas_in_flight() to execute).
     let custom_id = "cas-del-deadlock-prof";
     let custom_profile = serde_json::json!({
         "id": custom_id,
@@ -5175,14 +5223,39 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
         backend.save_custom_profile(&custom_profile.to_string()),
         "custom profile must save"
     );
+    let temp_profile_lease_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+            payload: serde_json::json!({ "profile_id": custom_id }),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let tp_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &temp_profile_lease_req,
+        ":1.fan-w2",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
     assert!(
-        backend.set_temp_profile(custom_id),
-        "setting custom profile as temporary profile must succeed"
+        matches!(tp_resp.outcome, ActionOutcome::Applied { .. }),
+        "TempProfile lease acquisition must succeed, got {:?}",
+        tp_resp.outcome
     );
 
-    // Acquire and expire a TempFanCurves lease so reconcile_temp_fan_curves_leases() is armed.
+    // Acquire an SessionBound TempFanCurves lease that survives profile switch so
+    // needs_temp_fan_curves_reconcile() remains true after delete_custom_profile_impl().
     let resp3: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
-        &make_fan_lease_req(Some(5_000)),
+        &make_fan_lease_req(LeaseScope::SessionBound, None),
         ":1.fan-w2",
         Some(1000),
         PrivilegeLevel::Control,
@@ -5190,8 +5263,6 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
     ))
     .unwrap();
     assert!(matches!(resp3.outcome, ActionOutcome::Applied { .. }));
-    clock.set_awake_now(30_000_000_000);
-    assert!(backend.facade().needs_temp_fan_curves_reconcile());
 
     let expected_rev = backend.facade().state_store().snapshot().published_revision;
     let cas_delete_req = serde_json::to_string(&ActionRequest {
@@ -5229,8 +5300,24 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
         "CAS DeleteCustomProfile should succeed without deadlock, got {:?}",
         cas_resp.outcome
     );
+    let leases_after_delete: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.fan-w2", Some(1000))).unwrap();
+    assert!(
+        leases_after_delete
+            .leases
+            .iter()
+            .all(|l| l.resource != LeaseResource::TempProfile),
+        "CAS DeleteCustomProfile must revoke TempProfile lease targeting deleted custom profile"
+    );
+    assert!(
+        leases_after_delete
+            .leases
+            .iter()
+            .any(|l| l.resource == LeaseResource::TempFanCurves),
+        "SessionBound TempFanCurves lease must survive DeleteCustomProfile"
+    );
     assert!(
         !backend.facade().needs_temp_fan_curves_reconcile(),
-        "deferred post-CAS lease reconciliation must clear expired TempFanCurves lease"
+        "deferred post-CAS lease reconciliation must re-apply SessionBound TempFanCurves lease"
     );
 }

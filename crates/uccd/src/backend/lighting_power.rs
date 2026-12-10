@@ -677,7 +677,12 @@ impl LiveUccdBackend {
                 };
             }
             if !ctrl.is_available() {
-                let _ = ctrl.init();
+                if let Err(err) = ctrl.init() {
+                    tracing::warn!(
+                        "Keyboard backlight init failed during profile reconcile: {err}"
+                    );
+                    return Err(None);
+                }
             }
             if !ctrl.is_available() {
                 return Ok((false, None));

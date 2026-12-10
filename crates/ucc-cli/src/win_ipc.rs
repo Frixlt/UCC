@@ -175,7 +175,7 @@ impl Win32IpcProxy {
                     "RPC call deadline exceeded".to_string(),
                 ));
             }
-            if guard.is_none() && allow_reconnect_retry {
+            if guard.is_none() {
                 if let Some(path) = pipe_path.as_deref() {
                     if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
                         *guard = Some(reconnected);
@@ -586,17 +586,14 @@ fn is_idempotent_lease_release_request(params: &Value) -> bool {
     let Some(raw) = params.get("requestJson").and_then(Value::as_str) else {
         return false;
     };
-    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+    let Ok(req) = serde_json::from_str::<ucc_contracts::ActionRequest>(raw) else {
         return false;
     };
-    if parsed.get("id").and_then(Value::as_str) == Some("core.lease.release") {
-        return true;
-    }
-    parsed
-        .get("payload")
-        .and_then(|p| p.get("Core"))
-        .and_then(|c| c.get("ReleaseLease"))
-        .is_some()
+    req.id.as_str() == "core.lease.release"
+        && matches!(
+            req.payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease { .. })
+        )
 }
 
 fn allow_reconnect_retry_for_call(method: &str, params: &Value) -> bool {
@@ -666,16 +663,62 @@ mod tests {
             "SetTempProfile",
             &json!({ "profileName": "Balanced" })
         ));
+        let release_req_json = serde_json::to_string(&ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.lease.release"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease {
+                lease_id: 42,
+            }),
+            lease: None,
+        })
+        .expect("serialize release lease request");
         assert!(allow_reconnect_retry_for_call(
             "ExecuteActionJSON",
-            &json!({
-                "requestJson": r#"{"id":"core.lease.release","payload":{"Core":{"ReleaseLease":{"lease_id":"l1"}}}}"#
-            })
+            &json!({ "requestJson": release_req_json })
+        ));
+        let forged_id_req_json = serde_json::to_string(&ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.lease.release"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetActiveProfile {
+                    profile_id: "Balanced".to_string(),
+                },
+            ),
+            lease: None,
+        })
+        .expect("serialize forged id request");
+        assert!(!allow_reconnect_retry_for_call(
+            "ExecuteActionJSON",
+            &json!({ "requestJson": forged_id_req_json })
+        ));
+        let set_active_req_json = serde_json::to_string(&ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.profile.set_active"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetActiveProfile {
+                    profile_id: "Balanced".to_string(),
+                },
+            ),
+            lease: None,
+        })
+        .expect("serialize set_active request");
+        assert!(!allow_reconnect_retry_for_call(
+            "ExecuteActionJSON",
+            &json!({ "requestJson": set_active_req_json })
         ));
         assert!(!allow_reconnect_retry_for_call(
             "ExecuteActionJSON",
             &json!({
-                "requestJson": r#"{"id":"core.profile.set_active","payload":{"Core":{"SetActiveProfile":{"profile_id":"Balanced"}}}}"#
+                "requestJson": r#"{"id":"core.lease.release","payload":{"Core":{"ReleaseLease":{"lease_id":"l1"}}}}"#
             })
         ));
         assert!(!allow_reconnect_retry_for_call(

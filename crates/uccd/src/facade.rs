@@ -1047,6 +1047,20 @@ impl UccdFacade {
         .0
     }
 
+    /// Revokes all `ExplicitOrProfileBound` `TempFanCurves` leases (preserving `ExplicitOnly`
+    /// leases and `TempProfile` leases) when a non-base profile switch commits.
+    pub fn revoke_profile_bound_temp_fan_curves_leases(&self) -> usize {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.lease_manager
+            .revoke_profile_bound_with_snapshots_dual(
+                &LeaseResource::TempFanCurves,
+                now_ns,
+                now_boot,
+            )
+            .len()
+    }
+
     /// Epoch-guarded variant returning `(not_rejected_stale_epoch, emitted_profile_applied)`
     /// directly from the `StateStore` commit result to eliminate external TOCTOU checks (`R4-W6-1`).
     pub fn sync_committed_base_profile_at_epoch_with_emission(

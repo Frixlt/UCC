@@ -444,6 +444,12 @@ impl LiveUccdBackend {
                     reapply_pending,
                     Some((&self.profile_commit_epoch, commit_epoch)),
                 );
+            if synced
+                && !revoke_profile_bound_leases
+                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+            {
+                let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
+            }
             // R4-W5-1 / R4-W6-1: When `execute_profile_tx` already wrote `committed_profile.id`
             // into `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
             // returns `emitted == false`. Publish `SystemEvent::ProfileApplied` once here without
@@ -469,6 +475,7 @@ impl LiveUccdBackend {
                 }
             }
         } else {
+            let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
             self.facade.state_store().commit_transition(|st| {
                 st.applied.mode_reapply_pending = reapply_pending;
                 if reapply_pending {

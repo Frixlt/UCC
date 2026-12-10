@@ -696,7 +696,10 @@ private slots:
     const QJsonObject s = stats();
     const QString payloadStr = s["lastKeyboardBacklight"].toString();
     QVERIFY(!payloadStr.isEmpty());
-    QVERIFY(payloadStr.contains(QStringLiteral("25")));
+    const QJsonDocument payloadDoc = QJsonDocument::fromJson(payloadStr.toUtf8());
+    QVERIFY(payloadDoc.isArray());
+    QVERIFY(!payloadDoc.array().isEmpty());
+    QCOMPARE(payloadDoc.array().at(0).toObject().value(QStringLiteral("brightness")).toInt(), 25);
   }
 
   // N08: Applying a legacy keyboard profile with top-level brightness=31 and
