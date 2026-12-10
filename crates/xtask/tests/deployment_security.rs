@@ -954,17 +954,34 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
     let rel = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap(),
     );
+    let verify_pos = rel.find("\n  verify:\n").expect("verify job");
     let dist_pos = rel.find("\n  dist:\n").expect("dist job");
     let pub_pos = rel.find("\n  publish:\n").expect("publish job");
     let arch_pos = rel
         .find("\n  publish-arch-repo:\n")
         .expect("publish-arch-repo job");
+    let verify_block = &rel[verify_pos..dist_pos];
     let dist_block = &rel[dist_pos..pub_pos];
     let pub_block = &rel[pub_pos..arch_pos];
     let arch_block = &rel[arch_pos..];
     assert!(
-        dist_block.contains("--evidence-dir") && !dist_block.contains("--require-payload-coverage"),
-        "dist stages candidate artifacts and must pass --evidence-dir without premature --require-payload-coverage deadlock"
+        verify_block.contains("evidence-v${VERSION}") && verify_block.contains("--evidence-dir"),
+        "verify must download out-of-band evidence-v${{VERSION}} and pass --evidence-dir (R7-001/R10-01)"
+    );
+    // Every check_arch_docs.py invocation line in release.yml must pass --evidence-dir
+    for line in rel.lines() {
+        if line.contains("scripts/check_arch_docs.py") {
+            assert!(
+                (line.contains("--evidence-dir") || line.contains("EXTRA_GATE_FLAGS")),
+                "every check_arch_docs.py invocation in release.yml must pass --evidence-dir: {line}"
+            );
+        }
+    }
+    assert!(
+        dist_block.contains("--evidence-dir")
+            && !dist_block.contains("--require-payload-coverage")
+            && dist_block.contains("from_oob"),
+        "dist stages candidate artifacts and must pass --evidence-dir with strict from_oob selection (R10-03)"
     );
     assert!(
         pub_block.contains("--evidence-dir") && pub_block.contains("--require-payload-coverage"),

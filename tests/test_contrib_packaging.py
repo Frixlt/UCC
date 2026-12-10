@@ -796,9 +796,29 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         parsed = yaml.safe_load(raw)
         qemu_job = parsed['jobs']['driver-in-vm-qemu']
         qemu_text = yaml.safe_dump(qemu_job, width=4096)
-        for pkg in ('qemu-system-x86', 'busybox-static', 'acpica-tools', 'zstd', 'linux-headers-'):
+        for pkg in ('qemu-system-x86', 'busybox-static', 'acpica-tools', 'zstd', 'cpio', 'kmod', 'linux-headers-'):
             self.assertIn(pkg, qemu_text, f'driver-in-vm-qemu must ensure package {pkg!r} is installed')
         self.assertIn('missing_pkgs', qemu_text, 'driver-in-vm-qemu must check each dependency independently')
+        self.assertIn('Acquire::Retries=5', qemu_text, 'driver-in-vm-qemu apt-get must set Acquire::Retries=5')
+        self.assertIn('CONFIG_RUST=y', qemu_text, 'driver-in-vm-qemu must preflight CONFIG_RUST=y fail-closed')
+        # R8-02: generated driver-in-vm-report.json must be uploaded as a CI artifact
+        upload_paths = [
+            str((step.get('with') or {}).get('path', ''))
+            for step in (qemu_job.get('steps') or [])
+            if isinstance(step, dict) and str(step.get('uses', '')).startswith('actions/upload-artifact@')
+        ]
+        self.assertTrue(
+            any('driver-in-vm-report.json' in p for p in upload_paths),
+            f'driver-in-vm-qemu must upload driver-in-vm-report.json, got upload paths {upload_paths!r}',
+        )
+
+    def test_r6_02_makefile_and_release_tarballs_normalize_permissions(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        mk = (root / 'Makefile').read_text(encoding='utf-8')
+        self.assertIn('--mode=go=rX,u+rw,a-s', mk, 'Makefile dist tar must normalize file permissions')
+        self.assertIn('umask 022', mk, 'Makefile dist must set umask 022 for reproducible archives')
+        rel = (root / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')
+        self.assertIn('--mode=go=rX,u+rw,a-s', rel, 'release.yml binary tar must normalize file permissions')
 
 
 if __name__ == '__main__':

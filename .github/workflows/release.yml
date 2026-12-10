@@ -71,6 +71,8 @@ jobs:
             tools -> tools/target
 
       - name: Verify version parity, architecture gates & Leak-Guard
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cargo build -p xtask --locked
           target/debug/xtask check-versions
@@ -83,9 +85,13 @@ jobs:
           target/debug/xtask parser-check
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
+          OOB_EVIDENCE_DIR="$RUNNER_TEMP/verify-oob-evidence"
+          rm -rf "$OOB_EVIDENCE_DIR"
+          mkdir -p "$OOB_EVIDENCE_DIR"
+          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
           # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
           # final GA tags (>= 1.2.0) enforce the hybrid ML-DSA-87 + Ed25519 release-gate check.
-          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA"
+          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --evidence-dir "$OOB_EVIDENCE_DIR"
       - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
           set -euo pipefail
@@ -287,7 +293,8 @@ jobs:
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           BIN_ARCHIVE="ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz"
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
-          LC_ALL=C tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - -C dist/stage . | gzip -n > "dist/${BIN_ARCHIVE}"
+          umask 022
+          LC_ALL=C tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner --mode=go=rX,u+rw,a-s -cf - -C dist/stage . | gzip -n > "dist/${BIN_ARCHIVE}"
           (cd dist && sha256sum "${BIN_ARCHIVE}" > "${BIN_ARCHIVE}.sha256" && sha256sum -c "${BIN_ARCHIVE}.sha256")
           for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
                    "dist/${BIN_ARCHIVE}" "dist/${BIN_ARCHIVE}.sha256" \
@@ -388,7 +395,7 @@ jobs:
               int(semver_match.group("major")) >= 2
               or (int(semver_match.group("major")) == 1 and int(semver_match.group("minor")) >= 2)
           )
-          def is_evidence_revision_current(ev_sha: object, head_sha: str) -> bool:
+          def is_evidence_revision_current(ev_sha: object, head_sha: str, *, from_oob: bool = False) -> bool:
               if not isinstance(ev_sha, str):
                   return False
               norm_ev = ev_sha.strip().lower()
@@ -397,6 +404,9 @@ jobs:
                   return False
               if norm_ev == norm_head:
                   return True
+              if from_oob:
+                  # Out-of-band evidence must match exact source_tree_sha (same rule as check_arch_docs.py).
+                  return False
               anc = subprocess.run(
                   ["git", "merge-base", "--is-ancestor", norm_ev, norm_head],
                   capture_output=True,
@@ -437,13 +447,17 @@ jobs:
               if ev_path.is_file() and not ev_path.is_symlink():
                   rel_oob = ev_path.relative_to(oob_dir).as_posix()
                   ref = rel_oob if rel_oob.startswith("evidence/") else f"evidence/{rel_oob}"
-                  ev_candidates.append((ev_path, ref))
+                  ev_candidates.append((ev_path, ref, True))
           for ev_path in sorted(Path("evidence").rglob("*.evidence.json")):
               if ev_path.is_file() and not ev_path.is_symlink():
-                  ev_candidates.append((ev_path, ev_path.as_posix()))
-          for ev_path, ev_ref in ev_candidates:
+                  ev_candidates.append((ev_path, ev_path.as_posix(), False))
+          for ev_path, ev_ref, from_oob in ev_candidates:
               if ev_ref in seen_ev_refs:
                   continue
+              if from_oob:
+                  # OOB files shadow same-named in-repo evidence in check_arch_docs.py;
+                  # never silently fall back to an in-repo file if an OOB asset with the same ref exists.
+                  seen_ev_refs.add(ev_ref)
               try:
                   ev_rec = json.loads(ev_path.read_text(encoding="utf-8"))
               except Exception:
@@ -454,7 +468,7 @@ jobs:
                   ev_sha = ev_rec["tested_source_tree_sha"]
               else:
                   ev_sha = ev_rec.get("release_revision")
-              if is_evidence_revision_current(ev_sha, source_tree_sha):
+              if is_evidence_revision_current(ev_sha, source_tree_sha, from_oob=from_oob):
                   seen_ev_refs.add(ev_ref)
                   evidence_refs.append(ev_ref)
           if not is_ga_12_plus and not evidence_refs:
