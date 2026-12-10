@@ -901,6 +901,17 @@ impl LiveUccdBackend {
             );
         }
         if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+            if !closed
+                && !self.facade.is_profile_journal_blocked()
+                && !self.is_ec_poisoned()
+                && !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                self.schedule_lightbar_recovery(epoch, false, true);
+            } else if closed {
+                self.clear_lightbar_lid_open_recovery();
+            }
             return true;
         }
         if !closed {
@@ -913,15 +924,48 @@ impl LiveUccdBackend {
                     || !self.facade.allows_mutation()
                 {
                     self.set_lightbar_animating(false);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                        self.schedule_lightbar_recovery(epoch, false, true);
+                    }
                 } else if !self.is_lid_closed() {
-                    if let Err(err) = lb.set_lid_closed(false) {
+                    let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                    let current_commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+                    let had_resume_pending = {
+                        let st = self.lock_mutex(&self.lightbar_recovery);
+                        st.is_pending()
+                            && st.needs_resume
+                            && st.sleep_epoch == epoch
+                            && st.commit_seq == current_commit_seq
+                    };
+                    let lid_res = lb.set_lid_closed(false);
+                    if let Err(ref err) = lid_res {
                         tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
                     }
-                    if self.lightbar_resume_pending.swap(false, Ordering::SeqCst)
+                    let resume_res = if had_resume_pending
                         && !ucc_config::is_read_only_preview()
                         && !self.is_vendor_unsupported()
                     {
-                        let _ = lb.on_resume();
+                        let res = lb.on_resume();
+                        if let Err(ref err) = res {
+                            tracing::warn!(
+                                "Failed to restore lightbar on lid open after resume: {err}"
+                            );
+                        }
+                        Some(res)
+                    } else {
+                        None
+                    };
+                    let needs_lid_open = lid_res.is_err();
+                    let needs_resume = matches!(resume_res, Some(Err(_)));
+                    if needs_lid_open || needs_resume {
+                        self.schedule_lightbar_recovery(epoch, needs_resume, needs_lid_open);
+                    } else {
+                        self.clear_lightbar_recovery_if_matches(epoch, current_commit_seq);
                     }
                     self.set_lightbar_animating(lb.is_animating());
                 }
@@ -954,6 +998,7 @@ impl LiveUccdBackend {
             return true;
         }
 
+        self.clear_lightbar_lid_open_recovery();
         self.blank_lid_lighting();
         true
     }
@@ -1714,6 +1759,7 @@ impl LiveUccdBackend {
                     },
                     || {
                         my_seq = self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.clear_lightbar_recovery();
                     },
                 )
                 .is_some();
@@ -1779,7 +1825,43 @@ impl LiveUccdBackend {
             && self.lightbar_animating.load(Ordering::SeqCst)
     }
 
-    /// Advances an active lightbar animation deterministically on periodic daemon ticks (`M8-REVIEW-18`).
+    /// Returns `true` when a bounded lightbar resume or lid-open recovery retry is pending for
+    /// the current `(sleep_epoch, lightbar_commit_seq)` (`UCC-13`).
+    pub fn has_pending_lightbar_recovery(&self) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
+            || self.is_lid_closed()
+        {
+            return false;
+        }
+        let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        let st = self.lock_mutex(&self.lightbar_recovery);
+        st.is_pending() && st.sleep_epoch == epoch && st.commit_seq == commit_seq
+    }
+
+    /// Returns the remaining backoff duration before the next pending lightbar recovery retry,
+    /// or `None` when no recovery retry is pending (`UCC-13`).
+    pub(crate) fn lightbar_recovery_wait_duration(&self) -> Option<std::time::Duration> {
+        if !self.has_pending_lightbar_recovery() {
+            return None;
+        }
+        let now = self.clock.now();
+        let st = self.lock_mutex(&self.lightbar_recovery);
+        if !st.is_pending() {
+            return None;
+        }
+        Some(st.next_retry_at.map_or(std::time::Duration::ZERO, |due| {
+            due.saturating_duration_since(now)
+        }))
+    }
+
+    /// Advances an active lightbar animation and executes bounded resume/lid-open recovery retries
+    /// deterministically on periodic daemon ticks (`M8-REVIEW-18`, `UCC-13`).
     pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if self.write_aborted_by_shutdown()
@@ -1803,6 +1885,73 @@ impl LiveUccdBackend {
                 *started_at = None;
             }
             return;
+        }
+        let recovery_work = {
+            let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+            let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+            let now = self.clock.now();
+            let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if st.needs_resume || st.needs_lid_open {
+                if st.sleep_epoch != epoch || st.commit_seq != commit_seq {
+                    st.clear();
+                    None
+                } else if !self.is_lid_closed()
+                    && st.attempts < super::LIGHTBAR_RECOVERY_MAX_ATTEMPTS
+                    && st.next_retry_at.is_none_or(|due| now >= due)
+                {
+                    Some((epoch, commit_seq, st.needs_resume, st.needs_lid_open))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((epoch, commit_seq, do_resume, do_lid_open)) = recovery_work {
+            let lid_failed = if do_lid_open {
+                match lb.set_lid_closed(false) {
+                    Ok(()) => false,
+                    Err(err) => {
+                        tracing::warn!(%err, "Lightbar lid-open recovery retry failed");
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            let resume_failed = if do_resume {
+                match lb.on_resume() {
+                    Ok(()) => false,
+                    Err(err) => {
+                        tracing::warn!(%err, "Lightbar resume recovery retry failed");
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            let now = self.clock.now();
+            let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if st.sleep_epoch == epoch && st.commit_seq == commit_seq {
+                if !lid_failed && !resume_failed {
+                    st.clear();
+                } else {
+                    st.needs_lid_open = lid_failed;
+                    st.needs_resume = resume_failed;
+                    st.attempts = st.attempts.saturating_add(1);
+                    if st.attempts >= super::LIGHTBAR_RECOVERY_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            attempts = st.attempts,
+                            "Lightbar recovery exhausted max retry attempts for current epoch"
+                        );
+                        st.next_retry_at = None;
+                    } else {
+                        let shift = u32::from(st.attempts.saturating_sub(1).min(5));
+                        let backoff_ms = 50u64.saturating_mul(1u64 << shift);
+                        st.next_retry_at = Some(now + std::time::Duration::from_millis(backoff_ms));
+                    }
+                }
+            }
         }
         if lb.is_animating() {
             lb.tick_now();

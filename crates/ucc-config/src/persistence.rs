@@ -105,6 +105,122 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+#[cfg(windows)]
+mod windows_io {
+    use super::{is_reparse_point_or_symlink, ConfigError, FILE_FLAG_OPEN_REPARSE_POINT};
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::Path;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum WindowsIoFault {
+        None,
+        DirSyncFailed,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static WINDOWS_IO_FAULT: std::cell::Cell<WindowsIoFault> =
+            const { std::cell::Cell::new(WindowsIoFault::None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_windows_io_fault(fault: WindowsIoFault) {
+        WINDOWS_IO_FAULT.with(|c| c.set(fault));
+    }
+
+    #[cfg(test)]
+    fn take_windows_io_fault(expected: WindowsIoFault) -> bool {
+        WINDOWS_IO_FAULT.with(|c| {
+            if c.get() == expected {
+                c.set(WindowsIoFault::None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Creates a new temporary file with `FILE_FLAG_WRITE_THROUGH` and `FILE_FLAG_OPEN_REPARSE_POINT`.
+    pub(crate) fn open_temp_write_through(path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.open(path)
+    }
+
+    /// Replaces `dst` with `src` using Windows atomic rename semantics.
+    pub(crate) fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        fs::rename(src, dst)
+    }
+
+    /// Attempts to open the parent directory via `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS`
+    /// and flush directory metadata via `FlushFileBuffers` (`File::sync_all`).
+    ///
+    /// Returns `Err(ConfigError::DurabilityUncertain)` whenever directory durability cannot be
+    /// proven after an atomic replacement (`UCC-23`).
+    pub(crate) fn sync_parent_dir(parent: &Path) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if take_windows_io_fault(WindowsIoFault::DirSyncFailed) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected Windows parent directory FlushFileBuffers failure",
+            );
+            tracing::warn!(
+                path = %parent.display(),
+                error = %io_err,
+                "Failed to flush parent directory after atomic Windows config replace"
+            );
+            return Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            });
+        }
+
+        let sync_res = fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)
+            .and_then(|dir_file| {
+                let meta = dir_file.metadata()?;
+                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to sync symlink/reparse-point or non-directory parent {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+                dir_file.sync_all()
+            });
+
+        match sync_res {
+            Ok(()) => Ok(()),
+            Err(io_err) => {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %io_err,
+                    "Failed to flush parent directory after atomic Windows config replace"
+                );
+                Err(ConfigError::DurabilityUncertain {
+                    path: parent.to_path_buf(),
+                    source: io_err,
+                })
+            }
+        }
+    }
+}
+
 /// Returns `true` if `meta` describes a symlink or (on Windows) a reparse point.
 pub(crate) fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -1204,9 +1320,19 @@ fn write_atomic_with_gate_inner(
         let temp_path = parent.join(temp_name);
 
         let mut temp_guard = {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut temp_file = opts.open(&temp_path).map_err(|e| {
+            let open_res = {
+                #[cfg(windows)]
+                {
+                    windows_io::open_temp_write_through(&temp_path)
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    opts.open(&temp_path)
+                }
+            };
+            let mut temp_file = open_res.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     ConfigError::PermissionDenied(format!(
                         "Permission denied writing temp file {}: {}",
@@ -1356,7 +1482,17 @@ fn write_atomic_with_gate_inner(
         }
 
         check_parent_and_target(parent, target_path)?;
-        fs::rename(temp_guard.path(), target_path).map_err(|e| {
+        let replace_res = {
+            #[cfg(windows)]
+            {
+                windows_io::replace_file(temp_guard.path(), target_path)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(temp_guard.path(), target_path)
+            }
+        };
+        replace_res.map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!(
                     "Permission denied replacing {}: {e}",
@@ -1367,7 +1503,21 @@ fn write_atomic_with_gate_inner(
             }
         })?;
         temp_guard.disarm();
-        Ok(true)
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent)?;
+            Ok(true)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "parent directory durability cannot be verified on this target",
+                ),
+            })
+        }
     }
 }
 
@@ -1507,9 +1657,19 @@ pub(crate) fn write_atomic_restore(
         temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
         let temp_path = parent.join(temp_name);
         let mut guard = {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut temp_file = opts.open(&temp_path).map_err(|e| {
+            let open_res = {
+                #[cfg(windows)]
+                {
+                    windows_io::open_temp_write_through(&temp_path)
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    opts.open(&temp_path)
+                }
+            };
+            let mut temp_file = open_res.map_err(|e| {
                 map_io_err(
                     e,
                     &format!("Permission denied creating {}", temp_path.display()),
@@ -1522,14 +1682,38 @@ pub(crate) fn write_atomic_restore(
             guard
         };
         check_parent_and_target(parent, target_path)?;
-        fs::rename(guard.path(), target_path).map_err(|e| {
+        let replace_res = {
+            #[cfg(windows)]
+            {
+                windows_io::replace_file(guard.path(), target_path)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(guard.path(), target_path)
+            }
+        };
+        replace_res.map_err(|e| {
             map_io_err(
                 e,
                 &format!("Permission denied replacing {}", target_path.display()),
             )
         })?;
         guard.disarm();
-        Ok(())
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent)?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "parent directory durability cannot be verified on this target",
+                ),
+            })
+        }
     }
 }
 
@@ -1983,5 +2167,68 @@ pub(crate) mod tests {
         let err = crate::manager::ConfigManager::restore_from_backup(&path)
             .expect_err("post-rename dir fsync EIO on restore must return DurabilityUncertain");
         assert!(err.is_durability_uncertain(), "got {err:?}");
+    }
+
+    #[cfg(windows)]
+    struct WindowsIoFaultReset;
+
+    #[cfg(windows)]
+    impl Drop for WindowsIoFaultReset {
+        fn drop(&mut self) {
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::None);
+        }
+    }
+
+    #[test]
+    fn ucc_23_durability_uncertain_classification_and_dir_sync_error() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uncertain = ConfigError::DurabilityUncertain {
+            path: dir.path().to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory flush failed",
+            ),
+        };
+        assert!(uncertain.is_durability_uncertain());
+        assert!(!ConfigError::Io(std::io::Error::other("io")).is_durability_uncertain());
+        assert!(!ConfigError::PermissionDenied("denied".into()).is_durability_uncertain());
+
+        let target = dir.path().join("settings.json");
+
+        #[cfg(unix)]
+        {
+            let _fault_reset = UnixIoFaultReset;
+            unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+            let err = write_atomic_with_gate(&target, b"{\"ucc23\":true}", || true)
+                .expect_err("post-rename dir sync failure must return DurabilityUncertain");
+            assert!(err.is_durability_uncertain(), "got {err:?}");
+            assert_eq!(
+                fs::read_to_string(&target).expect("read target after replace"),
+                "{\"ucc23\":true}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let _fault_reset = WindowsIoFaultReset;
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::DirSyncFailed);
+            let err = write_atomic_with_gate(&target, b"{\"ucc23\":true}", || true)
+                .expect_err("Windows dir FlushFileBuffers failure must return DurabilityUncertain");
+            assert!(err.is_durability_uncertain(), "got {err:?}");
+            assert_eq!(
+                fs::read_to_string(&target).expect("read target after replace"),
+                "{\"ucc23\":true}"
+            );
+
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::DirSyncFailed);
+            let restore_err = write_atomic_restore(&target, b"{\"ucc23\":\"restored\"}", None)
+                .expect_err(
+                    "Windows restore dir FlushFileBuffers failure must return DurabilityUncertain",
+                );
+            assert!(restore_err.is_durability_uncertain(), "got {restore_err:?}");
+        }
     }
 }

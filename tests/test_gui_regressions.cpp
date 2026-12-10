@@ -101,6 +101,9 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_currentConcurrentReads = 0;
   int m_maxConcurrentReads = 0;
   bool m_failGovEpp = false;
+  QString m_lightbarSettingsJson;
+  QString m_lightbarStatusJson;
+  bool m_failLightbarStatus = false;
 
   QString currentSettingsJson() const {
     if (!m_settingsJson.isEmpty()) {
@@ -161,6 +164,9 @@ public:
       m_currentConcurrentReads = 0;
       m_maxConcurrentReads = 0;
       m_failGovEpp = false;
+      m_lightbarSettingsJson.clear();
+      m_lightbarStatusJson.clear();
+      m_failLightbarStatus = false;
       bus.send(msg.createReply(true));
       return true;
     }
@@ -273,6 +279,21 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("TestLightbarSettings")) {
+      m_lightbarSettingsJson = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestLightbarStatus")) {
+      m_lightbarStatusJson = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestFailLightbarStatus")) {
+      m_failLightbarStatus = msg.arguments().value(0).toBool();
+      bus.send(msg.createReply(true));
+      return true;
+    }
     if (method == QStringLiteral("TestStats")) {
       QJsonObject stats{
           {"writes", m_writes},
@@ -352,6 +373,20 @@ public:
     if (method == QStringLiteral("GetDGpuInfoValuesJSON") && !m_dGpuInfoJson.isEmpty()) {
       bus.send(msg.createReply(m_dGpuInfoJson));
       return true;
+    }
+    if (method == QStringLiteral("GetLightbarSettingsJSON") && !m_lightbarSettingsJson.isEmpty()) {
+      bus.send(msg.createReply(m_lightbarSettingsJson));
+      return true;
+    }
+    if (method == QStringLiteral("GetLightbarStatusJSON")) {
+      if (m_failLightbarStatus) {
+        bus.send(msg.createErrorReply(QDBusError::Failed, QStringLiteral("status read failed")));
+        return true;
+      }
+      if (!m_lightbarStatusJson.isEmpty()) {
+        bus.send(msg.createReply(m_lightbarStatusJson));
+        return true;
+      }
     }
     if (method == QStringLiteral("GetHotkeyActionsJSON")) {
       const QString payload = m_hotkeyActionsJson.isEmpty()
@@ -1920,6 +1955,125 @@ private slots:
     const QJsonArray writes = stats().value(QStringLiteral("writes")).toArray();
     QVERIFY(writes.contains(QStringLiteral("SetActiveProfile")));
     QVERIFY(!writes.contains(QStringLiteral("ApplyProfile")));
+  }
+
+  void testUcc25LightbarAndLogoSaveFeedbackStates() {
+    const QString lightbarSettings = QStringLiteral(R"json({
+      "managed": true,
+      "silent_mode": false,
+      "welcome_anim": false,
+      "power_settings": {
+        "ac": {"enabled": true, "brightness_val": 128, "mode": "Pulse (stays on)", "color_mode": "Auto"},
+        "type_c": {"enabled": true, "brightness_val": 128, "mode": "Pulse (stays on)", "color_mode": "Auto"},
+        "bat": {"enabled": false, "brightness_val": 64, "mode": "Pulse (stays on)", "color_mode": "Auto"}
+      },
+      "lid_logo": {"enabled": true, "brightness": 200, "color": [255, 255, 255]}
+    })json");
+    control(QStringLiteral("TestLightbarSettings"), {lightbarSettings});
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":false,"hasLidLogo":false,"ok":true})")});
+
+    // 1. LightbarTab: 4 distinct honest states on save ok == true
+    ucc::LightbarTab lightbar(m_client.get());
+    auto *lbSave = lightbar.findChild<QPushButton *>(QStringLiteral("saveLightbar"));
+    auto *lbReload = findButtonByText(&lightbar, QStringLiteral("Reload"));
+    QVERIFY(lbSave != nullptr);
+    QVERIFY(lbReload != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(lbSave->isEnabled(), 3000);
+
+    QSignalSpy lbMsg(&lightbar, &ucc::LightbarTab::message);
+
+    // State B: hardware not detected (available == false)
+    lbSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(lbMsg.count(), 1, 3000);
+    QCOMPARE(lbMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lightbar settings saved (hardware not detected)"));
+    QTRY_VERIFY_WITH_TIMEOUT(lbSave->isEnabled(), 3000);
+
+    // State A: status read error / empty status
+    control(QStringLiteral("TestFailLightbarStatus"), {true});
+    lbSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(lbMsg.count(), 1, 3000);
+    QCOMPARE(lbMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lightbar settings saved (hardware status unavailable)"));
+
+    // Recover status & test State C: hardware available, ok == false with error
+    control(QStringLiteral("TestFailLightbarStatus"), {false});
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"ok":false,"error":"I/O timeout","zones":1,"maxBrightness":255,"mode":"ac","managed":true})")});
+    lbReload->click();
+    QTRY_VERIFY_WITH_TIMEOUT(lbSave->isEnabled(), 3000);
+
+    lbSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(lbMsg.count(), 1, 3000);
+    QCOMPARE(lbMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lightbar settings saved, but hardware apply failed: I/O timeout"));
+    QTRY_VERIFY_WITH_TIMEOUT(lbSave->isEnabled(), 3000);
+
+    // State C (without error text / missing ok field)
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"zones":1,"maxBrightness":255,"mode":"ac","managed":true})")});
+    lbSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(lbMsg.count(), 1, 3000);
+    QCOMPARE(lbMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lightbar settings saved, but hardware apply failed"));
+    QTRY_VERIFY_WITH_TIMEOUT(lbSave->isEnabled(), 3000);
+
+    // State D: hardware available && ok == true
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"ok":true,"zones":1,"maxBrightness":255,"mode":"ac","managed":true})")});
+    lbSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(lbMsg.count(), 1, 3000);
+    QCOMPARE(lbMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lightbar settings saved and applied"));
+
+    // 2. LogoTab: 4 distinct honest states on save ok == true
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"hasLidLogo":true,"ok":true})")});
+    ucc::LogoTab logo(m_client.get());
+    auto *logoSave = logo.findChild<QPushButton *>(QStringLiteral("saveLidLogo"));
+    auto *logoReload = findButtonByText(&logo, QStringLiteral("Reload"));
+    QVERIFY(logoSave != nullptr);
+    QVERIFY(logoReload != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(logoSave->isEnabled(), 3000);
+
+    QSignalSpy logoMsg(&logo, &ucc::LogoTab::message);
+
+    // State D: hasLidLogo == true && ok == true
+    logoSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(logoMsg.count(), 1, 3000);
+    QCOMPARE(logoMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lid logo settings saved and applied"));
+    QTRY_VERIFY_WITH_TIMEOUT(logoSave->isEnabled(), 3000);
+
+    // State C: hasLidLogo == true && ok == false with error
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"hasLidLogo":true,"ok":false,"error":"LED write failed"})")});
+    logoSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(logoMsg.count(), 1, 3000);
+    QCOMPARE(logoMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lid logo settings saved, but hardware apply failed: LED write failed"));
+    QTRY_VERIFY_WITH_TIMEOUT(logoSave->isEnabled(), 3000);
+
+    // State B: hasLidLogo == false
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"hasLidLogo":false,"ok":true})")});
+    logoSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(logoMsg.count(), 1, 3000);
+    QCOMPARE(logoMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lid logo settings saved (hardware not detected)"));
+
+    // Re-enable LogoTab to test State A: status unavailable
+    control(QStringLiteral("TestLightbarStatus"),
+            {QStringLiteral(R"({"available":true,"hasLidLogo":true,"ok":true})")});
+    logoReload->click();
+    QTRY_VERIFY_WITH_TIMEOUT(logoSave->isEnabled(), 3000);
+
+    control(QStringLiteral("TestFailLightbarStatus"), {true});
+    logoSave->click();
+    QTRY_COMPARE_WITH_TIMEOUT(logoMsg.count(), 1, 3000);
+    QCOMPARE(logoMsg.takeFirst().at(0).toString(),
+             QStringLiteral("Lid logo settings saved (hardware status unavailable)"));
   }
 };
 
