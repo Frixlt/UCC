@@ -900,8 +900,9 @@ impl ConfigManager {
         Ok(target_path)
     }
 
-    /// Saves settings using `write_atomic_with_gate`, aborting cleanly without replacing the
-    /// target file if `commit_gate()` returns `false`.
+    /// Saves settings using `write_atomic_with_gate_nofollow` (rejecting all symlink/reparse-point
+    /// targets, including in-directory symlinks), aborting cleanly without replacing the target
+    /// file if `commit_gate()` returns `false`.
     pub fn save_with_gate(
         &self,
         settings: &UccSettings,
@@ -925,7 +926,8 @@ impl ConfigManager {
         Ok(())
     }
 
-    /// Saves settings directly to an explicit target path using `write_atomic_with_gate`.
+    /// Saves settings directly to an explicit target path using `write_atomic_with_gate_nofollow`
+    /// (rejecting all symlink/reparse-point targets, including in-directory symlinks).
     pub fn save_to_with_gate(
         &self,
         path: &Path,

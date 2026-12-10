@@ -1421,7 +1421,13 @@ fn write_atomic_with_gate_inner(
                     f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
                         .read_to_end(&mut target_bytes)?;
                 }
-                if is_regular && target_bytes.len() <= MAX_CONFIG_FILE_BYTES {
+                if is_regular && target_bytes.len() > MAX_CONFIG_FILE_BYTES {
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        max_bytes = MAX_CONFIG_FILE_BYTES,
+                        "Existing target exceeds maximum config size; skipping backup rotation"
+                    );
+                } else if is_regular {
                     let target_is_valid = std::str::from_utf8(&target_bytes)
                         .map(crate::manager::is_valid_settings_content)
                         .unwrap_or(false);
@@ -1493,13 +1499,6 @@ fn write_atomic_with_gate_inner(
                 }
             }
             Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::warn!(
-                    path = %target_path.display(),
-                    error = %err,
-                    "Existing target exceeds maximum config size; skipping backup rotation"
-                );
-            }
             Err(err) => return Err(err),
         }
 
