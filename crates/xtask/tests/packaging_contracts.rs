@@ -1453,16 +1453,19 @@ fn t_pkg_installed_version_marker_is_packaged() {
 #[test]
 fn t_pkg_nixos_module_matches_uccd_service_hardening() {
     let root = repo_root();
-    let uccd_svc = filter_hash_comment_lines(
+    let uccd_svc = filter_systemd_comment_lines(
         &std::fs::read_to_string(root.join("uccd/uccd.service")).unwrap(),
     );
     let nix_mod = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
     );
-    let uccd_section = nix_mod
-        .split("systemd.services.uccd-sleep")
+    let mut sections = nix_mod.split("systemd.services.uccd-sleep");
+    let uccd_section = sections
         .next()
         .expect("nix/nixos-module.nix must define systemd.services.uccd before uccd-sleep");
+    let sleep_section = sections
+        .next()
+        .expect("nix/nixos-module.nix must define systemd.services.uccd-sleep");
 
     assert!(uccd_svc.contains("ProtectKernelTunables=yes"));
     assert!(
@@ -1472,6 +1475,14 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
     assert!(
         !uccd_section.contains("CAP_SYS_RAWIO"),
         "nix/nixos-module.nix services.uccd must not grant CAP_SYS_RAWIO"
+    );
+    assert!(
+        !uccd_section.contains("ProtectKernelModules = true;"),
+        "nix/nixos-module.nix services.uccd must match uccd.service (no ProtectKernelModules=yes conflicting with ReadOnlyPaths=-/usr/lib/modules)"
+    );
+    assert!(
+        !sleep_section.contains("-/usr/lib/modules"),
+        "nix/nixos-module.nix services.uccd-sleep ReadOnlyPaths must match uccd-sleep.service (no extra -/usr/lib/modules)"
     );
     for required in [
         "-/proc/acpi/wakeup",

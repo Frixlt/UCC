@@ -1887,13 +1887,8 @@ fn stage_release_metadata(
 
     let manifest_path = doc_dir.join("RELEASE_MANIFEST.json");
     let sbom_path = doc_dir.join("SBOM.json");
-    let prev_manifest = xtask::open_regular_file_nonblock(&manifest_path)
-        .and_then(|(mut file, _)| {
-            let mut buf = Vec::new();
-            io::Read::read_to_end(&mut file, &mut buf)?;
-            Ok(buf)
-        })
-        .ok();
+    let prev_manifest =
+        xtask::read_optional_regular_bytes_nofollow(&manifest_path, xtask::MAX_REGULAR_TEXT_BYTES)?;
     xtask::atomic_write_bytes(&manifest_path, manifest.as_bytes(), None)?;
     if let Err(err) = xtask::atomic_write_bytes(&sbom_path, sbom.as_bytes(), None) {
         match prev_manifest {

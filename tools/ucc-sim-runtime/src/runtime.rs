@@ -305,24 +305,32 @@ impl SimRuntime {
                         }
                     }
                 } else {
+                    // UCC-07: Single-sample thermal check is strictly diagnostic and MUST NOT
+                    // promote the run-level verdict to Verdict::Pass. Run-level Pass is only
+                    // achievable through `SimRuntime::evaluate_run_verdict` backed by scoped
+                    // `FourWayOracle::evaluate_scoped` with full required witnesses, controls,
+                    // and trace-bound independent origin proof.
                     if matches!(
                         &self.oracle.verdict,
                         Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
                     ) {
-                        self.oracle.verdict = Verdict::Pass;
+                        self.oracle.verdict = Verdict::Inconclusive {
+                            reason: "diagnostic thermal check only; run-level Pass requires scoped FourWayOracle evaluation".to_owned(),
+                        };
                     }
-                    if prev_status != Some("violation") && prev_status != Some("pass") {
+                    if prev_status != Some("violation") && prev_status != Some("diagnostic_ok") {
                         if let Some(slot) = self
                             .oracle
                             .invariant_outcomes
                             .get_mut("thermal_ceiling_105c")
                         {
                             slot.clear();
-                            slot.push_str("pass");
+                            slot.push_str("diagnostic_ok");
                         } else {
-                            self.oracle
-                                .invariant_outcomes
-                                .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                            self.oracle.invariant_outcomes.insert(
+                                "thermal_ceiling_105c".to_owned(),
+                                "diagnostic_ok".to_owned(),
+                            );
                         }
                     }
                 }
@@ -412,6 +420,11 @@ impl SimRuntime {
     }
 
     /// Runs all scheduled events with `t_ns <= end_t_ns`.
+    ///
+    /// Note (`UCC-07`): in-loop `SimEventPayload::OracleAudit` performs only a diagnostic
+    /// thermal ceiling check and never promotes the run-level verdict to `Verdict::Pass`.
+    /// Call [`Self::evaluate_run_verdict`] with an independent [`ucc_safety_contract::OracleTrace`]
+    /// and [`ucc_safety_contract::RunCompletenessSpec`] to certify a run-level verdict.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
         while self
             .scheduler
@@ -423,6 +436,97 @@ impl SimRuntime {
             }
         }
         self.oracle.verdict.clone()
+    }
+
+    /// Evaluates a full run-level or scoped verdict through the epistemically isolated
+    /// [`ucc_safety_contract::FourWayOracle::evaluate_scoped`] (`UCC-07`, `C11`).
+    ///
+    /// Preserves C11 dominance (`Violation > InfrastructureError > Inconclusive > Pass`):
+    /// any previously latched runtime `Violation` or `InfrastructureError` cannot be cleared,
+    /// and `self.oracle.verdict` becomes `Verdict::Pass` iff `assessment.run_level_pass_eligible`
+    /// is true and `assessment.overall_verdict == ucc_safety_contract::Verdict::Pass`.
+    pub fn evaluate_run_verdict(
+        &mut self,
+        trace: &ucc_safety_contract::OracleTrace,
+        spec: &ucc_safety_contract::RunCompletenessSpec,
+    ) -> ucc_safety_contract::RunVerdictAssessment {
+        let assessment = ucc_safety_contract::FourWayOracle::default().evaluate_scoped(trace, spec);
+
+        let contract_reasons: Vec<String> = assessment
+            .report
+            .reasons
+            .iter()
+            .chain(assessment.reasons.iter())
+            .cloned()
+            .collect();
+
+        for (inv_id, outcome) in &assessment.report.outcomes {
+            let status = match outcome.verdict {
+                ucc_safety_contract::Verdict::Pass => "pass",
+                ucc_safety_contract::Verdict::Violation => "violation",
+                ucc_safety_contract::Verdict::Inconclusive => "inconclusive",
+                ucc_safety_contract::Verdict::InfrastructureError => "infrastructure_error",
+                ucc_safety_contract::Verdict::Unsupported => "unsupported",
+            };
+            self.oracle
+                .invariant_outcomes
+                .insert(inv_id.as_str().to_owned(), status.to_owned());
+        }
+
+        match &mut self.oracle.verdict {
+            Verdict::Violation { reasons } => {
+                if assessment.overall_verdict == ucc_safety_contract::Verdict::Violation {
+                    reasons.extend(contract_reasons);
+                }
+            }
+            Verdict::InfrastructureError { .. } => {
+                if assessment.overall_verdict == ucc_safety_contract::Verdict::Violation {
+                    let reasons = if contract_reasons.is_empty() {
+                        vec!["scoped FourWayOracle reported safety violation".to_owned()]
+                    } else {
+                        contract_reasons
+                    };
+                    self.oracle.verdict = Verdict::Violation { reasons };
+                }
+            }
+            _ => match assessment.overall_verdict {
+                ucc_safety_contract::Verdict::Violation => {
+                    let reasons = if contract_reasons.is_empty() {
+                        vec!["scoped FourWayOracle reported safety violation".to_owned()]
+                    } else {
+                        contract_reasons
+                    };
+                    self.oracle.verdict = Verdict::Violation { reasons };
+                }
+                ucc_safety_contract::Verdict::InfrastructureError => {
+                    let joined = if contract_reasons.is_empty() {
+                        "scoped FourWayOracle reported infrastructure error".to_owned()
+                    } else {
+                        contract_reasons.join("; ")
+                    };
+                    self.oracle.verdict = Verdict::InfrastructureError {
+                        reason: crate::solver::InfraErrorReason::SolverNonConvergence {
+                            reason: joined,
+                            iter: 0,
+                            residual: None,
+                        },
+                    };
+                }
+                ucc_safety_contract::Verdict::Pass if assessment.run_level_pass_eligible => {
+                    self.oracle.verdict = Verdict::Pass;
+                }
+                _ => {
+                    let reason = if contract_reasons.is_empty() {
+                        "scoped FourWayOracle did not certify run-level Pass".to_owned()
+                    } else {
+                        contract_reasons.join("; ")
+                    };
+                    self.oracle.verdict = Verdict::Inconclusive { reason };
+                }
+            },
+        }
+
+        assessment
     }
 
     /// Captures a canonical schema v2 `WorldSnapshot` containing all 10 mandatory sections,
@@ -580,7 +684,11 @@ mod tests {
             )
             .expect("schedule audit");
             let verdict = rt.run_until(11_000_000_000);
-            assert_eq!(verdict, Verdict::Pass);
+            assert!(
+                matches!(verdict, Verdict::Inconclusive { .. }),
+                "single-sample OracleAudit must stay diagnostic Inconclusive (UCC-07), got {verdict:?}"
+            );
+            assert!(rt.oracle.audits_performed > 0);
             rt
         };
 
@@ -599,5 +707,196 @@ mod tests {
         );
         assert!((rt_fan100.ports.hardware.cpu_temp_c - rt_fan100.plant.cpu_temp_c).abs() < 1e-12);
         assert!((rt_fan0.ports.hardware.cpu_temp_c - rt_fan0.plant.cpu_temp_c).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ucc07_empty_trace_and_single_oracle_audit_never_promote_to_pass() {
+        // 1. Empty runtime with zero events must remain Inconclusive.
+        let mut empty_rt = SimRuntime::new(0x0CC0_0001, "ucc07-empty");
+        assert!(matches!(
+            empty_rt.run_until(1_000_000_000),
+            Verdict::Inconclusive { .. }
+        ));
+
+        // 2. Single-sample OracleAudit is strictly diagnostic and must never promote to Pass.
+        let mut diag_rt = SimRuntime::new(0x0CC0_0002, "ucc07-diagnostic-only");
+        diag_rt
+            .schedule(
+                500_000_000,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::ThermalPlantStep {
+                    dt_ns: 500_000_000,
+                    power_w: 35.0,
+                },
+            )
+            .expect("schedule plant step");
+        diag_rt
+            .schedule(
+                600_000_000,
+                SimPhase::OracleAudit,
+                0,
+                2,
+                SimEventPayload::OracleAudit,
+            )
+            .expect("schedule diagnostic audit");
+        let diag_verdict = diag_rt.run_until(1_000_000_000);
+        assert!(
+            matches!(diag_verdict, Verdict::Inconclusive { .. }),
+            "diagnostic OracleAudit must never return Verdict::Pass, got {diag_verdict:?}"
+        );
+        assert!(diag_rt.oracle.audits_performed > 0);
+    }
+
+    #[test]
+    fn ucc07_evaluate_run_verdict_enforces_scoped_channels_provenance_and_contradictions() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use ucc_safety_contract::{
+            bind_origin_proof, BatteryThresholdObservation, ExtendedOracleObservations,
+            InvariantId, ObservedPumpVoltage, OracleOriginProof, OracleTrace, PlantSample,
+            PowerLimitObservation, RunCompletenessSpec, TraceMetadata, VerdictScope,
+            INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_HW_NO_PUMP_V12, INV_HW_POWER_LIMIT_ENVELOPE,
+        };
+
+        let make_trace = |pl1: u32, pl2: u32, pl4: u32| OracleTrace {
+            samples: vec![PlantSample {
+                timestamp_ns: 1_000_000,
+                cpu_temp_c: Some(62.0),
+                gpu_temp_c: Some(55.0),
+                fan_duty_pct: Some(50),
+                fan_manual_mode: false,
+                pump_voltage: Some(ObservedPumpVoltage::V11),
+                thermal_safety_fallback_active: false,
+            }],
+            extended: ExtendedOracleObservations {
+                battery_thresholds: vec![BatteryThresholdObservation {
+                    timestamp_ns: 1_000_000,
+                    start_pct: 40,
+                    end_pct: 80,
+                    min_hysteresis_pct: 5,
+                }],
+                power_limits: vec![PowerLimitObservation {
+                    timestamp_ns: 1_000_000,
+                    pl1_watts: pl1,
+                    pl2_watts: pl2,
+                    pl4_watts: pl4,
+                    max_platform_pl4_watts: 250,
+                    pwup_level: None,
+                }],
+                ..ExtendedOracleObservations::default()
+            },
+            metadata: TraceMetadata {
+                platform_supported: true,
+                positive_witnesses: 3,
+                clock_sync_verified: true,
+                gaps: Vec::new(),
+            },
+            ..OracleTrace::default()
+        };
+
+        let mut required_invariants = BTreeSet::new();
+        required_invariants.insert(InvariantId::from(INV_HW_NO_PUMP_V12));
+        required_invariants.insert(InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS));
+        required_invariants.insert(InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE));
+
+        let mut required_witnesses = BTreeSet::new();
+        required_witnesses.insert("plant_samples".to_owned());
+        required_witnesses.insert("battery_thresholds".to_owned());
+        required_witnesses.insert("power_limits".to_owned());
+
+        let mut channel_sources = BTreeMap::new();
+        channel_sources.insert("plant_samples".to_owned(), "observer::plant_adc".to_owned());
+        channel_sources.insert(
+            "battery_thresholds".to_owned(),
+            "observer::ec_charge_port".to_owned(),
+        );
+        channel_sources.insert(
+            "power_limits".to_owned(),
+            "observer::rapl_msr_port".to_owned(),
+        );
+
+        // 1. Positive scenario: complete multi-channel trace with bound origin proof -> Verdict::Pass.
+        let good_trace = make_trace(45, 80, 120);
+        let good_spec = RunCompletenessSpec {
+            scope: VerdictScope::RunLevel,
+            required_invariants: required_invariants.clone(),
+            required_witnesses: required_witnesses.clone(),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof(
+                "ucc-safety-contract::FourWayOracle",
+                "ucc-sim-runtime::SimRuntime",
+                &good_trace,
+                channel_sources.clone(),
+            ),
+        };
+        let mut rt_pass = SimRuntime::new(0x0CC0_0003, "ucc07-scoped-pass");
+        let pass_assessment = rt_pass.evaluate_run_verdict(&good_trace, &good_spec);
+        assert!(pass_assessment.run_level_pass_eligible);
+        assert_eq!(rt_pass.oracle.verdict, Verdict::Pass);
+
+        // 2. Missing required channel -> Inconclusive (never Pass).
+        let mut missing_trace = make_trace(45, 80, 120);
+        missing_trace.extended.power_limits.clear();
+        let mut missing_spec = good_spec.clone();
+        missing_spec.origin_proof = bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &missing_trace,
+            channel_sources.clone(),
+        );
+        let mut rt_missing = SimRuntime::new(0x0CC0_0004, "ucc07-missing-channel");
+        let missing_assessment = rt_missing.evaluate_run_verdict(&missing_trace, &missing_spec);
+        assert!(!missing_assessment.run_level_pass_eligible);
+        assert!(matches!(
+            rt_missing.oracle.verdict,
+            Verdict::Inconclusive { .. }
+        ));
+
+        // 3. Unbound/forged origin proof (distinct strings without trace SHA-256 digest) -> Inconclusive.
+        let mut forged_spec = good_spec.clone();
+        forged_spec.origin_proof = OracleOriginProof {
+            oracle_origin_id: "oracle-string".to_owned(),
+            sut_origin_id: "sut-string".to_owned(),
+            observation_digest_sha256: None,
+            channel_sources: BTreeMap::new(),
+        };
+        let mut rt_forged = SimRuntime::new(0x0CC0_0005, "ucc07-forged-origin");
+        let forged_assessment = rt_forged.evaluate_run_verdict(&good_trace, &forged_spec);
+        assert!(!forged_assessment.run_level_pass_eligible);
+        assert!(matches!(
+            rt_forged.oracle.verdict,
+            Verdict::Inconclusive { .. }
+        ));
+
+        // 4. Contradictory observation (two conflicting power limit readings at same timestamp) -> Inconclusive.
+        let mut contra_trace = make_trace(45, 80, 120);
+        contra_trace
+            .extended
+            .power_limits
+            .push(PowerLimitObservation {
+                timestamp_ns: 1_000_000,
+                pl1_watts: 65,
+                pl2_watts: 80,
+                pl4_watts: 120,
+                max_platform_pl4_watts: 250,
+                pwup_level: None,
+            });
+        let mut contra_spec = good_spec.clone();
+        contra_spec.origin_proof = bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &contra_trace,
+            channel_sources,
+        );
+        let mut rt_contra = SimRuntime::new(0x0CC0_0006, "ucc07-contradiction");
+        let contra_assessment = rt_contra.evaluate_run_verdict(&contra_trace, &contra_spec);
+        assert!(!contra_assessment.run_level_pass_eligible);
+        assert!(matches!(
+            rt_contra.oracle.verdict,
+            Verdict::Inconclusive { .. }
+        ));
     }
 }

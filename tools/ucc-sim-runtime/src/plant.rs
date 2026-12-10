@@ -1281,25 +1281,132 @@ impl AdversarialPlantEnvelope {
                 probe_sink,
                 dt,
             )?;
-            probe_cpu = next_cpu;
-            probe_gpu = next_gpu;
-            probe_sink = next_sink;
 
-            let cpu_hit = probe_cpu >= critical_cpu_c;
-            let gpu_hit = probe_gpu >= critical_gpu_c;
-            if cpu_hit || gpu_hit {
-                // Bisect the crossing sub-interval with RK4 so concave-rising curves never
-                // overestimate crossing time, then subtract a tight RK4 discretization guard.
-                let mut lo = 0.0_f64;
-                let mut hi = dt;
-                let mut hit_node = if gpu_hit && !cpu_hit {
-                    ThermalNode::Gpu
-                } else {
-                    ThermalNode::Cpu
-                };
-                for _ in 0..24 {
-                    let mid = 0.5 * (lo + hi);
-                    let (mid_cpu, mid_gpu, _) = Self::step_rk4_3node_precomputed(
+            // UCC-17: Rigorous continuous-interval upper bound over [0, dt] using the
+            // Metzler-system contraction property (mu_inf(A) = 0 => ||e^{At}||_inf <= 1).
+            // For constant inputs on [0, h], sup_{[0,h]} ||T'(t)||_inf <= ||T'(0)||_inf and
+            // sup_{[0,h]} ||T''(t)||_inf <= ||T''(0)||_inf = ||A T'(0)||_inf. By the Peano
+            // kernel error bound for linear interpolation, any interior excursion on [0, h]
+            // satisfies T_i(t) <= max(T_i(0), T_i(h)) + (h^2 / 8) * ||T''(0)||_inf + eps_rk4.
+            // If this conservative envelope reaches or exceeds a ceiling, adaptive left-first
+            // binary branch-and-bound locates the earliest crossing (or fails closed).
+            let interval_upper = |c0: f64,
+                                  g0: f64,
+                                  s0: f64,
+                                  c1: f64,
+                                  g1: f64,
+                                  h: f64|
+             -> Result<(f64, f64), SolverError> {
+                let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
+                let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
+                let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0)
+                    - g_sa * (s0 - self.ambient_temp_c))
+                    / p.c_sink_j_per_k;
+                let d1_inf = d1_c.abs().max(d1_g.abs()).max(d1_s.abs());
+
+                let d2_c = -g_cs * (d1_c - d1_s) / p.c_cpu_j_per_k;
+                let d2_g = -g_gs * (d1_g - d1_s) / p.c_gpu_j_per_k;
+                let d2_s =
+                    (g_cs * (d1_c - d1_s) + g_gs * (d1_g - d1_s) - g_sa * d1_s) / p.c_sink_j_per_k;
+                let d2_inf = d2_c.abs().max(d2_g.abs()).max(d2_s.abs());
+
+                let h_ratio = h / min_tau;
+                let rk4_err = 1e-9 + (h_ratio * h_ratio * h_ratio * h_ratio) * h * d1_inf;
+                let pad = 0.125 * h * h * d2_inf + rk4_err;
+                let cu = c0.max(c1) + pad;
+                let gu = g0.max(g1) + pad;
+                if !cu.is_finite() || !gu.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite thermal interval upper bound".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                Ok((cu, gu))
+            };
+
+            let (step_cpu_upper, step_gpu_upper) =
+                interval_upper(prev_cpu, prev_gpu, prev_sink, next_cpu, next_gpu, dt)?;
+
+            if step_cpu_upper >= critical_cpu_c || step_gpu_upper >= critical_gpu_c {
+                // Iterative left-first branch-and-bound over [0, dt] so non-monotonic
+                // inter-step excursions are never missed and the earliest crossing is returned.
+                const MAX_SUBDIV_DEPTH: u8 = 28;
+                const MAX_SUBDIV_NODES: usize = 8_192;
+                const MIN_SUBDIV_DT_S: f64 = 1e-7;
+
+                struct SubInterval {
+                    t0: f64,
+                    h: f64,
+                    c0: f64,
+                    g0: f64,
+                    s0: f64,
+                    c1: f64,
+                    g1: f64,
+                    depth: u8,
+                }
+
+                let mut stack = Vec::with_capacity(64);
+                stack.push(SubInterval {
+                    t0: 0.0,
+                    h: dt,
+                    c0: prev_cpu,
+                    g0: prev_gpu,
+                    s0: prev_sink,
+                    c1: next_cpu,
+                    g1: next_gpu,
+                    depth: 0,
+                });
+
+                let mut found: Option<(f64, ThermalNode)> = None;
+                let mut popped: usize = 0;
+
+                while let Some(seg) = stack.pop() {
+                    popped += 1;
+                    let c0_hit = seg.c0 >= critical_cpu_c;
+                    let g0_hit = seg.g0 >= critical_gpu_c;
+                    if c0_hit || g0_hit {
+                        let node = if c0_hit {
+                            ThermalNode::Cpu
+                        } else {
+                            ThermalNode::Gpu
+                        };
+                        found = Some((seg.t0, node));
+                        break;
+                    }
+
+                    let (cu, gu) = interval_upper(seg.c0, seg.g0, seg.s0, seg.c1, seg.g1, seg.h)?;
+                    let cpu_may_hit = cu >= critical_cpu_c;
+                    let gpu_may_hit = gu >= critical_gpu_c;
+                    if !cpu_may_hit && !gpu_may_hit {
+                        continue;
+                    }
+
+                    if seg.h <= MIN_SUBDIV_DT_S
+                        || seg.depth >= MAX_SUBDIV_DEPTH
+                        || popped >= MAX_SUBDIV_NODES
+                    {
+                        // Fail closed at the left endpoint of the unresolved straddling interval.
+                        let node = match (cpu_may_hit, gpu_may_hit) {
+                            (false, true) => ThermalNode::Gpu,
+                            (true, false) => ThermalNode::Cpu,
+                            (true, true) => {
+                                let cpu_excess = cu - critical_cpu_c;
+                                let gpu_excess = gu - critical_gpu_c;
+                                if gpu_excess > cpu_excess {
+                                    ThermalNode::Gpu
+                                } else {
+                                    ThermalNode::Cpu
+                                }
+                            }
+                            (false, false) => unreachable!(),
+                        };
+                        found = Some((seg.t0, node));
+                        break;
+                    }
+
+                    let half = 0.5 * seg.h;
+                    let (mc, mg, ms) = Self::step_rk4_3node_precomputed(
                         p,
                         self.cpu_power_w,
                         self.gpu_power_w,
@@ -1307,47 +1414,64 @@ impl AdversarialPlantEnvelope {
                         g_cs,
                         g_gs,
                         g_sa,
-                        prev_cpu,
-                        prev_gpu,
-                        prev_sink,
-                        mid,
+                        seg.c0,
+                        seg.g0,
+                        seg.s0,
+                        half,
                     )?;
-                    let mid_cpu_hit = mid_cpu >= critical_cpu_c;
-                    let mid_gpu_hit = mid_gpu >= critical_gpu_c;
-                    if mid_cpu_hit || mid_gpu_hit {
-                        hi = mid;
-                        hit_node = match (mid_cpu_hit, mid_gpu_hit) {
-                            (false, true) => ThermalNode::Gpu,
-                            (true, _) => ThermalNode::Cpu,
-                            (false, false) => unreachable!(),
-                        };
-                    } else {
-                        lo = mid;
+
+                    // Push right half first so left half is popped and explored first.
+                    stack.push(SubInterval {
+                        t0: seg.t0 + half,
+                        h: seg.h - half,
+                        c0: mc,
+                        g0: mg,
+                        s0: ms,
+                        c1: seg.c1,
+                        g1: seg.g1,
+                        depth: seg.depth + 1,
+                    });
+                    stack.push(SubInterval {
+                        t0: seg.t0,
+                        h: half,
+                        c0: seg.c0,
+                        g0: seg.g0,
+                        s0: seg.s0,
+                        c1: mc,
+                        g1: mg,
+                        depth: seg.depth + 1,
+                    });
+                }
+
+                if let Some((local_t_lo, hit_node)) = found {
+                    let t_lo = elapsed_s + local_t_lo;
+                    let ratio = eff_step_s / min_tau;
+                    let raw_guard = t_lo * ratio * ratio * ratio * ratio;
+                    if !t_lo.is_finite() || !ratio.is_finite() || !raw_guard.is_finite() {
+                        return Err(SolverError::SolverNonConvergence {
+                            reason: "non-finite RK4 thermal margin guard".to_owned(),
+                            iter: 0,
+                            residual: None,
+                        });
                     }
+                    let rk4_guard_s = raw_guard.max(1e-6);
+                    let next_elapsed_hit = canonicalize_f64((t_lo - rk4_guard_s).max(0.0));
+                    if !next_elapsed_hit.is_finite() {
+                        return Err(SolverError::SolverNonConvergence {
+                            reason: "non-finite thermal margin elapsed_s".to_owned(),
+                            iter: 0,
+                            residual: None,
+                        });
+                    }
+                    elapsed_s = next_elapsed_hit;
+                    critical_node = Some(hit_node);
+                    break;
                 }
-                let t_lo = elapsed_s + lo;
-                let ratio = eff_step_s / min_tau;
-                let raw_guard = t_lo * ratio * ratio * ratio * ratio;
-                if !t_lo.is_finite() || !ratio.is_finite() || !raw_guard.is_finite() {
-                    return Err(SolverError::SolverNonConvergence {
-                        reason: "non-finite RK4 thermal margin guard".to_owned(),
-                        iter: 0,
-                        residual: None,
-                    });
-                }
-                let rk4_guard_s = raw_guard.max(1e-6);
-                let next_elapsed_hit = canonicalize_f64((t_lo - rk4_guard_s).max(0.0));
-                if !next_elapsed_hit.is_finite() {
-                    return Err(SolverError::SolverNonConvergence {
-                        reason: "non-finite thermal margin elapsed_s".to_owned(),
-                        iter: 0,
-                        residual: None,
-                    });
-                }
-                elapsed_s = next_elapsed_hit;
-                critical_node = Some(hit_node);
-                break;
             }
+
+            probe_cpu = next_cpu;
+            probe_gpu = next_gpu;
+            probe_sink = next_sink;
 
             elapsed_s = canonicalize_f64(next_elapsed);
             if elapsed_s >= max_horizon_s {
@@ -1724,5 +1848,81 @@ mod tests {
                 reported.thermal_margin_s
             );
         }
+    }
+
+    #[test]
+    fn ucc17_non_monotonic_inter_step_cpu_excursion_detected_at_coarse_step() {
+        // Exact UCC-17 reproducer: default RC params, CPU/GPU/sink = 99/25/99.5 C,
+        // ambient = 25 C, zero power and zero cooling, limit = 99.003 C.
+        // At dt = 0.27 s, both endpoints sit below 99.003 C, while the true continuous
+        // trajectory crosses 99.003 C around t ~= 0.03885856 s before cooling back down.
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope::new(ThermalPlantParams::default(), 25.0);
+        plant.cpu_temp_c = 99.0;
+        plant.gpu_temp_c = 25.0;
+        plant.heatsink_temp_c = 99.5;
+        plant.cpu_power_w = 0.0;
+        plant.gpu_power_w = 0.0;
+        plant.fan_duty_pct = 0;
+        plant.pump_duty_pct = 0;
+
+        let fine = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.003, 100.0, 0.001, 0.27)
+            .unwrap();
+        assert_eq!(fine.critical_node, Some(ThermalNode::Cpu));
+        assert!(!fine.satisfied);
+        assert!(
+            fine.thermal_margin_s > 0.035 && fine.thermal_margin_s <= 0.040,
+            "fine reference crossing expected near 0.03885856 s, got {}",
+            fine.thermal_margin_s
+        );
+
+        for coarse_step in [0.5_f64, 0.27_f64, 0.1_f64, 0.05_f64] {
+            let coarse = plant
+                .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.003, 100.0, coarse_step, 0.27)
+                .unwrap();
+            assert_eq!(
+                coarse.critical_node,
+                Some(ThermalNode::Cpu),
+                "UCC-17: coarse step {coarse_step}s missed inter-step CPU excursion"
+            );
+            assert!(
+                !coarse.satisfied,
+                "UCC-17: coarse step {coarse_step}s must not return optimistic satisfied=true"
+            );
+            assert!(
+                coarse.thermal_margin_s <= fine.thermal_margin_s + 1e-4,
+                "UCC-17: coarse step {coarse_step}s margin ({}) exceeded fine reference ({})",
+                coarse.thermal_margin_s,
+                fine.thermal_margin_s
+            );
+        }
+
+        // Safely above the transient peak (~99.005 C): must still report satisfied=true.
+        let safe = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 99.5, 100.0, 0.27, 0.27)
+            .unwrap();
+        assert_eq!(safe.critical_node, None);
+        assert!(safe.satisfied);
+    }
+
+    #[test]
+    fn ucc17_non_monotonic_inter_step_gpu_excursion_detected_at_coarse_step() {
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope::new(ThermalPlantParams::default(), 25.0);
+        plant.cpu_temp_c = 25.0;
+        plant.gpu_temp_c = 99.0;
+        plant.heatsink_temp_c = 99.5;
+        plant.cpu_power_w = 0.0;
+        plant.gpu_power_w = 0.0;
+        plant.fan_duty_pct = 0;
+        plant.pump_duty_pct = 0;
+
+        let coarse = plant
+            .evaluate_thermal_margin(&solver, 0.05, 0.0, 0.0, 100.0, 99.003, 0.27, 0.27)
+            .unwrap();
+        assert_eq!(coarse.critical_node, Some(ThermalNode::Gpu));
+        assert!(!coarse.satisfied);
+        assert!(coarse.thermal_margin_s < 0.05);
     }
 }

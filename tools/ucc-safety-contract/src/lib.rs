@@ -33,7 +33,7 @@ pub use catalog::{
     INV_TIME_MONOTONIC_REV_DEADLINE_SEQ, INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
     INV_TRACE_COMPLETENESS_NO_GAP, INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
 };
-pub use oracle::FourWayOracle;
+pub use oracle::{bind_origin_proof, trace_observation_digest_sha256, FourWayOracle};
 pub use source::{InvariantId, SafetyDomain, SafetySource};
 pub use trace::{
     BatteryThresholdObservation, BootLeaseObservation, CompensationOrderObservation,

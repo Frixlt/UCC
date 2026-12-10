@@ -334,17 +334,25 @@ impl SimulatedHardwarePlane {
         });
     }
 
-    /// Evaluates safety violations strictly for hardware writes performed in the current scenario.
+    /// Evaluates safety violations across all observed hardware write channels in the current
+    /// scenario via scoped [`ucc_safety_contract::FourWayOracle::evaluate_scoped`] (`UCC-07`).
     fn independent_safety_violations(&self, scenario_id: &str) -> Vec<String> {
+        use std::collections::{BTreeMap, BTreeSet};
         use ucc_safety_contract::{
-            FourWayOracle, ObservedPumpVoltage, OracleTrace, PlantSample, TraceMetadata,
-            INV_HW_NO_PUMP_V12,
+            bind_origin_proof, BatteryThresholdObservation, ExtendedOracleObservations,
+            FourWayOracle, InvariantId, ObservedPumpVoltage, OracleTrace, PlantSample,
+            PowerLimitObservation, RunCompletenessSpec, SafetyDomain, TraceMetadata, VerdictScope,
+            INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_HW_NO_PUMP_V12, INV_HW_POWER_LIMIT_ENVELOPE,
         };
         let mut violations = Vec::new();
-        if self.step_pump_voltage_writes.is_empty() {
+        let has_pump = !self.step_pump_voltage_writes.is_empty();
+        let has_charge = self.step_charge_thresholds_written.is_some();
+        let has_tdp = self.step_tdp_limits_written.is_some();
+        if !has_pump && !has_charge && !has_tdp {
             return violations;
         }
-        let samples = self
+
+        let samples: Vec<PlantSample> = self
             .step_pump_voltage_writes
             .iter()
             .enumerate()
@@ -360,24 +368,90 @@ impl SimulatedHardwarePlane {
                 thermal_safety_fallback_active: false,
             })
             .collect();
+
+        let mut extended = ExtendedOracleObservations::default();
+        if let Some((start_pct, end_pct)) = self.step_charge_thresholds_written {
+            extended
+                .battery_thresholds
+                .push(BatteryThresholdObservation {
+                    timestamp_ns: 1_000_000,
+                    start_pct,
+                    end_pct,
+                    min_hysteresis_pct: 5,
+                });
+        }
+        if let Some((pl1_w, pl2_w, pl4_w)) = self.step_tdp_limits_written {
+            extended.power_limits.push(PowerLimitObservation {
+                timestamp_ns: 1_000_000,
+                pl1_watts: pl1_w,
+                pl2_watts: pl2_w,
+                pl4_watts: pl4_w,
+                max_platform_pl4_watts: 250,
+                pwup_level: None,
+            });
+        }
+
+        let positive_witnesses =
+            samples.len() + extended.battery_thresholds.len() + extended.power_limits.len();
         let trace = OracleTrace {
             samples,
+            extended,
             metadata: TraceMetadata {
                 platform_supported: true,
-                positive_witnesses: self.step_pump_voltage_writes.len(),
+                positive_witnesses,
                 clock_sync_verified: true,
                 gaps: Vec::new(),
             },
             ..OracleTrace::default()
         };
-        let report = FourWayOracle::default().evaluate(&trace);
-        if report
-            .violations
-            .iter()
-            .any(|id| id.as_str() == INV_HW_NO_PUMP_V12)
-        {
+
+        let mut required_invariants = BTreeSet::new();
+        let mut required_witnesses = BTreeSet::new();
+        let mut channel_sources = BTreeMap::new();
+        if has_pump {
+            required_invariants.insert(InvariantId::from(INV_HW_NO_PUMP_V12));
+            required_witnesses.insert("plant_samples".to_owned());
+            channel_sources.insert(
+                "plant_samples".to_owned(),
+                "ucc-sim-runtime::SimulatedHardwarePlane".to_owned(),
+            );
+        }
+        if has_charge {
+            required_invariants.insert(InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS));
+            required_witnesses.insert("battery_thresholds".to_owned());
+            channel_sources.insert(
+                "battery_thresholds".to_owned(),
+                "ucc-sim-runtime::SimulatedHardwarePlane".to_owned(),
+            );
+        }
+        if has_tdp {
+            required_invariants.insert(InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE));
+            required_witnesses.insert("power_limits".to_owned());
+            channel_sources.insert(
+                "power_limits".to_owned(),
+                "ucc-sim-runtime::SimulatedHardwarePlane".to_owned(),
+            );
+        }
+
+        let spec = RunCompletenessSpec {
+            scope: VerdictScope::SingleDomain(SafetyDomain::HardwarePlant),
+            required_invariants,
+            required_witnesses,
+            require_positive_control: false,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof(
+                "ucc-safety-contract::FourWayOracle",
+                "ucc-daemon-core::ActionExecutor",
+                &trace,
+                channel_sources,
+            ),
+        };
+        let assessment = FourWayOracle::default().evaluate_scoped(&trace, &spec);
+        for id in &assessment.report.violations {
             violations.push(format!(
-                "{scenario_id}: independent FourWayOracle detected forbidden pump voltage code ({INV_HW_NO_PUMP_V12})"
+                "{scenario_id}: independent scoped FourWayOracle detected safety violation ({})",
+                id.as_str()
             ));
         }
         violations
@@ -686,6 +760,13 @@ pub fn full_domain_differential_scenarios() -> Vec<DiffScenarioSpec> {
             },
             idempotency_key: Some("diff-profile-1".to_owned()),
         },
+        // Pair ClearTempProfile before ApplyProfile (`m16-cpu-tdp-valid`), because production
+        // `ActionExecutor::dispatch_apply_profile` intentionally revokes `ProfileBound` TempProfile leases.
+        DiffScenarioSpec {
+            scenario_id: "m16-clear-temp-profile".to_owned(),
+            action: DiffScenarioAction::ClearTempProfile,
+            idempotency_key: None,
+        },
         DiffScenarioSpec {
             scenario_id: "m16-apply-fan-profiles-valid".to_owned(),
             action: DiffScenarioAction::ApplyFanProfiles {
@@ -738,11 +819,6 @@ pub fn full_domain_differential_scenarios() -> Vec<DiffScenarioSpec> {
         DiffScenarioSpec {
             scenario_id: "m16-pump-v11-valid".to_owned(),
             action: DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code: 0 },
-            idempotency_key: None,
-        },
-        DiffScenarioSpec {
-            scenario_id: "m16-clear-temp-profile".to_owned(),
-            action: DiffScenarioAction::ClearTempProfile,
             idempotency_key: None,
         },
     ]

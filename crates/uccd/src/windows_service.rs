@@ -244,15 +244,12 @@ impl PowerEventDispatcher {
                     std::time::Duration::from_secs(1);
                 const POWER_FALLBACK_TICKS: u32 = 3;
                 let (lock, cvar) = &*worker_queue;
-                let mut next_tick =
-                    ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock)
-                        + PERIODIC_TICK_INTERVAL;
+                let mut next_tick = worker_backend.clock.now() + PERIODIC_TICK_INTERVAL;
                 let mut ticks_since_power_reconcile: u32 = 0;
                 loop {
                     let (sleep_task, power_changed, periodic_tick) = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut now =
-                            ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
+                        let mut now = worker_backend.clock.now();
                         while !state.closed
                             && state.sleep.is_none()
                             && !state.power_status_changed
@@ -263,8 +260,7 @@ impl PowerEventDispatcher {
                                 .wait_timeout(state, wait_dur)
                                 .unwrap_or_else(|e| e.into_inner());
                             state = guard;
-                            now =
-                                ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
+                            now = worker_backend.clock.now();
                         }
                         if state.closed {
                             break;
@@ -784,21 +780,19 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
             const PERIODIC_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
             const POWER_FALLBACK_TICKS: u32 = 3;
             let (lock, cvar) = &*worker_stop;
-            let mut next_tick = ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock)
-                + PERIODIC_TICK_INTERVAL;
+            let mut next_tick = worker_backend.clock.now() + PERIODIC_TICK_INTERVAL;
             let mut ticks_since_power_reconcile: u32 = 0;
             loop {
                 {
                     let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut now =
-                        ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
+                    let mut now = worker_backend.clock.now();
                     while !*closed && now < next_tick {
                         let wait_dur = next_tick.saturating_duration_since(now);
                         let (guard, _) = cvar
                             .wait_timeout(closed, wait_dur)
                             .unwrap_or_else(|e| e.into_inner());
                         closed = guard;
-                        now = ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock);
+                        now = worker_backend.clock.now();
                     }
                     if *closed {
                         break;

@@ -122,6 +122,18 @@ def _copy_minimal_repo_fixture(dst_root: Path, *, include_evidence: bool = True)
 
 
 class ArchDocsConsistencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Isolate ambient external trust-floor env vars so tests are deterministic in CI.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
+        }
+        patcher = mock.patch.dict(os.environ, clean_env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     _LIVE_TOML: dict
     _LIVE_CONTRACTS: set[str]
     _LIVE_GATES: set[str]
@@ -7342,7 +7354,11 @@ UNBLOCKED only here
 
     def test_ucc20_external_monotone_trust_floor_enforcement(self) -> None:
         """UCC-20: External monotone trust floor rejects checkout rollback and expired keys."""
-        with tempfile.TemporaryDirectory(prefix="ucc20_floor_") as td:
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), tempfile.TemporaryDirectory(prefix="ucc20_floor_") as td:
             td_path = Path(td)
             ta_path = td_path / "trust_anchors.json"
             ed_pub = "11" * 32
@@ -7503,8 +7519,8 @@ UNBLOCKED only here
         )
 
         # Also verify live STAND.DRIVER.evidence.json rejects tampering if ucc-e6-verify is available
-        live_ev = Path("evidence/STAND.DRIVER.evidence.json")
-        live_ta = Path("evidence/trust_anchors.json")
+        live_ev = REPO_ROOT / "evidence/STAND.DRIVER.evidence.json"
+        live_ta = REPO_ROOT / "evidence/trust_anchors.json"
         if live_ev.is_file() and live_ta.is_file():
             raw = json.loads(live_ev.read_text(encoding="utf-8"))
             p_orig = check_arch_docs.canonical_evidence_payload(raw)
@@ -7512,53 +7528,151 @@ UNBLOCKED only here
             self.assertNotEqual(p_orig, check_arch_docs.canonical_evidence_payload(tampered))
 
     def test_r5_02_rc_gate_and_empty_evidence_enforce_external_trust_floor(self) -> None:
-        """R5-02: rc-gate and empty evidence_refs must enforce external monotone trust floor."""
-        repo_root = Path(".")
-        # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
-        errs_req = check_arch_docs.check_repo_consistency(
-            repo_root, mode="rc-gate", require_external_trust_floor=True
-        )
-        self.assertTrue(
-            any("external monotone trust floor is required" in e for e in errs_req),
-            errs_req,
-        )
-        # 2. check_repo_consistency in rc-gate with floor > registry_epoch MUST fail rollback
-        errs_rb = check_arch_docs.check_repo_consistency(
-            repo_root,
-            mode="rc-gate",
-            min_trust_floor_epoch=999999,
-            require_external_trust_floor=True,
-        )
-        self.assertTrue(
-            any("external trust floor rollback rejected" in e for e in errs_rb),
-            errs_rb,
-        )
-        # 3. _resolve_external_trust_floor edge cases: bool, 0, -1, plain-int file, monotone max with env
-        with tempfile.TemporaryDirectory(prefix="r5_02_floor_") as td:
-            plain_f = Path(td) / "floor.txt"
-            plain_f.write_text("9\n", encoding="utf-8")
-            val, f_errs = check_arch_docs._resolve_external_trust_floor(trust_floor_file=plain_f)
-            self.assertEqual(f_errs, [], f_errs)
-            self.assertEqual(val, 9)
+        """R5-02 / R5-F01 / R5-F03 / R5-F05: rc-gate, design env, empty evidence_refs, and monotone trust floor."""
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
+            errs_req = check_arch_docs.check_repo_consistency(
+                REPO_ROOT, mode="rc-gate", require_external_trust_floor=True
+            )
+            self.assertTrue(
+                any("external monotone trust floor is required" in e for e in errs_req),
+                errs_req,
+            )
+            # 2. check_repo_consistency in rc-gate with floor > registry_epoch MUST fail rollback
+            errs_rb = check_arch_docs.check_repo_consistency(
+                REPO_ROOT,
+                mode="rc-gate",
+                min_trust_floor_epoch=999999,
+                require_external_trust_floor=True,
+            )
+            self.assertTrue(
+                any("external trust floor rollback rejected" in e for e in errs_rb),
+                errs_rb,
+            )
+            # 3. R5-F03 / R10-002: check_repo_consistency in design mode honors UCC_MIN_TRUST_FLOOR_EPOCH & UCC_TRUST_FLOOR_FILE
+            with mock.patch.dict(os.environ, {"UCC_MIN_TRUST_FLOOR_EPOCH": "999999"}):
+                errs_design_rb = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="design")
+                self.assertTrue(
+                    any("external trust floor rollback rejected" in e for e in errs_design_rb),
+                    errs_design_rb,
+                )
+            with mock.patch.dict(os.environ, {"UCC_MIN_TRUST_FLOOR_EPOCH": "not-an-int"}):
+                errs_design_bad = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="design")
+                self.assertTrue(
+                    any("invalid `UCC_MIN_TRUST_FLOOR_EPOCH`" in e for e in errs_design_bad),
+                    errs_design_bad,
+                )
+            # 4. _resolve_external_trust_floor edge cases: bool, 0, -1, plain-int file, monotone max across CLI+env files
+            with tempfile.TemporaryDirectory(prefix="r5_02_floor_") as td:
+                td_path = Path(td)
+                plain_f = td_path / "floor.txt"
+                plain_f.write_text("9\n", encoding="utf-8")
+                val, f_errs = check_arch_docs._resolve_external_trust_floor(trust_floor_file=plain_f)
+                self.assertEqual(f_errs, [], f_errs)
+                self.assertEqual(val, 9)
 
-            _, bool_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=True)  # type: ignore[arg-type]
-            self.assertTrue(bool_errs)
-            _, zero_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=0)
-            self.assertTrue(zero_errs)
-            _, neg_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=-1)
-            self.assertTrue(neg_errs)
+                # R5-F01: CLI trust_floor_file must NOT shadow higher UCC_TRUST_FLOOR_FILE or hide broken env file
+                env_floor = td_path / "env_floor.json"
+                env_floor.write_text(json.dumps({"trust_floor_epoch": 15}), encoding="utf-8")
+                cli_floor = td_path / "cli_floor.json"
+                cli_floor.write_text(json.dumps({"trust_floor_epoch": 3}), encoding="utf-8")
+                with mock.patch.dict(os.environ, {"UCC_TRUST_FLOOR_FILE": str(env_floor)}):
+                    val_both, both_errs = check_arch_docs._resolve_external_trust_floor(
+                        trust_floor_file=cli_floor
+                    )
+                    self.assertEqual(both_errs, [], both_errs)
+                    self.assertEqual(val_both, 15)
+                with mock.patch.dict(os.environ, {"UCC_TRUST_FLOOR_FILE": str(td_path / "missing.json")}):
+                    _, broken_env_errs = check_arch_docs._resolve_external_trust_floor(
+                        trust_floor_file=cli_floor
+                    )
+                    self.assertTrue(
+                        any("external trust floor file not found" in e for e in broken_env_errs),
+                        broken_env_errs,
+                    )
 
-            old_env = os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH")
-            try:
-                os.environ["UCC_MIN_TRUST_FLOOR_EPOCH"] = "12"
-                val_max, m_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=5)
-                self.assertEqual(m_errs, [], m_errs)
-                self.assertEqual(val_max, 12)
-            finally:
-                if old_env is None:
-                    os.environ.pop("UCC_MIN_TRUST_FLOOR_EPOCH", None)
-                else:
-                    os.environ["UCC_MIN_TRUST_FLOOR_EPOCH"] = old_env
+                _, bool_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=True)  # type: ignore[arg-type]
+                self.assertTrue(bool_errs)
+                _, zero_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=0)
+                self.assertTrue(zero_errs)
+                _, neg_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=-1)
+                self.assertTrue(neg_errs)
+
+                with mock.patch.dict(os.environ, {"UCC_MIN_TRUST_FLOOR_EPOCH": "12"}):
+                    val_max, m_errs = check_arch_docs._resolve_external_trust_floor(min_trust_floor_epoch=5)
+                    self.assertEqual(m_errs, [], m_errs)
+                    self.assertEqual(val_max, 12)
+
+                # 5. R5-F05: explicit check_candidate_manifest with evidence_refs=[] enforces external trust floor
+                art_dir = td_path / "dist"
+                art_dir.mkdir()
+                rev = "d" * 40
+                rep_file = art_dir / "verify-suite-counts.json"
+                rep_file.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "source_tree_sha": rev,
+                            "suites": [{"name": "workspace-release-tests", "passed": 5, "failed": 0, "skipped": 0}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rep_sha = hashlib.sha256(rep_file.read_bytes()).hexdigest()
+                mp = art_dir / "candidate-manifest.json"
+                mp.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "release_version": "1.2.0-rc1",
+                            "source_tree_sha": rev,
+                            "target_triple": "x86_64-unknown-linux-gnu",
+                            "features": ["default"],
+                            "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                            "artifacts": [
+                                {
+                                    "name": rep_file.name,
+                                    "kind": "report",
+                                    "target": "x86_64-unknown-linux-gnu",
+                                    "sha256": rep_sha,
+                                    "path": rep_file.name,
+                                }
+                            ],
+                            "required_suites": [
+                                {
+                                    "suite": "workspace-release-tests",
+                                    "executable": "cargo test",
+                                    "runner": "ubuntu-24.04",
+                                    "passed": 5,
+                                    "failed": 0,
+                                    "skipped": 0,
+                                    "skip_reasons": [],
+                                }
+                            ],
+                            "suite_report_path": rep_file.name,
+                            "evidence_refs": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                errs_empty_ev = check_arch_docs.check_candidate_manifest(
+                    REPO_ROOT,
+                    mp,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0-rc1",
+                    expected_revision=rev,
+                    gate_mode="rc-gate",
+                    min_trust_floor_epoch=999999,
+                    require_external_trust_floor=True,
+                )
+                self.assertTrue(
+                    any("external trust floor rollback rejected" in e for e in errs_empty_ev),
+                    errs_empty_ev,
+                )
 
     def test_r5_03_r5_05_r10_002_suite_policy_cardinality_types_and_design_route(self) -> None:
         """R5-03, R5-05, R10-002: skip_reasons cardinality, non-string mandatory_suites, design route policy."""
@@ -7655,6 +7769,258 @@ UNBLOCKED only here
             pol_design, pol_errs = check_arch_docs._load_suite_policy("design", None)
             self.assertEqual(pol_errs, [])
             self.assertIsNotNone(pol_design)
+
+    def test_r17_r5_f02_r5_f04_reused_components_scoping_and_skip_reason_whitespace(self) -> None:
+        """R5-F02 & R5-F04: reused_components only authorizes component_digest; skip_reasons strips whitespace."""
+        with tempfile.TemporaryDirectory(prefix="r17_r5_") as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            (root / "evidence").mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+            rev_cur = "a" * 40
+            rev_old = "b" * 40
+
+            ed_pub = "11" * 32
+            ml_pub = "22" * 2592
+            fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pub, ml_pub)
+            ta_path = root / "evidence" / "trust_anchors.json"
+            ta_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "registry_epoch": 2,
+                        "trust_floor_epoch": 1,
+                        "signers": [
+                            {
+                                "key_id": "signer-v1",
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pub,
+                                "ml_dsa_87_public_key_hex": ml_pub,
+                                "key_fingerprint_sha256": fp,
+                                "status": "active",
+                                "created_at_epoch": 1,
+                                "expires_at_epoch": 100,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            pkg_file = art_dir / "ucc-1.2.0.tar.gz"
+            pkg_file.write_bytes(b"untested-tarball-payload")
+            pkg_sha = hashlib.sha256(pkg_file.read_bytes()).hexdigest()
+
+            reused_file = art_dir / "old-driver.bin"
+            reused_file.write_bytes(b"reused-driver-binary")
+            reused_sha = hashlib.sha256(reused_file.read_bytes()).hexdigest()
+
+            rep_file = art_dir / "verify-suite-counts.json"
+            rep_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_tree_sha": rev_cur,
+                        "suites": [
+                            {"name": "workspace-release-tests", "passed": 10, "failed": 0, "skipped": 2},
+                            {"name": "sim-mode-a-tests", "passed": 5, "failed": 0, "skipped": 0},
+                            {"name": "uwcc-kernel-no-std-tests", "passed": 5, "failed": 0, "skipped": 0},
+                            {"name": "offline-tarball-smoke", "passed": 1, "failed": 0, "skipped": 0},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_sha = hashlib.sha256(rep_file.read_bytes()).hexdigest()
+
+            cur_ev = root / "evidence" / "cur.evidence.json"
+            cur_ev.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "requirement_id": "STAND.DRIVER",
+                        "target_release": "1.2.0",
+                        "workflow": "release.yml",
+                        "status": "passed",
+                        "release_revision": rev_cur,
+                        "artifact_path": rep_file.name,
+                        "artifact_sha256": rep_sha,
+                        "signer_key_id": "signer-v1",
+                        "ed25519_signature_hex": "33" * 64,
+                        "ml_dsa_87_signature_hex": "44" * 4627,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            old_ev = root / "evidence" / "old.evidence.json"
+            old_ev.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "requirement_id": "STAND.TIER2",
+                        "target_release": "1.1.0",
+                        "workflow": "release.yml",
+                        "status": "passed",
+                        "release_revision": rev_old,
+                        "artifact_path": reused_file.name,
+                        "artifact_sha256": reused_sha,
+                        "component_digest": reused_sha,
+                        "subject_digests": [pkg_sha],
+                        "signer_key_id": "signer-v1",
+                        "ed25519_signature_hex": "55" * 64,
+                        "ml_dsa_87_signature_hex": "66" * 4627,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. R5-F02: reused_components old.evidence.json with subject_digests=[pkg_sha] MUST NOT cover pkg_file
+            manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0",
+                "source_tree_sha": rev_cur,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": ["default"],
+                "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "Release"},
+                "artifacts": [
+                    {
+                        "name": pkg_file.name,
+                        "kind": "tarball",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": pkg_sha,
+                        "path": pkg_file.name,
+                    },
+                    {
+                        "name": reused_file.name,
+                        "kind": "binary",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": reused_sha,
+                        "path": reused_file.name,
+                    },
+                    {
+                        "name": rep_file.name,
+                        "kind": "report",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": rep_sha,
+                        "path": rep_file.name,
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": "workspace-release-tests",
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 10,
+                        "failed": 0,
+                        "skipped": 2,
+                        "skip_reasons": [
+                            "ignored: ha08_reproducible_core_benchmarks",
+                            "ignored: ha08_reproducible_core_benchmarks ",
+                        ],
+                    },
+                    {
+                        "suite": "sim-mode-a-tests",
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 5,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    },
+                    {
+                        "suite": "uwcc-kernel-no-std-tests",
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 5,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    },
+                    {
+                        "suite": "offline-tarball-smoke",
+                        "executable": "smoke",
+                        "runner": "ubuntu-24.04",
+                        "passed": 1,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    },
+                ],
+                "suite_report_path": rep_file.name,
+                "evidence_refs": ["evidence/cur.evidence.json"],
+                "reused_components": [
+                    {
+                        "component_id": "old-driver",
+                        "component_digest": reused_sha,
+                        "source_tree_sha": rev_old,
+                        "evidence_ref": "evidence/old.evidence.json",
+                        "equivalence_basis": "bit-identical driver artifact",
+                    }
+                ],
+            }
+            mp = art_dir / "candidate-manifest.json"
+            mp.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, "")
+            ):
+                errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mp,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    expected_revision=rev_cur,
+                    gate_mode="release-gate",
+                    enforce_suite_policy=True,
+                    require_payload_coverage=True,
+                    min_trust_floor_epoch=1,
+                    require_external_trust_floor=True,
+                )
+            # R5-F02: pkg_file must still be reported uncovered, while reused_file IS covered
+            self.assertTrue(
+                any("promoted payload `ucc-1.2.0.tar.gz`" in e and "not covered" in e for e in errs),
+                errs,
+            )
+            self.assertFalse(
+                any("promoted payload `old-driver.bin`" in e for e in errs),
+                errs,
+            )
+            # R5-F04: trailing-space duplicate skip_reason must fail unique cardinality check
+            self.assertTrue(
+                any("only 1 unique skip_reasons (expected >= 2)" in e for e in errs),
+                errs,
+            )
+
+            # 2. Positive UCC-19 path: when cur.evidence.json attests pkg_sha via tested_subject_sha256,
+            #    and skip_reasons has 2 distinct reasons, check_candidate_manifest returns []!
+            cur_ev_pos = json.loads(cur_ev.read_text(encoding="utf-8"))
+            cur_ev_pos["tested_subject_sha256"] = pkg_sha
+            cur_ev.write_text(json.dumps(cur_ev_pos), encoding="utf-8")
+            manifest["required_suites"][0]["skip_reasons"] = [
+                "ignored: ha08_reproducible_core_benchmarks",
+                "ignored: ha08_reproducible_core_benchmarks (case 2)",
+            ]
+            mp.write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, "")
+            ):
+                errs_pos = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mp,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    expected_revision=rev_cur,
+                    gate_mode="release-gate",
+                    enforce_suite_policy=True,
+                    require_payload_coverage=True,
+                    min_trust_floor_epoch=1,
+                    require_external_trust_floor=True,
+                )
+            self.assertEqual(errs_pos, [], errs_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

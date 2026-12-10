@@ -1603,3 +1603,121 @@ fn run_semantic_clippy_check_executes_and_enforces_disallowed_methods() {
         "unexpected clippy error: {err}"
     );
 }
+
+#[test]
+fn r10_001_clock_hygiene_rejects_unannotated_direct_real_clock_bypass() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    for rel in [
+        "crates/ucc-core/src",
+        "crates/ucc-contracts/src",
+        "crates/ucc-daemon-core/src",
+        "crates/ucc-hardware/src",
+        "crates/uccd/src",
+        "crates/ucc-dbus/src",
+        "crates/ucc-lighting/src",
+    ] {
+        write_file(root, &format!("{rel}/lib.rs"), "pub fn ok() {}\n");
+    }
+    write_file(
+        root,
+        "crates/uccd/src/worker.rs",
+        "pub fn tick() { let _ = ucc_hardware::traits::Clock::now(&ucc_hardware::traits::RealClock); }\n",
+    );
+    write_file(
+        root,
+        "crates/ucc-daemon-core/src/core_bypass.rs",
+        "pub fn core_tick() { let _ = ucc_hardware::traits::RealClock.now(); }\n",
+    );
+
+    let report = check_clock_hygiene(root);
+    assert!(
+        !report.passed,
+        "check_clock_hygiene must reject Clock::now(&RealClock) and core RealClock bypasses"
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.file == "crates/uccd/src/worker.rs"),
+        "expected uccd Clock::now(&RealClock) violation: {:?}",
+        report.violations
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.file == "crates/ucc-daemon-core/src/core_bypass.rs"),
+        "expected ucc-daemon-core RealClock violation: {:?}",
+        report.violations
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_f1_f2_f3_rejects_fifo_build_rs_non_utf8_preload_collision_and_glob_entry() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    write_file(
+        root,
+        "tools/ucc-safety-contract/Cargo.toml",
+        "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        root,
+        "tools/ucc-safety-contract/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+
+    // R2-F1: FIFO at tools/ucc-safety-contract/build.rs must NOT bypass build.rs gate
+    let fifo_build = root.join("tools/ucc-safety-contract/build.rs");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_build)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo build.rs failed");
+
+    let iso_fifo = check_safety_contract_isolation(root);
+    assert!(
+        !iso_fifo.passed,
+        "FIFO build.rs must fail safety contract isolation"
+    );
+    assert!(
+        iso_fifo
+            .violations
+            .iter()
+            .any(|v| v.contains("build.rs") || v.contains("non-regular file")),
+        "expected build.rs / non-regular violation: {:?}",
+        iso_fifo.violations
+    );
+    std::fs::remove_file(&fifo_build).expect("remove fifo");
+
+    // R2-F2: two non-UTF-8 files colliding on lossy UTF-8 must both be scanned by run_phase2_check
+    let src_dir = root.join("tools/ucc-safety-contract/src");
+    let f1 = src_dir.join(OsStr::from_bytes(b"\x80.rs"));
+    let f2 = src_dir.join(OsStr::from_bytes(b"\x81.rs"));
+    std::fs::write(&f1, "pub fn clean() {}\n").expect("write f1");
+    std::fs::write(
+        &f2,
+        "pub fn bad() { let _ = std::fs::read_to_string(\"specs/hardware/ec.json\"); }\n",
+    )
+    .expect("write f2");
+
+    let phase2 = xtask::arch_check::run_phase2_check(root);
+    assert!(
+        !phase2.safety_contract_isolation.passed,
+        "non-UTF-8 colliding file must not be skipped via lossy preloaded lookup"
+    );
+    assert!(
+        phase2
+            .safety_contract_isolation
+            .violations
+            .iter()
+            .any(|v| v.contains("specs/hardware")),
+        "expected forbidden epistemic path violation: {:?}",
+        phase2.safety_contract_isolation.violations
+    );
+}
