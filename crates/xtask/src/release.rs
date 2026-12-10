@@ -399,7 +399,7 @@ pub fn update_pkgbuild_sha256(
     sha256: &str,
     dry_run: bool,
 ) -> Result<bool, String> {
-    let original = fs::read_to_string(pkgbuild_path)
+    let original = crate::read_regular_to_string_nofollow(pkgbuild_path)
         .map_err(|e| format!("Cannot read '{}': {e}", pkgbuild_path.display()))?;
     let rewritten = rewrite_pkgbuild_sha256(&original, sha256)?;
     let changed = rewritten != original;
@@ -738,6 +738,48 @@ prepare() {
         assert_eq!(
             rewrite_pkgbuild_sha256(unquoted, SAMPLE_HASH_A).unwrap(),
             format!("pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; echo ok # note\n")
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_001_update_pkgbuild_sha256_rejects_symlink_and_fifo_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_pkg = tmp.path().join("PKGBUILD.real");
+        let original = "pkgname=ucc\n_release_sha256=SKIP\nsha256sums=('SKIP')\n";
+        fs::write(&real_pkg, original).unwrap();
+        let sym_pkg = tmp.path().join("PKGBUILD");
+        symlink(&real_pkg, &sym_pkg).unwrap();
+
+        for dry_run in [true, false] {
+            let err = update_pkgbuild_sha256(&sym_pkg, SAMPLE_HASH_A, dry_run)
+                .expect_err("symlink PKGBUILD must be rejected");
+            assert!(
+                err.contains("Cannot read") || err.contains("symlink"),
+                "unexpected symlink error: {err}"
+            );
+        }
+        assert!(sym_pkg.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&real_pkg).unwrap(), original);
+
+        let fifo_pkg = tmp.path().join("PKGBUILD.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_pkg)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed");
+        let start = Instant::now();
+        for dry_run in [true, false] {
+            let err = update_pkgbuild_sha256(&fifo_pkg, SAMPLE_HASH_A, dry_run)
+                .expect_err("FIFO PKGBUILD must be rejected without blocking");
+            assert!(err.contains("Cannot read"), "unexpected FIFO error: {err}");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO rejection took too long: {:?}",
+            start.elapsed()
         );
     }
 }

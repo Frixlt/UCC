@@ -886,3 +886,39 @@ fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
         "tests/CMakeLists.txt must fail with FATAL_ERROR under UCC_STRICT_TEST_DEPS when UCC_SESSION_AGENT_BIN is missing"
     );
 }
+
+#[test]
+fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let rel = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+
+    let arch_repo_pos = rel
+        .find("publish-arch-repo:")
+        .expect("release.yml must define publish-arch-repo");
+    let arch_repo_section = &rel[arch_repo_pos..];
+    let gate_pos = arch_repo_section
+        .find("--require-external-trust-floor")
+        .expect(
+            "publish-arch-repo must enforce --require-external-trust-floor before Arch signing",
+        );
+    let sign_pos = arch_repo_section
+        .find("Sign Arch packages on protected ubuntu-24.04 host")
+        .expect("publish-arch-repo must define Arch signing step");
+    assert!(
+        gate_pos < sign_pos,
+        "UCC-20 trust floor gate must run before ARCH_REPO_GPG_KEY signing"
+    );
+
+    assert!(
+        rel.contains("Promoted sidecar"),
+        "publish job must verify .sha256 sidecar assets against candidate-manifest.json"
+    );
+    assert!(
+        !rel.contains(r#"SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")""#),
+        "Sync PKGBUILD must read SHA256 from verified candidate-manifest.json, not an unverified sidecar"
+    );
+}

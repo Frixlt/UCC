@@ -818,6 +818,10 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
 
     let mut total = 0_usize;
     let mut failed_names = Vec::new();
+    let mut saw_suite_root = false;
+    let mut open_testsuites = 0_usize;
+    let mut open_testsuite = 0_usize;
+    let mut declared_suite_failures = 0_usize;
     let mut pos = 0_usize;
     while let Some(rel) = xml[pos..].find('<') {
         let tag_start = pos + rel;
@@ -834,6 +838,59 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
                 .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
             pos = tag_start + 4 + end + 3;
             continue;
+        }
+        if xml[tag_start..].starts_with("</testsuites>") {
+            if open_testsuites == 0 {
+                return Err(format!("Unexpected </testsuites> in {}", path.display()));
+            }
+            open_testsuites -= 1;
+            pos = tag_start + "</testsuites>".len();
+            continue;
+        }
+        if xml[tag_start..].starts_with("</testsuite>") {
+            if open_testsuite == 0 {
+                return Err(format!("Unexpected </testsuite> in {}", path.display()));
+            }
+            open_testsuite -= 1;
+            pos = tag_start + "</testsuite>".len();
+            continue;
+        }
+        if xml[tag_start..].starts_with("<testsuites") {
+            let after_kw = tag_start + "<testsuites".len();
+            let next_b = xml.as_bytes().get(after_kw).copied().unwrap_or(0);
+            if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
+                let open_end = find_xml_tag_end(&xml, tag_start).ok_or_else(|| {
+                    format!("Unterminated <testsuites> tag in {}", path.display())
+                })?;
+                let open_tag = &xml[tag_start..=open_end];
+                saw_suite_root = true;
+                let f_cnt = parse_optional_xml_usize_attr(open_tag, "failures", path)?;
+                let e_cnt = parse_optional_xml_usize_attr(open_tag, "errors", path)?;
+                declared_suite_failures = declared_suite_failures.max(f_cnt.saturating_add(e_cnt));
+                if !open_tag.ends_with("/>") {
+                    open_testsuites += 1;
+                }
+                pos = open_end + 1;
+                continue;
+            }
+        }
+        if xml[tag_start..].starts_with("<testsuite") {
+            let after_kw = tag_start + "<testsuite".len();
+            let next_b = xml.as_bytes().get(after_kw).copied().unwrap_or(0);
+            if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
+                let open_end = find_xml_tag_end(&xml, tag_start)
+                    .ok_or_else(|| format!("Unterminated <testsuite> tag in {}", path.display()))?;
+                let open_tag = &xml[tag_start..=open_end];
+                saw_suite_root = true;
+                let f_cnt = parse_optional_xml_usize_attr(open_tag, "failures", path)?;
+                let e_cnt = parse_optional_xml_usize_attr(open_tag, "errors", path)?;
+                declared_suite_failures = declared_suite_failures.max(f_cnt.saturating_add(e_cnt));
+                if !open_tag.ends_with("/>") {
+                    open_testsuite += 1;
+                }
+                pos = open_end + 1;
+                continue;
+            }
         }
         if !xml[tag_start..].starts_with("<testcase") {
             pos = tag_start + 1;
@@ -866,10 +923,42 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
         }
     }
 
+    if !saw_suite_root {
+        return Err(format!(
+            "Missing <testsuite> or <testsuites> root element in {}",
+            path.display()
+        ));
+    }
+    if open_testsuites != 0 || open_testsuite != 0 {
+        return Err(format!(
+            "Truncated JUnit XML in {}: unclosed <testsuite>/<testsuites> element",
+            path.display()
+        ));
+    }
+    if declared_suite_failures > failed_names.len() {
+        return Err(format!(
+            "JUnit suite-level failures/errors ({declared_suite_failures}) exceed testcase failures ({}) in {}",
+            failed_names.len(),
+            path.display()
+        ));
+    }
+
     Ok(JUnitSummary {
         total,
         failed_names,
     })
+}
+
+fn parse_optional_xml_usize_attr(tag: &str, attr: &str, path: &Path) -> Result<usize, String> {
+    match extract_xml_attr(tag, attr) {
+        None => Ok(0),
+        Some(raw) => raw.trim().parse::<usize>().map_err(|e| {
+            format!(
+                "Invalid JUnit attribute `{attr}`='{raw}' in {}: {e}",
+                path.display()
+            )
+        }),
+    }
 }
 
 fn has_child_tag(body: &str, tag: &str) -> bool {
@@ -4098,5 +4187,52 @@ mod tests {
             both_write_err.contains("mode=0777"),
             "unexpected error: {both_write_err}"
         );
+    }
+    #[test]
+    fn r4_01_parse_junit_xml_rejects_truncated_and_suite_level_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let truncated = tmp.path().join("truncated.xml");
+        fs::write(
+            &truncated,
+            r#"<testsuite name="ucc" tests="5"><testcase name="ok"/>"#,
+        )
+        .unwrap();
+        let err = parse_junit_xml(&truncated).expect_err("truncated testsuite must fail");
+        assert!(err.contains("Truncated"), "unexpected error: {err}");
+
+        let suite_err = tmp.path().join("suite_err.xml");
+        fs::write(
+            &suite_err,
+            r#"<testsuite name="ucc" tests="1" errors="1" failures="0"><testcase name="ok"/></testsuite>"#,
+        )
+        .unwrap();
+        let err = parse_junit_xml(&suite_err).expect_err("suite-level error must fail");
+        assert!(
+            err.contains("suite-level failures/errors"),
+            "unexpected error: {err}"
+        );
+
+        let suite_fail = tmp.path().join("suite_fail.xml");
+        fs::write(
+            &suite_fail,
+            r#"<testsuite name="ucc" tests="1" failures="1"><testcase name="ok"/></testsuite>"#,
+        )
+        .unwrap();
+        let err = parse_junit_xml(&suite_fail).expect_err("suite-level failure must fail");
+        assert!(
+            err.contains("suite-level failures/errors"),
+            "unexpected error: {err}"
+        );
+
+        let valid = tmp.path().join("valid.xml");
+        fs::write(
+            &valid,
+            r#"<testsuites><testsuite name="ucc" tests="1" failures="0" errors="0"><testcase name="ok"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let summary = parse_junit_xml(&valid).expect("valid closed junit must pass");
+        assert_eq!(summary.total, 1);
+        assert!(summary.failed_names.is_empty());
     }
 }

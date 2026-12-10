@@ -647,6 +647,23 @@ SUITE_REPORT_SCHEMA_VERSION = 1
 CANDIDATE_ARTIFACT_KINDS: frozenset[str] = frozenset({"package", "driver", "tarball", "binary", "report"})
 PROMOTED_PAYLOAD_KINDS: frozenset[str] = frozenset({"package", "driver", "tarball", "binary"})
 DEFAULT_RELEASE_SUITE_POLICY: dict[str, dict] = {
+    "design": {
+        "mandatory_suites": [
+            "workspace-release-tests",
+            "sim-mode-a-tests",
+            "uwcc-kernel-no-std-tests",
+            "offline-tarball-smoke",
+        ],
+        "allowed_skips": {
+            "workspace-release-tests": {
+                "max_skipped": 2,
+                "allowed_reason_prefixes": [
+                    "ignored: ha08_reproducible_core_benchmarks",
+                    "ignored: ha_plus_06_long_running_soak_rss_and_thread_stability",
+                ],
+            },
+        },
+    },
     "rc-gate": {
         "mandatory_suites": [
             "workspace-release-tests",
@@ -753,6 +770,26 @@ def canonical_evidence_payload(record: dict) -> bytes:
     if record.get("component_digest") is not None:
         parts.append(_lp_bytes(b"component_digest"))
         parts.append(_lp_bytes(str(record["component_digest"]).encode("utf-8")))
+    if record.get("tested_subject_sha256") is not None:
+        parts.append(_lp_bytes(b"tested_subject_sha256"))
+        parts.append(_lp_bytes(str(record["tested_subject_sha256"]).encode("utf-8")))
+    if record.get("subject_digests") is not None:
+        parts.append(_lp_bytes(b"subject_digests"))
+        sd_val = record["subject_digests"]
+        if isinstance(sd_val, list):
+            parts.append(_lp_bytes(b"list"))
+            parts.append(len(sd_val).to_bytes(8, "big"))
+            for item in sorted(str(x) for x in sd_val):
+                parts.append(_lp_bytes(item.encode("utf-8")))
+        elif isinstance(sd_val, dict):
+            parts.append(_lp_bytes(b"dict"))
+            parts.append(len(sd_val).to_bytes(8, "big"))
+            for k in sorted(str(x) for x in sd_val.keys()):
+                parts.append(_lp_bytes(k.encode("utf-8")))
+                parts.append(_lp_bytes(str(sd_val[k]).encode("utf-8")))
+        else:
+            parts.append(_lp_bytes(b"other"))
+            parts.append(_lp_bytes(repr(sd_val).encode("utf-8")))
     return b"".join(parts)
 
 
@@ -887,18 +924,17 @@ def _resolve_external_trust_floor(
             )
         else:
             resolved_epochs.append(min_trust_floor_epoch)
-    else:
-        env_ep = os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH", "").strip()
-        if env_ep:
-            try:
-                parsed = int(env_ep, 10)
-            except ValueError:
-                errs.append(f"invalid `UCC_MIN_TRUST_FLOOR_EPOCH` env value `{env_ep}` (expected integer >= 1).")
+    env_ep = os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH", "").strip()
+    if env_ep:
+        try:
+            parsed = int(env_ep, 10)
+        except ValueError:
+            errs.append(f"invalid `UCC_MIN_TRUST_FLOOR_EPOCH` env value `{env_ep}` (expected integer >= 1).")
+        else:
+            if parsed < 1:
+                errs.append(f"invalid `UCC_MIN_TRUST_FLOOR_EPOCH` env value `{parsed}` (expected >= 1).")
             else:
-                if parsed < 1:
-                    errs.append(f"invalid `UCC_MIN_TRUST_FLOOR_EPOCH` env value `{parsed}` (expected >= 1).")
-                else:
-                    resolved_epochs.append(parsed)
+                resolved_epochs.append(parsed)
 
     eff_file = trust_floor_file
     if eff_file is None:
@@ -1949,6 +1985,22 @@ def _verify_candidate_evidence_ref(
         allowed_wfs = anchor.get("allowed_workflows")
         if allowed_wfs is not None and (not isinstance(allowed_wfs, list) or workflow not in allowed_wfs):
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
+        ts_sha_raw = rec.get("tested_subject_sha256")
+        if ts_sha_raw is not None and (not isinstance(ts_sha_raw, str) or not HEX_64_RE.match(ts_sha_raw)):
+            errs.append(f"{prefix}: `tested_subject_sha256` must be a lowercase 64-hex SHA-256 string.")
+        subj_digests_raw = rec.get("subject_digests")
+        if subj_digests_raw is not None:
+            if isinstance(subj_digests_raw, list):
+                if not subj_digests_raw or not all(isinstance(sd, str) and HEX_64_RE.match(sd) for sd in subj_digests_raw):
+                    errs.append(f"{prefix}: `subject_digests` list must contain only lowercase 64-hex SHA-256 strings.")
+            elif isinstance(subj_digests_raw, dict):
+                if not subj_digests_raw or not all(
+                    isinstance(k, str) and k.strip() and isinstance(sd, str) and HEX_64_RE.match(sd)
+                    for k, sd in subj_digests_raw.items()
+                ):
+                    errs.append(f"{prefix}: `subject_digests` object must map non-empty keys to lowercase 64-hex SHA-256 strings.")
+            else:
+                errs.append(f"{prefix}: `subject_digests` must be a list or object of lowercase 64-hex SHA-256 strings.")
         if not errs:
             payload = canonical_evidence_payload(rec)
             ok, verify_err = _verify_hybrid_pqc_signature_detailed(
@@ -2477,9 +2529,13 @@ def check_candidate_manifest(
             )
         else:
             mandatory_list = suite_pol.get("mandatory_suites", [])
-            if not isinstance(mandatory_list, list) or not mandatory_list:
+            if (
+                not isinstance(mandatory_list, list)
+                or not mandatory_list
+                or not all(isinstance(s, str) and s.strip() for s in mandatory_list)
+            ):
                 errors.append(
-                    f"candidate manifest: suite policy for `{effective_gate_mode}` must define non-empty `mandatory_suites`."
+                    f"candidate manifest: suite policy for `{effective_gate_mode}` must define non-empty `mandatory_suites` of non-empty strings."
                 )
             else:
                 missing_mandatory = [s for s in mandatory_list if s not in seen_required_suites]
@@ -2513,6 +2569,12 @@ def check_candidate_manifest(
                     )
                 else:
                     reasons = suite_skip_reasons_by_name.get(s_name, [])
+                    unique_reasons = list(dict.fromkeys(reasons))
+                    if len(unique_reasons) < s_skipped:
+                        errors.append(
+                            f"candidate manifest suite `{s_name}` has skipped={s_skipped} "
+                            f"but only {len(unique_reasons)} unique skip_reasons (expected >= {s_skipped})."
+                        )
                     for reason in reasons:
                         if not any(isinstance(p, str) and p and reason.startswith(p) for p in prefixes):
                             errors.append(
@@ -2529,9 +2591,16 @@ def check_candidate_manifest(
         )
 
     needs_trust_anchors = bool(evidence_refs) or bool(reused_components)
+    has_external_floor_cfg = (
+        min_trust_floor_epoch is not None
+        or trust_floor_file is not None
+        or require_external_trust_floor
+        or bool(os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH", "").strip())
+        or bool(os.environ.get("UCC_TRUST_FLOOR_FILE", "").strip())
+    )
     anchors: dict[str, dict] = {}
     anchors_ok = True
-    if needs_trust_anchors or require_external_trust_floor:
+    if needs_trust_anchors or has_external_floor_cfg:
         ext_floor, floor_errs = _resolve_external_trust_floor(
             min_trust_floor_epoch,
             trust_floor_file,
@@ -2539,7 +2608,7 @@ def check_candidate_manifest(
         )
         if floor_errs:
             anchor_errs = floor_errs
-        elif needs_trust_anchors:
+        elif needs_trust_anchors or ext_floor is not None or require_external_trust_floor:
             if trust_anchors_path is not None:
                 anchors, anchor_errs = _load_trust_anchors(
                     trust_anchors_path, min_trust_floor_epoch=ext_floor
@@ -4197,8 +4266,29 @@ def check_repo_consistency(
                         errors.append(
                             f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
                         )
-            if resolved_ta is not None:
-                design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
+            branch_ext_floor: int | None = None
+            branch_floor_errs: list[str] = []
+            if (
+                mode == "rc-gate"
+                or min_trust_floor_epoch is not None
+                or trust_floor_file is not None
+                or require_external_trust_floor
+            ):
+                branch_ext_floor, branch_floor_errs = _resolve_external_trust_floor(
+                    min_trust_floor_epoch,
+                    trust_floor_file,
+                    require_external_trust_floor=require_external_trust_floor,
+                )
+                if branch_floor_errs:
+                    errors.extend(f"Design evidence check: {e}" for e in branch_floor_errs)
+                elif (branch_ext_floor is not None or require_external_trust_floor) and resolved_ta is None:
+                    errors.append(
+                        f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to enforce external trust floor."
+                    )
+            if resolved_ta is not None and not branch_floor_errs:
+                design_anchors, design_anchor_errs = _load_trust_anchors(
+                    resolved_ta, min_trust_floor_epoch=branch_ext_floor
+                )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
                 else:

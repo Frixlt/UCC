@@ -199,7 +199,7 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
         engage_p0_fence(&tx_enq, &w_enq, target_revoking)
     });
 
-    // Worker thread: mirrors worker_loop wait -> pop -> in_flight=true -> run -> in_flight=false -> p0_pending.fetch_sub.
+    // Worker thread: mirrors worker_loop wait -> pop -> in_flight=true -> run -> p0_pending.fetch_sub -> in_flight=false (W20-08).
     let worker_thread = thread::spawn(move || {
         {
             let (lock, cvar) = &*q_wrk;
@@ -210,8 +210,8 @@ fn run_cross_thread_p0_pending_and_fence_vs_p2_scenario(target_revoking: bool) {
             *q -= 1;
             if_wrk.store(true, Ordering::SeqCst);
         }
-        if_wrk.store(false, Ordering::SeqCst);
         pend_wrk.fetch_sub(1, Ordering::AcqRel);
+        if_wrk.store(false, Ordering::SeqCst);
     });
 
     // Concurrent P2 admission observer.
