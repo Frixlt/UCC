@@ -758,6 +758,39 @@ impl CliClient {
             use_session,
         } = resolve_dbus_target(service_env.as_deref(), session_env.as_deref());
 
+        let conn_fut = async {
+            if use_session {
+                Connection::session().await
+            } else {
+                Connection::system().await
+            }
+        };
+        Self::connect_on_connection(conn_fut, service_name, use_session, json_mode).await
+    }
+
+    /// Connect to a specific D-Bus bus address and service name without reading process
+    /// environment variables (`DBUS_SESSION_BUS_ADDRESS` / `UCCD_DBUS_SERVICE`).
+    #[cfg(unix)]
+    pub async fn connect_with_bus_and_service(
+        bus_address: &str,
+        service_name: &str,
+        json_mode: bool,
+    ) -> Result<Self, i32> {
+        let addr = bus_address.to_string();
+        let conn_fut = async move {
+            let builder = zbus::connection::Builder::address(addr.as_str())?;
+            builder.build().await
+        };
+        Self::connect_on_connection(conn_fut, service_name.to_string(), true, json_mode).await
+    }
+
+    #[cfg(not(windows))]
+    async fn connect_on_connection(
+        conn_fut: impl Future<Output = zbus::Result<Connection>>,
+        service_name: String,
+        use_session: bool,
+        json_mode: bool,
+    ) -> Result<Self, i32> {
         // Validate the service name before connecting or calling NameHasOwner.
         if let Err(err) = BusName::try_from(service_name.as_str()) {
             return Err(crate::format::err_json(
@@ -782,13 +815,6 @@ impl CliClient {
 
         let connect_timeout = Duration::from_secs(2);
 
-        let conn_fut = async {
-            if use_session {
-                Connection::session().await
-            } else {
-                Connection::system().await
-            }
-        };
         let conn = match tokio::time::timeout(connect_timeout, conn_fut).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(err)) => return Err(connect_zbus_err(&err)),

@@ -1462,6 +1462,29 @@ impl LiveUccdBackend {
             }
             return false;
         }
+        // R10-A2-003: Re-read the paired threshold under `hw_reconcile_lock` before writing sysfs
+        // so concurrent `SetChargeStartThreshold` / `SetChargeEndThreshold` cannot violate `start < end`.
+        if let Some(bat) = path.parent() {
+            let peer_path = if is_start {
+                bat.join("charge_control_end_threshold")
+            } else {
+                bat.join("charge_control_start_threshold")
+            };
+            let peer_val = self
+                .sysfs
+                .read(&peer_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(-1);
+            let invariant_violated = if is_start {
+                peer_val >= 0 && i32::from(target) >= peer_val
+            } else {
+                peer_val >= 0 && i32::from(target) <= peer_val
+            };
+            if invariant_violated {
+                return false;
+            }
+        }
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
         let restore_target = || -> u8 {
             let st = self.lock_mutex(&self.charging_commit_state);

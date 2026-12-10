@@ -184,7 +184,10 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
         .iter()
         .any(|l| l.resource == LeaseResource::TempFanCurves));
 
-    // 6. P0-1 regression: reconnecting with the SAME sender `:1.99` must succeed (no permanent lockout).
+    // 6. R2-01 + P0-1 regression:
+    // - A departed D-Bus unique name (`:1.99`) is never reused by D-Bus and must be rejected.
+    // - A non-D-Bus session key (e.g. Named Pipe `pipe:reconn-99`) may reconnect after disconnect
+    //   without permanent lockout (monotonic generation watermark).
     let reconnect_req = ActionRequest {
         id: ActionId::new("core.profile.set_temp"),
         schema_version: CONTRACT_VERSION,
@@ -199,17 +202,35 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
             ttl_ms: None,
         }),
     };
-    let reconn_raw = backend.execute_action_json(
+    let stale_dbus_raw = backend.execute_action_json(
         &serde_json::to_string(&reconnect_req).unwrap(),
         ":1.99",
         Some(1000),
         PrivilegeLevel::Control,
         false,
     );
+    let stale_dbus_resp: ExecuteActionResponseDto = serde_json::from_str(&stale_dbus_raw).unwrap();
+    assert!(
+        matches!(
+            stale_dbus_resp.outcome,
+            ActionOutcome::Rejected(ref e)
+                if e.code == ucc_contracts::ActionErrorCode::ValidationError && !e.retryable
+        ),
+        "disconnected D-Bus unique name `:1.99` must be rejected with ValidationError: {:?}",
+        stale_dbus_resp.outcome
+    );
+    backend.on_client_disconnected("pipe:reconn-99");
+    let reconn_raw = backend.execute_action_json(
+        &serde_json::to_string(&reconnect_req).unwrap(),
+        "pipe:reconn-99",
+        Some(1000),
+        PrivilegeLevel::Control,
+        true,
+    );
     let reconn_resp: ExecuteActionResponseDto = serde_json::from_str(&reconn_raw).unwrap();
     assert!(
         matches!(reconn_resp.outcome, ActionOutcome::Applied { .. }),
-        "reconnecting client with reused session key must not be locked out: {:?}",
+        "reconnecting non-D-Bus client with reused session key must not be locked out: {:?}",
         reconn_resp.outcome
     );
 
@@ -5320,4 +5341,247 @@ fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_
         !backend.facade().needs_temp_fan_curves_reconcile(),
         "deferred post-CAS lease reconciliation must re-apply SessionBound TempFanCurves lease"
     );
+}
+
+#[test]
+fn r10_a2_002_legacy_fan_methods_blocked_by_temp_fan_curves_lease_and_unblocked_after_release() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    let lease_curves = r#"{"tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":85}],"tableGPU":[{"temp":40,"speed":35},{"temp":80,"speed":90}]}"#;
+    let acquire_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "fan_profiles_json": lease_curves }),
+        }),
+        lease: None,
+    };
+    let acq_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&acquire_req).unwrap(),
+        ":1.r10-fan",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    let lease_id = match acq_resp.outcome {
+        ActionOutcome::Applied { ref data, .. } => data["lease_id"]
+            .as_u64()
+            .expect("AcquireLease must return lease_id"),
+        other => panic!("expected Applied for TempFanCurves lease, got {other:?}"),
+    };
+    assert!(backend.has_temporary_fan_curves());
+
+    // While TempFanCurves lease is active, all 4 legacy D-Bus fan methods must be rejected.
+    let cpu_pts = r#"[{"temp":45,"speed":40},{"temp":85,"speed":95}]"#;
+    let gpu_pts = r#"[{"temp":45,"speed":45},{"temp":85,"speed":95}]"#;
+    let apply_json = r#"{"tableCPU":[{"temp":45,"speed":40},{"temp":85,"speed":95}]}"#;
+    assert!(
+        !backend.set_fan_profile_cpu(cpu_pts),
+        "SetFanProfileCPU must be rejected while TempFanCurves lease is active"
+    );
+    assert!(
+        !backend.set_fan_profile_dgpu(gpu_pts),
+        "SetFanProfileDGPU must be rejected while TempFanCurves lease is active"
+    );
+    assert!(
+        !backend.apply_fan_profiles(apply_json),
+        "ApplyFanProfiles must be rejected while TempFanCurves lease is active"
+    );
+    assert!(
+        !backend.revert_fan_profiles(),
+        "RevertFanProfiles must be rejected while TempFanCurves lease is active"
+    );
+    assert!(
+        backend.has_temporary_fan_curves(),
+        "TempFanCurves lease hardware state must remain intact after rejected legacy calls"
+    );
+
+    // Release the TempFanCurves lease.
+    let release_req = ActionRequest {
+        id: ActionId::new("core.lease.release"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }),
+        lease: None,
+    };
+    let rel_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&release_req).unwrap(),
+        ":1.r10-fan",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(rel_resp.outcome, ActionOutcome::Applied { .. }));
+    assert!(!backend.has_temporary_fan_curves());
+
+    // After ReleaseLease, all 4 legacy D-Bus fan methods must succeed again.
+    assert!(
+        backend.set_fan_profile_cpu(cpu_pts),
+        "SetFanProfileCPU must succeed after TempFanCurves lease is released"
+    );
+    assert!(backend.has_temporary_fan_curves());
+    assert!(
+        backend.set_fan_profile_dgpu(gpu_pts),
+        "SetFanProfileDGPU must succeed after TempFanCurves lease is released"
+    );
+    assert!(
+        backend.apply_fan_profiles(apply_json),
+        "ApplyFanProfiles must succeed after TempFanCurves lease is released"
+    );
+    assert!(
+        backend.revert_fan_profiles(),
+        "RevertFanProfiles must succeed after TempFanCurves lease is released"
+    );
+    assert!(!backend.has_temporary_fan_curves());
+}
+
+#[test]
+fn r2_01_execute_action_json_rejects_already_disconnected_dbus_sender() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    let dead_sender = ":1.r201-dead";
+    backend.on_dbus_client_disconnected(dead_sender);
+
+    // Late ExecuteActionJSON acquiring a SessionBound lease from an already-disconnected `:1.x`
+    // must be rejected immediately with non-retryable ValidationError before ActionExecutor runs.
+    let session_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("r2-01-dead-sender".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+            payload: json!({ "profile_id": "performance" }),
+        }),
+        lease: None,
+    };
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&session_req).unwrap(),
+        dead_sender,
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            resp.outcome,
+            ActionOutcome::Rejected(ref e)
+                if e.code == ucc_contracts::ActionErrorCode::ValidationError && !e.retryable
+        ),
+        "expected non-retryable ValidationError for already-disconnected D-Bus sender, got {:?}",
+        resp.outcome
+    );
+
+    let active: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.observer", Some(1000))).unwrap();
+    assert!(
+        active.leases.is_empty(),
+        "rejected disconnected sender must not create any active lease"
+    );
+}
+
+#[test]
+fn r10_a2_003_concurrent_charge_thresholds_preserve_start_less_than_end_invariant() {
+    use ucc_hardware::Sysfs as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = Arc::new(MockSysfs::new());
+    let bat = tmp.path().join("sys/class/power_supply/BAT0");
+    let start_path = bat.join("charge_control_start_threshold");
+    let end_path = bat.join("charge_control_end_threshold");
+    sysfs.set_file(bat.join("type"), "Battery\n");
+    sysfs.set_file(&start_path, "40\n");
+    sysfs.set_file(&end_path, "80\n");
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let lighting = Arc::new(MockLightingTransport::new());
+    let clock = Arc::new(MockClock::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "r10-a2-003-test".into(),
+            platform,
+            sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(clock),
+    );
+    backend.activate_hardware();
+
+    // Race SetChargeStartThreshold(70) against SetChargeEndThreshold(60) across multiple rounds.
+    // Both are individually valid against the initial (40, 80) state, so without serialization and
+    // under-lock peer re-read they could both succeed and leave start=70 >= end=60 in sysfs.
+    for _round in 0..20 {
+        sysfs.set_file(&start_path, "40\n");
+        sysfs.set_file(&end_path, "80\n");
+        assert!(backend.set_charge_start_threshold(40));
+        assert!(backend.set_charge_end_threshold(80));
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&backend);
+        let bar1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            bar1.wait();
+            b1.set_charge_start_threshold(70)
+        });
+        let b2 = Arc::clone(&backend);
+        let bar2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            bar2.wait();
+            b2.set_charge_end_threshold(60)
+        });
+
+        let ok_start = t1.join().expect("start thread");
+        let ok_end = t2.join().expect("end thread");
+        assert!(
+            !(ok_start && ok_end),
+            "concurrent SetChargeStartThreshold(70) and SetChargeEndThreshold(60) must not both succeed"
+        );
+        let final_start: i32 = sysfs
+            .read(&start_path)
+            .expect("read start")
+            .trim()
+            .parse()
+            .expect("parse start");
+        let final_end: i32 = sysfs
+            .read(&end_path)
+            .expect("read end")
+            .trim()
+            .parse()
+            .expect("parse end");
+        assert!(
+            final_start < final_end,
+            "sysfs invariant start < end violated: start={final_start}, end={final_end}"
+        );
+    }
 }

@@ -1222,55 +1222,21 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
-            .is_err()
-        {
-            return false;
-        }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
-            self.set_fan_profile_cpu_impl(points_json)
-        })
-        .unwrap_or(false)
+        self.run_legacy_fan_curves_mutation(|| self.set_fan_profile_cpu_impl(points_json))
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
-            .is_err()
-        {
-            return false;
-        }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
-            self.set_fan_profile_dgpu_impl(points_json)
-        })
-        .unwrap_or(false)
+        self.run_legacy_fan_curves_mutation(|| self.set_fan_profile_dgpu_impl(points_json))
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
-            .is_err()
-        {
-            return false;
-        }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
-            self.apply_fan_profiles_impl(fan_profiles_json)
+        self.run_legacy_fan_curves_mutation(|| {
+            self.apply_fan_profiles_legacy_impl(fan_profiles_json)
         })
-        .unwrap_or(false)
     }
 
     fn revert_fan_profiles(&self) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLock)
-            .is_err()
-        {
-            return false;
-        }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
-            self.revert_fan_profiles_impl()
-        })
-        .unwrap_or(false)
+        self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl())
     }
 
     fn has_temporary_fan_curves(&self) -> bool {
@@ -2112,8 +2078,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         // Keep range/sysfs validation and in-flight charging baseline snapshotting before the
-        // `|| ()` arbiter admission gate (and outside `commit_direct_charging_u8`), as required by
-        // `deep_02`, `m8_7_case_6`, and `in_flight_charging_baseline` tests.
+        // `|| ()` arbiter admission gate (as required by `deep_02`, `m8_7_case_6`, and
+        // `in_flight_charging_baseline` tests); `commit_direct_charging_u8` serializes threshold
+        // writes and re-validates `start < end` under `hw_reconcile_lock` (`R10-A2-003`).
         if self
             .run_arbited_write(
                 HardwareDomain::SysfsDevice,
@@ -2164,8 +2131,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         // Keep range/sysfs validation and in-flight charging baseline snapshotting before the
-        // `|| ()` arbiter admission gate (and outside `commit_direct_charging_u8`), as required by
-        // `deep_02`, `m8_7_case_6`, and `in_flight_charging_baseline` tests.
+        // `|| ()` arbiter admission gate (as required by `deep_02`, `m8_7_case_6`, and
+        // `in_flight_charging_baseline` tests); `commit_direct_charging_u8` serializes threshold
+        // writes and re-validates `start < end` under `hw_reconcile_lock` (`R10-A2-003`).
         if self
             .run_arbited_write(
                 HardwareDomain::SysfsDevice,
@@ -2953,20 +2921,29 @@ impl UccdBackend for LiveUccdBackend {
                     .retain(|(entry_id, _, _)| *entry_id != self.id);
             }
         }
-        let pre_registered_tracker = if !caller.is_empty() {
+        let (pre_registered_tracker, already_disconnected) = if !caller.is_empty() {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            let id = disconnected.next_in_flight_id;
-            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            disconnected.in_flight_session_calls.push((
-                id,
-                caller.to_string(),
-                std::sync::Arc::clone(&flag),
-            ));
-            drop(disconnected);
-            Some((flag, InFlightSessionCallGuard { backend: self, id }))
+            let already_disconnected =
+                caller.starts_with(':') && disconnected.seen.contains_key(caller);
+            if already_disconnected {
+                (None, true)
+            } else {
+                let id = disconnected.next_in_flight_id;
+                disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                disconnected.in_flight_session_calls.push((
+                    id,
+                    caller.to_string(),
+                    std::sync::Arc::clone(&flag),
+                ));
+                drop(disconnected);
+                (
+                    Some((flag, InFlightSessionCallGuard { backend: self, id })),
+                    false,
+                )
+            }
         } else {
-            None
+            (None, false)
         };
 
         let env = match self.facade.prepare_action_envelope(
@@ -3002,6 +2979,18 @@ impl UccdBackend for LiveUccdBackend {
                 })
             );
         let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
+        if acquires_session_bound && already_disconnected {
+            drop(pre_registered_tracker);
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("D-Bus caller '{caller}' has already disconnected"),
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
         let in_flight_disconnect_tracker = if acquires_session_bound {
             pre_registered_tracker
         } else {
@@ -3475,6 +3464,32 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Unified gate for legacy D-Bus fan curve mutations (`SetFanProfileCPU`, `SetFanProfileDGPU`,
+    /// `ApplyFanProfiles`, `RevertFanProfiles`): serializes under `fan_curves_io_lock` and rejects
+    /// while any `TempFanCurves` lease is active (`R10-A2-002`).
+    pub(super) fn run_legacy_fan_curves_mutation<F>(&self, op: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+        if self.has_active_temp_fan_curves_lease() {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            if self.has_active_temp_fan_curves_lease() {
+                return false;
+            }
+            op()
+        })
+        .unwrap_or(false)
+    }
+
     /// Atomically updates `power_policy` and `power_request_expiries` under `disconnected_senders`
     /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`).
     pub(super) fn register_power_request_with_sender_and_ttl(
@@ -3792,9 +3807,37 @@ impl LiveUccdBackend {
                     } => self.set_state_map(state_key, profile_id),
 
                     CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-                        self.apply_fan_profiles(fan_profiles_json)
+                        if self
+                            .check_mutation_gate(MutationGatePolicy::PreLock)
+                            .is_err()
+                        {
+                            false
+                        } else {
+                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                            self.run_arbited_write(
+                                HardwareDomain::Ec,
+                                ArbiterPriority::P2Interactive,
+                                || self.apply_fan_profiles_impl(fan_profiles_json),
+                            )
+                            .unwrap_or(false)
+                        }
                     }
-                    CoreCommand::RevertFanProfiles => self.revert_fan_profiles(),
+                    CoreCommand::RevertFanProfiles => {
+                        if self
+                            .check_mutation_gate(MutationGatePolicy::PreLock)
+                            .is_err()
+                        {
+                            false
+                        } else {
+                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                            self.run_arbited_write(
+                                HardwareDomain::Ec,
+                                ArbiterPriority::P2Interactive,
+                                || self.revert_fan_profiles_impl(),
+                            )
+                            .unwrap_or(false)
+                        }
+                    }
                     CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
                         self.set_nvidia_power_offset(*offset_watts)
                     }

@@ -897,8 +897,29 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         std::thread::sleep(Duration::from_millis(20));
         release.wait();
 
-        let _ = t1.join().unwrap();
-        let _ = t2.join().unwrap();
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "write hook must have paused profile A so profile B could supersede it"
+        );
+        assert!(
+            r1 || r2,
+            "at least one concurrent set_active_profile call must succeed"
+        );
+        let final_profile: Value =
+            serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        let final_id = final_profile["id"].as_str().unwrap();
+        if r2 && !r1 {
+            assert_eq!(final_id, prof_b.id);
+        } else if r1 && !r2 {
+            assert_eq!(final_id, prof_a.id);
+        } else {
+            assert!(
+                final_id == prof_a.id || final_id == prof_b.id,
+                "unexpected final active profile id: {final_id}"
+            );
+        }
     }
 }
 

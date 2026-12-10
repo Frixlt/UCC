@@ -1702,6 +1702,7 @@ impl LiveUccdBackend {
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
+            || self.has_active_temp_fan_curves_lease()
         {
             return false;
         }
@@ -1711,6 +1712,7 @@ impl LiveUccdBackend {
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
+        self.facade.clear_applied_temp_fan_lease();
         true
     }
 
@@ -1738,6 +1740,7 @@ impl LiveUccdBackend {
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
+            || self.has_active_temp_fan_curves_lease()
         {
             return false;
         }
@@ -1747,10 +1750,24 @@ impl LiveUccdBackend {
         *temp_curves = Some(curves.clone());
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
+        self.facade.clear_applied_temp_fan_lease();
         true
     }
 
     pub(super) fn apply_fan_profiles_impl(&self, fan_profiles_json: &str) -> bool {
+        self.apply_fan_profiles_impl_inner(fan_profiles_json, false, false)
+    }
+
+    pub(super) fn apply_fan_profiles_legacy_impl(&self, fan_profiles_json: &str) -> bool {
+        self.apply_fan_profiles_impl_inner(fan_profiles_json, true, true)
+    }
+
+    fn apply_fan_profiles_impl_inner(
+        &self,
+        fan_profiles_json: &str,
+        reject_if_leased: bool,
+        clear_applied_lease: bool,
+    ) -> bool {
         if self.facade.is_profile_journal_blocked()
             || self.facade.is_manual_thermal_override_blocked()
         {
@@ -1836,6 +1853,7 @@ impl LiveUccdBackend {
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
                 || self.facade.is_manual_thermal_override_blocked()
+                || (reject_if_leased && self.has_active_temp_fan_curves_lease())
             {
                 return false;
             }
@@ -1861,6 +1879,9 @@ impl LiveUccdBackend {
             *temp_guard = Some(curves.clone());
             self.lock_mutex(&self.fan_controller)
                 .apply_temporary_curves(curves);
+            if clear_applied_lease {
+                self.facade.clear_applied_temp_fan_lease();
+            }
 
             if let Some(fp) = resolved_named {
                 let updated = {
@@ -1888,6 +1909,14 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn revert_fan_profiles_impl(&self) -> bool {
+        self.revert_fan_profiles_impl_inner(false)
+    }
+
+    pub(super) fn revert_fan_profiles_legacy_impl(&self) -> bool {
+        self.revert_fan_profiles_impl_inner(true)
+    }
+
+    fn revert_fan_profiles_impl_inner(&self, reject_if_leased: bool) -> bool {
         if self.facade.is_profile_journal_blocked() {
             return false;
         }
@@ -1900,6 +1929,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
+                || (reject_if_leased && self.has_active_temp_fan_curves_lease())
             {
                 return false;
             }

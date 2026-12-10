@@ -693,6 +693,7 @@ pub struct LiveUccdBackend {
     pub(super) in_flight_dynamic_boost_baselines: Mutex<Vec<(u64, u8)>>,
     pub(super) latest_committed_profile: Mutex<Option<CommittedProfileRecord>>,
     pub(super) hw_reconcile_lock: Mutex<()>,
+    pub(super) fan_curves_io_lock: Mutex<()>,
     reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
     pub(super) disconnected_senders: Mutex<DisconnectedSendersState>,
@@ -1078,6 +1079,7 @@ impl LiveUccdBackend {
             in_flight_dynamic_boost_baselines: Mutex::new(Vec::new()),
             latest_committed_profile: Mutex::new(None),
             hw_reconcile_lock: Mutex::new(()),
+            fan_curves_io_lock: Mutex::new(()),
             reconcile_backoff: Mutex::new(None),
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
             disconnected_senders: Mutex::new(DisconnectedSendersState::default()),
@@ -2406,10 +2408,10 @@ impl LiveUccdBackend {
                 self.prime_read_only();
             }
             if !should_abort() {
-                self.set_activation_pending(false);
                 self.facade.mark_running(
                     self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
                 );
+                self.set_activation_pending(false);
             }
             return;
         }
@@ -2534,7 +2536,6 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
-            self.set_activation_pending(false);
             let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
             if start_degraded {
                 self.mark_startup_degraded(true);
@@ -2547,6 +2548,7 @@ impl LiveUccdBackend {
             {
                 self.mark_startup_degraded(false);
             }
+            self.set_activation_pending(false);
         }
         tracing::info!(
             prime_ms,
@@ -2666,6 +2668,38 @@ impl LiveUccdBackend {
         self.reconcile_temp_fan_curves_leases();
     }
 
+    /// Returns `true` when any `TempFanCurves` lease is currently active.
+    pub(super) fn has_active_temp_fan_curves_lease(&self) -> bool {
+        let now_ns = self.facade.clock().awake_now().as_nanos();
+        let now_boot = self.facade.clock().boot_now();
+        self.facade
+            .lease_manager()
+            .effective_lease_dual(
+                &ucc_contracts::LeaseResource::TempFanCurves,
+                now_ns,
+                now_boot,
+            )
+            .is_some()
+    }
+
+    /// Creates the parent directory of `tx_journal` atomically with mode `0o700` on Unix (`R3-P3-01`).
+    pub(super) fn ensure_tx_journal_parent_dir(&self) -> std::io::Result<()> {
+        let Some(parent) = self.tx_journal.path().parent() else {
+            return Ok(());
+        };
+        if parent.exists() {
+            return Ok(());
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)
+    }
+
     /// Reconciles `TempFanCurves` leases (applying the next winning lease or reverting hardware
     /// fan curves when leases expire or are revoked on disconnect/power-state change).
     pub fn reconcile_temp_fan_curves_leases(&self) {
@@ -2695,6 +2729,7 @@ impl LiveUccdBackend {
                 let res = match envelope.req {
                     M16HardwareDispatchReq::DomainCommand(cmd) => match cmd.as_ref() {
                         ucc_contracts::CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
                             let applied = self
                                 .run_arbited_write(
                                     ucc_daemon_core::HardwareDomain::Ec,
@@ -2712,6 +2747,7 @@ impl LiveUccdBackend {
                             }
                         }
                         ucc_contracts::CoreCommand::RevertFanProfiles => {
+                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
                             let reverted = self
                                 .run_arbited_write(
                                     ucc_daemon_core::HardwareDomain::Ec,

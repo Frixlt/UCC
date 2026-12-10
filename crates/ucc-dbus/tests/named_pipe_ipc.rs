@@ -1173,3 +1173,240 @@ fn win32_named_pipe_overlapped_shutdown_unblocks_under_100ms() {
         elapsed
     );
 }
+
+#[test]
+fn r1_02_validate_local_pipe_path_rejects_nul_traversal_and_unc() {
+    use ucc_dbus::named_pipe::validate_local_pipe_path;
+
+    assert!(validate_local_pipe_path(WINDOWS_NAMED_PIPE_PATH).is_ok());
+    assert!(validate_local_pipe_path(r"\\.\pipe\ucc-rusted-test-42").is_ok());
+
+    for invalid in [
+        "\\\\.\\pipe\\ucc\0rusted",
+        r"\\.\pipe\..",
+        r"\\.\pipe\..\other",
+        r"\\.\pipe\foo..bar",
+        r"\\.\pipe\.",
+        r"\\.\pipe\",
+        r"\\.\pipe\sub\name",
+        r"\\.\pipe\sub/name",
+        r"\\server\pipe\ucc-rusted",
+        r"\\127.0.0.1\pipe\ucc-rusted",
+        r"\\?\pipe\ucc-rusted",
+        "ucc-rusted",
+    ] {
+        let err = validate_local_pipe_path(invalid)
+            .expect_err(&format!("invalid pipe path '{invalid:?}' must be rejected"));
+        assert!(
+            matches!(err, ucc_dbus::NamedPipeError::Io(_)),
+            "expected Io error for '{invalid:?}', got {err:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn r1_02_win32_transport_new_rejects_invalid_pipe_paths() {
+    use ucc_dbus::{NamedPipeError, Win32NamedPipeTransport};
+
+    for invalid in [
+        "\\\\.\\pipe\\ucc\0rusted",
+        r"\\.\pipe\..\evil",
+        r"\\remote-host\pipe\ucc-rusted",
+    ] {
+        let res = Win32NamedPipeTransport::new(invalid, WINDOWS_PIPE_SDDL);
+        assert!(
+            matches!(res, Err(NamedPipeError::Io(_))),
+            "Win32NamedPipeTransport::new must reject invalid path '{invalid:?}'"
+        );
+    }
+}
+
+#[test]
+fn r10_a2_001_rejects_multi_frame_message_and_enforces_integrity_and_session_policy() {
+    use ucc_dbus::named_pipe::{
+        parse_single_message_frame, validate_windows_client_security_context,
+        NO_ACTIVE_CONSOLE_SESSION_ID, SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID,
+        SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID,
+        SECURITY_MANDATORY_UNTRUSTED_RID,
+    };
+    use ucc_dbus::NamedPipeError;
+
+    // Single message framing: valid single frames pass; multi-frame packed messages are rejected.
+    assert_eq!(
+        parse_single_message_frame(b"{\"id\":1}\n", MAX_IPC_FRAME_BYTES).unwrap(),
+        "{\"id\":1}"
+    );
+    assert_eq!(
+        parse_single_message_frame(b"{\"id\":1}\r\n", MAX_IPC_FRAME_BYTES).unwrap(),
+        "{\"id\":1}"
+    );
+    assert!(matches!(
+        parse_single_message_frame(b"{\"id\":1}\n{\"id\":2}\n", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(ref msg)) if msg.contains("multiple frames")
+    ));
+    assert!(matches!(
+        parse_single_message_frame(b"{\"id\":1}\n\n", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(ref msg)) if msg.contains("multiple frames")
+    ));
+    assert!(matches!(
+        parse_single_message_frame(b"", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(_))
+    ));
+
+    // NamedPipeServer closes connection when a single pipe message packs >1 frame.
+    let f1 = encode_frame(&IpcRequest {
+        id: 1,
+        method: "GetDeviceName".to_string(),
+        params: json!({}),
+    })
+    .unwrap();
+    let f2 = encode_frame(&IpcRequest {
+        id: 2,
+        method: "UccdVersion".to_string(),
+        params: json!({}),
+    })
+    .unwrap();
+    let packed_two_frames = format!("{f1}{f2}");
+    let (mut conn, out) = ucc_dbus::MockNamedPipeConnection::new(
+        CallerIdentity::interactive("IU:sid:S-1-5-21-1:pid:10:conn:1"),
+        vec![packed_two_frames],
+    );
+    let server = NamedPipeServer::new(
+        MockNamedPipeTransport::default_secure(),
+        Arc::new(DefaultUccdBackend::new()),
+    );
+    let err = server
+        .serve_connection(&mut conn)
+        .expect_err("multi-frame pipe message must terminate connection");
+    assert!(matches!(
+        err,
+        NamedPipeError::InvalidFrame(ref msg) if msg.contains("multiple frames")
+    ));
+    assert!(out.lock().unwrap().is_empty());
+
+    // TokenIntegrityLevel & TokenSessionId policy checks:
+    // 1. Below Medium IL is always rejected (Untrusted / Low).
+    for low_il in [SECURITY_MANDATORY_UNTRUSTED_RID, SECURITY_MANDATORY_LOW_RID] {
+        assert!(
+            validate_windows_client_security_context(false, false, true, low_il, 1, 1).is_err()
+        );
+        assert!(validate_windows_client_security_context(false, true, true, low_il, 1, 1).is_err());
+        assert!(
+            validate_windows_client_security_context(true, false, false, low_il, 0, 1).is_err()
+        );
+    }
+
+    // 2. Privileged SY / BA require >= High IL (or SYSTEM) and are exempt from console session match.
+    assert_eq!(
+        validate_windows_client_security_context(
+            true,
+            false,
+            false,
+            SECURITY_MANDATORY_SYSTEM_RID,
+            0,
+            NO_ACTIVE_CONSOLE_SESSION_ID
+        )
+        .unwrap(),
+        ("SY", true)
+    );
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            false,
+            SECURITY_MANDATORY_HIGH_RID,
+            2,
+            1
+        )
+        .unwrap(),
+        ("BA", true)
+    );
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            false,
+            SECURITY_MANDATORY_HIGH_RID,
+            2,
+            NO_ACTIVE_CONSOLE_SESSION_ID
+        )
+        .unwrap(),
+        ("BA", true)
+    );
+
+    // 3. Medium-IL BA token is NOT privileged: rejected without IU, or downgraded to IU on active console.
+    assert!(validate_windows_client_security_context(
+        false,
+        true,
+        false,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        1,
+        1
+    )
+    .is_err());
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            true,
+            SECURITY_MANDATORY_MEDIUM_RID,
+            1,
+            1
+        )
+        .unwrap(),
+        ("IU", false)
+    );
+
+    // 4. IU requires >= Medium IL AND exact active console session match (rejecting 0xFFFFFFFF or foreign session).
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            false,
+            true,
+            SECURITY_MANDATORY_MEDIUM_RID,
+            1,
+            1
+        )
+        .unwrap(),
+        ("IU", false)
+    );
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        1,
+        NO_ACTIVE_CONSOLE_SESSION_ID
+    )
+    .is_err());
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        2,
+        1
+    )
+    .is_err());
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        NO_ACTIVE_CONSOLE_SESSION_ID,
+        1
+    )
+    .is_err());
+
+    // 5. Non-SY/BA/IU token is rejected even with High IL and matching console session.
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        false,
+        SECURITY_MANDATORY_HIGH_RID,
+        1,
+        1
+    )
+    .is_err());
+}

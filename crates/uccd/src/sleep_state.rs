@@ -31,6 +31,103 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_SLEEP_STATE_PATH: &str = "/run/ucc/sleep-state.json";
 const MAX_SLEEP_SNAPSHOT_BYTES: u64 = 4096;
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns the platform-appropriate default sleep snapshot path.
+///
+/// Uses [`DEFAULT_SLEEP_STATE_PATH`] (`/run/ucc/sleep-state.json`) on Unix and
+/// `%ProgramData%\ucc\sleep-state.json` on Windows.
+pub fn default_sleep_state_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("ucc").join("sleep-state.json")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_SLEEP_STATE_PATH)
+    }
+}
+
+#[cfg(not(unix))]
+fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(not(unix))]
+fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<PathBuf>, String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
+    if dir.as_os_str().is_empty() {
+        return Ok(Some(dir.to_path_buf()));
+    }
+    if create_dir {
+        fs::create_dir_all(dir)
+            .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if !create_dir && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
+    };
+    if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+        return Err("Unsafe sleep snapshot directory".to_string());
+    }
+    Ok(Some(dir.to_path_buf()))
+}
+
+#[cfg(not(unix))]
+fn open_non_unix_nofollow_read(path: &Path) -> Result<Option<File>, String> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot stat sleep snapshot".to_string()),
+    };
+    if is_reparse_point_or_symlink(&lmeta) || !lmeta.file_type().is_file() {
+        return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot open sleep snapshot".to_string()),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| "Cannot stat sleep snapshot".to_string())?;
+    if is_reparse_point_or_symlink(&meta)
+        || !meta.is_file()
+        || meta.len() > MAX_SLEEP_SNAPSHOT_BYTES
+    {
+        return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+    }
+    Ok(Some(file))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SleepState {
@@ -73,7 +170,7 @@ pub struct SleepStateStore {
 
 impl Default for SleepStateStore {
     fn default() -> Self {
-        Self::new(DEFAULT_SLEEP_STATE_PATH, 0)
+        Self::new(default_sleep_state_path(), 0)
     }
 }
 
@@ -163,25 +260,12 @@ impl SleepStateStore {
 
     #[cfg(not(unix))]
     fn load_with_dir_create(&self, create_dir: bool) -> Result<Option<SleepState>, String> {
-        if create_dir {
-            if let Some(dir) = self.path.parent() {
-                if !dir.as_os_str().is_empty() {
-                    fs::create_dir_all(dir)
-                        .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
-                }
-            }
-        }
-        let file = match File::open(&self.path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("Cannot open sleep snapshot".to_string()),
+        let Some(_) = verify_non_unix_parent_dir(&self.path, create_dir)? else {
+            return Ok(None);
         };
-        let meta = file
-            .metadata()
-            .map_err(|_| "Cannot stat sleep snapshot".to_string())?;
-        if !meta.is_file() || meta.len() > MAX_SLEEP_SNAPSHOT_BYTES {
-            return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
-        }
+        let Some(file) = open_non_unix_nofollow_read(&self.path)? else {
+            return Ok(None);
+        };
         Self::decode_snapshot(file).map(Some)
     }
 
@@ -260,14 +344,9 @@ impl SleepStateStore {
         if !SleepState::valid_mode(&state.manual_mode) {
             return Err("Invalid manual power mode".to_string());
         }
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)
-                .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
-        }
+        let dir = verify_non_unix_parent_dir(&self.path, true)?
+            .ok_or_else(|| "Cannot open sleep snapshot directory".to_string())?;
+        let _ = open_non_unix_nofollow_read(&self.path)?;
 
         let payload = SleepStatePayload {
             version: 1,
@@ -289,12 +368,27 @@ impl SleepStateStore {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
             {
-                Ok(file) => break (candidate, file),
+                use std::os::windows::fs::OpenOptionsExt as _;
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    let meta = file
+                        .metadata()
+                        .map_err(|_| "Cannot stat private sleep snapshot".to_string())?;
+                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(
+                            "Unsafe sleep snapshot ownership, permissions or size".to_string()
+                        );
+                    }
+                    break (candidate, file);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Err("Cannot create private sleep snapshot".to_string()),
             }
@@ -335,6 +429,18 @@ impl SleepStateStore {
 
     #[cfg(not(unix))]
     pub fn clear(&self) -> Result<(), String> {
+        let Some(_) = verify_non_unix_parent_dir(&self.path, false)? else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                if is_reparse_point_or_symlink(&meta) || !meta.file_type().is_file() {
+                    return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("Cannot stat sleep snapshot".to_string()),
+        }
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

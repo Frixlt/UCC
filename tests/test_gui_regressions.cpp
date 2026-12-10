@@ -1624,22 +1624,25 @@ private slots:
 
     int completedDirect = 0;
     int validJsonReplies = 0;
+    int completedBatches = 0;
+    bool trailingDone = false;
+    QObject scope;
+
     constexpr int kDirectCalls = 18;
     for (int i = 0; i < kDirectCalls; ++i) {
       const QString method = (i % 2 == 0)
           ? QStringLiteral("GetAvailableGovernors")
           : QStringLiteral("GetAvailableEPPs");
-      ucc::readUccdAsync(this, method, {}, [&completedDirect, &validJsonReplies](std::optional<QVariant> val) {
+      ucc::readUccdAsync(&scope, method, {}, [&completedDirect, &validJsonReplies](std::optional<QVariant> val) {
         ++completedDirect;
         if (val && QJsonDocument::fromJson(val->toString().toUtf8()).isArray())
           ++validJsonReplies;
       });
     }
 
-    int completedBatches = 0;
     for (int b = 0; b < 2; ++b) {
       ucc::readUccdBatch(
-          this,
+          &scope,
           {QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs"),
            QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs")},
           [&completedBatches](const QVariantMap &values) {
@@ -1650,15 +1653,14 @@ private slots:
 
     // Queue reads on a short-lived consumer and delete it immediately to ensure
     // mid-flight and queued slot releases never stall the global scheduler.
-    auto *ephemeral = new QObject(this);
+    auto *ephemeral = new QObject(&scope);
     for (int j = 0; j < 4; ++j) {
       ucc::readUccdAsync(ephemeral, QStringLiteral("GetAvailableGovernors"), {}, [](std::optional<QVariant>) {});
     }
     delete ephemeral;
 
     // Issue one more read after ephemeral deletion to prove slots were cleanly freed.
-    bool trailingDone = false;
-    ucc::readUccdAsync(this, QStringLiteral("GetAvailableEPPs"), {}, [&trailingDone](std::optional<QVariant> val) {
+    ucc::readUccdAsync(&scope, QStringLiteral("GetAvailableEPPs"), {}, [&trailingDone](std::optional<QVariant> val) {
       trailingDone = val.has_value();
     });
 
@@ -1675,40 +1677,44 @@ private slots:
   void testAsyncReadCancelQueuedOverflowAndBatchGenerationFence() {
     control(QStringLiteral("TestReadDelayMs"), {80});
 
+    int inFlightCompleted = 0;
+    int queuedNulloptCount = 0;
+    int queuedTotalCount = 0;
+    int ephemeralFired = 0;
+    int batchCompletions = 0;
+    int batchValuesSize = -1;
+    int overflowNullopt = 0;
+    int overflowCompleted = 0;
+    QObject scope;
+
     // 1. Saturate in-flight slots, enqueue extra direct reads + an ephemeral consumer +
     //    a multi-method batch, then cancelQueued(). Verify queued (non-reentrant) nullopt
     //    delivery, QPointer consumer cleanup, and single generation-fenced batch completion.
     constexpr int kSaturateCalls = static_cast<int>(ucc::detail::kMaxGlobalAsyncReadsInFlight);
-    int inFlightCompleted = 0;
     for (int i = 0; i < kSaturateCalls; ++i) {
-      ucc::readUccdAsync(this, QStringLiteral("GetAvailableGovernors"), {},
+      ucc::readUccdAsync(&scope, QStringLiteral("GetAvailableGovernors"), {},
                          [&inFlightCompleted](std::optional<QVariant>) { ++inFlightCompleted; });
     }
 
-    int queuedNulloptCount = 0;
-    int queuedTotalCount = 0;
     constexpr int kQueuedDirect = 4;
     for (int i = 0; i < kQueuedDirect; ++i) {
-      ucc::readUccdAsync(this, QStringLiteral("GetAvailableEPPs"), {},
+      ucc::readUccdAsync(&scope, QStringLiteral("GetAvailableEPPs"), {},
                          [&queuedNulloptCount, &queuedTotalCount](std::optional<QVariant> val) {
                            ++queuedTotalCount;
                            if (!val.has_value()) ++queuedNulloptCount;
                          });
     }
 
-    auto *ephemeral = new QObject(this);
-    int ephemeralFired = 0;
+    auto *ephemeral = new QObject(&scope);
     ucc::readUccdAsync(ephemeral, QStringLiteral("GetAvailableEPPs"), {},
                        [&ephemeralFired](std::optional<QVariant>) { ++ephemeralFired; });
 
-    int batchCompletions = 0;
-    int batchValuesSize = -1;
     QStringList batchMethods;
     for (int i = 0; i < 10; ++i) {
       batchMethods.append((i % 2 == 0) ? QStringLiteral("GetAvailableGovernors")
                                        : QStringLiteral("GetAvailableEPPs"));
     }
-    ucc::readUccdBatch(this, batchMethods,
+    ucc::readUccdBatch(&scope, batchMethods,
                        [&batchCompletions, &batchValuesSize](const QVariantMap &values) {
                          ++batchCompletions;
                          batchValuesSize = values.size();
@@ -1738,10 +1744,8 @@ private slots:
         static_cast<int>(ucc::detail::kMaxGlobalAsyncReadsInFlight +
                          ucc::detail::kMaxQueuedAsyncReads) +
         kOverflowExtra;
-    int overflowNullopt = 0;
-    int overflowCompleted = 0;
     for (int i = 0; i < kTotalOverflowCalls; ++i) {
-      ucc::readUccdAsync(this, QStringLiteral("GetAvailableGovernors"), {},
+      ucc::readUccdAsync(&scope, QStringLiteral("GetAvailableGovernors"), {},
                          [&overflowNullopt, &overflowCompleted](std::optional<QVariant> val) {
                            ++overflowCompleted;
                            if (!val.has_value()) ++overflowNullopt;

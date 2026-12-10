@@ -23,7 +23,8 @@ mod common;
 
 use clap::Parser;
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon,
+    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
+    PrivateDbusDaemon,
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use ucc_cli::cli::{Cli, ImportArgs};
+#[cfg(unix)]
 use ucc_cli::client::CliClient;
 use ucc_cli::commands::lifecycle::run_import;
 use ucc_dbus::DBUS_PATH;
@@ -739,26 +741,15 @@ async fn keyboard_status_text_table_and_profile_error_paths() {
 // 5. client.rs direct snapshot fallback coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_cooler_and_charging_snapshot_nonfatal_error_fallbacks() {
     let bus = PrivateDbusDaemon::spawn();
     let (svc, state, _conn) = start_mock_daemon(&bus, "client").await;
 
-    let prev_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    let prev_svc = std::env::var("UCCD_DBUS_SERVICE").ok();
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address);
-    std::env::set_var("UCCD_DBUS_SERVICE", &svc);
-    let client = CliClient::connect_with_json(true)
+    let client = CliClient::connect_with_bus_and_service(&bus.address, &svc, true)
         .await
         .expect("connect CliClient");
-    match prev_addr {
-        Some(v) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v),
-        None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
-    }
-    match prev_svc {
-        Some(v) => std::env::set_var("UCCD_DBUS_SERVICE", v),
-        None => std::env::remove_var("UCCD_DBUS_SERVICE"),
-    }
 
     // 1. try_get_water_cooler_metrics: non-fatal Failed on GetWaterCoolerConnected falls back to false (client.rs:1191-1192).
     state.set_error("GetWaterCoolerConnected", MockErr::Failed("hw absent"));
@@ -856,25 +847,27 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         ]);
 
         let entered = state.set_profile_entered.notified();
-        let child = cli_command_on_bus(&bus.address, &svc)
-            .args([
-                "run",
-                "--profile",
-                "__ucc_default_performance__",
-                "--",
-                "sleep",
-                "10",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ucc-cli run");
+        let child = ChildGuard(
+            cli_command_on_bus(&bus.address, &svc)
+                .args([
+                    "run",
+                    "--profile",
+                    "__ucc_default_performance__",
+                    "--",
+                    "sleep",
+                    "10",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn ucc-cli run"),
+        );
 
         // Wait until ucc-cli is inside SetActiveProfile (before spawning child command), then send SIGTERM.
         tokio::time::timeout(Duration::from_secs(3), entered)
             .await
             .expect("SetActiveProfile should be called");
-        let pid = child.id().to_string();
+        let pid = child.0.id().to_string();
         let _ = std::process::Command::new("/bin/kill")
             .args(["-s", "TERM", &pid])
             .status();
@@ -914,14 +907,16 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     // Child traps SIGTERM, creates ready_file, and sleeps; ucc-cli forwards SIGTERM, waits 5s,
     // and escalates to child.start_kill() (lifecycle.rs:1044-1045).
     let script = format!("trap '' TERM; touch '{}'; sleep 30", ready_file.display());
-    let child = cli_command_on_bus(&bus.address, &svc)
-        .args(["run", "--", "sh", "-c", &script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ucc-cli run");
+    let child = ChildGuard(
+        cli_command_on_bus(&bus.address, &svc)
+            .args(["run", "--", "sh", "-c", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ucc-cli run"),
+    );
 
-    for _ in 0..100 {
+    for _ in 0..150 {
         if ready_file.exists() {
             break;
         }
@@ -929,7 +924,7 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     }
     assert!(ready_file.exists(), "wrapped child did not become ready");
 
-    let pid = child.id().to_string();
+    let pid = child.0.id().to_string();
     let _ = std::process::Command::new("/bin/kill")
         .args(["-s", "TERM", &pid])
         .status();

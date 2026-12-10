@@ -375,6 +375,9 @@ struct HookPlatformBackend {
     charging_profiles_avail: Mutex<Vec<String>>,
     charging_profile_cur: Mutex<Option<String>>,
     fan_boost_mode: Mutex<SimpleFailMode>,
+    fan_boost_calls: AtomicUsize,
+    perf_profile_calls: AtomicUsize,
+    win_lock_calls: AtomicUsize,
     mode_enable_mode: Mutex<SimpleFailMode>,
     webcam_mode: Mutex<SimpleFailMode>,
     webcam_calls: AtomicUsize,
@@ -397,6 +400,9 @@ impl HookPlatformBackend {
             charging_profiles_avail: Mutex::new(Vec::new()),
             charging_profile_cur: Mutex::new(None),
             fan_boost_mode: Mutex::new(SimpleFailMode::Normal),
+            fan_boost_calls: AtomicUsize::new(0),
+            perf_profile_calls: AtomicUsize::new(0),
+            win_lock_calls: AtomicUsize::new(0),
             mode_enable_mode: Mutex::new(SimpleFailMode::Normal),
             webcam_mode: Mutex::new(SimpleFailMode::Normal),
             webcam_calls: AtomicUsize::new(0),
@@ -460,6 +466,7 @@ impl PlatformBackend for HookPlatformBackend {
         self.inner.read_perf_profile()
     }
     fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+        self.perf_profile_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(hook) = self.on_set_perf_profile.lock().unwrap().take() {
             hook();
         }
@@ -563,6 +570,7 @@ impl PlatformBackend for HookPlatformBackend {
         }
     }
     fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.fan_boost_calls.fetch_add(1, Ordering::SeqCst);
         match *self.fan_boost_mode.lock().unwrap() {
             SimpleFailMode::Normal | SimpleFailMode::FailAfterFirst => {
                 self.inner.set_fan_boost(enabled)
@@ -578,6 +586,7 @@ impl PlatformBackend for HookPlatformBackend {
         self.inner.read_win_lock()
     }
     fn set_win_lock(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.win_lock_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.set_win_lock(enabled)
     }
     fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
@@ -674,21 +683,61 @@ fn backend_mode_button_and_wmi_hotkey_gating_and_fan_boost_fallback() {
     seed_platform_defaults(&inner_platform);
     let hook_platform = Arc::new(HookPlatformBackend::new(inner_platform));
     let backend = build_backend_with(tmp.path(), hook_platform.clone(), sysfs, build_lighting());
+    let active_profile_id = |b: &LiveUccdBackend| -> String {
+        let v: Value = serde_json::from_str(&b.get_active_profile_json()).unwrap();
+        v["id"].as_str().unwrap().to_string()
+    };
 
-    // 1. Before activate_hardware: toggle_custom_max hits outer mutation gate early return.
+    // 1. Before activate_hardware: normal fan boost toggles EC directly without switching profile.
+    let pre_activation_profile = active_profile_id(&backend);
     backend.handle_mode_button_action("toggle_custom_max", None);
+    assert!(!backend.was_hardware_activated());
+    assert_eq!(hook_platform.fan_boost_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hook_platform.perf_profile_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(hook_platform.win_lock_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(active_profile_id(&backend), pre_activation_profile);
 
     backend.activate_hardware();
+    assert!(backend.was_hardware_activated());
+    let office_id = default_office_profile().id;
+    assert!(backend.set_active_profile(&office_id));
+    let baseline_profile = active_profile_id(&backend);
+    assert_eq!(baseline_profile, office_id);
 
     // 2. Fan boost Unsupported -> falls through to high-performance profile toggle (and toggle back).
     *hook_platform.fan_boost_mode.lock().unwrap() = SimpleFailMode::Unsupported;
+    let fan_boost_before = hook_platform.fan_boost_calls.load(Ordering::SeqCst);
     backend.handle_mode_button_action("toggle_custom_max", None);
+    assert_eq!(
+        hook_platform.fan_boost_calls.load(Ordering::SeqCst),
+        fan_boost_before + 1
+    );
+    let fallback_profile = active_profile_id(&backend);
+    assert_ne!(
+        fallback_profile, baseline_profile,
+        "fan boost Unsupported must fall back to high-performance profile"
+    );
+
     backend.handle_mode_button_action("toggle_custom_max", None);
+    assert_eq!(
+        hook_platform.fan_boost_calls.load(Ordering::SeqCst),
+        fan_boost_before + 2
+    );
+    assert_eq!(
+        active_profile_id(&backend),
+        baseline_profile,
+        "second toggle_custom_max must restore baseline profile"
+    );
     *hook_platform.fan_boost_mode.lock().unwrap() = SimpleFailMode::Normal;
 
     // 3. Suspending: hits inner hw_reconcile_lock guards on toggle_custom_max, fn_f2 revert,
-    //    and toggle_win_lock.
+    //    and toggle_win_lock (0 new hardware writes allowed while suspending).
     backend.mark_suspending_immediate();
+    let fan_boost_at_suspend = hook_platform.fan_boost_calls.load(Ordering::SeqCst);
+    let perf_at_suspend = hook_platform.perf_profile_calls.load(Ordering::SeqCst);
+    let win_lock_at_suspend = hook_platform.win_lock_calls.load(Ordering::SeqCst);
+    let profile_at_suspend = active_profile_id(&backend);
+
     backend.handle_mode_button_action("toggle_custom_max", None);
     let dummy_evt = UwccWmiEvent {
         code: 0x00B0,
@@ -697,6 +746,27 @@ fn backend_mode_button_and_wmi_hotkey_gating_and_fan_boost_fallback() {
     };
     backend.handle_wmi_hotkey_action("fn_f2", "cycle_profiles", dummy_evt, None);
     backend.handle_wmi_hotkey_action("mode_button", "toggle_win_lock", dummy_evt, None);
+
+    assert_eq!(
+        hook_platform.fan_boost_calls.load(Ordering::SeqCst),
+        fan_boost_at_suspend,
+        "no fan_boost writes allowed while suspending"
+    );
+    assert_eq!(
+        hook_platform.perf_profile_calls.load(Ordering::SeqCst),
+        perf_at_suspend,
+        "no perf_profile writes allowed while suspending"
+    );
+    assert_eq!(
+        hook_platform.win_lock_calls.load(Ordering::SeqCst),
+        win_lock_at_suspend,
+        "no win_lock writes allowed while suspending"
+    );
+    assert_eq!(
+        active_profile_id(&backend),
+        profile_at_suspend,
+        "active profile must remain unchanged while suspending"
+    );
 }
 
 #[test]

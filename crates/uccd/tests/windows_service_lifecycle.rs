@@ -709,3 +709,168 @@ fn r3_3_power_status_burst_cannot_evict_resume_from_p0_fence() {
     lifecycle.detach_backend();
     backend.shutdown();
 }
+
+#[test]
+fn r9_01_windows_service_power_status_change_reconciles_ac_and_battery_profiles() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ucc_config::{
+        create_default_settings, default_high_performance_profile, default_office_profile,
+        ConfigManager,
+    };
+    use ucc_dbus::UccdBackend;
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(
+        tmp.path()
+            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+        "3200000",
+    );
+    sysfs.set_file(tmp.path().join("sys/devices/system/cpu/present"), "0-1");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+    sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/type"),
+        "Battery",
+    );
+    sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/status"),
+        "Full",
+    );
+
+    let mut ac_profile = default_high_performance_profile();
+    ac_profile.id = "win-ac-profile".into();
+    ac_profile.odm_profile_name = None;
+    ac_profile.odm_power_limits.clear();
+
+    let mut bat_profile = default_office_profile();
+    bat_profile.id = "win-bat-profile".into();
+    bat_profile.odm_profile_name = None;
+    bat_profile.odm_power_limits.clear();
+
+    let mut settings = create_default_settings();
+    settings.profiles.insert(ac_profile.id.clone(), ac_profile);
+    settings
+        .profiles
+        .insert(bat_profile.id.clone(), bat_profile);
+    settings.set_active_profile_for_mode("power_ac", "win-ac-profile");
+    settings.set_active_profile_for_mode("power_bat", "win-bat-profile");
+    ConfigManager::with_custom_path(tmp.path().join("settings.json"))
+        .save(&settings)
+        .unwrap();
+
+    let caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Mock,
+        device: DeviceCapabilities {
+            vendor: DeviceVendor::Uniwill,
+            number_of_fans: 2,
+            ..Default::default()
+        },
+        tdp_channels: 0,
+        perf_profiles_available: 0,
+    };
+    let platform = Arc::new(MockPlatformBackend::new(caps));
+    platform.set_fan_temp(0, 55);
+    platform.set_fan_temp(1, 50);
+
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "Test WinSvc R9-01".into(),
+        platform,
+        sysfs: sysfs.clone(),
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    let active_profile_id = || -> Option<String> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&backend.get_active_profile_json()).ok()?;
+        parsed.get("id")?.as_str().map(ToString::to_string)
+    };
+    assert_eq!(
+        active_profile_id().as_deref(),
+        Some("win-ac-profile"),
+        "initial AC activation must select win-ac-profile"
+    );
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lifecycle.begin_start().unwrap();
+    lifecycle.mark_running().unwrap();
+    lifecycle.attach_backend(Arc::clone(&backend));
+
+    let wait_for_profile = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if active_profile_id().as_deref() == Some(expected) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    // Switch to battery and dispatch Windows SCM PowerStatusChange without any Unix power worker.
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "0");
+    sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/status"),
+        "Discharging",
+    );
+    assert_eq!(
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(
+                PowerEventKind::PowerStatusChange
+            ))
+            .unwrap(),
+        ServiceState::Running
+    );
+    assert!(
+        wait_for_profile("win-bat-profile"),
+        "PowerStatusChange must reconcile battery state and switch to win-bat-profile (got {:?})",
+        active_profile_id()
+    );
+
+    // Switch back to AC and verify PowerStatusChange reconciles back to win-ac-profile.
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+    sysfs.set_file(
+        tmp.path().join("sys/class/power_supply/BAT0/status"),
+        "Charging",
+    );
+    assert_eq!(
+        lifecycle
+            .handle_control(ServiceControl::PowerEvent(
+                PowerEventKind::PowerStatusChange
+            ))
+            .unwrap(),
+        ServiceState::Running
+    );
+    assert!(
+        wait_for_profile("win-ac-profile"),
+        "PowerStatusChange must reconcile AC state and switch back to win-ac-profile (got {:?})",
+        active_profile_id()
+    );
+
+    lifecycle.detach_backend();
+    backend.shutdown();
+}

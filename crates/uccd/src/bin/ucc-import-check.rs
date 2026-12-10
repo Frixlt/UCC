@@ -15,7 +15,35 @@ use ucc_lighting::LightbarSettings;
 
 const MAX_IMPORT_BYTES: u64 = ucc_config::MAX_CONFIG_FILE_BYTES as u64;
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 fn read_json(path: &str) -> Result<Value, String> {
+    let target = Path::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let pmeta = std::fs::symlink_metadata(parent)
+                .map_err(|_| format!("Cannot open input: {path}"))?;
+            if pmeta.file_type().is_symlink()
+                || (pmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !pmeta.is_dir()
+            {
+                return Err(format!("Input is not a regular file: {path}"));
+            }
+        }
+        let lmeta =
+            std::fs::symlink_metadata(target).map_err(|_| format!("Cannot open input: {path}"))?;
+        if lmeta.file_type().is_symlink()
+            || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !lmeta.file_type().is_file()
+        {
+            return Err(format!("Input is not a regular file: {path}"));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -28,12 +56,26 @@ fn read_json(path: &str) -> Result<Value, String> {
                 .bits(),
         );
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts
-        .open(Path::new(path))
+        .open(target)
         .map_err(|_| format!("Cannot open input: {path}"))?;
     let meta = file
         .metadata()
         .map_err(|_| format!("Cannot open input: {path}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(format!("Input is not a regular file: {path}"));
+        }
+    }
     if !meta.is_file() {
         return Err(format!("Input is not a regular file: {path}"));
     }

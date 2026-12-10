@@ -22,7 +22,9 @@
 mod common;
 
 use clap::Parser;
-use common::{cli_command_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
+use common::{
+    cli_command_on_bus, run_cli_on_bus, unique_service_name, ChildGuard, PrivateDbusDaemon,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -486,26 +488,28 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let entered_fut = state.set_profile_entered.notified();
     tokio::pin!(entered_fut);
     entered_fut.as_mut().enable();
-    let mut child = cli_command_on_bus(&daemon.address, &svc)
-        .args([
-            "run",
-            "--profile",
-            "__ucc_default_performance__",
-            "--",
-            "/bin/true",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        cli_command_on_bus(&daemon.address, &svc)
+            .args([
+                "run",
+                "--profile",
+                "__ucc_default_performance__",
+                "--",
+                "/bin/true",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     tokio::time::timeout(Duration::from_secs(5), entered_fut)
         .await
         .expect("SetActiveProfile should be entered");
     let _ = std::process::Command::new("/bin/kill")
-        .args(["-s", "INT", &child.id().to_string()])
+        .args(["-s", "INT", &child.0.id().to_string()])
         .status();
-    let status = tokio::task::spawn_blocking(move || child.wait())
+    let status = tokio::task::spawn_blocking(move || child.0.wait())
         .await
         .unwrap()
         .unwrap();
@@ -521,26 +525,28 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let entered_fut = state.set_profile_entered.notified();
     tokio::pin!(entered_fut);
     entered_fut.as_mut().enable();
-    let mut child = cli_command_on_bus(&daemon.address, &svc)
-        .args([
-            "run",
-            "--profile",
-            "__ucc_default_performance__",
-            "--",
-            "/bin/true",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        cli_command_on_bus(&daemon.address, &svc)
+            .args([
+                "run",
+                "--profile",
+                "__ucc_default_performance__",
+                "--",
+                "/bin/true",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     tokio::time::timeout(Duration::from_secs(5), entered_fut)
         .await
         .expect("SetActiveProfile should be entered");
     let _ = std::process::Command::new("/bin/kill")
-        .args(["-s", "HUP", &child.id().to_string()])
+        .args(["-s", "HUP", &child.0.id().to_string()])
         .status();
-    let status = tokio::task::spawn_blocking(move || child.wait())
+    let status = tokio::task::spawn_blocking(move || child.0.wait())
         .await
         .unwrap()
         .unwrap();
@@ -554,23 +560,25 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     // 3. Post-spawn SIGINT forwarded to wrapped child (`lifecycle.rs:1061`) -> exit 130
     *state.set_profile_delay_ms.lock().unwrap() = 0;
     for (sig, expected_code) in [("INT", 130), ("HUP", 129)] {
-        let mut child = cli_command_on_bus(&daemon.address, &svc)
-            .args(["run", "--", "/bin/sh", "-c", "echo ready; sleep 30"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(
+            cli_command_on_bus(&daemon.address, &svc)
+                .args(["run", "--", "/bin/sh", "-c", "echo ready; sleep 30"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
 
         // Wait until child prints "ready" so we know it is spawned and running.
-        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
         let mut line = String::new();
         std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
         assert_eq!(line.trim(), "ready");
 
         let _ = std::process::Command::new("/bin/kill")
-            .args(["-s", sig, &child.id().to_string()])
+            .args(["-s", sig, &child.0.id().to_string()])
             .status();
-        let status = tokio::task::spawn_blocking(move || child.wait())
+        let status = tokio::task::spawn_blocking(move || child.0.wait())
             .await
             .unwrap()
             .unwrap();

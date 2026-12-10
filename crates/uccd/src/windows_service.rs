@@ -240,21 +240,29 @@ impl PowerEventDispatcher {
         let worker = std::thread::Builder::new()
             .name("uccd-win-power".to_string())
             .spawn(move || {
+                const PERIODIC_TICK_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_secs(3);
                 let (lock, cvar) = &*worker_queue;
                 loop {
-                    let (sleep_task, power_changed) = {
+                    let (sleep_task, power_changed, periodic_tick) = {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !state.closed && state.sleep.is_none() && !state.power_status_changed
-                        {
-                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        let mut timed_out = false;
+                        if !state.closed && state.sleep.is_none() && !state.power_status_changed {
+                            let (guard, wait_res) = cvar
+                                .wait_timeout(state, PERIODIC_TICK_INTERVAL)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = guard;
+                            timed_out = wait_res.timed_out();
                         }
                         if state.closed {
                             break;
                         }
-                        (
-                            state.sleep.take(),
-                            std::mem::take(&mut state.power_status_changed),
-                        )
+                        let sleep_task = state.sleep.take();
+                        let power_changed = std::mem::take(&mut state.power_status_changed);
+                        if sleep_task.is_none() && !power_changed && !timed_out {
+                            continue;
+                        }
+                        (sleep_task, power_changed, timed_out)
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if let Some(task) = sleep_task {
@@ -273,6 +281,24 @@ impl PowerEventDispatcher {
                         }
                         if power_changed {
                             worker_backend.notify_power_event();
+                            if !worker_backend.is_shutting_down()
+                                && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                    worker_backend.invalidate_power_supply_cache();
+                                    worker_backend.reconcile_power_state(false);
+                                    worker_backend.reconcile_expired_temp_profile_leases();
+                                }
+                            }
+                        }
+                        if periodic_tick
+                            && !worker_backend.is_shutting_down()
+                            && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
+                        {
+                            if let Some(_g) = worker_backend.enter_worker_hw_op() {
+                                worker_backend.reconcile_expired_temp_profile_leases();
+                                let _ = worker_backend.tick_fans_once();
+                            }
                         }
                     }));
                     if res.is_err() {

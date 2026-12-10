@@ -285,6 +285,11 @@ const fn unix_read_nofollow_flags() -> i32 {
     libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
 }
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = {
@@ -295,12 +300,35 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
             opts.read(true).custom_flags(unix_read_nofollow_flags());
             opts.open(path)?
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.open(path)?
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             std::fs::File::open(path)?
         }
     };
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to read symlink/reparse point '{}'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("refusing to read non-regular file '{}'", path.display()),
@@ -900,6 +928,36 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
 /// When `--profile <ID>` is provided, activates that profile before launching the child command
 /// and restores the previously active profile when the child exits, propagating its exit code.
 pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
+    run_wrapped_command_with_connector(args, json_mode, || CliClient::connect_with_json(json_mode))
+        .await
+}
+
+/// Variant of [`run_wrapped_command`] that connects to an explicit D-Bus address and service name
+/// without reading process environment variables.
+#[cfg(unix)]
+pub async fn run_wrapped_command_with_bus_and_service(
+    args: &RunArgs,
+    bus_address: &str,
+    service_name: &str,
+    json_mode: bool,
+) -> i32 {
+    let bus_address = bus_address.to_string();
+    let service_name = service_name.to_string();
+    run_wrapped_command_with_connector(args, json_mode, move || async move {
+        CliClient::connect_with_bus_and_service(&bus_address, &service_name, json_mode).await
+    })
+    .await
+}
+
+async fn run_wrapped_command_with_connector<F, Fut>(
+    args: &RunArgs,
+    json_mode: bool,
+    connect: F,
+) -> i32
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<CliClient, i32>>,
+{
     if args.command.is_empty() {
         return err_json(
             "No command provided to 'ucc-cli run' (usage: ucc-cli run [--profile <ID>] -- <CMD> [ARGS...])",
@@ -927,7 +985,7 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
                 1,
             );
         }
-        let client = match CliClient::connect_with_json(json_mode).await {
+        let client = match connect().await {
             Ok(c) => c,
             Err(code) => return code,
         };
