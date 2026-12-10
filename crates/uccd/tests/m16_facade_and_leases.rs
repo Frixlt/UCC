@@ -6104,3 +6104,87 @@ fn r7_dbus_watcher_epoch_aba_protection_and_power_request_degraded_gate() {
         "D-Bus power request must stay rejected after Degraded revocation"
     );
 }
+
+#[test]
+fn ucc30_resuming_to_suspending_direct_transition_and_ucc14_lazy_nvml_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ucc_contracts::LifecycleState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "ucc30-ucc14-test".into(),
+            platform: platform.clone(),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: cfg,
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.activate_hardware();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Running
+    );
+
+    // UCC-30: Running -> Suspended -> Resuming -> Suspending -> Suspended directly via LifecycleCoordinator.
+    backend.on_system_suspend();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Suspended
+    );
+    backend.facade().mark_resuming();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Resuming
+    );
+    backend.on_system_suspend();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Suspended,
+        "UCC-30: Resuming -> Suspending -> Suspended must succeed directly without FSM workaround"
+    );
+
+    // UCC-14: While GPU is in D3cold (`GpuSuspended`), lazy NVML init remains retryable;
+    // once `NoGpuFound` is observed, lazy NVML init stops retrying permanently.
+    backend.on_system_resume();
+    backend.reset_nvml_unavailable_for_test();
+    let calls = AtomicUsize::new(0);
+    assert!(!backend.try_lazy_init_nvml_with(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err(ucc_hardware::NvmlError::GpuSuspended)
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!backend.try_lazy_init_nvml_with(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err(ucc_hardware::NvmlError::NoGpuFound)
+    }));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "GpuSuspended must not permanently disable lazy NVML retry"
+    );
+    assert!(!backend.try_lazy_init_nvml_with(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err(ucc_hardware::NvmlError::GpuSuspended)
+    }));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "NoGpuFound must permanently disable further lazy NVML retries"
+    );
+}

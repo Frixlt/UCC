@@ -955,13 +955,27 @@ impl LiveUccdBackend {
             && self.capabilities.device.fan_control
             && !self.facade.is_manual_thermal_override_blocked()
             && !watchdog_fenced_recovery;
-        let mut tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
-            self.shutting_down.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
-                || epoch_invalidated()
-                || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
-        });
+        let pre_tick_policy =
+            if self.facade.is_manual_thermal_override_blocked() || watchdog_fenced_recovery {
+                ucc_hardware::ThermalPolicyVerdict::Emergency
+            } else {
+                ucc_hardware::ThermalPolicyVerdict::Normal
+            };
+        let mut tick = ctrl.tick_cancellable_verified(
+            self.platform.as_ref(),
+            enabled,
+            ts,
+            0,
+            ucc_hardware::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+            pre_tick_policy,
+            || {
+                self.shutting_down.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || epoch_invalidated()
+                    || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            },
+        );
         drop(ctrl);
 
         if self.shutting_down.load(Ordering::SeqCst)
@@ -1178,8 +1192,33 @@ impl LiveUccdBackend {
                         .fetch_max(last_proof, Ordering::SeqCst);
                     let next_seq = current.max(last_proof).saturating_add(1);
                     self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
-                    if let Some(proof) = ucc_hardware::ThermalCycleProof::issue(owner_gen, next_seq)
-                    {
+                    let policy_verdict = match thermal_safety {
+                        ucc_daemon_core::ThermalSafetyState::Normal => {
+                            ucc_hardware::ThermalPolicyVerdict::Normal
+                        }
+                        ucc_daemon_core::ThermalSafetyState::Warning => {
+                            ucc_hardware::ThermalPolicyVerdict::Warning
+                        }
+                        ucc_daemon_core::ThermalSafetyState::Emergency => {
+                            ucc_hardware::ThermalPolicyVerdict::Emergency
+                        }
+                        ucc_daemon_core::ThermalSafetyState::SensorInvalid => {
+                            ucc_hardware::ThermalPolicyVerdict::Unknown
+                        }
+                    };
+                    let sample_age_ms =
+                        u64::try_from(super::unix_ms().saturating_sub(tick.timestamp_ms))
+                            .unwrap_or(u64::MAX);
+                    let evidence = ucc_hardware::ThermalCycleEvidence {
+                        owner_generation: owner_gen,
+                        cycle_seq: next_seq,
+                        sample_age_ms,
+                        max_sample_age_ms: ucc_hardware::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+                        policy: policy_verdict,
+                        actuator_readback_verified: !tick.fallback_auto,
+                        sensor_fresh: true,
+                    };
+                    if let Some(proof) = ucc_hardware::ThermalCycleProof::issue_verified(evidence) {
                         if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
                             warn!(
                                 owner_gen,

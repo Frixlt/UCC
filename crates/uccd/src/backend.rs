@@ -672,7 +672,10 @@ pub struct LiveUccdBackend {
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
     pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
-    pub(super) nvml: Arc<OnceLock<Option<Arc<NvmlWrapper>>>>,
+    pub(super) nvml: Arc<OnceLock<Arc<NvmlWrapper>>>,
+    pub(super) nvml_permanently_unavailable: Arc<AtomicBool>,
+    pub(super) nvml_initial_probe_done: Arc<AtomicBool>,
+    pub(super) nvml_lazy_init_in_flight: AtomicBool,
     pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) nvml_ctgp_reapply_pending: Arc<AtomicBool>,
     pub(super) nvml_ctgp_reapply_failures: AtomicU8,
@@ -899,7 +902,7 @@ impl LiveUccdBackend {
         let initial_dgpu_d0_metrics = settings.dgpu_d0_metrics.unwrap_or(true);
         let nvml = Arc::new(OnceLock::new());
         if let Some(ref existing_nvml) = deps.telemetry_config.nvml {
-            let _ = nvml.set(Some(Arc::clone(existing_nvml)));
+            let _ = nvml.set(Arc::clone(existing_nvml));
         }
         let mut telemetry_collector = TelemetryCollector::new(
             Arc::clone(&deps.sysfs),
@@ -1054,6 +1057,9 @@ impl LiveUccdBackend {
             activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
             nvml,
+            nvml_permanently_unavailable: Arc::new(AtomicBool::new(false)),
+            nvml_initial_probe_done: Arc::new(AtomicBool::new(false)),
+            nvml_lazy_init_in_flight: AtomicBool::new(false),
             nvml_init_handle: Mutex::new(None),
             nvml_ctgp_reapply_pending: Arc::new(AtomicBool::new(false)),
             nvml_ctgp_reapply_failures: AtomicU8::new(0),
@@ -1184,6 +1190,8 @@ impl LiveUccdBackend {
         // Initialize NVML on a tracked background thread and attach it once ready, aborting
         // cleanly if daemon shutdown begins before initialization completes.
         let nvml_slot = Arc::clone(&backend.nvml);
+        let nvml_perm_unavail_bg = Arc::clone(&backend.nvml_permanently_unavailable);
+        let nvml_initial_done_bg = Arc::clone(&backend.nvml_initial_probe_done);
         let telemetry_arc = Arc::clone(&backend.telemetry);
         let sysfs_bg = Arc::clone(&backend.sysfs);
         let history_bg = Arc::clone(&backend.history);
@@ -1194,39 +1202,53 @@ impl LiveUccdBackend {
             .name("uccd-nvml-init".to_string())
             .spawn(move || {
                 if shutting_down_bg.load(Ordering::SeqCst) {
+                    nvml_initial_done_bg.store(true, Ordering::Release);
                     return;
                 }
-                let initialized = NvmlWrapper::new(NvidiaPowerGuard::default())
-                    .ok()
-                    .map(Arc::new);
-                if shutting_down_bg.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _ = nvml_slot.set(initialized.clone());
-                if let Some(nvml) = initialized {
-                    if shutting_down_bg.load(Ordering::SeqCst) {
-                        return;
+                match NvmlWrapper::new(NvidiaPowerGuard::default()) {
+                    Ok(wrapper) => {
+                        if shutting_down_bg.load(Ordering::SeqCst) {
+                            nvml_initial_done_bg.store(true, Ordering::Release);
+                            return;
+                        }
+                        let nvml = Arc::new(wrapper);
+                        let _ = nvml_slot.set(Arc::clone(&nvml));
+                        let mut tel = telemetry_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        let d0 = tel.dgpu_d0_metrics();
+                        *tel = TelemetryCollector::new(
+                            sysfs_bg,
+                            TelemetryConfig {
+                                sys_root: sys_root_bg,
+                                nvml: Some(nvml),
+                                ..Default::default()
+                            },
+                            history_bg,
+                        );
+                        tel.set_dgpu_d0_metrics(d0);
+                        drop(tel);
+                        nvml_ctgp_reapply_bg.store(true, Ordering::SeqCst);
                     }
-                    let mut tel = telemetry_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    let d0 = tel.dgpu_d0_metrics();
-                    *tel = TelemetryCollector::new(
-                        sysfs_bg,
-                        TelemetryConfig {
-                            sys_root: sys_root_bg,
-                            nvml: Some(nvml),
-                            ..Default::default()
-                        },
-                        history_bg,
-                    );
-                    tel.set_dgpu_d0_metrics(d0);
-                    drop(tel);
-                    nvml_ctgp_reapply_bg.store(true, Ordering::SeqCst);
+                    Err(ucc_hardware::NvmlError::GpuSuspended) => {
+                        // UCC-14: Keep `nvml_slot` unset without marking permanently unavailable so
+                        // `poll_telemetry_once` can lazily retry once the dGPU transitions to `active`.
+                        tracing::debug!(
+                            "Deferring NVML initialization while NVIDIA dGPU is suspended (D3cold)"
+                        );
+                    }
+                    Err(err) => {
+                        nvml_perm_unavail_bg.store(true, Ordering::Release);
+                        tracing::debug!(%err, "NVML unavailable at startup; disabling lazy retry");
+                    }
                 }
+                nvml_initial_done_bg.store(true, Ordering::Release);
             }) {
             Ok(handle) => {
                 *backend.lock_mutex(&backend.nvml_init_handle) = Some(handle);
             }
             Err(err) => {
+                backend
+                    .nvml_initial_probe_done
+                    .store(true, Ordering::Release);
                 tracing::warn!("Failed to spawn uccd-nvml-init worker thread: {err}");
             }
         }
@@ -1236,7 +1258,7 @@ impl LiveUccdBackend {
 
     /// Returns the initialized NVML wrapper if available (non-blocking).
     pub(super) fn nvml_wrapper(&self) -> Option<Arc<NvmlWrapper>> {
-        self.nvml.get().and_then(|opt| opt.clone())
+        self.nvml.get().cloned()
     }
 
     /// Wakes the lightbar worker thread immediately (animation or bounded recovery retry).
@@ -3264,6 +3286,12 @@ impl LiveUccdBackend {
         }
         let _in_flight_guard = TelemetryInFlightGuard(&self.telemetry_poll_in_flight);
 
+        if self.nvml.get().is_none()
+            && self.nvml_initial_probe_done.load(Ordering::Acquire)
+            && !self.nvml_permanently_unavailable.load(Ordering::Acquire)
+        {
+            self.try_lazy_init_nvml_if_gpu_active();
+        }
         let now = self.clock.now();
         let ts = unix_ms();
         let cache_epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
@@ -3436,42 +3464,6 @@ impl LiveUccdBackend {
             return;
         }
         self.facade.mark_resuming();
-        // Ensure a superseded resume never leaves LifecycleCoordinator stuck in `Resuming`
-        // (since `Resuming -> Suspending` is not a valid transition; `Resuming -> Running` allows
-        // a queued suspend epoch to transition cleanly `Running -> Suspending -> Suspended`).
-        // R2-3: Never call `mark_running()` if a newer suspend epoch already set
-        // `cooler_suspending` and engaged its P0 `Revoking` fence — `mark_running()` would call
-        // `claim_ownership()` and drop the new epoch's fence. `on_system_suspend_epoch` handles
-        // the `Resuming` lifecycle via its fallback P0 triad while keeping the fence intact.
-        let release_resuming_if_superseded = || {
-            let _ = self.facade.arbiter().wait_quiescent_until(
-                std::time::Duration::from_millis(250),
-                || {
-                    self.write_aborted_by_shutdown()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                },
-            );
-            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-            if !self.write_aborted_by_shutdown()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.state_store().snapshot().observed.lifecycle
-                    == ucc_contracts::LifecycleState::Resuming
-            {
-                let safety_check = self.current_resume_safety_check();
-                let marked_running = self.facade.try_mark_running_from_resume(
-                    self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
-                    safety_check,
-                    true,
-                );
-                if !marked_running
-                    && !self.is_ec_poisoned()
-                    && self.facade.state_store().load().observed.lifecycle
-                        == ucc_contracts::LifecycleState::Resuming
-                {
-                    self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
-                }
-            }
-        };
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
@@ -3479,8 +3471,9 @@ impl LiveUccdBackend {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
             {
-                drop(_fence_guard);
-                release_resuming_if_superseded();
+                // UCC-30: `LifecycleCoordinator::suspend` accepts `Resuming -> Suspending` directly
+                // (and a newer resume epoch will complete `Resuming -> Running`), so a superseded
+                // resume exits cleanly without forging an intermediate `Resuming -> Running` jump.
                 return;
             }
             self.cooler_suspending.store(false, Ordering::SeqCst);
@@ -3646,13 +3639,11 @@ impl LiveUccdBackend {
         let mut applied_profile = if reconcile_power {
             if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
-                release_resuming_if_superseded();
                 return;
             }
             self.refresh_nvml_power_telemetry_if_cleared();
             if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
-                release_resuming_if_superseded();
                 return;
             }
             self.invalidate_power_supply_cache();
@@ -3731,7 +3722,6 @@ impl LiveUccdBackend {
                 }
             };
             if !entered_running {
-                release_resuming_if_superseded();
                 return;
             }
             if applied_profile
@@ -3876,8 +3866,6 @@ impl LiveUccdBackend {
                 }
                 self.reconcile_expired_temp_profile_leases();
             }
-        } else {
-            release_resuming_if_superseded();
         }
     }
 
