@@ -164,16 +164,17 @@ impl Win32IpcProxy {
             + std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
         let client = Arc::clone(&self.client);
         let pipe_path = self.pipe_path.clone();
-        let allow_reconnect_retry = method.starts_with("Get");
+        let allow_reconnect_retry = allow_reconnect_retry_for_call(method, &req.params);
         let resp = tokio::task::spawn_blocking(move || {
             let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
                 return Err(zbus::Error::Failure(
                     "RPC call deadline exceeded".to_string(),
                 ));
             }
-            let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
             if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
                     if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
@@ -181,6 +182,13 @@ impl Win32IpcProxy {
                     }
                 }
             }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(zbus::Error::Failure(
+                    "RPC call deadline exceeded".to_string(),
+                ));
+            }
+            let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
             let Some(pipe) = guard.as_mut() else {
                 return Err(map_named_pipe_error(NamedPipeError::Disconnected));
             };
@@ -197,18 +205,29 @@ impl Win32IpcProxy {
                     if allow_reconnect_retry =>
                 {
                     *guard = None;
-                    let rem2 = deadline.saturating_duration_since(std::time::Instant::now());
                     let Some(path) = pipe_path.as_deref() else {
                         return Err(map_named_pipe_error(err));
                     };
-                    if rem2.is_zero() {
+                    if deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .is_zero()
+                    {
                         return Err(zbus::Error::Failure(
                             "RPC call deadline exceeded".to_string(),
                         ));
                     }
-                    let remaining_ms2 = rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
                     match Win32NamedPipeClient::connect(path) {
                         Ok(mut reconnected) => {
+                            let rem2 =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem2.is_zero() {
+                                *guard = Some(reconnected);
+                                return Err(zbus::Error::Failure(
+                                    "RPC call deadline exceeded".to_string(),
+                                ));
+                            }
+                            let remaining_ms2 =
+                                rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
                             let res = reconnected.call_with_timeout(&req, remaining_ms2);
                             match res {
                                 Ok(resp) if resp.id == id => {
@@ -563,6 +582,34 @@ impl Win32IpcProxy {
     }
 }
 
+fn is_idempotent_lease_release_request(params: &Value) -> bool {
+    let Some(raw) = params.get("requestJson").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if parsed.get("id").and_then(Value::as_str) == Some("core.lease.release") {
+        return true;
+    }
+    parsed
+        .get("payload")
+        .and_then(|p| p.get("Core"))
+        .and_then(|c| c.get("ReleaseLease"))
+        .is_some()
+}
+
+fn allow_reconnect_retry_for_call(method: &str, params: &Value) -> bool {
+    method.starts_with("Get")
+        || matches!(method, "IsWaterCoolerEnabled" | "ODMPowerLimitsJSON")
+        || (method == "SetTempProfile"
+            && params
+                .get("profileName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.trim().is_empty()))
+        || (method == "ExecuteActionJSON" && is_idempotent_lease_release_request(params))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +641,46 @@ mod tests {
         assert!(matches!(
             map_ipc_failure("authorization denied: method 'SetActiveProfile' requires control privilege".into()),
             zbus::Error::FDO(err) if matches!(*err, zbus::fdo::Error::AccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn allow_reconnect_retry_covers_reads_and_idempotent_lease_release() {
+        assert!(allow_reconnect_retry_for_call(
+            "GetActiveProfileJSON",
+            &json!({})
+        ));
+        assert!(allow_reconnect_retry_for_call(
+            "IsWaterCoolerEnabled",
+            &json!({})
+        ));
+        assert!(allow_reconnect_retry_for_call(
+            "ODMPowerLimitsJSON",
+            &json!({})
+        ));
+        assert!(allow_reconnect_retry_for_call(
+            "SetTempProfile",
+            &json!({ "profileName": "" })
+        ));
+        assert!(!allow_reconnect_retry_for_call(
+            "SetTempProfile",
+            &json!({ "profileName": "Balanced" })
+        ));
+        assert!(allow_reconnect_retry_for_call(
+            "ExecuteActionJSON",
+            &json!({
+                "requestJson": r#"{"id":"core.lease.release","payload":{"Core":{"ReleaseLease":{"lease_id":"l1"}}}}"#
+            })
+        ));
+        assert!(!allow_reconnect_retry_for_call(
+            "ExecuteActionJSON",
+            &json!({
+                "requestJson": r#"{"id":"core.profile.set_active","payload":{"Core":{"SetActiveProfile":{"profile_id":"Balanced"}}}}"#
+            })
+        ));
+        assert!(!allow_reconnect_retry_for_call(
+            "SetActiveProfile",
+            &json!({ "id": "Balanced" })
         ));
     }
 }

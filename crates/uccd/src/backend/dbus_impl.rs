@@ -1342,17 +1342,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn delete_custom_profile(&self, profile_id: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
-            .is_err()
-        {
-            return false;
-        }
-        let (deleted, reconcile_leases) = self
-            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
-                self.delete_custom_profile_impl(profile_id)
-            })
-            .unwrap_or((false, false));
+        let (deleted, reconcile_leases) =
+            self.delete_custom_profile_without_lease_reconcile(profile_id);
         if reconcile_leases && !self.write_aborted_by_shutdown() {
             self.reconcile_expired_temp_profile_leases();
         }
@@ -3023,6 +3014,7 @@ impl UccdBackend for LiveUccdBackend {
         // ReadOnlyPreview, idempotency reservation/replay/conflict, lifecycle/ownership fencing,
         // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
         let mut applied_temp_hw = false;
+        let mut deferred_delete_profile_reconcile = false;
         let dto = std::thread::scope(|scope| {
             let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
             let facade = &self.facade;
@@ -3120,9 +3112,12 @@ impl UccdBackend for LiveUccdBackend {
                         M16HardwareDispatchReq::PersistDeferredBaseProfile(profile_id) => {
                             self.persist_deferred_base_profile(&profile_id)
                         }
-                        M16HardwareDispatchReq::DomainCommand(cmd) => {
-                            self.dispatch_m16_domain_command(&cmd, caller)
-                        }
+                        M16HardwareDispatchReq::DomainCommand(cmd) => self
+                            .dispatch_m16_domain_command(
+                                &cmd,
+                                caller,
+                                &mut deferred_delete_profile_reconcile,
+                            ),
                     }
                 };
                 let _ = envelope.reply.send(res);
@@ -3186,6 +3181,13 @@ impl UccdBackend for LiveUccdBackend {
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
         // lease and restore the next eligible lease or base profile into StateStore + hardware.
         if is_clear_or_release && outcome_committed {
+            self.reconcile_expired_temp_profile_leases();
+        }
+
+        // Run deferred post-DeleteCustomProfile lease reconciliation only after the scoped
+        // ActionExecutor worker has finished and released any active CAS reservation, avoiding
+        // a 3-way deadlock with `reconcile_temp_fan_curves_only()` -> `enter_non_cas_in_flight()`.
+        if deferred_delete_profile_reconcile && !self.write_aborted_by_shutdown() {
             self.reconcile_expired_temp_profile_leases();
         }
 
@@ -3613,10 +3615,24 @@ impl LiveUccdBackend {
         }
     }
 
+    fn delete_custom_profile_without_lease_reconcile(&self, profile_id: &str) -> (bool, bool) {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return (false, false);
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            self.delete_custom_profile_impl(profile_id)
+        })
+        .unwrap_or((false, false))
+    }
+
     fn dispatch_m16_domain_command(
         &self,
         cmd: &ucc_contracts::CoreCommand,
         caller: &str,
+        deferred_delete_profile_reconcile: &mut bool,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
 
@@ -3721,7 +3737,12 @@ impl LiveUccdBackend {
                         self.unregister_power_request_with_sender(caller, app_id)
                     }
                     CoreCommand::DeleteCustomProfile { profile_id } => {
-                        self.delete_custom_profile(profile_id)
+                        let (deleted, reconcile_leases) =
+                            self.delete_custom_profile_without_lease_reconcile(profile_id);
+                        if reconcile_leases {
+                            *deferred_delete_profile_reconcile = true;
+                        }
+                        deleted
                     }
                     CoreCommand::SetManualPowerMode { mode } => self.set_manual_power_mode(mode),
                     CoreCommand::SetStateMap {
