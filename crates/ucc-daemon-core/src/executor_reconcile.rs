@@ -10,11 +10,14 @@ use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
     lease_temp_profile_id, temp_fan_lease_key, FanReconcileOutcome, ReconcileProfileOutcome,
+    DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
 };
 use crate::state::TransitionStatus;
 
 impl ActionExecutor {
     fn commit_reconcile_profile_degraded(&self, applied_any: bool, now_ns: u64) {
+        self.degraded_resources
+            .fetch_or(DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
         if !applied_any {
             self.mark_reconcile_partial_degraded();
             return;
@@ -83,6 +86,8 @@ impl ActionExecutor {
                 effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
             if snap.desired.active_profile_id == target_profile {
                 drop(snap);
+                self.degraded_resources
+                    .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                 if let Some(applied_id) = applied_any.clone() {
                     let (rev, _) = self.state_store.commit_transition(|st| {
                         st.desired.revisions.profile_gen =
@@ -156,6 +161,8 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
+                    self.degraded_resources
+                        .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                     if let Some(allow_clear_degraded) = converge {
                         self.maybe_mark_converged(st, allow_clear_degraded);
                     }
@@ -293,14 +300,19 @@ impl ActionExecutor {
             } else {
                 Ok(())
             }
-        } else if needs_fan || self.needs_temp_fan_curves_reconcile() {
+        } else if needs_fan
+            || self.needs_temp_fan_curves_reconcile()
+            || (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0
+        {
+            let fan_was_degraded =
+                (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0;
             let _fan_io = self
                 .fan_curves_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match self.reconcile_temp_fan_curves_io_locked(
                 true,
-                false,
+                fan_was_degraded,
                 (!profile_degraded).then_some(false),
                 false,
             ) {

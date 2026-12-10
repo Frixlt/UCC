@@ -301,7 +301,10 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
     let report = lifecycle.shutdown(Arc::clone(&hw));
     let elapsed = started.elapsed();
 
-    assert!(report.all_ok(), "P0 triad must succeed: {report:?}");
+    assert!(
+        report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok,
+        "P0 EC triad must succeed: {report:?}"
+    );
     assert!(
         elapsed < Duration::from_millis(500),
         "shutdown (P0 EC handoff + 200 ms wedged-worker join budget) exceeded 500ms: {elapsed:?}"
@@ -315,7 +318,12 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
         ]
     );
     assert_eq!(lifecycle.phase(), LifecycleState::Stopped);
-    assert_eq!(arbiter.ownership(), OwnershipState::Free);
+    // UCC-01: While non-EC worker (Nvml) is still wedged/unretired, ownership MUST remain Fenced.
+    assert!(
+        matches!(arbiter.ownership(), OwnershipState::Fenced(_)),
+        "unretired non-EC worker must keep ownership Fenced, got {:?}",
+        arbiter.ownership()
+    );
 
     // Repeated shutdown returns the exact stored report without re-running hardware triad.
     let rep2 = lifecycle.shutdown(Arc::clone(&hw));

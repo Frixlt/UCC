@@ -32,6 +32,11 @@ pub(crate) fn effective_temp_or_base<'a>(
     lease_temp_profile_id(lease).unwrap_or(base_profile_id)
 }
 
+/// Per-resource degradation bit for `TempProfile` reconciliation (`UCC-12`).
+pub(crate) const DEGRADED_TEMP_PROFILE: u8 = 1 << 0;
+/// Per-resource degradation bit for `TempFanCurves` reconciliation (`UCC-12`).
+pub(crate) const DEGRADED_TEMP_FAN_CURVES: u8 = 1 << 1;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ReconcileProfileOutcome {
     pub(crate) applied: Option<String>,
@@ -56,9 +61,11 @@ impl ActionExecutor {
                 HardwareHealth::Degraded | HardwareHealth::Poisoned
             )
         });
+        let any_resource_degraded = self.degraded_resources.load(Ordering::Acquire) != 0;
         if st.observed.lifecycle == LifecycleState::Running
             && !st.applied.startup_degraded
             && (allow_clear_degraded || *st.transition_status != TransitionStatus::PartialDegraded)
+            && !any_resource_degraded
             && !st.applied.mode_reapply_pending
             && !st.applied.durability_unknown
             && !st.has_latched_unknown()
@@ -418,6 +425,8 @@ impl ActionExecutor {
     }
 
     fn commit_reconcile_fan_degraded(&self, applied_any: bool, now_ns: u64) {
+        self.degraded_resources
+            .fetch_or(DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
         if !applied_any {
             self.mark_reconcile_partial_degraded();
             return;
@@ -491,6 +500,8 @@ impl ActionExecutor {
             );
             let target_key = temp_fan_lease_key(next_fan.as_ref());
             if !force_io && self.applied_temp_fan_key() == target_key {
+                self.degraded_resources
+                    .fetch_and(!DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
                 if applied_any {
                     let (rev, _) = self.state_store.commit_transition(|st| {
                         st.desired.revisions.cooling_gen =
@@ -577,6 +588,8 @@ impl ActionExecutor {
                 cur_now_boot = post_io_now_boot;
                 continue;
             }
+            self.degraded_resources
+                .fetch_and(!DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
             let (rev, _) = self.state_store.commit_transition(|st| {
                 st.desired.revisions.cooling_gen =
                     st.desired.revisions.cooling_gen.saturating_add(1);

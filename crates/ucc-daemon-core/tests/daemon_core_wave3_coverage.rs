@@ -1450,14 +1450,16 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
     let dir = TempDir::new().expect("tempdir");
     let sidecar_path = dir.path().join("idem.json");
     let pid = std::process::id();
-    for i in 1..=16u64 {
-        let tmp = dir.path().join(format!(".idem.json.tmp.{pid}.{i}"));
-        fs::write(tmp, b"block").expect("pre-create sidecar temp collision");
-    }
+    let dir_path_cb = dir.path().to_path_buf();
     let store2 = make_running_state_store();
     let port2 = Arc::new(GatedActionPort::default());
     let store2_cb = Arc::clone(&store2);
     *port2.on_brightness.lock().unwrap() = Some(Box::new(move || {
+        // Exhaust temp names after UCC-09 pre-dispatch reserve_in_flight (counter=1) so commit_completed fails.
+        for i in 2..=18u64 {
+            let tmp = dir_path_cb.join(format!(".idem.json.tmp.{pid}.{i}"));
+            fs::write(tmp, b"block").expect("create sidecar temp collision");
+        }
         store2_cb.commit_transition(|st| {
             st.mark_unknown_outcome();
         });

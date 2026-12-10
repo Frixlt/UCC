@@ -17,6 +17,7 @@ mod executor_dispatch;
 mod executor_helpers;
 mod executor_reconcile;
 pub mod idempotency;
+mod idempotency_hash;
 pub mod journal;
 pub mod journal_guard;
 #[cfg(kani)]
@@ -32,7 +33,7 @@ pub mod tx;
 
 pub use arbiter::{
     ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, FencingToken, HardwareArbiter,
-    HardwareDomain,
+    HardwareDomain, WorkerRetirementReport,
 };
 pub use controllers::{
     is_valid_temperature_c, CapabilityRegistry, CoolingController, CpuDomainController,

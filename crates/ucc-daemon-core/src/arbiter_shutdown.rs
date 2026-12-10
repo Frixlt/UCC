@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Worker shutdown and drop isolation for [`super::HardwareArbiter`].
 
+use crate::arbiter_queue::DomainMask;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -66,9 +67,27 @@ impl HardwareArbiter {
         self.execute_sync_inner(domain, ArbiterPriority::P0Safety, None, timeout, true, op)
     }
 
+    /// Computes the bitmask of hardware domains whose worker threads have not yet retired.
+    pub(crate) fn unretired_domains_mask(&self) -> DomainMask {
+        let mut unretired = DomainMask::NONE;
+        for (idx, exec) in self.executors.iter().enumerate() {
+            if !exec.exited.load(Ordering::Acquire) {
+                unretired = unretired.union(HardwareDomain::ALL[idx].mask());
+            }
+        }
+        unretired
+    }
+
     /// Signals all worker threads to stop in parallel, cancels in-flight tokens, drains pending
     /// waiters, and joins non-wedged workers within a shared `<= 200 ms` total budget.
     pub fn shutdown_workers(&self) {
+        let _ = self.shutdown_workers_report();
+    }
+
+    /// Signals all worker threads to stop and returns a typed per-domain retirement proof
+    /// (`C01`/`C02`, `UCC-01`). Callers must NOT publish `OwnershipState::Free` while
+    /// `!report.all_retired()`.
+    pub fn shutdown_workers_report(&self) -> WorkerRetirementReport {
         self.fence.shutting_down.store(true, Ordering::SeqCst);
         let current_tid = thread::current().id();
         let (st_lock, st_cv) = &self.shutdown_state;
@@ -140,15 +159,43 @@ impl HardwareArbiter {
             *st = ShutdownState::Completed;
             st_cv.notify_all();
         }
-        for exec in &self.executors {
+        let mut retired_domains = DomainMask::NONE;
+        let mut unretired_domains = DomainMask::NONE;
+        for (idx, exec) in self.executors.iter().enumerate() {
+            let dom_mask = HardwareDomain::ALL[idx].mask();
             if exec.exited.load(Ordering::Acquire) {
                 if let Some(handle) = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     if handle.thread().id() != current_tid {
                         let _ = handle.join();
                     }
                 }
+                retired_domains = retired_domains.union(dom_mask);
+            } else {
+                unretired_domains = unretired_domains.union(dom_mask);
             }
         }
+        WorkerRetirementReport {
+            retired_domains,
+            unretired_domains,
+        }
+    }
+}
+
+/// Typed per-domain worker retirement proof returned by [`HardwareArbiter::shutdown_workers_report`]
+/// (`C01`/`C02`, `UCC-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerRetirementReport {
+    /// Bitmask of hardware domains whose worker threads exited and retired cleanly.
+    pub retired_domains: DomainMask,
+    /// Bitmask of hardware domains whose worker threads had NOT retired within the shutdown budget.
+    pub unretired_domains: DomainMask,
+}
+
+impl WorkerRetirementReport {
+    /// Returns `true` iff every hardware domain worker retired cleanly.
+    #[must_use]
+    pub const fn all_retired(&self) -> bool {
+        self.unretired_domains.is_empty()
     }
 }
 

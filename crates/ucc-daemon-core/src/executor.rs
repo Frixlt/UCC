@@ -58,6 +58,10 @@ pub struct ActionExecutor {
     pub(crate) event_bus: Arc<EventBus>,
     pub(crate) clock: Arc<dyn DeterministicClock>,
     pub(crate) read_only_preview: AtomicBool,
+    /// Per-resource reconciliation degradation bitmask (`UCC-12`, `C04`/`C05`):
+    /// bit 0 = `TempProfile`, bit 1 = `TempFanCurves`.
+    /// Aggregate `Converged` cannot clear `PartialDegraded` until ALL degraded resources reconcile.
+    pub(crate) degraded_resources: std::sync::atomic::AtomicU8,
     pub(crate) hardware_port: Option<Arc<dyn ActionHardwarePort>>,
     pub(crate) dispatch_lock: Mutex<DispatchInFlight>,
     pub(crate) dispatch_cv: Condvar,
@@ -90,6 +94,7 @@ impl ActionExecutor {
             event_bus,
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
+            degraded_resources: std::sync::atomic::AtomicU8::new(0),
             hardware_port: None,
             dispatch_lock: Mutex::new(DispatchInFlight::default()),
             dispatch_cv: Condvar::new(),
@@ -125,6 +130,7 @@ impl ActionExecutor {
             event_bus,
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
+            degraded_resources: std::sync::atomic::AtomicU8::new(0),
             hardware_port: Some(hardware_port),
             dispatch_lock: Mutex::new(DispatchInFlight::default()),
             dispatch_cv: Condvar::new(),
