@@ -3202,17 +3202,19 @@ impl LiveUccdBackend {
         force_apply: bool,
         allow_during_resume: bool,
     ) -> bool {
-        let lifecycle_ok = if allow_during_resume {
-            self.allows_runtime_resume_reconcile()
-        } else {
-            self.allows_runtime_mutation()
+        let lifecycle_allows = || {
+            if allow_during_resume {
+                self.allows_runtime_resume_reconcile()
+            } else {
+                self.allows_runtime_mutation()
+            }
         };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || !lifecycle_ok
+            || !lifecycle_allows()
             || self.facade.is_profile_journal_blocked()
         {
             return false;
@@ -3510,6 +3512,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !lifecycle_allows()
             || self.facade.is_profile_journal_blocked()
         {
             return applied_profile_now;
@@ -3549,6 +3552,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || !lifecycle_allows()
             {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
             } else {
@@ -3573,6 +3577,7 @@ impl LiveUccdBackend {
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
             if (force_apply || effective_changed_for_side_effects || pd_changed)
                 && !self.write_aborted_by_shutdown()
+                && lifecycle_allows()
             {
                 self.power_devices.apply(side_effect_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
@@ -3586,6 +3591,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || !lifecycle_allows()
                     || self.facade.is_profile_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
@@ -3595,6 +3601,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || !lifecycle_allows()
                     || self.facade.is_profile_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {

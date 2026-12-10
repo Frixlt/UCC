@@ -980,11 +980,13 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
 
     // D. is_started_degraded() observing pending_degraded_starts > 0 (line 1226).
     {
-        let rig = build_rig(false);
+        let rig = build_rig(true);
         let facade = rig.backend.facade();
-        // Prepare StateStore snapshot with Running + PartialDegraded while LifecycleCoordinator
-        // is still in Starting so try_mark_running(true) increments pending_degraded_starts and
-        // blocks on state_store's writer lock.
+        // Enter Resuming so try_mark_running_from_resume(true, ...) increments
+        // pending_degraded_starts and blocks on state_store's writer lock while the
+        // currently published snapshot still shows Running + PartialDegraded.
+        let _ = facade.suspend_with_platform(rig.platform.clone(), false);
+        facade.mark_resuming();
         facade.state_store().commit_transition(|st| {
             st.observed.lifecycle = ucc_contracts::LifecycleState::Running;
             st.desired.active_profile_id = PROFILE_ID_OFFICE.to_string();
@@ -997,19 +999,26 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let facade_h = Arc::clone(facade);
         let gate_h = Arc::clone(&gate);
         let holder = std::thread::spawn(move || {
-            facade_h.state_store().commit_transition(|_st| {
+            facade_h.state_store().commit_transition(|st| {
                 gate_h.arrive_and_wait();
+                st.observed.lifecycle = ucc_contracts::LifecycleState::Resuming;
             });
         });
         gate.wait_until_entered();
 
         let facade_d = Arc::clone(facade);
-        let degraded_starter = std::thread::spawn(move || facade_d.try_mark_running(true));
+        let degraded_starter = std::thread::spawn(move || {
+            facade_d.try_mark_running_from_resume(
+                true,
+                ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified,
+                true,
+            )
+        });
         std::thread::sleep(Duration::from_millis(30));
 
         // While degraded_starter is blocked on state_store writer_lock with pending_degraded_starts == 1,
         // commit_reconciled_temp_profile_with_pending_at_epoch checks snap_can_converge ->
-        // is_started_degraded() -> returns true at line 1226 -> returns false immediately!
+        // is_started_degraded() -> returns true -> returns false immediately!
         let emitted = facade.commit_reconciled_temp_profile_with_pending_at_epoch(
             PROFILE_ID_OFFICE,
             PROFILE_ID_OFFICE,
@@ -1023,7 +1032,8 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         assert!(degraded_starter.join().unwrap());
     }
 
-    // E. try_mark_running blocked by LifecycleError::EcPoisoned after mark_resuming() (line 1272).
+    // E. try_mark_running rejects Resuming -> Running (R4-P2), and try_mark_running_from_resume
+    //    is blocked by LifecycleError::EcPoisoned after mark_resuming().
     {
         let rig = build_rig(true);
         let facade = rig.backend.facade();
@@ -1031,6 +1041,11 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         facade.mark_resuming();
         poison_ec(&rig.backend);
         assert!(!facade.try_mark_running(false));
+        assert!(!facade.try_mark_running_from_resume(
+            false,
+            ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified,
+            true,
+        ));
     }
 }
 
