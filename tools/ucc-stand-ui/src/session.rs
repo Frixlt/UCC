@@ -489,8 +489,9 @@ pub struct StandSession {
     scenario_name: String,
     runtime: SimRuntime,
     step_dt_ns: u64,
-    active_branch: String,
-    branches: BTreeMap<String, BranchHistory>,
+    active_branch_name: String,
+    active_branch: BranchHistory,
+    inactive_branches: BTreeMap<String, BranchHistory>,
     max_frames_per_branch: usize,
     max_branches: usize,
 }
@@ -503,21 +504,17 @@ impl StandSession {
         // Synchronize hardware register temperature with the coupled plant at step 0.
         runtime.ports.set_cpu_temp(runtime.plant.cpu_temp_c);
         let initial_frame = Self::capture_frame(0, &runtime);
-        let mut branches = BTreeMap::new();
-        branches.insert(
-            "main".to_string(),
-            BranchHistory {
-                frames: vec![initial_frame],
-                cursor: 0,
-            },
-        );
         Self {
             seed,
             scenario_name,
             runtime,
             step_dt_ns: 500_000_000, // 500 ms per interactive step
-            active_branch: "main".to_string(),
-            branches,
+            active_branch_name: "main".to_string(),
+            active_branch: BranchHistory {
+                frames: vec![initial_frame],
+                cursor: 0,
+            },
+            inactive_branches: BTreeMap::new(),
             max_frames_per_branch: DEFAULT_MAX_FRAMES_PER_BRANCH,
             max_branches: DEFAULT_MAX_BRANCHES,
         }
@@ -606,13 +603,9 @@ impl StandSession {
     /// Truncates any future frames beyond the cursor and immediately re-captures the current
     /// frame so recorded branch state always matches live runtime state.
     fn commit_live_mutation_to_cursor(&mut self) {
-        let branch = self
-            .branches
-            .get_mut(&self.active_branch)
-            .expect("active branch must exist");
-        let cursor = branch.cursor;
-        branch.frames.truncate(cursor + 1);
-        branch.frames[cursor] = Self::capture_frame(cursor, &self.runtime);
+        let cursor = self.active_branch.cursor;
+        self.active_branch.frames.truncate(cursor + 1);
+        self.active_branch.frames[cursor] = Self::capture_frame(cursor, &self.runtime);
     }
 
     fn validate_profile(profile: &AdversarialProfile) -> Result<(), StandUiError> {
@@ -735,29 +728,24 @@ impl StandSession {
     /// Advances the active branch by one deterministic step (if cursor is at tail, simulates a new
     /// step; if cursor is rewound, replays the next recorded frame).
     pub fn step_forward(&mut self) -> Result<&TimelineFrame, StandUiError> {
-        let branch = self
-            .branches
-            .get_mut(&self.active_branch)
-            .expect("active branch must exist");
-
-        if branch.cursor + 1 < branch.frames.len() {
-            let next_idx = branch.cursor + 1;
-            let restored = SimRuntime::try_restore(&branch.frames[next_idx].snapshot)
+        if self.active_branch.cursor + 1 < self.active_branch.frames.len() {
+            let next_idx = self.active_branch.cursor + 1;
+            let restored = SimRuntime::try_restore(&self.active_branch.frames[next_idx].snapshot)
                 .map_err(StandUiError::RestoreFailed)?;
             self.runtime = restored;
-            branch.cursor = next_idx;
-            return Ok(branch.frames[next_idx].as_ref());
+            self.active_branch.cursor = next_idx;
+            return Ok(self.active_branch.frames[next_idx].as_ref());
         }
 
-        let current_len = branch.frames.len();
+        let current_len = self.active_branch.frames.len();
         if current_len >= self.max_frames_per_branch {
             return Err(StandUiError::FrameLimitExceeded {
-                branch: self.active_branch.clone(),
+                branch: self.active_branch_name.clone(),
                 max_frames: self.max_frames_per_branch,
             });
         }
         let next_idx = current_len;
-        let cur_cursor = branch.cursor;
+        let cur_cursor = self.active_branch.cursor;
 
         let start_awake_ns = self.runtime.clock.awake_now().as_nanos();
         let target_awake_ns = start_awake_ns
@@ -768,7 +756,7 @@ impl StandSession {
             .checked_add(self.step_dt_ns)
             .ok_or(StandUiError::ClockOverflow)?;
 
-        let pending_rules = &branch.frames[cur_cursor].pending_fault_rules;
+        let pending_rules = &self.active_branch.frames[cur_cursor].pending_fault_rules;
         let tx_deadline = if !pending_rules.is_empty() {
             let tx_deadline_ns = target_awake_ns
                 .checked_add(self.step_dt_ns)
@@ -817,7 +805,7 @@ impl StandSession {
         })();
 
         if let Err(err) = step_result {
-            self.runtime = SimRuntime::try_restore(&branch.frames[cur_cursor].snapshot)
+            self.runtime = SimRuntime::try_restore(&self.active_branch.frames[cur_cursor].snapshot)
                 .map_err(StandUiError::RestoreFailed)?;
             return Err(err);
         }
@@ -832,24 +820,22 @@ impl StandSession {
         }
 
         let frame = Self::capture_frame(next_idx, &self.runtime);
-        branch.frames.push(frame);
-        branch.cursor = next_idx;
-        Ok(branch.frames[next_idx].as_ref())
+        self.active_branch.frames.push(frame);
+        self.active_branch.cursor = next_idx;
+        Ok(self.active_branch.frames[next_idx].as_ref())
     }
 
     /// Verifies that advancing `steps` forward from the current cursor will not exceed
     /// `max_frames_per_branch` on the active branch.
     fn ensure_frame_capacity_for_steps(&self, steps: usize) -> Result<(), StandUiError> {
-        let branch = self
-            .branches
-            .get(&self.active_branch)
-            .expect("active branch must exist");
-        let recorded_len = branch.frames.len();
-        let remaining_recorded = recorded_len.saturating_sub(1).saturating_sub(branch.cursor);
+        let recorded_len = self.active_branch.frames.len();
+        let remaining_recorded = recorded_len
+            .saturating_sub(1)
+            .saturating_sub(self.active_branch.cursor);
         let new_frames_needed = steps.saturating_sub(remaining_recorded);
         if new_frames_needed > self.max_frames_per_branch.saturating_sub(recorded_len) {
             return Err(StandUiError::FrameLimitExceeded {
-                branch: self.active_branch.clone(),
+                branch: self.active_branch_name.clone(),
                 max_frames: self.max_frames_per_branch,
             });
         }
@@ -862,13 +848,8 @@ impl StandSession {
             return Ok(());
         }
         self.ensure_frame_capacity_for_steps(count)?;
-        let (orig_cursor, orig_frames_len) = {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            (branch.cursor, branch.frames.len())
-        };
+        let orig_cursor = self.active_branch.cursor;
+        let orig_frames_len = self.active_branch.frames.len();
         let remaining_recorded = orig_frames_len
             .saturating_sub(1)
             .saturating_sub(orig_cursor);
@@ -878,15 +859,12 @@ impl StandSession {
         }
         for _ in 0..(count - skip) {
             if let Err(err) = self.step_forward() {
-                let branch = self
-                    .branches
-                    .get_mut(&self.active_branch)
-                    .expect("active branch must exist");
-                let restored = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
-                    .map_err(StandUiError::RestoreFailed)?;
+                let restored =
+                    SimRuntime::try_restore(&self.active_branch.frames[orig_cursor].snapshot)
+                        .map_err(StandUiError::RestoreFailed)?;
                 self.runtime = restored;
-                branch.frames.truncate(orig_frames_len);
-                branch.cursor = orig_cursor;
+                self.active_branch.frames.truncate(orig_frames_len);
+                self.active_branch.cursor = orig_cursor;
                 return Err(err);
             }
         }
@@ -924,13 +902,8 @@ impl StandSession {
             return Err(err);
         }
 
-        let (orig_cursor, orig_frames_len) = {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            (branch.cursor, branch.frames.len())
-        };
+        let orig_cursor = self.active_branch.cursor;
+        let orig_frames_len = self.active_branch.frames.len();
 
         clock.reset_signals();
         let mut status = OperationStatus::playing(0);
@@ -948,29 +921,59 @@ impl StandSession {
             }
         }
 
+        let mut runtime_dirty = false;
+        let sync_runtime_or_rollback = |this: &mut Self,
+                                        clock: &PlaybackClock,
+                                        dirty: &mut bool|
+         -> Result<(), StandUiError> {
+            if !*dirty {
+                return Ok(());
+            }
+            match SimRuntime::try_restore(
+                &this.active_branch.frames[this.active_branch.cursor].snapshot,
+            ) {
+                Ok(restored) => {
+                    this.runtime = restored;
+                    *dirty = false;
+                    Ok(())
+                }
+                Err(err) => {
+                    clock.set_status_synced(OperationStatus::failed(0));
+                    this.active_branch.frames.truncate(orig_frames_len);
+                    this.active_branch.cursor = orig_cursor;
+                    Err(StandUiError::RestoreFailed(err))
+                }
+            }
+        };
+
         for step_idx in 1..=steps {
-            if let Err(err) = self.step_forward() {
-                clock.set_status_synced(OperationStatus::failed(0));
-                let branch = self
-                    .branches
-                    .get_mut(&self.active_branch)
-                    .expect("active branch must exist");
-                let restored = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
-                    .map_err(StandUiError::RestoreFailed)?;
-                self.runtime = restored;
-                branch.frames.truncate(orig_frames_len);
-                branch.cursor = orig_cursor;
-                return Err(err);
+            if self.active_branch.cursor + 1 < self.active_branch.frames.len() {
+                self.active_branch.cursor += 1;
+                runtime_dirty = true;
+            } else {
+                sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
+                if let Err(err) = self.step_forward() {
+                    clock.set_status_synced(OperationStatus::failed(0));
+                    let restored =
+                        SimRuntime::try_restore(&self.active_branch.frames[orig_cursor].snapshot)
+                            .map_err(StandUiError::RestoreFailed)?;
+                    self.runtime = restored;
+                    self.active_branch.frames.truncate(orig_frames_len);
+                    self.active_branch.cursor = orig_cursor;
+                    return Err(err);
+                }
             }
             status.record_step();
             match clock.on_step(step_idx as u64, &status) {
                 PlaybackSignal::Continue => {}
                 PlaybackSignal::Pause => {
+                    sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
                     status.mark_paused();
                     clock.set_status_synced(status.clone());
                     return Ok(status);
                 }
                 PlaybackSignal::Stop => {
+                    sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
                     status.mark_stopped();
                     clock.set_status_synced(status.clone());
                     return Ok(status);
@@ -978,6 +981,7 @@ impl StandSession {
             }
         }
 
+        sync_runtime_or_rollback(self, clock, &mut runtime_dirty)?;
         status.mark_completed(steps as u64);
         clock.set_status_synced(status.clone());
         Ok(status)
@@ -985,24 +989,20 @@ impl StandSession {
 
     /// Seeks to any recorded `step` index on the active branch, restoring bit-exact `WorldSnapshot`.
     pub fn seek_to_step(&mut self, step: usize) -> Result<&TimelineFrame, StandUiError> {
-        let branch = self
-            .branches
-            .get_mut(&self.active_branch)
-            .expect("active branch must exist");
-        if step >= branch.frames.len() {
+        if step >= self.active_branch.frames.len() {
             return Err(StandUiError::StepOutOfRange {
                 step,
-                max_step: branch.frames.len().saturating_sub(1),
+                max_step: self.active_branch.frames.len().saturating_sub(1),
             });
         }
-        if step == branch.cursor {
-            return Ok(branch.frames[step].as_ref());
+        if step == self.active_branch.cursor {
+            return Ok(self.active_branch.frames[step].as_ref());
         }
-        let restored = SimRuntime::try_restore(&branch.frames[step].snapshot)
+        let restored = SimRuntime::try_restore(&self.active_branch.frames[step].snapshot)
             .map_err(StandUiError::RestoreFailed)?;
         self.runtime = restored;
-        branch.cursor = step;
-        Ok(branch.frames[step].as_ref())
+        self.active_branch.cursor = step;
+        Ok(self.active_branch.frames[step].as_ref())
     }
 
     /// Steps backward by one frame if not already at step 0.
@@ -1022,55 +1022,67 @@ impl StandSession {
         {
             return Err(StandUiError::InvalidBranchName(name));
         }
-        if self.branches.contains_key(&name) {
+        if name == self.active_branch_name || self.inactive_branches.contains_key(&name) {
             return Err(StandUiError::BranchAlreadyExists(name));
         }
-        if self.branches.len() >= self.max_branches {
+        if 1 + self.inactive_branches.len() >= self.max_branches {
             return Err(StandUiError::BranchLimitExceeded {
                 max_branches: self.max_branches,
             });
         }
-        let cur_branch = self
-            .branches
-            .get(&self.active_branch)
-            .expect("active branch must exist");
         let forked_frames: Vec<Arc<TimelineFrame>> =
-            cur_branch.frames[..=cur_branch.cursor].to_vec();
+            self.active_branch.frames[..=self.active_branch.cursor].to_vec();
         let forked_cursor = forked_frames.len() - 1;
-        self.branches.insert(
-            name.clone(),
+        let prev_name = std::mem::replace(&mut self.active_branch_name, name);
+        let prev_branch = std::mem::replace(
+            &mut self.active_branch,
             BranchHistory {
                 frames: forked_frames,
                 cursor: forked_cursor,
             },
         );
-        self.active_branch = name;
+        self.inactive_branches.insert(prev_name, prev_branch);
         Ok(())
     }
 
     /// Switches atomically to an existing branch and restores its cursor snapshot bit-exactly.
     pub fn switch_branch(&mut self, name: &str) -> Result<&TimelineFrame, StandUiError> {
-        let target_branch = self
-            .branches
-            .get(name)
-            .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
-        let target_cursor = target_branch.cursor;
-        let frame =
-            target_branch
-                .frames
-                .get(target_cursor)
-                .ok_or(StandUiError::StepOutOfRange {
-                    step: target_cursor,
-                    max_step: target_branch.frames.len().saturating_sub(1),
-                })?;
-        if name == self.active_branch {
+        if name == self.active_branch_name {
+            let cursor = self.active_branch.cursor;
+            let frame =
+                self.active_branch
+                    .frames
+                    .get(cursor)
+                    .ok_or(StandUiError::StepOutOfRange {
+                        step: cursor,
+                        max_step: self.active_branch.frames.len().saturating_sub(1),
+                    })?;
             return Ok(frame.as_ref());
         }
         let restored =
-            SimRuntime::try_restore(&frame.snapshot).map_err(StandUiError::RestoreFailed)?;
+            {
+                let target_branch = self
+                    .inactive_branches
+                    .get(name)
+                    .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
+                let target_cursor = target_branch.cursor;
+                let frame = target_branch.frames.get(target_cursor).ok_or(
+                    StandUiError::StepOutOfRange {
+                        step: target_cursor,
+                        max_step: target_branch.frames.len().saturating_sub(1),
+                    },
+                )?;
+                SimRuntime::try_restore(&frame.snapshot).map_err(StandUiError::RestoreFailed)?
+            };
+        let (target_name, target_branch) = self
+            .inactive_branches
+            .remove_entry(name)
+            .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
+        let prev_name = std::mem::replace(&mut self.active_branch_name, target_name);
+        let prev_branch = std::mem::replace(&mut self.active_branch, target_branch);
+        self.inactive_branches.insert(prev_name, prev_branch);
         self.runtime = restored;
-        self.active_branch = name.to_string();
-        Ok(frame.as_ref())
+        Ok(self.active_branch.frames[self.active_branch.cursor].as_ref())
     }
 
     /// Injects a causal fault rule into the live runtime, truncating any rewound future frames
@@ -1136,11 +1148,7 @@ impl StandSession {
     /// re-capturing the current cursor frame.
     pub fn remove_fault(&mut self, rule_id: u64) -> Result<(), StandUiError> {
         let is_pending = {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            let frame = &branch.frames[branch.cursor];
+            let frame = &self.active_branch.frames[self.active_branch.cursor];
             frame
                 .pending_fault_rules
                 .iter()
@@ -1161,11 +1169,7 @@ impl StandSession {
     pub fn clear_faults(&mut self) {
         let mut removed_any = false;
         {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            let frame = &branch.frames[branch.cursor];
+            let frame = &self.active_branch.frames[self.active_branch.cursor];
             for rule in &frame.pending_fault_rules {
                 self.runtime.faults.remove_rule(rule.rule_id);
                 removed_any = true;
@@ -1213,25 +1217,31 @@ impl StandSession {
 
     /// Current cursor index on the active branch.
     pub fn current_step(&self) -> usize {
-        self.branches[&self.active_branch].cursor
+        self.active_branch.cursor
     }
 
     /// All recorded frames on the active branch (shared via `Arc` across forks).
     pub fn active_frames(&self) -> &[Arc<TimelineFrame>] {
-        &self.branches[&self.active_branch].frames
+        &self.active_branch.frames
     }
 
     /// Returns the structured read-only [`InspectorView`] for TUI/GUI rendering,
     /// reading all state fields from the active recorded frame.
     pub fn inspector_view(&self) -> InspectorView {
-        let branch = &self.branches[&self.active_branch];
-        let frame = &branch.frames[branch.cursor];
+        let frame = &self.active_branch.frames[self.active_branch.cursor];
+        let mut branch_names: Vec<String> = self
+            .inactive_branches
+            .keys()
+            .cloned()
+            .chain(std::iter::once(self.active_branch_name.clone()))
+            .collect();
+        branch_names.sort();
         InspectorView {
             scenario_name: self.scenario_name.clone(),
-            active_branch: self.active_branch.clone(),
-            branch_names: self.branches.keys().cloned().collect(),
-            current_step: branch.cursor,
-            total_steps: branch.frames.len(),
+            active_branch: self.active_branch_name.clone(),
+            branch_names,
+            current_step: self.active_branch.cursor,
+            total_steps: self.active_branch.frames.len(),
             awake_ns: frame.awake_ns,
             boot_ns: frame.boot_ns,
             cpu_temp_c: frame.cpu_temp_c,

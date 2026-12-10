@@ -632,6 +632,8 @@ pub struct LightbarController {
     config: LightbarSettings,
     caps: Option<LightbarCapabilities>,
     has_lid_logo: bool,
+    lid_logo_probe_failed: bool,
+    pending_front_off: bool,
     pending_lid_logo_off: bool,
     lid_closed: bool,
     dnd_active: bool,
@@ -671,6 +673,8 @@ impl LightbarController {
             config: LightbarSettings::default(),
             caps: None,
             has_lid_logo: false,
+            lid_logo_probe_failed: false,
+            pending_front_off: false,
             pending_lid_logo_off: false,
             lid_closed: false,
             dnd_active: false,
@@ -706,17 +710,20 @@ impl LightbarController {
                     match self.transport.has_lid_logo() {
                         Ok(has) => {
                             self.has_lid_logo = has;
+                            self.lid_logo_probe_failed = false;
                             self.last_ok = true;
                             self.last_error.clear();
                         }
                         Err(e) => {
                             self.has_lid_logo = false;
+                            self.lid_logo_probe_failed = true;
                             self.last_ok = false;
                             self.last_error = e.to_string();
                         }
                     }
                 } else {
                     self.has_lid_logo = false;
+                    self.lid_logo_probe_failed = false;
                     self.last_ok = true;
                     self.last_error.clear();
                 }
@@ -725,6 +732,7 @@ impl LightbarController {
             Err(e) => {
                 self.caps = None;
                 self.has_lid_logo = false;
+                self.lid_logo_probe_failed = false;
                 self.last_ok = false;
                 self.last_error = e.to_string();
             }
@@ -816,8 +824,14 @@ impl LightbarController {
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
         self.config = normalized;
-        if self.caps.is_none() {
+        if self.caps.is_none() || self.lid_logo_probe_failed {
             self.discover();
+        }
+
+        if self.config.managed {
+            self.pending_front_off = false;
+        } else if was_managed {
+            self.pending_front_off = true;
         }
 
         if self.config.lid_logo.is_none() && had_lid_logo {
@@ -834,7 +848,9 @@ impl LightbarController {
                 }
             }
         } else {
-            if self.caps.is_some() || self.config.lid_logo.is_none() {
+            let probe_failed_for_logo =
+                self.lid_logo_probe_failed && self.config.lid_logo.is_some();
+            if !probe_failed_for_logo && (self.caps.is_some() || self.config.lid_logo.is_none()) {
                 self.last_ok = true;
                 self.last_error.clear();
             } else if !self.last_ok {
@@ -842,9 +858,10 @@ impl LightbarController {
                     self.last_error.clone(),
                 )));
             }
-            if was_managed && self.caps.is_some() {
+            if self.pending_front_off && self.caps.is_some() {
                 self.write_color_result(RgbColor::BLACK)?;
                 self.write_brightness_result(0)?;
+                self.pending_front_off = false;
             }
             self.apply_unmanaged_lid_logo_result()?;
         }
@@ -902,10 +919,20 @@ impl LightbarController {
             self.flush_pending_lid_logo_off()?;
             self.apply_idle_result()
         } else {
-            if self.caps.is_none() {
+            if self.caps.is_none() || self.lid_logo_probe_failed {
                 self.discover();
             }
             self.flush_pending_lid_logo_off()?;
+            if self.pending_front_off && self.caps.is_some() {
+                self.write_color_result(RgbColor::BLACK)?;
+                self.write_brightness_result(0)?;
+                self.pending_front_off = false;
+            }
+            if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
+                return Err(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            }
             self.apply_unmanaged_lid_logo_result()
         }
     }
@@ -1196,6 +1223,7 @@ impl LightbarController {
 
     pub fn keyboard_changed(&mut self) {
         let mut front_applied = false;
+        let mut front_failed = false;
         let mut kbd_majority = None;
         if self.config.managed
             && !self.animating
@@ -1207,7 +1235,10 @@ impl LightbarController {
             let resolved = self.resolve_color();
             kbd_majority = Some(resolved);
             if self.last_written_color != Some(resolved) {
-                front_applied = self.apply_idle_result_with_color(Some(resolved)).is_ok();
+                match self.apply_idle_result_with_color(Some(resolved)) {
+                    Ok(()) => front_applied = true,
+                    Err(_) => front_failed = true,
+                }
             }
         }
         if !front_applied && !self.lid_logo_animating && !self.lid_closed && self.has_lid_logo {
@@ -1217,8 +1248,10 @@ impl LightbarController {
                     if on && self.lid_logo_last_written_color != Some(rgb) {
                         match self.write_lid_logo_raw(true, rgb, br) {
                             Ok(()) => {
-                                self.last_ok = true;
-                                self.last_error.clear();
+                                if !front_failed {
+                                    self.last_ok = true;
+                                    self.last_error.clear();
+                                }
                             }
                             Err(e) => {
                                 self.last_ok = false;

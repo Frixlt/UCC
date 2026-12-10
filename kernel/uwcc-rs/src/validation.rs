@@ -12,6 +12,7 @@ pub(crate) use super::validation_gen::{
 };
 
 const _: () = assert!(EC_READ_ADDR_MIN <= EC_READ_ADDR_MAX);
+const _: () = assert!(UWCC_DEADMAN_MAX_GEN_JUMP >= 1);
 
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -363,7 +364,6 @@ impl DeadmanState {
         timeout_ms: u32,
         now_ns: u64,
     ) -> Result<(u64, u32), DeadmanError> {
-        let _ = UWCC_DEADMAN_MAX_GEN_JUMP;
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
         if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);

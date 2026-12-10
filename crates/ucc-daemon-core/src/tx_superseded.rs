@@ -115,6 +115,12 @@ impl ProfileTxEngine {
             } else if any_hw_applied && all_unresolved_cleared {
                 st.applied.mode_reapply_pending = false;
             }
+            let tx_owned_epoch = self.owned_unknown_epoch.load(Ordering::Acquire);
+            let own_unknown_reconciled = all_unresolved_cleared
+                && any_hw_applied
+                && tx_owned_epoch > 0
+                && st.unknown_outcome_epoch() == tx_owned_epoch;
+            let prev_durability_unknown = st.applied.durability_unknown;
             if force_durability_unknown {
                 st.applied.durability_unknown = true;
                 self.mark_tx_unknown_outcome(st);
@@ -122,10 +128,27 @@ impl ProfileTxEngine {
                 && is_newest_desired
                 && is_newest_committed
                 && all_unresolved_cleared
+                && (!prev_durability_unknown || own_unknown_reconciled)
             {
                 st.applied.durability_unknown = degraded;
             } else {
                 st.applied.durability_unknown |= degraded;
+            }
+            if !force_durability_unknown
+                && !prev_durability_unknown
+                && st.applied.durability_unknown
+            {
+                // StateStore::commit_transition will advance unknown_outcome_epoch by +1 on false->true.
+                let claim = !st.has_latched_unknown()
+                    || (tx_owned_epoch > 0 && st.unknown_outcome_epoch() == tx_owned_epoch);
+                if claim {
+                    self.owned_unknown_epoch.store(
+                        st.unknown_outcome_epoch().saturating_add(1),
+                        Ordering::Release,
+                    );
+                } else {
+                    self.owned_unknown_epoch.store(0, Ordering::Release);
+                }
             }
             pending = st.applied.mode_reapply_pending;
             dur_unknown = st.applied.durability_unknown;
@@ -146,23 +169,18 @@ impl ProfileTxEngine {
                 ) {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if !force_durability_unknown && !pending {
-                let tx_owned_epoch = self.owned_unknown_epoch.load(Ordering::Acquire);
-                let own_unknown_reconciled = all_unresolved_cleared
-                    && any_hw_applied
-                    && tx_owned_epoch > 0
-                    && st.unknown_outcome_epoch() == tx_owned_epoch;
-                if (!st.has_latched_unknown() || own_unknown_reconciled)
-                    && (any_hw_applied
-                        || matches!(
-                            *st.transition_status,
-                            TransitionStatus::Converged | TransitionStatus::InProgress
-                        ))
-                {
-                    *st.transition_status = TransitionStatus::Converged;
-                    if own_unknown_reconciled {
-                        self.owned_unknown_epoch.store(0, Ordering::Release);
-                    }
+            } else if !force_durability_unknown
+                && !pending
+                && (!st.has_latched_unknown() || own_unknown_reconciled)
+                && (any_hw_applied
+                    || matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ))
+            {
+                *st.transition_status = TransitionStatus::Converged;
+                if own_unknown_reconciled {
+                    self.owned_unknown_epoch.store(0, Ordering::Release);
                 }
             }
         });

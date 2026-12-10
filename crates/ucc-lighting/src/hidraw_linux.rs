@@ -35,6 +35,10 @@ const IOC_READ: u32 = 2;
 const IOC_RDWR: u32 = IOC_WRITE | IOC_READ;
 const HIDRAW_IOC_MAGIC: u32 = b'H' as u32;
 #[cfg(target_os = "linux")]
+const HIDRAW_NR_GRDESCSIZE: u32 = 0x01;
+#[cfg(target_os = "linux")]
+const HIDRAW_NR_GRDESC: u32 = 0x02;
+#[cfg(target_os = "linux")]
 const HIDRAW_NR_GRAWINFO: u32 = 0x03;
 const HIDRAW_NR_SFEATURE: u32 = 0x06;
 const HIDRAW_NR_GFEATURE: u32 = 0x07;
@@ -47,6 +51,25 @@ struct HidrawDevinfo {
     vendor: i16,
     product: i16,
 }
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct HidrawReportDescriptor {
+    size: u32,
+    value: [u8; 4096],
+}
+
+#[cfg(target_os = "linux")]
+const HIDIOCGRDESCSIZE: u32 = (IOC_READ << 30)
+    | ((std::mem::size_of::<i32>() as u32) << 16)
+    | (HIDRAW_IOC_MAGIC << 8)
+    | HIDRAW_NR_GRDESCSIZE;
+
+#[cfg(target_os = "linux")]
+const HIDIOCGRDESC: u32 = (IOC_READ << 30)
+    | ((std::mem::size_of::<HidrawReportDescriptor>() as u32) << 16)
+    | (HIDRAW_IOC_MAGIC << 8)
+    | HIDRAW_NR_GRDESC;
 
 #[cfg(target_os = "linux")]
 const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
@@ -363,6 +386,9 @@ fn hidraw_numeric_index(name: &str) -> u32 {
 }
 
 /// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
+#[cfg(target_os = "linux")]
+type KnownHidIdentityMap = BTreeMap<String, (u16, u16, Option<u16>)>;
+
 #[derive(Debug, Clone)]
 pub struct HidrawDeviceTransport {
     sysfs_hidraw_root: PathBuf,
@@ -370,7 +396,7 @@ pub struct HidrawDeviceTransport {
     #[cfg(target_os = "linux")]
     open_files: HandleSlotCache<fs::File>,
     #[cfg(target_os = "linux")]
-    known_ids: Arc<Mutex<BTreeMap<String, (u16, u16)>>>,
+    known_ids: Arc<Mutex<KnownHidIdentityMap>>,
 }
 
 impl Default for HidrawDeviceTransport {
@@ -462,7 +488,7 @@ impl HidrawDeviceTransport {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .copied();
-        let Some((expected_vid, expected_pid)) = expected_id else {
+        let Some((expected_vid, expected_pid, expected_usage_page)) = expected_id else {
             return Err(LightingError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("HID device path not enumerated: {path}"),
@@ -516,6 +542,73 @@ impl HidrawDeviceTransport {
                     "HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
                 ),
             )));
+        }
+        if let Some(exp_up) = expected_usage_page {
+            let mut desc_size: i32 = 0;
+            let mut sz_attempt = 0usize;
+            let got_size = loop {
+                // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor.
+                let ret = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        HIDIOCGRDESCSIZE as libc::Ioctl,
+                        &mut desc_size as *mut i32,
+                    )
+                };
+                if ret >= 0 {
+                    break true;
+                }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && sz_attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    sz_attempt += 1;
+                    continue;
+                }
+                break false;
+            };
+            if got_size && desc_size > 0 && (desc_size as usize) <= 4096 {
+                let mut rdesc = HidrawReportDescriptor {
+                    size: desc_size as u32,
+                    value: [0u8; 4096],
+                };
+                let mut rd_attempt = 0usize;
+                let got_desc = loop {
+                    // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
+                    let ret = unsafe {
+                        libc::ioctl(
+                            file.as_raw_fd(),
+                            HIDIOCGRDESC as libc::Ioctl,
+                            &mut rdesc as *mut HidrawReportDescriptor,
+                        )
+                    };
+                    if ret >= 0 {
+                        break true;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if (err.kind() == std::io::ErrorKind::Interrupted
+                        || err.raw_os_error() == Some(libc::EINTR))
+                        && rd_attempt < MAX_IOCTL_EINTR_RETRIES
+                    {
+                        rd_attempt += 1;
+                        continue;
+                    }
+                    break false;
+                };
+                if got_desc {
+                    let len = (rdesc.size as usize).min(4096);
+                    let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
+                    if actual_up != Some(exp_up) {
+                        return Err(LightingError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!(
+                                "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
+                            ),
+                        )));
+                    }
+                }
+            }
         }
         Ok(file)
     }
@@ -586,7 +679,10 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             };
             let dev_path = self.dev_root.join(&name).to_string_lossy().into_owned();
             #[cfg(target_os = "linux")]
-            discovered_ids.insert(name, (vendor_id, product_id));
+            {
+                let usage_page = self.device_usage_page(&dev_path);
+                discovered_ids.insert(name, (vendor_id, product_id, usage_page));
+            }
             devices.push(HidDeviceInfo {
                 vendor_id,
                 product_id,

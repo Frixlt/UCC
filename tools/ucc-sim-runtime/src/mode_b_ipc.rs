@@ -595,7 +595,8 @@ fn handle_ipc_connection(
                 idem_key,
             }) => {
                 harness.clock.advance_awake(Duration::from_millis(1));
-                let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
+                let corr =
+                    ((worker_id as u64).wrapping_add(1) << 32) | (seq as u64).wrapping_add(1);
                 let payload = ActionPayload::Core(CoreCommand::SetTempProfile { profile_id });
                 let env = ActionEnvelope {
                     correlation_id: corr,
@@ -698,7 +699,7 @@ fn handle_ipc_connection(
             profile_id: "PostDisconnectResurrection".to_owned(),
         });
         let post_env = ActionEnvelope {
-            correlation_id: ((worker_id as u64 + 1) << 32) | 0xFFFF_FFFF,
+            correlation_id: ((worker_id as u64).wrapping_add(1) << 32) | 0xFFFF_FFFF,
             request: ActionRequest {
                 id: post_payload.action_id(),
                 schema_version: CONTRACT_VERSION,

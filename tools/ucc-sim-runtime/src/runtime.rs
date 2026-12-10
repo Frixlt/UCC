@@ -233,7 +233,7 @@ impl SimRuntime {
             }
             SimEventPayload::SensorSample => {
                 let t = canonicalize_f64(self.ports.hardware.cpu_temp_c);
-                if t > self.oracle.observed_max_temp_c {
+                if t.is_finite() && t > self.oracle.observed_max_temp_c {
                     self.oracle.observed_max_temp_c = t;
                 }
             }
@@ -418,16 +418,15 @@ impl SimRuntime {
             .peek_next_time()
             .is_some_and(|next_t| next_t <= end_t_ns)
         {
-            if let Err(verdict) = self.step_next() {
-                self.record_non_pass_verdict(&verdict);
+            if self.step_next().is_err() {
                 return self.oracle.verdict.clone();
             }
         }
         self.oracle.verdict.clone()
     }
 
-    /// Captures a canonical `WorldSnapshot` containing all 8 mandatory sections,
-    /// including full serialized `AdversarialPlantEnvelope` state inside `hardware_state` (`C09`).
+    /// Captures a canonical schema v2 `WorldSnapshot` containing all 10 mandatory sections,
+    /// including first-class `plant_state` and `replay_state` (`C09`).
     pub fn snapshot(&self) -> WorldSnapshot {
         let mut oracle_state = self.oracle.clone();
         oracle_state.observed_max_temp_c = canonicalize_f64(oracle_state.observed_max_temp_c);
@@ -491,8 +490,8 @@ impl SimRuntime {
     /// `SimClock` back to the exact saved timestamp, restoring `BackwardEulerSolver`
     /// parameters from `scheduler_state`, and restoring `AdversarialPlantEnvelope` (P0-04 / C09).
     ///
-    /// If the embedded plant payload is corrupted, fails closed by latching
-    /// `Verdict::InfrastructureError` in `oracle.verdict` rather than silently succeeding.
+    /// If snapshot validation (`try_restore` / `validate_complete`) fails, fails closed by
+    /// latching `Verdict::InfrastructureError` in `oracle.verdict` rather than silently succeeding.
     pub fn restore(snapshot: &WorldSnapshot) -> Self {
         match Self::try_restore(snapshot) {
             Ok(rt) => rt,

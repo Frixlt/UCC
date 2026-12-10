@@ -4,6 +4,7 @@
 //! Enforces hardware safety invariants for:
 //! - `0x07A6`: Battery charge mode (mask `0x30`, preserving `BIT(3)` touchpad LED and other bits)
 //! - `0x07B9`: Charge end threshold (`0 | 20..=100`, never writing back `BIT(7)` status flag)
+//! - `0x07D0`: Charge start threshold (`0 | 20..=95`, `start < end` when `end > 0`)
 //! - `0x07C5`: OEM Byte 5 (`BIT(4)` hardware thermal-disable strictly forbidden)
 //! - `0x0743`: cTGP / Dynamic Boost control (`BIT(2)` = `0x04` for cTGP-only, never `0x05`)
 //! - `PWBT`: NVIDIA NPCF Base TGP in `1/8 W` units (`0..=2400`, i.e. `0..=300 W`)
@@ -151,40 +152,33 @@ pub const fn validate_oem_byte5_07c5(new_value: u8) -> Result<u8, EcValidationEr
     Ok(new_value)
 }
 
-/// Computes `0x0743` RMW value for cTGP-only latch (sets ONLY `BIT(2)` = `0x04`, never `BIT(0)`).
+/// Computes `0x0743` RMW value for cTGP-only latch (updates ONLY `BIT(2)` = `0x04`,
+/// preserving existing `BITS(7:3)` and `BIT(0)`/`BIT(1)` Dynamic Boost state, matching production backends).
 #[must_use]
 pub const fn rmw_ctgp_only_0743(current_reg: u8, enable: bool) -> u8 {
-    let base = (current_reg & mask::CTGP_DB_VALID_BITS) & !mask::DB_APPLY_BIT0;
     if enable {
-        base | mask::CTGP_LATCH_BIT2
+        current_reg | mask::CTGP_LATCH_BIT2
     } else {
-        base & !mask::CTGP_LATCH_BIT2
+        current_reg & !mask::CTGP_LATCH_BIT2
     }
 }
 
-/// Computes `0x0743` RMW value for Dynamic Boost update (`BIT(0)` apply trigger + `BIT(1)` enable).
+/// Computes `0x0743` RMW value for Dynamic Boost update (`BIT(0)` apply trigger + `BIT(1)` enable),
+/// preserving `BITS(7:3)` and `BIT(2)` matching production backends.
 #[must_use]
 pub const fn rmw_dynamic_boost_0743(current_reg: u8, enable_db: bool) -> u8 {
-    let base = current_reg & mask::CTGP_DB_VALID_BITS;
     if enable_db {
-        base | mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1
+        current_reg | mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1
     } else {
-        (base | mask::DB_APPLY_BIT0) & !mask::DB_ENABLE_BIT1
+        (current_reg | mask::DB_APPLY_BIT0) & !mask::DB_ENABLE_BIT1
     }
 }
 
-/// Validates a `0x0743` write for cTGP-only mode: reserved bits must be 0, and `BIT(0)`
-/// (Dynamic Boost trigger) must NOT be newly set when doing a cTGP-only latch (`0x05` bug).
+/// Validates a `0x0743` write for cTGP-only mode: upper bits `BITS(7:3)` and Dynamic Boost bits
+/// (`BIT(0)`, `BIT(1)`) must be preserved unchanged across a cTGP-only RMW (catches `0x00 -> 0x05`
+/// `BUG-03` while permitting `0x03 -> 0x07` and preserving existing `BITS(7:3)`).
 pub const fn validate_ctgp_only_0743(old: u8, new: u8) -> Result<u8, EcValidationError> {
-    if (new & !mask::CTGP_DB_VALID_BITS) != 0 {
-        return Err(EcValidationError::InvalidCtgpDb0743(new));
-    }
-    // BIT(0) (Dynamic Boost apply trigger) is ALWAYS forbidden on a cTGP-only write (e.g. 0x05).
-    if (new & mask::DB_APPLY_BIT0) != 0 {
-        return Err(EcValidationError::InvalidCtgpDb0743(new));
-    }
-    // BIT(1) (Dynamic Boost enable) must be preserved across a cTGP-only RMW.
-    if ((old ^ new) & mask::DB_ENABLE_BIT1) != 0 {
+    if ((old ^ new) & !mask::CTGP_LATCH_BIT2) != 0 {
         return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
     Ok(new)

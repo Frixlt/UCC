@@ -575,7 +575,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `{}` / `{}` / `{}` ms |",
         l.deadman_min_ms, l.deadman_default_ms, l.deadman_max_ms
     );
-    let _ = writeln!(out, "| `deadman_claim_flag` | `{}` |", l.deadman_claim_flag);
+    let _ = writeln!(out, "| `UWCC_HB_CLAIM` | `{}` |", l.deadman_claim_flag);
     let _ = writeln!(
         out,
         "| `UWCC_DEADMAN_MAX_GEN_JUMP` | `{}` |",

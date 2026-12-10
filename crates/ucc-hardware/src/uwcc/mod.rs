@@ -707,7 +707,32 @@ impl UwccBackend {
         }
     }
 
+    fn is_deadman_claim_retryable(err: &PlatformError) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(
+                Self::raw_os_error(err),
+                Some(libc::EAGAIN) | Some(libc::EINTR)
+            ) || matches!(
+                err,
+                PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+                | PlatformError::Io { source, .. }
+                    if matches!(
+                        source.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    )
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = err;
+            false
+        }
+    }
+
     fn ensure_deadman_claimed(&self) -> Result<u64, PlatformError> {
+        const RETRY_BACKOFF_MS: [u64; 10] = [10, 20, 30, 50, 50, 50, 50, 50, 100, 100];
+
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
             if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) != 0 {
                 return Err(PlatformError::Unsupported(
@@ -720,7 +745,27 @@ impl UwccBackend {
         if lease.claimed {
             return Ok(lease.owner_generation);
         }
-        let issued_gen = self.transport.claim_fan_owner(0)?;
+        let mut attempt = 0usize;
+        let issued_gen = loop {
+            match self.transport.claim_fan_owner(0) {
+                Ok(gen) => break gen,
+                Err(err)
+                    if attempt < RETRY_BACKOFF_MS.len()
+                        && Self::is_deadman_claim_retryable(&err) =>
+                {
+                    let delay_ms = RETRY_BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tracing::debug!(
+                        attempt,
+                        delay_ms,
+                        error = %err,
+                        "Transient /dev/uwcc dead-man CLAIM retry (kernel restore pending)"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        };
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;

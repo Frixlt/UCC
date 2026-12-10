@@ -86,7 +86,7 @@ impl FanWritersRefcount {
     }
 }
 
-/// POSIX `O_CLOEXEC` bit enforced on `/dev/uwcc` device descriptors.
+/// Linux `O_CLOEXEC` bit (`0o2000000` on x86_64/aarch64/riscv64) enforced on `/dev/uwcc` device descriptors.
 pub const O_CLOEXEC_FLAG: u32 = 0x8_0000;
 
 /// Validates that `/dev/uwcc` open flags include `O_CLOEXEC` so descriptors

@@ -978,7 +978,8 @@ impl LiveUccdBackend {
                     self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
                 }
                 self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
-                let set_ok = self.platform.set_tdp(idx, w).is_ok();
+                let set_res = self.platform.set_tdp(idx, w);
+                let set_ok = set_res.is_ok();
                 self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                 undo.tdps_written = idx + 1;
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
@@ -1003,6 +1004,7 @@ impl LiveUccdBackend {
                         channel = idx,
                         target_w = w,
                         set_ok,
+                        error = ?set_res.as_ref().err(),
                         readback = ?readback,
                         "Profile apply failed: pre-ODM TDP write or readback mismatch"
                     );
@@ -1075,7 +1077,8 @@ impl LiveUccdBackend {
                     }
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
-                    let set_ok = self.platform.set_tdp(idx, w).is_ok();
+                    let set_res = self.platform.set_tdp(idx, w);
+                    let set_ok = set_res.is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
@@ -1104,6 +1107,7 @@ impl LiveUccdBackend {
                             channel = idx,
                             target_w = w,
                             set_ok,
+                            error = ?set_res.as_ref().err(),
                             readback = ?readback,
                             "Profile apply failed: post-ODM TDP write or readback mismatch"
                         );
@@ -1178,7 +1182,8 @@ impl LiveUccdBackend {
                     }
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
-                    let set_ok = self.platform.set_tdp(idx, w).is_ok();
+                    let set_res = self.platform.set_tdp(idx, w);
+                    let set_ok = set_res.is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     if !undo.wrote_odm {
@@ -1210,6 +1215,7 @@ impl LiveUccdBackend {
                             channel = idx,
                             target_w = w,
                             set_ok,
+                            error = ?set_res.as_ref().err(),
                             readback = ?readback,
                             "Profile apply failed: TDP write or readback mismatch"
                         );

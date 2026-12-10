@@ -1054,4 +1054,141 @@ mod tests {
             "reconcile_unresolved must succeed on live cache after compacting oversized entry"
         );
     }
+
+    #[test]
+    fn idempotency_cache_eviction_abort_reconcile_and_sidecar_validation() {
+        use super::{MAX_IDEMPOTENCY_GLOBAL, MAX_SIDECAR_BYTES};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Sidecar validation errors: directory, oversized, bad schema_version
+        let mut c_err = IdempotencyCache::default();
+        assert!(c_err.attach_sidecar(tmp.path().to_path_buf()).is_err());
+
+        let oversized = tmp.path().join("oversized.json");
+        std::fs::write(&oversized, vec![b' '; (MAX_SIDECAR_BYTES as usize) + 1]).unwrap();
+        assert!(c_err.attach_sidecar(oversized).is_err());
+
+        let bad_schema = tmp.path().join("bad_schema.json");
+        std::fs::write(&bad_schema, r#"{"schema_version":999,"entries":[]}"#).unwrap();
+        assert!(c_err.attach_sidecar(bad_schema).is_err());
+
+        // 2. Sidecar skips non-unresolved & duplicate entries, rejects > per-principal capacity
+        let mixed = tmp.path().join("mixed.json");
+        let digest = [1u8; 32];
+        let rec_resolved = serde_json::json!({
+            "principal": "u1", "key": "k_res", "request_digest": digest,
+            "outcome": {"outcome": "applied", "generation": 1, "data": null}
+        });
+        let rec_unk = serde_json::json!({
+            "principal": "u1", "key": "k_unk", "request_digest": digest,
+            "outcome": {"outcome": "outcome_unknown", "correlation_id": 1}
+        });
+        std::fs::write(
+            &mixed,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "entries": [rec_resolved, rec_unk, rec_unk]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut c_mixed = IdempotencyCache::default();
+        assert_eq!(c_mixed.attach_sidecar(mixed).unwrap(), 1);
+        assert!(!c_mixed.reconcile_unresolved("u1", "missing").unwrap());
+        assert!(c_mixed.reconcile_unresolved("u1", "k_unk").unwrap());
+        assert_eq!(c_mixed.unresolved_count(), 0);
+
+        let over_cap = tmp.path().join("over_cap.json");
+        let many: Vec<_> = (0..=MAX_IDEMPOTENCY_PER_PRINCIPAL)
+            .map(|i| {
+                serde_json::json!({
+                    "principal": "u1", "key": format!("k{i}"), "request_digest": digest,
+                    "outcome": {"outcome": "outcome_unknown", "correlation_id": i}
+                })
+            })
+            .collect();
+        std::fs::write(
+            &over_cap,
+            serde_json::to_vec(&serde_json::json!({"schema_version": 1, "entries": many})).unwrap(),
+        )
+        .unwrap();
+        let mut c_cap = IdempotencyCache::default();
+        assert!(c_cap.attach_sidecar(over_cap).is_err());
+
+        // 3. persist_sidecar without sidecar, reserve duplicate, abort_in_flight, commit_completed non-in-flight
+        let mut cache = IdempotencyCache::default();
+        assert!(cache.persist_sidecar_excluding(None).is_ok());
+        let (p, k) = cache
+            .reserve_in_flight("p1", "k1".to_string(), digest)
+            .unwrap();
+        let dup_err = cache
+            .reserve_in_flight("p1", "k1".to_string(), digest)
+            .unwrap_err();
+        assert_eq!(dup_err.code, ActionErrorCode::IdempotencyConflict);
+        cache.abort_in_flight("p1", "k1");
+        cache.abort_in_flight("p1", "missing");
+        // Commit on aborted/missing key is a safe no-op
+        assert!(cache
+            .commit_completed(
+                p,
+                k,
+                ActionOutcome::Applied {
+                    generation: 1,
+                    data: serde_json::Value::Null
+                }
+            )
+            .is_ok());
+
+        // 4. Global FIFO eviction across > MAX_IDEMPOTENCY_GLOBAL distinct principals
+        for i in 0..(MAX_IDEMPOTENCY_GLOBAL + 8) {
+            let principal = format!("user:{i}");
+            let (pa, ka) = cache
+                .reserve_in_flight(&principal, "k".to_string(), [i as u8; 32])
+                .unwrap();
+            cache
+                .commit_completed(
+                    pa,
+                    ka,
+                    ActionOutcome::Applied {
+                        generation: i as u64,
+                        data: serde_json::Value::Null,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(cache.get("user:0", "k").is_none());
+        assert!(cache
+            .get(&format!("user:{}", MAX_IDEMPOTENCY_GLOBAL + 7), "k")
+            .is_some());
+
+        // 5. Global saturation with pinned unresolved entries returns QueueFull
+        let mut sat = IdempotencyCache::default();
+        for i in 0..MAX_IDEMPOTENCY_GLOBAL {
+            let principal = format!("pin:{i}");
+            let (pa, ka) = sat
+                .reserve_in_flight(&principal, "k".to_string(), [0u8; 32])
+                .unwrap();
+            sat.commit_completed(
+                pa,
+                ka,
+                ActionOutcome::OutcomeUnknown {
+                    correlation_id: i as u64,
+                },
+            )
+            .unwrap();
+        }
+        let sat_err = sat
+            .reserve_in_flight("extra", "k".to_string(), [0u8; 32])
+            .unwrap_err();
+        assert_eq!(sat_err.code, ActionErrorCode::QueueFull);
+        assert!(sat
+            .commit_completed(
+                Arc::from("missing"),
+                Arc::from("k"),
+                ActionOutcome::CancelledBeforeExecution
+            )
+            .is_ok());
+    }
 }

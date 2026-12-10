@@ -253,7 +253,11 @@ impl KeyboardBacklightController {
         };
 
         let prev_brightness = if snapshot.brightness.is_some() {
-            self.transport.read_keyboard_brightness().ok().flatten()
+            self.transport
+                .read_keyboard_brightness()
+                .ok()
+                .flatten()
+                .or_else(|| self.current_states.first().map(|s| s.brightness as u32))
         } else {
             None
         };

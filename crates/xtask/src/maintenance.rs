@@ -186,9 +186,10 @@ fn run_unchecked(
 }
 
 fn read_json_value(path: &Path) -> Result<Value, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    let (file, _) = crate::open_regular_file_nonblock(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
 fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
@@ -202,6 +203,17 @@ fn open_regular_file_nofollow(
     open_ctx: &str,
     non_regular_verb: &str,
 ) -> Result<(fs::File, fs::Metadata), String> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to {non_regular_verb} symlink {}",
+                path.display()
+            ));
+        }
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -307,11 +319,18 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
 fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("Failed to open {} for chmod: {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
     }
-    let _ = mode;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
@@ -791,8 +810,8 @@ fn find_close_tag_skipping_special(
 
 /// Parses JUnit XML `<testcase>` elements without external XML dependencies.
 pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
-    let xml =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let xml = crate::read_regular_to_string_nofollow(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     if !xml.trim_start().starts_with('<') {
         return Err(format!("Malformed XML in {}", path.display()));
     }
@@ -1110,7 +1129,7 @@ pub fn prepare_deployment(
     let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
     let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
 
-    let cache_text = fs::read_to_string(build_dir.join("CMakeCache.txt"))
+    let cache_text = crate::read_regular_to_string_nofollow(&build_dir.join("CMakeCache.txt"))
         .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
     let cache_lines: Vec<&str> = cache_text.lines().collect();
     for required in [
@@ -2531,7 +2550,13 @@ impl<'a> DesktopTransition<'a> {
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
         let desktop_override =
             self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
+        for relative in DESKTOP_FILES {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
         let mut state = self.load()?;
+        for relative in state.files.keys() {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
         if state.phase != "quiesced" {
             return Err(format!(
                 "Cannot activate desktop transition from phase '{}' (expected 'quiesced')",
@@ -2542,16 +2567,90 @@ impl<'a> DesktopTransition<'a> {
             return Err("The system UCC daemon is not active".to_string());
         }
 
+        let rollback_desktop_files = |st: &DesktopTransitionState| {
+            let backup_files_root = self.directory.join("files");
+            for (relative, existed) in &st.files {
+                let target = match self.resolve_safe_home_path(relative, "rollback") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("warning: rollback resolve {relative} failed: {e}");
+                        continue;
+                    }
+                };
+                if *existed {
+                    let safe_rel = match sanitize_root_relative_path(relative) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("warning: rollback sanitize {relative} failed: {e}");
+                            continue;
+                        }
+                    };
+                    let mut cur = backup_files_root.clone();
+                    let mut symlink_err = false;
+                    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                        eprintln!(
+                            "warning: refusing to rollback through symlink: {}",
+                            cur.display()
+                        );
+                        continue;
+                    }
+                    for comp in safe_rel.components() {
+                        cur.push(comp);
+                        match fs::symlink_metadata(&cur) {
+                            Ok(m) if m.file_type().is_symlink() => {
+                                eprintln!(
+                                    "warning: refusing to rollback through symlink: {}",
+                                    cur.display()
+                                );
+                                symlink_err = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: rollback inspect {} failed: {e}",
+                                    cur.display()
+                                );
+                                symlink_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !symlink_err {
+                        if let Err(restore_err) = copy_regular_file_atomic(&cur, &target) {
+                            eprintln!(
+                                "warning: rollback restore {} failed: {restore_err}",
+                                target.display()
+                            );
+                        }
+                    }
+                } else if let Err(rm_err) = fs::remove_file(&target) {
+                    if rm_err.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "warning: rollback remove {} failed: {rm_err}",
+                            target.display()
+                        );
+                    }
+                }
+            }
+        };
+
         let pref_str = preferences.display().to_string();
-        run_checked(
+        if let Err(err) = run_checked(
             self.runner,
             "/usr/bin/ucc-gui",
             &["--import-preferences", &pref_str, "--preferences-only"],
             &[],
-        )?;
-        run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
+        ) {
+            rollback_desktop_files(&state);
+            return Err(err);
+        }
+        if let Err(err) = run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[]) {
+            rollback_desktop_files(&state);
+            return Err(err);
+        }
 
-        let rollback_started = |units: &[(&str, bool)]| {
+        let rollback_started = |units: &[(&str, bool)], st: &DesktopTransitionState| {
             for (prev_unit, was_packaged) in units.iter().rev() {
                 if let Err(stop_err) =
                     run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
@@ -2566,6 +2665,7 @@ impl<'a> DesktopTransition<'a> {
                     }
                 }
             }
+            rollback_desktop_files(st);
         };
 
         let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
@@ -2599,7 +2699,7 @@ impl<'a> DesktopTransition<'a> {
             };
             if let Err(err) = step_result {
                 // Roll back any units enabled or started in this activation attempt.
-                rollback_started(&started_units);
+                rollback_started(&started_units, &state);
                 return Err(err);
             }
         }
@@ -2611,7 +2711,7 @@ impl<'a> DesktopTransition<'a> {
                     match run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit]) {
                         Ok(out) => out,
                         Err(err) => {
-                            rollback_started(&started_units);
+                            rollback_started(&started_units, &state);
                             return Err(err);
                         }
                     };
@@ -2621,43 +2721,23 @@ impl<'a> DesktopTransition<'a> {
                 }
             }
             if all_active {
-                let prev_override_existed = state
-                    .files
-                    .get(".config/autostart/control-center.desktop")
-                    .copied()
-                    .unwrap_or(false);
                 if let Err(err) = write_private_file(
                     &desktop_override,
                     "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
                     0o644,
                 ) {
-                    rollback_started(&started_units);
+                    rollback_started(&started_units, &state);
                     return Err(err);
                 }
                 state.phase = "activated".to_string();
                 if let Err(err) = self.save(&state) {
-                    if prev_override_existed {
-                        let backup = self
-                            .directory
-                            .join("files")
-                            .join(".config/autostart/control-center.desktop");
-                        if let Err(restore_err) =
-                            copy_regular_file_atomic(&backup, &desktop_override)
-                        {
-                            eprintln!(
-                                "warning: rollback restore {} failed: {restore_err}",
-                                desktop_override.display()
-                            );
-                        }
-                    } else if let Err(rm_err) = fs::remove_file(&desktop_override) {
-                        if rm_err.kind() != io::ErrorKind::NotFound {
-                            eprintln!(
-                                "warning: rollback remove {} failed: {rm_err}",
-                                desktop_override.display()
-                            );
-                        }
+                    rollback_started(&started_units, &state);
+                    if !state
+                        .files
+                        .contains_key(".config/autostart/control-center.desktop")
+                    {
+                        let _ = fs::remove_file(&desktop_override);
                     }
-                    rollback_started(&started_units);
                     return Err(err);
                 }
                 return Ok(state);
@@ -2667,7 +2747,7 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
-        rollback_started(&started_units);
+        rollback_started(&started_units, &state);
         Err("One or more UCC desktop clients failed to start".to_string())
     }
 
@@ -2753,10 +2833,33 @@ impl<'a> DesktopTransition<'a> {
                         .to_string(),
                 );
             }
-            let launch_sh = Path::new(&state.source)
-                .join("launch.sh")
-                .display()
-                .to_string();
+            let source_path = Path::new(&state.source);
+            let source_meta = fs::symlink_metadata(source_path).map_err(|e| {
+                format!(
+                    "Failed inspecting original desktop source {}: {e}",
+                    source_path.display()
+                )
+            })?;
+            if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
+                return Err(format!(
+                    "Refusing to launch from non-directory or symlinked source: {}",
+                    source_path.display()
+                ));
+            }
+            let launch_path = source_path.join("launch.sh");
+            let launch_meta = fs::symlink_metadata(&launch_path).map_err(|e| {
+                format!(
+                    "Failed inspecting desktop launch script {}: {e}",
+                    launch_path.display()
+                )
+            })?;
+            if launch_meta.file_type().is_symlink() || !launch_meta.is_file() {
+                return Err(format!(
+                    "Refusing to execute symlinked or non-regular launch script: {}",
+                    launch_path.display()
+                ));
+            }
+            let launch_sh = launch_path.display().to_string();
             run_checked(self.runner, "bash", &["--", &launch_sh], &[])?;
         }
 
@@ -2821,7 +2924,7 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn read_build_version(version_h: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(version_h)
+    let text = crate::read_regular_to_string_nofollow(version_h)
         .map_err(|e| format!("Failed reading {}: {e}", version_h.display()))?;
     for line in text.lines() {
         if let Some(rest) = line
@@ -2852,9 +2955,32 @@ pub fn capture_gallery(
             args.build_dir.display()
         )
     })?;
-    fs::create_dir_all(&args.output_dir)
+    // Normalize trailing path separators so POSIX `lstat` never follows a symlinked output_dir
+    // when invoked with a trailing slash (e.g. `.../out/`).
+    let normalized_output_dir: PathBuf = args.output_dir.components().collect();
+    if let Ok(meta) = fs::symlink_metadata(&normalized_output_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Gallery output dir {} must be a real directory (not a symlink or file)",
+                args.output_dir.display()
+            ));
+        }
+    }
+    fs::create_dir_all(&normalized_output_dir)
         .map_err(|e| format!("Failed creating {}: {e}", args.output_dir.display()))?;
-    let output = fs::canonicalize(&args.output_dir)
+    let out_meta = fs::symlink_metadata(&normalized_output_dir).map_err(|e| {
+        format!(
+            "Failed inspecting output dir {}: {e}",
+            args.output_dir.display()
+        )
+    })?;
+    if out_meta.file_type().is_symlink() || !out_meta.is_dir() {
+        return Err(format!(
+            "Gallery output dir {} must be a real directory (not a symlink)",
+            args.output_dir.display()
+        ));
+    }
+    let output = fs::canonicalize(&normalized_output_dir)
         .map_err(|e| format!("Failed resolving output dir: {e}"))?;
 
     let build_version = read_build_version(&build.join("include/version.h"))?;
@@ -2867,14 +2993,42 @@ pub fn capture_gallery(
     let mut image_hashes = Map::new();
     for theme in ["light", "dark"] {
         let folder = output.join(theme);
+        if let Ok(meta) = fs::symlink_metadata(&folder) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Gallery theme dir {} must be a real directory (not a symlink or file)",
+                    folder.display()
+                ));
+            }
+        }
         fs::create_dir_all(&folder)
             .map_err(|e| format!("Failed creating theme dir {}: {e}", folder.display()))?;
+        let folder_meta = fs::symlink_metadata(&folder)
+            .map_err(|e| format!("Failed inspecting theme dir {}: {e}", folder.display()))?;
+        if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+            return Err(format!(
+                "Gallery theme dir {} must be a real directory (not a symlink)",
+                folder.display()
+            ));
+        }
         for entry in fs::read_dir(&folder)
             .map_err(|e| format!("Failed reading theme dir {}: {e}", folder.display()))?
         {
             let entry = entry.map_err(|e| format!("Theme dir entry error: {e}"))?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("png") {
+                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                    format!(
+                        "Failed inspecting stale gallery file {}: {e}",
+                        path.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "Refusing to remove symlinked or non-regular gallery entry: {}",
+                        path.display()
+                    ));
+                }
                 fs::remove_file(&path).map_err(|e| {
                     format!("Failed removing stale gallery file {}: {e}", path.display())
                 })?;

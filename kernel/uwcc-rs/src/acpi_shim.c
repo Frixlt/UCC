@@ -55,6 +55,11 @@
 #endif
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define UWCC_SYSTEM_WQ system_percpu_wq
+#else
+#define UWCC_SYSTEM_WQ system_wq
+#endif
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 #include <linux/wmi.h>
 #endif
@@ -516,12 +521,10 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (uwcc_ec_write_is_manual_fan(addr, val)) {
-		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
-		if (ret) {
-			mutex_unlock(&uwcc_ec_lock);
-			return ret;
-		}
+	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
+	if (ret) {
+		mutex_unlock(&uwcc_ec_lock);
+		return ret;
 	}
 
 	ret = uwcc_ec_rmw_locked(addr, write_mask, force_clear_mask, val);
@@ -555,23 +558,14 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	return ret1 ? ret1 : ret2;
 }
 
-static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
+static int uwcc_acpi_restore_fan_auto(void)
 {
 	int ret;
 
 	mutex_lock(&uwcc_ec_lock);
-	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
-		mutex_unlock(&uwcc_ec_lock);
-		return 0;
-	}
 	ret = uwcc_ec_restore_fan_auto_locked();
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
-}
-
-int uwcc_acpi_restore_fan_auto(void)
-{
-	return uwcc_acpi_restore_fan_auto_common(false);
 }
 
 static unsigned int uwcc_deadman_backoff_ms(u8 step)
@@ -601,7 +595,7 @@ static void uwcc_deadman_schedule_restore_locked(bool only_if_idle, unsigned lon
 	uwcc_deadman.backoff_step = 0;
 	uwcc_deadman.scheduled_deadline = ktime_add_ms(ktime_get_boottime(),
 						       jiffies_to_msecs(delay_jiffies));
-	mod_delayed_work(system_wq, &uwcc_deadman_work, delay_jiffies);
+	mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, delay_jiffies);
 }
 
 static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
@@ -672,7 +666,7 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	    uwcc_deadman.restore_epoch == epoch &&
 	    !uwcc_deadman.shutting_down)
 		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq
-							 : system_wq,
+							 : UWCC_SYSTEM_WQ,
 				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
@@ -802,7 +796,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		spin_unlock(&uwcc_deadman_lock);
 
 		if (queued)
-			queue_work(system_wq, &uwcc_bounded_restore_work);
+			queue_work(UWCC_SYSTEM_WQ, &uwcc_bounded_restore_work);
 
 		now = jiffies;
 		if (time_after_eq(now, deadline)) {
@@ -830,7 +824,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
-		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
 				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
@@ -856,7 +850,7 @@ static void uwcc_deadman_rearm_if_armed_locked(void)
 		if (rem_ms < 1)
 			rem_ms = 1;
 		uwcc_deadman.scheduled_deadline = uwcc_deadman.deadline;
-		mod_delayed_work(system_wq, &uwcc_deadman_work,
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 				 msecs_to_jiffies((unsigned long)rem_ms));
 	} else {
 		/* Deadline already elapsed while restore was running -> trip immediately. */
@@ -867,7 +861,7 @@ static void uwcc_deadman_rearm_if_armed_locked(void)
 		uwcc_deadman.restore_only_if_idle = false;
 		uwcc_deadman.backoff_step = 0;
 		uwcc_deadman.restore_epoch++;
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 	}
 }
 
@@ -899,7 +893,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			if (rem_ms < 1)
 				rem_ms = 1;
 			uwcc_deadman.scheduled_deadline = uwcc_deadman.deadline;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 					 msecs_to_jiffies((unsigned long)rem_ms));
 		} else {
 			uwcc_deadman.owner_ctx = NULL;
@@ -926,7 +920,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			delay_ms = uwcc_deadman_backoff_ms(uwcc_deadman.backoff_step);
 			if (uwcc_deadman.backoff_step < 3)
 				uwcc_deadman.backoff_step++;
-			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
 					 &uwcc_deadman_work, msecs_to_jiffies(delay_ms));
 			rescheduled = true;
 		} else {
@@ -988,7 +982,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
 			uwcc_deadman.backoff_step = 3;
-			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
 					 &uwcc_deadman_work, msecs_to_jiffies(1000U));
 			rescheduled = true;
 		} else {
@@ -1012,7 +1006,8 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
-	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
+	} else if (!uwcc_ec_write_is_manual_fan(addr, val) ||
+		   uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
 	} else if (uwcc_deadman.tripped || uwcc_deadman.restore_pending) {
 		ret = -ESTALE;
@@ -1146,7 +1141,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			uwcc_deadman.tripped = false;
 			uwcc_deadman.backoff_step = 0;
 			hb->owner_generation = uwcc_deadman.owner_generation;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 					 msecs_to_jiffies(eff_timeout_ms));
 		}
 	} else {
@@ -1173,7 +1168,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			/* Only re-arm timer eagerly if deadline shortened; work_fn lazily reschedules otherwise. */
 			if (ktime_before(new_deadline, uwcc_deadman.scheduled_deadline)) {
 				uwcc_deadman.scheduled_deadline = new_deadline;
-				mod_delayed_work(system_wq, &uwcc_deadman_work,
+				mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 						 msecs_to_jiffies(eff_timeout_ms));
 			}
 		}
