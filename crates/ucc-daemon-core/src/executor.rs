@@ -183,6 +183,10 @@ impl ActionExecutor {
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
         let _in_flight = self.enter_non_cas_in_flight();
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.set_base_profile_id_locked(profile_id.into(), false);
     }

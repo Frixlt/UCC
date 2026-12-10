@@ -740,6 +740,16 @@ impl LightbarController {
     }
 
     pub fn restore_config_preserving_error(&mut self, prev: LightbarSettings) {
+        if prev.managed {
+            self.pending_front_off = false;
+        } else if self.config.managed
+            && self.caps.is_some()
+            && (self.last_written_color.is_some()
+                || self.last_written_brightness.is_some()
+                || !self.last_ok)
+        {
+            self.pending_front_off = true;
+        }
         if prev.lid_logo.is_some() {
             self.pending_lid_logo_off = false;
         } else if self.config.lid_logo.is_some()
@@ -2649,5 +2659,58 @@ mod tests {
         transport.clear();
         ctrl.shutdown().unwrap();
         assert!(transport.color_writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_config_preserving_error_reconciles_pending_front_off() {
+        // Case 1: Unmanaged -> Managed fails after front writes (e.g. lid logo write fails).
+        // Rolling back to unmanaged must arm pending_front_off so shutdown() extinguishes front.
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        let prev_unmanaged = ctrl.config.clone();
+        assert!(!prev_unmanaged.managed);
+
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl
+            .configure(&json!({
+                "managed": true,
+                "lid_logo": { "enabled": true, "brightness": 50, "color": [10, 20, 30] }
+            }))
+            .is_err());
+        ctrl.restore_config_preserving_error(prev_unmanaged);
+        assert!(!ctrl.config.managed);
+        assert!(ctrl.pending_front_off);
+
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_front_off);
+        assert_eq!(
+            *transport.color_writes.lock().unwrap(),
+            vec![RgbColor::BLACK]
+        );
+
+        // Case 2: Managed -> Unmanaged fails on front write (arming pending_front_off).
+        // Rolling back to managed must clear stale pending_front_off.
+        let transport2 = Arc::new(LidLogoRecordingTransport::default());
+        let clock2 = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl2 = LightbarController::new_with_clock(Arc::clone(&transport2) as _, clock2);
+        ctrl2.configure(&json!({ "managed": true })).unwrap();
+        let prev_managed = ctrl2.config.clone();
+        assert!(prev_managed.managed);
+
+        transport2
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl2.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl2.pending_front_off);
+        ctrl2.restore_config_preserving_error(prev_managed);
+        assert!(ctrl2.config.managed);
+        assert!(!ctrl2.pending_front_off);
     }
 }
