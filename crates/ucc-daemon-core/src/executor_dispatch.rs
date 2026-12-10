@@ -22,8 +22,8 @@ pub(crate) use self::executor_leases::DispatchContext;
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
-    journal_recovery_blocked_error, lease_temp_profile_id, maybe_mark_converged, stale_rev_outcome,
-    unbound_hw_error, ActionDispatchScope, DispatchInFlightGuard, ReconcileProfileOutcome,
+    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
+    ActionDispatchScope, DispatchInFlightGuard, ReconcileProfileOutcome,
 };
 use crate::state::{Observation, TransitionStatus};
 
@@ -32,28 +32,15 @@ impl ActionExecutor {
     /// `profile_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
         &self,
-        now_ns: u64,
-        now_boot: BootTimestamp,
-        degrade_on_error: bool,
-    ) -> Result<ReconcileProfileOutcome, ActionError> {
-        let mut switched = false;
-        self.reconcile_temp_profile_io_locked_tracked(
-            now_ns,
-            now_boot,
-            degrade_on_error,
-            &mut switched,
-        )
-    }
-
-    pub(crate) fn reconcile_temp_profile_io_locked_tracked(
-        &self,
         mut now_ns: u64,
         mut now_boot: BootTimestamp,
         degrade_on_error: bool,
-        switched: &mut bool,
+        pre_applied: Option<String>,
+        mut switched: Option<&mut bool>,
     ) -> Result<ReconcileProfileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
-        let mut applied_any: Option<String> = None;
+        let allow_clear_degraded = pre_applied.is_none();
+        let mut applied_any: Option<String> = pre_applied;
         for _ in 0..MAX_PASSES {
             let pre_err = if self.read_only_preview.load(Ordering::Acquire) {
                 Some(ActionError::non_retryable(
@@ -93,6 +80,17 @@ impl ActionExecutor {
             let target_profile =
                 effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
             if snap.desired.active_profile_id == target_profile {
+                drop(snap);
+                if let Some(applied_id) = applied_any.clone() {
+                    let (rev, _) = self.state_store.commit_transition(|st| {
+                        st.desired.revisions.profile_gen =
+                            st.desired.revisions.profile_gen.saturating_add(1);
+                        self.maybe_mark_converged(st, allow_clear_degraded);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    });
+                    self.publish_profile_applied(applied_id, rev);
+                }
                 return Ok(ReconcileProfileOutcome {
                     applied: applied_any,
                     degraded: false,
@@ -154,13 +152,15 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
-                    maybe_mark_converged(st);
+                    self.maybe_mark_converged(st, allow_clear_degraded);
                     committed = true;
                 }
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
             });
-            *switched = true;
+            if let Some(flag) = switched.as_deref_mut() {
+                *flag = true;
+            }
             applied_any = Some(target_profile.clone());
             if committed {
                 self.publish_profile_applied(target_profile.clone(), rev);
@@ -714,7 +714,7 @@ impl ActionExecutor {
                     if matches_target {
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
-                        maybe_mark_converged(st);
+                        self.maybe_mark_converged(st, false);
                         committed_profile = true;
                     }
                 } else if st.desired.active_profile_id.is_empty() {
@@ -727,8 +727,13 @@ impl ActionExecutor {
             if committed_profile {
                 self.publish_profile_applied(temp_id.clone(), rev);
             } else if needs_hw_apply {
-                match self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
-                {
+                match self.reconcile_temp_profile_io_locked(
+                    post_io_now_ns,
+                    post_io_now_boot,
+                    true,
+                    Some(temp_id.clone()),
+                    None,
+                ) {
                     Err(_) => {
                         reconcile_failed = true;
                         self.mark_reconcile_partial_degraded();

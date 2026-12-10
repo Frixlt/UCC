@@ -272,7 +272,7 @@ impl SysfsRoot {
     fn resolve_cow<'a>(&self, target: &'a Path) -> Result<Cow<'a, Path>, SysfsError> {
         // Check for disallowed path traversal components
         for c in target.components() {
-            if let Component::ParentDir = c {
+            if matches!(c, Component::ParentDir | Component::Prefix(_)) {
                 return Err(SysfsError::UnsafePath(target.to_path_buf()));
             }
         }

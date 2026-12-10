@@ -38,21 +38,37 @@ pub(crate) struct ReconcileProfileOutcome {
     pub(crate) degraded: bool,
 }
 
-pub(crate) fn maybe_mark_converged(st: &mut crate::state::StateTransition<'_>) {
-    if !st.applied.mode_reapply_pending
-        && !st.applied.durability_unknown
-        && !st.has_latched_unknown()
-        && !st
-            .observed
-            .domain_health
-            .values()
-            .any(|h| matches!(h, HardwareHealth::Degraded | HardwareHealth::Poisoned))
-        && !matches!(
-            st.observed.thermal_safety,
-            crate::ThermalSafetyState::Emergency | crate::ThermalSafetyState::SensorInvalid
-        )
-    {
-        *st.transition_status = TransitionStatus::Converged;
+impl ActionExecutor {
+    pub(crate) fn maybe_mark_converged(
+        &self,
+        st: &mut crate::state::StateTransition<'_>,
+        allow_clear_degraded: bool,
+    ) {
+        let arbiter_unhealthy = crate::HardwareDomain::ALL.iter().any(|&d| {
+            matches!(
+                self.arbiter.domain_health(d),
+                HardwareHealth::Degraded | HardwareHealth::Poisoned
+            )
+        });
+        if st.observed.lifecycle == LifecycleState::Running
+            && !st.applied.startup_degraded
+            && (allow_clear_degraded || *st.transition_status != TransitionStatus::PartialDegraded)
+            && !st.applied.mode_reapply_pending
+            && !st.applied.durability_unknown
+            && !st.has_latched_unknown()
+            && !arbiter_unhealthy
+            && !st
+                .observed
+                .domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Degraded | HardwareHealth::Poisoned))
+            && !matches!(
+                st.observed.thermal_safety,
+                crate::ThermalSafetyState::Emergency | crate::ThermalSafetyState::SensorInvalid
+            )
+        {
+            *st.transition_status = TransitionStatus::Converged;
+        }
     }
 }
 
@@ -386,8 +402,13 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, true)
-            .map(|_| ())
+        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, true)? {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "TempFanCurves reconciliation exhausted retry passes",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns `Ok(true)` if `MAX_PASSES` was exhausted without converging (`degraded`), `Ok(false)` on clean convergence.
@@ -449,7 +470,7 @@ impl ActionExecutor {
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                         st.applied.committed_at_ns = st.applied.committed_at_ns.max(cur_now_ns);
                         if allow_converge {
-                            maybe_mark_converged(st);
+                            self.maybe_mark_converged(st, true);
                         }
                     });
                     self.event_bus.notify_stream(rev);
@@ -521,7 +542,7 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
                 if allow_converge {
-                    maybe_mark_converged(st);
+                    self.maybe_mark_converged(st, true);
                 }
             });
             self.event_bus.notify_stream(rev);
@@ -547,8 +568,10 @@ impl ActionExecutor {
         {
             return false;
         }
+        let was_degraded =
+            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
         let (err, degraded) =
-            match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, true) {
+            match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, !was_degraded) {
                 Ok(degraded) => (false, degraded),
                 Err(_) => (true, true),
             };
@@ -643,11 +666,12 @@ impl ActionExecutor {
                 .unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
             let now_boot = self.clock.boot_now();
-            self.reconcile_temp_profile_io_locked_tracked(
+            self.reconcile_temp_profile_io_locked(
                 now_ns,
                 now_boot,
                 true,
-                &mut profile_switched,
+                None,
+                Some(&mut profile_switched),
             )
         } else {
             Ok(ReconcileProfileOutcome {
@@ -671,8 +695,14 @@ impl ActionExecutor {
                 .fan_curves_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.reconcile_temp_fan_curves_io_locked(true, false, !profile_degraded)
-                .map(|_| ())
+            match self.reconcile_temp_fan_curves_io_locked(true, false, !profile_degraded) {
+                Ok(true) => Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "TempFanCurves reconciliation exhausted retry passes",
+                )),
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            }
         } else {
             Ok(())
         };

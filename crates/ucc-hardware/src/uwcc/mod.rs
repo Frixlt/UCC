@@ -709,25 +709,21 @@ impl UwccBackend {
 
     fn is_deadman_claim_retryable(err: &PlatformError) -> bool {
         #[cfg(unix)]
-        {
-            matches!(
-                Self::raw_os_error(err),
-                Some(libc::EAGAIN) | Some(libc::EINTR)
-            ) || matches!(
-                err,
-                PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
-                | PlatformError::Io { source, .. }
-                    if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    )
-            )
+        if matches!(
+            Self::raw_os_error(err),
+            Some(libc::EAGAIN) | Some(libc::EINTR)
+        ) {
+            return true;
         }
-        #[cfg(not(unix))]
-        {
-            let _ = err;
-            false
-        }
+        matches!(
+            err,
+            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+            | PlatformError::Io { source, .. }
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                )
+        )
     }
 
     fn claim_fan_owner_with_retry(&self) -> Result<u64, PlatformError> {

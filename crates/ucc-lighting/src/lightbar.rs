@@ -714,7 +714,10 @@ impl LightbarController {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
-                            if !self.pending_front_off && !self.pending_lid_logo_off {
+                            if !self.config.managed
+                                && !self.pending_front_off
+                                && !self.pending_lid_logo_off
+                            {
                                 self.last_ok = true;
                                 self.last_error.clear();
                             }
@@ -729,7 +732,8 @@ impl LightbarController {
                 } else {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
-                    if !self.pending_front_off && !self.pending_lid_logo_off {
+                    if !self.config.managed && !self.pending_front_off && !self.pending_lid_logo_off
+                    {
                         self.last_ok = true;
                         self.last_error.clear();
                     }

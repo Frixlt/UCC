@@ -424,12 +424,15 @@ impl ActionExecutor {
             .profile_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (cmd_now_ns, cur_active, revoked_temp_profiles) = {
+        let (cmd_now_ns, cur_active, needs_active_reset, revoked_temp_profiles) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
                 return rej;
             }
-            let cur_active = self.state_store.load().desired.active_profile_id.clone();
+            let snap = self.state_store.load();
+            let cur_active = snap.desired.active_profile_id.clone();
+            let cur_base = snap.desired.base_profile_id.clone();
+            drop(snap);
             let cur_ns = self.clock.awake_now().as_nanos();
             let cur_boot = self.clock.boot_now();
             let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
@@ -455,7 +458,8 @@ impl ActionExecutor {
                     ),
                 ));
             }
-            (cur_ns, cur_active, revoked)
+            let needs_reset = !revoked.is_empty() || cur_active != cur_base;
+            (cur_ns, cur_active, needs_reset, revoked)
         };
         let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
@@ -467,7 +471,7 @@ impl ActionExecutor {
             cmd_now_ns,
         ) {
             Ok(data) => {
-                if !revoked_temp_profiles.is_empty() {
+                if needs_active_reset {
                     let (post_ns, post_boot) =
                         (self.clock.awake_now().as_nanos(), self.clock.boot_now());
                     if self
