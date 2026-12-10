@@ -133,6 +133,7 @@ impl LiveUccdBackend {
             *temp_curves = None;
             *temp_saved = None;
             fc.clear_temporary_curves();
+            self.facade.clear_applied_temp_fan_lease();
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {

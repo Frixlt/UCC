@@ -442,6 +442,42 @@ impl ActionExecutor {
         Ok(count)
     }
 
+    /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
+    /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
+    pub fn clear_applied_temp_fan_lease(&self) {
+        self.set_applied_temp_fan_key(None);
+    }
+
+    /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
+    /// `TempFanCurves` lease (after pruning expired leases at the current dual clock).
+    #[must_use]
+    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+    }
+
+    /// Reconciles `TempFanCurves` hardware state against the currently effective lease without
+    /// touching `TempProfile` state (for callers like `uccd` that reconcile `TempProfile` through
+    /// a dedicated two-phase transaction path).
+    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let needs_fan = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+        };
+        if !needs_fan {
+            return Ok(());
+        }
+        let res = self.reconcile_temp_fan_curves_io(true);
+        if res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
+        res
+    }
+
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
     pub(crate) fn is_exec_blocked(&self, snap: &StateSnapshot) -> bool {
         self.is_observed_blocked(&snap.observed)

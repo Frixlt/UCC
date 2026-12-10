@@ -2625,6 +2625,7 @@ impl LiveUccdBackend {
                 None => (false, false),
             };
         if has_legacy_temp && self.facade.active_temp_profile_lease_target().is_none() {
+            self.reconcile_temp_fan_curves_leases();
             return;
         }
         if let Some((target_id, base_id)) = self
@@ -2635,6 +2636,7 @@ impl LiveUccdBackend {
         {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
+        self.reconcile_temp_fan_curves_leases();
     }
 
     /// Revokes power-state-bound leases (`revoke_on_power_state_change == true`) and restores the
@@ -2647,6 +2649,68 @@ impl LiveUccdBackend {
         {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
+        self.reconcile_temp_fan_curves_leases();
+    }
+
+    /// Reconciles `TempFanCurves` leases (applying the next winning lease or reverting hardware
+    /// fan curves when leases expire or are revoked on disconnect/power-state change).
+    pub fn reconcile_temp_fan_curves_leases(&self) {
+        if ucc_config::is_read_only_preview()
+            || !self.facade.allows_mutation()
+            || !self.facade.needs_temp_fan_curves_reconcile()
+        {
+            return;
+        }
+        use crate::facade::{M16HardwareDispatchReq, M16HardwareEnvelope, ScopedM16DispatchGuard};
+        std::thread::scope(|scope| {
+            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<M16HardwareEnvelope>(1);
+            let facade = &self.facade;
+            let handle = match std::thread::Builder::new()
+                .name("uccd-fan-lease-rec".to_string())
+                .spawn_scoped(scope, move || {
+                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    facade.reconcile_temp_fan_curves_only()
+                }) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            while let Ok(envelope) = req_rx.recv() {
+                let res = match envelope.req {
+                    M16HardwareDispatchReq::DomainCommand(cmd) => match cmd.as_ref() {
+                        ucc_contracts::CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                            if self.apply_fan_profiles_impl(fan_profiles_json) {
+                                Ok(serde_json::json!({ "ok": true }))
+                            } else {
+                                Err(ucc_contracts::ActionError::retryable(
+                                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                                    "apply_fan_profiles hardware write failed",
+                                ))
+                            }
+                        }
+                        ucc_contracts::CoreCommand::RevertFanProfiles => {
+                            if self.revert_fan_profiles_impl() {
+                                Ok(serde_json::json!({ "ok": true }))
+                            } else {
+                                Err(ucc_contracts::ActionError::retryable(
+                                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                                    "revert_fan_profiles hardware write failed",
+                                ))
+                            }
+                        }
+                        _ => Err(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::CapabilityUnavailable,
+                            "unsupported domain command in fan lease reconciler",
+                        )),
+                    },
+                    _ => Err(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::CapabilityUnavailable,
+                        "unsupported hardware request in fan lease reconciler",
+                    )),
+                };
+                let _ = envelope.reply.send(res);
+            }
+            let _ = handle.join();
+        });
     }
 
     pub(super) fn apply_reconciled_lease_profile(
@@ -2884,6 +2948,7 @@ impl LiveUccdBackend {
                 self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
                 self.lock_mutex(&self.fan_controller)
                     .clear_temporary_curves();
+                self.facade.clear_applied_temp_fan_lease();
             }
         }
         // R3-W3-1: Drop `hw_reconcile_lock` before `suspend_with_platform` so a mutator holding
