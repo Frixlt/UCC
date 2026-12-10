@@ -2081,3 +2081,212 @@ fn r13_cc_02_try_mark_running_from_resume_enforces_c02_preconditions() {
     );
     let _ = cfg_path;
 }
+
+#[test]
+fn w12_06_deferred_base_profile_persists_without_hw_write_and_rejects_unknown() {
+    use ucc_contracts::{
+        ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+        ExecuteActionResponseDto, LeaseResource, LeaseScope, PrivilegeLevel, CONTRACT_VERSION,
+    };
+    use ucc_dbus::UccdBackend;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // 1. Acquire a TtlOnly TempProfile lease ("quiet") so SetActiveProfile is deferred.
+    let acq_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-acq-temp".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload: serde_json::json!({ "profile_id": "quiet" }),
+        }),
+        lease: None,
+    };
+    let acq_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&acq_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(acq_resp.outcome, ActionOutcome::Applied { .. }),
+        "TempProfile lease acquisition must succeed, got: {:?}",
+        acq_resp.outcome
+    );
+
+    // 2. Unknown profile_id while TempProfile lease is active must be rejected with ValidationError.
+    let bad_req = ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-bad-base".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "nonexistent_profile_w12_06".to_string(),
+        }),
+        lease: None,
+    };
+    let bad_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&bad_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            bad_resp.outcome,
+            ActionOutcome::Rejected(ref err) if err.code == ActionErrorCode::ValidationError
+        ),
+        "unknown deferred base profile must be rejected with ValidationError, got: {:?}",
+        bad_resp.outcome
+    );
+
+    // 3. Valid SetActiveProfile ("office") while TempProfile lease ("quiet") is active
+    //    must persist base profile in state_map & StateStore without clobbering active temp profile.
+    let ok_req = ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-good-base".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "office".to_string(),
+        }),
+        lease: None,
+    };
+    let ok_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&ok_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(ok_resp.outcome, ActionOutcome::Applied { .. }),
+        "valid deferred base profile must succeed, got: {:?}",
+        ok_resp.outcome
+    );
+    let snap = backend.facade().state_store().load();
+    assert_eq!(snap.desired.base_profile_id, "office");
+    assert_eq!(snap.desired.active_profile_id, "quiet");
+
+    // Verify persistence on disk in settings.json state_map.
+    let saved_settings: ucc_config::UccSettings =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("settings.json")).unwrap())
+            .unwrap();
+    let power_state = backend.get_power_state();
+    assert_eq!(
+        saved_settings
+            .state_map
+            .get(&power_state)
+            .map(String::as_str),
+        Some(ucc_config::PROFILE_ID_OFFICE),
+        "deferred base profile must be persisted into settings.json state_map for {power_state}"
+    );
+}
+
+#[test]
+fn w13_facade_preserves_latched_unknown_outcome() {
+    use ucc_daemon_core::TransitionStatus;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // Explicitly latch Unknown via mark_unknown_outcome().
+    backend.facade().state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        st.mark_unknown_outcome();
+    });
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown
+    );
+
+    // Neither commit_reconciled_temp_profile nor sync_committed_base_profile may clear latched Unknown.
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown,
+        "commit_reconciled_temp_profile must preserve latched Unknown"
+    );
+
+    backend
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown,
+        "sync_committed_base_profile must preserve latched Unknown"
+    );
+}
+
+#[test]
+fn w10_facade_revoke_temp_profile_leases_uses_dual_clock() {
+    use std::time::Duration;
+    use ucc_contracts::LeaseRequest;
+    use ucc_contracts::{
+        AuthContext, CallerPrincipal, LeasePriority, LeaseResource, LeaseScope, PrivilegeLevel,
+        TrustZone,
+    };
+    use ucc_hardware::traits::MockClock;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0x77; 16]);
+    clock.advance(Duration::from_secs(10));
+
+    let facade = uccd::facade::UccdFacade::from_hardware_clock(
+        Arc::clone(&clock) as Arc<dyn ucc_hardware::traits::Clock>,
+        tmp.path().join("tx_journal.jsonl"),
+        uccd::facade::capability_snapshot_from_platform(&platform.capabilities()),
+        false,
+    );
+    let auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, Some(":1.77".to_string())),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
+    let req = LeaseRequest {
+        principal: auth.principal,
+        is_active_console: true,
+        resource: LeaseResource::TempProfile,
+        priority: LeasePriority::User,
+        scope: LeaseScope::ExplicitOrProfileBound,
+        ttl_ms: Some(5_000),
+        session: None,
+        payload: serde_json::json!({ "profile_id": "custom_boot_prof" }),
+        revoke_on_power_state_change: false,
+    };
+    let now_ns = facade.clock().awake_now().as_nanos();
+    let now_boot = facade.clock().boot_now();
+    facade
+        .lease_manager()
+        .acquire_boot(req, now_ns, now_boot)
+        .unwrap();
+
+    // Advance ONLY boot time past the 5s Boot-axis TTL deadline (simulating suspend/resume
+    // where awake clock stayed frozen).
+    clock.advance_boot_time(Duration::from_secs(10));
+    let revoked = facade.revoke_temp_profile_leases_for_profile("custom_boot_prof", None);
+    assert_eq!(
+        revoked, 0,
+        "expired Boot-axis lease must be pruned by revoke_matching_dual before counting revocations"
+    );
+    assert!(facade.active_temp_profile_lease_target().is_none());
+}

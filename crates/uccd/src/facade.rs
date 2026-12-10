@@ -37,6 +37,7 @@ pub enum M16HardwareDispatchReq {
     SetFnLockStatus(bool),
     ApplyTempProfile(String),
     ClearTempProfile,
+    PersistDeferredBaseProfile(String),
     DomainCommand(Box<CoreCommand>),
 }
 
@@ -132,6 +133,13 @@ impl ActionHardwarePort for ScopedLiveHardwarePort {
     fn clear_temp_profile(&self) -> Result<(), ActionError> {
         self.send_req(M16HardwareDispatchReq::ClearTempProfile)
             .map(|_| ())
+    }
+
+    fn persist_deferred_base_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::PersistDeferredBaseProfile(
+            profile_id.to_string(),
+        ))
+        .map(|_| ())
     }
 
     fn execute_domain_command(
@@ -705,13 +713,14 @@ impl UccdFacade {
             return 0;
         }
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let service_auth = AuthContext {
             principal: CallerPrincipal::unix_uid(0, None),
             granted: PrivilegeLevel::ManageHardware,
             trust_zone: TrustZone::Zone2Extension,
         };
         self.lease_manager
-            .revoke_matching(&service_auth, now_ns, |h| {
+            .revoke_matching_dual(&service_auth, now_ns, now_boot, |h| {
                 if h.resource != LeaseResource::TempProfile
                     || h.priority == ucc_contracts::LeasePriority::Safety
                 {
@@ -928,6 +937,7 @@ impl UccdFacade {
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
                 )
+                && !st.has_latched_unknown()
                 && self.can_converge_status_preconditions(
                     st.observed.lifecycle,
                     st.observed.thermal_safety,
@@ -1088,6 +1098,7 @@ impl UccdFacade {
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
                 )
+                && !st.has_latched_unknown()
                 && self.can_converge_status_preconditions(
                     st.observed.lifecycle,
                     st.observed.thermal_safety,
