@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod common;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use ucc_config::{create_default_settings, ConfigManager};
@@ -712,11 +712,22 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         "stop_daemon must verify exact comm == \"uccd\" rather than starts_with(\"ucc\")"
     );
 
-    // Spawn compiled uccd with isolated XDG_RUNTIME_DIR and unreachable system bus and verify it
-    // reaches the system D-Bus check and fails closed (does NOT fall back to session bus).
+    // Spawn compiled uccd with isolated /run (via `unshare -r -m` when /run is writable or
+    // running as root) and isolated XDG_RUNTIME_DIR, verifying it reaches the system D-Bus
+    // check and fails closed without ever touching host `/run/uccd.pid`.
+    let Some(mut cmd) = common::isolated_run_command(env!("CARGO_BIN_EXE_uccd"), Some("3s")) else {
+        assert!(
+            !common::require_run_isolation(),
+            "t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid requires /run isolation (unshare -r -m) under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS/UCC_REQUIRE_USERNS_TESTS"
+        );
+        eprintln!(
+            "SKIPPED: t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid cannot isolate /run under current privileges (unshare -r -m unavailable)"
+        );
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new("timeout")
-        .args(["3s", env!("CARGO_BIN_EXE_uccd"), "--start"])
+    let out = cmd
+        .arg("--start")
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",

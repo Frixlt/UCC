@@ -1,39 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for UCC configuration persistence, atomic updates, and preview protection.
 
+mod common;
+
+use common::{EnvVarGuard, PermissionsGuard};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use ucc_config::{
     create_default_settings, default_profiles, is_read_only_preview, ConfigError, ConfigManager,
     ProfilesCatalog, UccSettings, ENV_READ_ONLY_PREVIEW, PROFILE_ID_HIGH_PERFORMANCE,
     PROFILE_ID_MAX_ENERGY_SAVE, PROFILE_ID_OFFICE, PROFILE_ID_QUIET,
 };
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set<V: AsRef<std::ffi::OsStr>>(key: &'static str, val: V) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, val);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        if let Some(ref prev) = self.prev {
-            std::env::set_var(self.key, prev);
-        } else {
-            std::env::remove_var(self.key);
-        }
-    }
-}
 
 fn get_fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,25 +18,11 @@ fn get_fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn create_unique_temp_dir(prefix: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_integ_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("create unique temp dir");
-    dir
-}
-
 #[test]
 fn test_config_manager_load_and_atomic_save_roundtrip() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = create_unique_temp_dir("roundtrip");
-    let config_file = temp_dir.join("settings.json");
+    let _lock = common::lock_env();
+    let temp_dir = common::temp_dir_with_prefix("roundtrip");
+    let config_file = temp_dir.path().join("settings.json");
 
     let mgr = ConfigManager::with_custom_path(&config_file);
 
@@ -83,16 +46,14 @@ fn test_config_manager_load_and_atomic_save_roundtrip() {
     assert_eq!(reloaded.charging_profile.as_deref(), Some("stationary"));
     assert_eq!(reloaded.charge_end_threshold, Some(70));
     assert_eq!(reloaded.profiles.len(), 4);
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_atomic_write_creates_bak_file_with_previous_state() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = create_unique_temp_dir("backup");
-    let config_file = temp_dir.join("settings.json");
-    let bak_file = temp_dir.join("settings.json.bak");
+    let _lock = common::lock_env();
+    let temp_dir = common::temp_dir_with_prefix("backup");
+    let config_file = temp_dir.path().join("settings.json");
+    let bak_file = temp_dir.path().join("settings.json.bak");
 
     let mgr = ConfigManager::with_custom_path(&config_file);
 
@@ -121,15 +82,13 @@ fn test_atomic_write_creates_bak_file_with_previous_state() {
 
     assert_eq!(cur_settings.charging_profile.as_deref(), Some("stationary"));
     assert_eq!(bak_settings.charging_profile.as_deref(), Some("balanced"));
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_preview_mode_blocks_saving_via_env() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = create_unique_temp_dir("preview_block");
-    let config_file = temp_dir.join("settings.json");
+    let _lock = common::lock_env();
+    let temp_dir = common::temp_dir_with_prefix("preview_block");
+    let config_file = temp_dir.path().join("settings.json");
 
     let mgr = ConfigManager::with_custom_path(&config_file);
     let settings = create_default_settings();
@@ -156,8 +115,6 @@ fn test_preview_mode_blocks_saving_via_env() {
     let success = mgr.save(&settings);
     assert!(success.is_ok());
     assert!(config_file.exists());
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
@@ -188,6 +145,7 @@ fn test_public_defaults_canonical_ids_and_no_personal_power_limits() {
 
 #[test]
 fn test_load_and_roundtrip_legacy_fixture_settings() {
+    let _lock = common::lock_env();
     let fixture_path = get_fixture_path("settings.json");
     assert!(
         fixture_path.exists(),
@@ -238,6 +196,7 @@ fn test_load_and_roundtrip_legacy_fixture_profiles() {
 
 #[test]
 fn test_load_personal_import_settings_fixture() {
+    let _lock = common::lock_env();
     let fixture_path = get_fixture_path("personal-import-settings.json");
     assert!(
         fixture_path.exists(),
@@ -259,30 +218,23 @@ fn test_load_personal_import_settings_fixture() {
 fn test_permission_denied_on_readonly_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = create_unique_temp_dir("perms");
-    let readonly_dir = temp_dir.join("readonly_sub");
+    let _lock = common::lock_env();
+    let temp_dir = common::temp_dir_with_prefix("perms");
+    let readonly_dir = temp_dir.path().join("readonly_sub");
     fs::create_dir_all(&readonly_dir).expect("create readonly sub");
 
     if nix::unistd::geteuid().is_root() {
-        let _ = fs::remove_dir_all(&temp_dir);
-        let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
-            matches!(
-                std::env::var(k).ok().as_deref().map(str::trim),
-                Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
-            )
-        });
-        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
-            panic!(
-                "test_permission_denied_on_readonly_directory cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
-            );
-        }
+        assert!(
+            !common::require_non_root_tests(),
+            "test_permission_denied_on_readonly_directory cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS or CI/GITHUB_ACTIONS is set"
+        );
         eprintln!(
             "SKIPPED (running as root): test_permission_denied_on_readonly_directory requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
         );
         return;
     }
-    // Strip write permission from directory
+    // Strip write permission from directory; RAII guard restores 0o755 before TempDir drops.
+    let _perm_guard = PermissionsGuard::new(&readonly_dir, 0o755);
     fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
 
     let target_file = readonly_dir.join("forbidden.json");
@@ -294,29 +246,25 @@ fn test_permission_denied_on_readonly_directory() {
         matches!(res, Err(ConfigError::PermissionDenied(_))),
         "Write to read-only directory must fail with ConfigError::PermissionDenied"
     );
-
-    // Restore permissions for cleanup
-    let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
     use ucc_config::legacy::SettingsManager;
 
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = create_unique_temp_dir("m2_5_legacy");
+    let _lock = common::lock_env();
+    let temp_dir = common::temp_dir_with_prefix("m2_5_legacy");
 
     #[cfg(windows)]
     let (ucc_dir, _env_guard) = {
-        let appdata_dir = temp_dir.join("appdata");
+        let appdata_dir = temp_dir.path().join("appdata");
         let dir = appdata_dir.join("ucc-rusted");
         fs::create_dir_all(&dir).expect("create appdata ucc-rusted dir");
         (dir, EnvVarGuard::set("APPDATA", &appdata_dir))
     };
     #[cfg(not(windows))]
     let (ucc_dir, _env_guard) = {
-        let xdg_dir = temp_dir.join("xdg");
+        let xdg_dir = temp_dir.path().join("xdg");
         let dir = xdg_dir.join("ucc");
         fs::create_dir_all(&dir).expect("create xdg ucc dir");
         (dir, EnvVarGuard::set("XDG_CONFIG_HOME", &xdg_dir))
@@ -355,14 +303,13 @@ fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
     assert!(serialized.contains("\"stationary\""));
 
     drop(_env_guard);
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn write_atomic_sequential_and_backup_rotation_cross_platform() {
     use ucc_config::{cleanup_temp_files, write_atomic};
 
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = common::lock_env();
     let root = tempfile::tempdir().expect("create tempdir");
     let nested = root
         .path()

@@ -3,7 +3,6 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use ucc_config::write_atomic;
 use ucc_config::{
@@ -11,18 +10,10 @@ use ucc_config::{
     default_office_profile, default_quiet_profile, ConfigManager, UccSettings,
 };
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_audit_cfg_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+mod common;
+
+fn unique_temp_dir(prefix: &str) -> tempfile::TempDir {
+    common::temp_dir_with_prefix(&format!("audit_cfg_{prefix}"))
 }
 
 #[cfg(unix)]
@@ -30,7 +21,9 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 fn t_sec_03_write_atomic_over_symlink_preserves_target_mode_and_never_sets_0777() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    let dir = unique_temp_dir("symlink");
+    let _dir_guard = unique_temp_dir("symlink");
+
+    let dir = _dir_guard.path();
     let real_target = dir.join("real-settings.json");
     let link_path = dir.join("settings.json");
 
@@ -62,13 +55,13 @@ fn t_sec_03_write_atomic_over_symlink_preserves_target_mode_and_never_sets_0777(
             & 0o777;
         assert_eq!(bak_mode, 0o600, "backup mode was {bak_mode:#o}");
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn t_cfg_01_settings_roundtrip_preserves_cpp_profile_charging_and_ctgp() {
-    let dir = unique_temp_dir("cpp_charging");
+    let _dir_guard = unique_temp_dir("cpp_charging");
+
+    let dir = _dir_guard.path();
     let path = dir.join("settings.json");
 
     let mut base = serde_json::to_value(ucc_config::create_default_settings()).unwrap();
@@ -106,13 +99,13 @@ fn t_cfg_01_settings_roundtrip_preserves_cpp_profile_charging_and_ctgp() {
     assert_eq!(saved_prof["chargeStartThreshold"], 50);
     assert_eq!(saved_prof["chargeEndThreshold"], 80);
     assert_eq!(saved_prof["nvidiaCTGPOffset"], 25);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn t_cfg_03_load_quarantines_single_legacy_invalid_profile_without_rejecting_file() {
-    let dir = unique_temp_dir("legacy_partial");
+    let _dir_guard = unique_temp_dir("legacy_partial");
+
+    let dir = _dir_guard.path();
     let path = dir.join("settings.json");
 
     let mut base = serde_json::to_value(ucc_config::create_default_settings()).unwrap();
@@ -146,8 +139,6 @@ fn t_cfg_03_load_quarantines_single_legacy_invalid_profile_without_rejecting_fil
         loaded.state_map.get("power_ac").map(String::as_str),
         Some("good-user")
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -184,7 +175,9 @@ fn t_cfg_05_get_profile_does_not_shadow_deleted_custom_profile_via_substring() {
 
 #[test]
 fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
-    let dir = unique_temp_dir("cleanup_restore");
+    let _dir_guard = unique_temp_dir("cleanup_restore");
+
+    let dir = _dir_guard.path();
     let orphan = dir.join(".settings.json.tmp_restore.999999901.5678");
     fs::write(&orphan, "stale").unwrap();
     #[cfg(not(unix))]
@@ -198,14 +191,12 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
             .unwrap();
     }
 
-    let _ = cleanup_temp_files(&dir);
+    let _ = cleanup_temp_files(dir);
 
     assert!(
         !orphan.exists(),
         "cleanup_temp_files left .tmp_restore. orphan behind"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -214,7 +205,9 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
     const CHILD_ENV: &str = "UCC_TEST_SEC02_XDG_CHILD";
 
     if std::env::var_os(CHILD_ENV).is_none() {
-        let dir = unique_temp_dir("resolve_read_euid");
+        let _dir_guard = unique_temp_dir("resolve_read_euid");
+
+        let dir = _dir_guard.path();
         let user_settings = dir.join("ucc").join("settings");
         fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
         fs::write(&user_settings, "{}\n").unwrap();
@@ -226,11 +219,9 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
-            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir)
             .output()
             .unwrap();
-
-        let _ = fs::remove_dir_all(&dir);
 
         assert!(
             out.status.success(),
@@ -307,8 +298,6 @@ fn t_sec_08_dangling_symlink_parent_and_target_return_permission_denied() {
         matches!(load_err, ConfigError::PermissionDenied(_)),
         "expected PermissionDenied for dangling symlink target, got {load_err:?}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -319,7 +308,9 @@ fn rca_ssot_symlink_rejection_across_persistence_and_import() {
         read_tcc_fan_presets, write_offline_import_bundle, ConfigError, OfflineImportOutput,
     };
 
-    let dir = unique_temp_dir("rca_ssot_symlink");
+    let _dir_guard = unique_temp_dir("rca_ssot_symlink");
+
+    let dir = _dir_guard.path();
     let real_dir = dir.join("real_dir");
     fs::create_dir_all(&real_dir).unwrap();
 
@@ -432,8 +423,6 @@ fn rca_ssot_symlink_rejection_across_persistence_and_import() {
         matches!(import_write_parent_err, ConfigError::PermissionDenied(_)),
         "expected PermissionDenied for write_offline_import_bundle via symlink parent, got {import_write_parent_err:?}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -474,7 +463,9 @@ fn r5_1_profile_charging_thresholds_enforce_20_95_and_20_100_bounds() {
             "expected Validation/CoreValidation error for {label}, got {err:?}"
         );
 
-        let dir = unique_temp_dir("prof_charge_bounds");
+        let _dir_guard = unique_temp_dir("prof_charge_bounds");
+
+        let dir = _dir_guard.path();
         let path = dir.join("settings.json");
         let raw = serde_json::to_string_pretty(&settings).unwrap();
         fs::write(&path, raw).unwrap();
@@ -489,12 +480,13 @@ fn r5_1_profile_charging_thresholds_enforce_20_95_and_20_100_bounds() {
             ),
             "expected Validation/CoreValidation error on load for {label}, got {load_err:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     // Unreferenced profile with out-of-range charging thresholds is quarantined during load
     // when healthy profiles remain, while validate_settings still rejects it.
-    let dir = unique_temp_dir("prof_charge_quarantine");
+    let _dir_guard = unique_temp_dir("prof_charge_quarantine");
+
+    let dir = _dir_guard.path();
     let path = dir.join("settings.json");
     let mut base = serde_json::to_value(ucc_config::create_default_settings()).unwrap();
     base["profiles"]["bad-charge-unreferenced"] = json!({
@@ -514,14 +506,15 @@ fn r5_1_profile_charging_thresholds_enforce_20_95_and_20_100_bounds() {
         !loaded.profiles.contains_key("bad-charge-unreferenced"),
         "unreferenced invalid-charging profile must be quarantined"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn r5_4_legacy_settings_manager_enforces_charging_threshold_bounds() {
     use ucc_config::{ConfigError, SettingsManager, TccSettings};
 
-    let dir = unique_temp_dir("legacy_charge_bounds");
+    let _dir_guard = unique_temp_dir("legacy_charge_bounds");
+
+    let dir = _dir_guard.path();
     let primary = dir.join("settings");
     let backup = dir.join("settings.bak");
     let mgr = SettingsManager::new(&primary);
@@ -587,8 +580,6 @@ fn r5_4_legacy_settings_manager_enforces_charging_threshold_bounds() {
             "expected Validation error from write_settings, got {write_err:?}"
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -597,7 +588,9 @@ fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
     use std::os::unix::fs::symlink;
     use ucc_config::{ConfigError, SettingsManager, TccSettings};
 
-    let dir = unique_temp_dir("legacy_write_symlink");
+    let _dir_guard = unique_temp_dir("legacy_write_symlink");
+
+    let dir = _dir_guard.path();
     let real_target = dir.join("real-settings.json");
     let link_path = dir.join("settings.json");
 
@@ -618,6 +611,4 @@ fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
         "{}\n",
         "symlink target file must remain unmodified"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

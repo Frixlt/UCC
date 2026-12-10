@@ -24,13 +24,13 @@ pub use backend::{DefaultUccdBackend, UccdBackend};
 pub use clock::{default_clock, MonotonicClock, RealDbusClock};
 pub use interface::{UccdInterface, UccdLegacyInterface};
 pub use ipc::{
-    decode_frame, decode_frame_bounded, dispatch_json_rpc_authorized,
+    decode_frame, decode_frame_bounded, decode_response_frame, dispatch_json_rpc_authorized,
     dispatch_json_rpc_with_identity, dispatch_json_rpc_with_identity_and_clock, encode_frame,
     is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
     is_valid_pump_voltage_code, method_privilege, required_access_level, validate_profile_json,
     CallerIdentity, IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse, IpcTransportKind,
-    PrivilegeLevel, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
-    WINDOWS_NAMED_PIPE_PATH,
+    PrivilegeLevel, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, MAX_IPC_RESPONSE_BYTES,
+    VALID_MODE_BUTTON_ACTIONS, WINDOWS_NAMED_PIPE_PATH,
 };
 pub use named_pipe::{
     MockNamedPipeConnection, MockNamedPipeTransport, NamedPipeConnection, NamedPipeError,

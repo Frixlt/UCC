@@ -761,6 +761,22 @@ impl UccdFacade {
         lease_expired_cleanup: bool,
         base_profile_id_fn: impl FnOnce() -> String,
     ) -> Option<(String, String)> {
+        self.pending_expired_temp_profile_target_lazy_with_mismatch(
+            lease_expired_cleanup,
+            false,
+            base_profile_id_fn,
+        )
+    }
+
+    /// Variant of [`Self::pending_expired_temp_profile_target_lazy`] that also heals hardware
+    /// drift when an active `TempProfile` lease is held in `StateStore` (`R10-A2-01`).
+    #[must_use]
+    pub fn pending_expired_temp_profile_target_lazy_with_mismatch(
+        &self,
+        lease_expired_cleanup: bool,
+        active_lease_hw_mismatch: bool,
+        base_profile_id_fn: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
         let now_ns = self.clock.awake_now().as_nanos();
         let now_boot = self.clock.boot_now();
         // `effective_lease_dual` prunes expired Awake and Boot leases in-place under a single mutex acquisition.
@@ -782,7 +798,7 @@ impl UccdFacade {
         let converged_without_reapply =
             !snap.applied.mode_reapply_pending || self.is_profile_journal_blocked();
         if let Some(lease_target) = active_lease_target {
-            if *cur == lease_target && converged_without_reapply {
+            if *cur == lease_target && converged_without_reapply && !active_lease_hw_mismatch {
                 return None;
             }
             let base_id = base_profile_id_fn();

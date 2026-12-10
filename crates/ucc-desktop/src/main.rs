@@ -24,33 +24,36 @@ const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
 const TRAY_PREVIEW_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTrayPreview";
 const ACTION_CHANNEL_CAPACITY: usize = 32;
 const MAX_CONCURRENT_READ_RPCS: usize = 6;
+const MIN_RPC_TIMEOUT_MS: u64 = 50;
+const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_READ_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(60);
 const DISCONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(5);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
 
+fn parse_clamped_timeout_ms(raw: Option<&str>, default: Duration) -> Duration {
+    if let Some(raw) = raw {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS));
+        }
+    }
+    default
+}
+
 fn rpc_timeout_duration() -> Duration {
     static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *TIMEOUT.get_or_init(|| {
-        if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
-            if let Ok(ms) = raw.trim().parse::<u64>() {
-                return Duration::from_millis(ms.max(50));
-            }
-        }
-        DEFAULT_READ_RPC_TIMEOUT
+        let raw = std::env::var("UCC_DBUS_TIMEOUT_MS").ok();
+        parse_clamped_timeout_ms(raw.as_deref(), DEFAULT_READ_RPC_TIMEOUT)
     })
 }
 
 fn write_rpc_timeout_duration() -> Duration {
     static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *TIMEOUT.get_or_init(|| {
-        if let Ok(raw) = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS") {
-            if let Ok(ms) = raw.trim().parse::<u64>() {
-                return Duration::from_millis(ms.max(50));
-            }
-        }
-        DEFAULT_WRITE_RPC_TIMEOUT
+        let raw = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok();
+        parse_clamped_timeout_ms(raw.as_deref(), DEFAULT_WRITE_RPC_TIMEOUT)
     })
 }
 
@@ -394,11 +397,19 @@ enum WriteRpcOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteCompletionStatus {
+    Ignored,
+    Fresh,
+    Stale,
+}
+
 struct WriteTaskTracker {
     next_gen: u64,
-    profile: Option<(AbortHandle, u64)>,
-    fan: Option<(AbortHandle, u64)>,
-    water_cooler: Option<(AbortHandle, u64)>,
+    refresh_generation: u64,
+    profile: Option<(AbortHandle, u64, u64)>,
+    fan: Option<(AbortHandle, u64, u64)>,
+    water_cooler: Option<(AbortHandle, u64, u64)>,
     tasks: JoinSet<(WriteCategory, u64, WriteRpcOutcome)>,
 }
 
@@ -406,6 +417,7 @@ impl WriteTaskTracker {
     fn new() -> Self {
         Self {
             next_gen: 0,
+            refresh_generation: 0,
             profile: None,
             fan: None,
             water_cooler: None,
@@ -413,7 +425,12 @@ impl WriteTaskTracker {
         }
     }
 
-    fn slot_mut(&mut self, category: WriteCategory) -> &mut Option<(AbortHandle, u64)> {
+    fn note_snapshot_refresh(&mut self) -> u64 {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_generation
+    }
+
+    fn slot_mut(&mut self, category: WriteCategory) -> &mut Option<(AbortHandle, u64, u64)> {
         match category {
             WriteCategory::Profile => &mut self.profile,
             WriteCategory::Fan => &mut self.fan,
@@ -422,7 +439,7 @@ impl WriteTaskTracker {
     }
 
     fn abort_category(&mut self, category: WriteCategory) {
-        if let Some((handle, _)) = self.slot_mut(category).take() {
+        if let Some((handle, _, _)) = self.slot_mut(category).take() {
             handle.abort();
         }
     }
@@ -437,22 +454,37 @@ impl WriteTaskTracker {
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         let generation = self.next_gen;
+        let start_refresh_gen = self.refresh_generation;
         let abort_handle = self.tasks.spawn(async move {
             let outcome = fut.await;
             (category, generation, outcome)
         });
-        *self.slot_mut(category) = Some((abort_handle, generation));
+        *self.slot_mut(category) = Some((abort_handle, generation, start_refresh_gen));
         generation
     }
 
-    fn accept_completion(&mut self, category: WriteCategory, generation: u64) -> bool {
+    fn accept_completion_checked(
+        &mut self,
+        category: WriteCategory,
+        generation: u64,
+    ) -> WriteCompletionStatus {
         match self.slot_mut(category) {
-            Some((_, current_gen)) if *current_gen == generation => {
+            Some((_, current_gen, start_refresh_gen)) if *current_gen == generation => {
+                let stale = *start_refresh_gen != self.refresh_generation;
                 *self.slot_mut(category) = None;
-                true
+                if stale {
+                    WriteCompletionStatus::Stale
+                } else {
+                    WriteCompletionStatus::Fresh
+                }
             }
-            _ => false,
+            _ => WriteCompletionStatus::Ignored,
         }
+    }
+
+    #[cfg(test)]
+    fn accept_completion(&mut self, category: WriteCategory, generation: u64) -> bool {
+        self.accept_completion_checked(category, generation) == WriteCompletionStatus::Fresh
     }
 
     fn is_empty(&self) -> bool {
@@ -469,6 +501,7 @@ impl WriteTaskTracker {
         self.abort_category(WriteCategory::Profile);
         self.abort_category(WriteCategory::Fan);
         self.abort_category(WriteCategory::WaterCooler);
+        self.note_snapshot_refresh();
         self.tasks.shutdown().await;
     }
 }
@@ -789,7 +822,9 @@ fn make_refresh_interval(connected: bool) -> tokio::time::Interval {
     } else {
         DISCONNECTED_REFRESH_PERIOD
     };
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let now = tokio::time::Instant::now();
+    let start = now.checked_add(period).unwrap_or(now);
+    let mut interval = tokio::time::interval_at(start, period);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval
 }
@@ -1727,6 +1762,7 @@ async fn main() {
                             }
                         }
                         state = next;
+                        write_tasks.note_snapshot_refresh();
                     }
                     Err(SnapshotError::Shutdown) => {
                         break;
@@ -1772,10 +1808,72 @@ async fn main() {
                         continue;
                     }
                 };
-                if !write_tasks.accept_completion(category, generation) {
+                let completion_status = write_tasks.accept_completion_checked(category, generation);
+                if completion_status == WriteCompletionStatus::Ignored {
                     continue;
                 }
                 if !connected {
+                    continue;
+                }
+                if completion_status == WriteCompletionStatus::Stale {
+                    match outcome {
+                        WriteRpcOutcome::SelectProfile { id, res } => match res {
+                            None => break,
+                            Some(Ok(true)) => {
+                                info!(
+                                    "SelectProfile({id}) completed after newer snapshot; refreshing from daemon"
+                                );
+                                refresh_from_proxy!();
+                            }
+                            Some(Ok(false)) => {
+                                warn!("Stale SelectProfile({id}) rejected; preserving newer snapshot");
+                            }
+                            Some(Err(err)) => {
+                                warn!("Stale SelectProfile({id}) failed: {err}");
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                }
+                            }
+                        },
+                        WriteRpcOutcome::ToggleFanAuto { res, .. } => match res {
+                            None => break,
+                            Some(Ok(true)) => {
+                                info!(
+                                    "ToggleFanAuto completed after newer snapshot; refreshing from daemon"
+                                );
+                                refresh_from_proxy!();
+                            }
+                            Some(Ok(false)) => {
+                                warn!("Stale ToggleFanAuto rejected; preserving newer snapshot");
+                            }
+                            Some(Err(err)) => {
+                                warn!("Stale ToggleFanAuto failed: {err}");
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                }
+                            }
+                        },
+                        WriteRpcOutcome::ToggleWaterCooler { target, res, .. } => match res {
+                            None => break,
+                            Some(Ok(true)) => {
+                                info!(
+                                    "ToggleWaterCooler({target}) completed after newer snapshot; skipping stale readback and refreshing"
+                                );
+                                refresh_from_proxy!();
+                            }
+                            Some(Ok(false)) => {
+                                warn!(
+                                    "Stale EnableWaterCooler({target}) rejected; preserving newer snapshot"
+                                );
+                            }
+                            Some(Err(err)) => {
+                                warn!("Stale EnableWaterCooler({target}) failed: {err}");
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                }
+                            }
+                        },
+                    }
                     continue;
                 }
                 match outcome {
@@ -1985,7 +2083,7 @@ async fn main() {
                                 biased;
                                 _ = open_stop_rx.wait_for(|&stop| stop) => return,
                                 r = tokio::time::timeout(
-                                    rpc_timeout_duration() + Duration::from_secs(2),
+                                    rpc_timeout_duration().saturating_add(Duration::from_secs(2)),
                                     activate_or_launch_gui(token.as_deref(), preview),
                                 ) => r,
                             };
@@ -2160,11 +2258,12 @@ mod tests {
     use super::{
         classify_all_failed_snapshot, filter_profiles_to_bound, is_access_denied,
         is_disconnect_error, is_unauthorized_empty_snapshot, merge_snapshot, next_wc_toggle_target,
-        parse_bound_profile_ids, parse_env_bool, parse_preview_env, resolve_uccd_dbus_target,
-        run_read_rpc_raw_with_timeout_or_shutdown, should_reset_fan_auto_on_snapshot,
-        DaemonSnapshot, RpcError, SnapshotError, WriteCategory, WriteRpcOutcome, WriteTaskTracker,
-        DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS,
-        MAX_FAN_CURVES_JSON,
+        parse_bound_profile_ids, parse_clamped_timeout_ms, parse_env_bool, parse_preview_env,
+        resolve_uccd_dbus_target, run_read_rpc_raw_with_timeout_or_shutdown,
+        should_reset_fan_auto_on_snapshot, DaemonSnapshot, RpcError, SnapshotError, WriteCategory,
+        WriteCompletionStatus, WriteRpcOutcome, WriteTaskTracker, DEFAULT_READ_RPC_TIMEOUT,
+        DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS, MAX_FAN_CURVES_JSON,
+        MAX_RPC_TIMEOUT_MS, MIN_RPC_TIMEOUT_MS,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -2464,6 +2563,72 @@ mod tests {
             }
         }
         assert!(saw_profile);
+    }
+
+    #[tokio::test]
+    async fn write_task_tracker_marks_completion_stale_after_snapshot_refresh() {
+        let mut tracker = WriteTaskTracker::new();
+        let wc_gen = tracker.spawn_category(WriteCategory::WaterCooler, async {
+            WriteRpcOutcome::ToggleWaterCooler {
+                target: true,
+                res: Some(Ok(true)),
+                readback: Some((true, false)),
+            }
+        });
+
+        // Incoming D-Bus signal triggers a fresher snapshot before write_task finishes.
+        tracker.note_snapshot_refresh();
+
+        let joined = tracker
+            .join_next()
+            .await
+            .expect("task present")
+            .expect("task joined");
+        assert_eq!(joined.0, WriteCategory::WaterCooler);
+        assert_eq!(joined.1, wc_gen);
+        assert_eq!(
+            tracker.accept_completion_checked(joined.0, joined.1),
+            WriteCompletionStatus::Stale
+        );
+
+        // A new task spawned after the refresh completes as Fresh.
+        let fan_gen = tracker.spawn_category(WriteCategory::Fan, async {
+            WriteRpcOutcome::ToggleFanAuto {
+                target_fan_auto: false,
+                res: Some(Ok(true)),
+            }
+        });
+        let joined2 = tracker
+            .join_next()
+            .await
+            .expect("task present")
+            .expect("task joined");
+        assert_eq!(joined2.1, fan_gen);
+        assert_eq!(
+            tracker.accept_completion_checked(joined2.0, joined2.1),
+            WriteCompletionStatus::Fresh
+        );
+    }
+
+    #[test]
+    fn timeout_parser_clamps_extreme_values_without_instant_overflow() {
+        assert_eq!(
+            parse_clamped_timeout_ms(Some("0"), DEFAULT_READ_RPC_TIMEOUT),
+            Duration::from_millis(MIN_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_clamped_timeout_ms(Some(&u64::MAX.to_string()), DEFAULT_WRITE_RPC_TIMEOUT),
+            Duration::from_millis(MAX_RPC_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_clamped_timeout_ms(Some("not-a-number"), DEFAULT_READ_RPC_TIMEOUT),
+            DEFAULT_READ_RPC_TIMEOUT
+        );
+        let max_dur =
+            parse_clamped_timeout_ms(Some(&u64::MAX.to_string()), DEFAULT_READ_RPC_TIMEOUT);
+        assert!(tokio::time::Instant::now()
+            .checked_add(max_dur.saturating_add(Duration::from_secs(2)))
+            .is_some());
     }
 
     #[test]

@@ -20,7 +20,7 @@ Package: ucc
 Architecture: any
 Section: utils
 Depends: ${shlibs:Depends}, ${misc:Depends},
-         dbus,
+         default-dbus-system-bus | dbus-system-bus,
          hicolor-icon-theme,
          systemd,
          qt6-qpa-plugins,

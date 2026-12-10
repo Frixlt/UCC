@@ -13,6 +13,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
@@ -88,17 +90,9 @@ fn open_nofollow_read_rejects_directory_as_non_regular_file() {
 fn open_nofollow_read_maps_eacces_on_unreadable_file() {
     // Only meaningful when running as non-root (root bypasses 0o000 read checks).
     if nix::unistd::geteuid().is_root() {
-        let env_truthy = |name: &str| {
-            std::env::var(name).ok().is_some_and(|v| {
-                let trimmed = v.trim();
-                !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("0")
-                    && !trimmed.eq_ignore_ascii_case("false")
-            })
-        };
         assert!(
-            !env_truthy("CI") && !env_truthy("UCC_REQUIRE_NON_ROOT_TESTS"),
-            "open_nofollow_read_maps_eacces_on_unreadable_file cannot be skipped under CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1"
+            !common::require_non_root_tests(),
+            "open_nofollow_read_maps_eacces_on_unreadable_file cannot be skipped under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
         );
         eprintln!("skipping open_nofollow_read_maps_eacces_on_unreadable_file: running as root");
         return;
@@ -107,13 +101,11 @@ fn open_nofollow_read_maps_eacces_on_unreadable_file() {
     let dir = TempDir::new().expect("tempdir");
     let file_path = dir.path().join("locked.asar");
     fs::write(&file_path, b"not-readable").expect("write locked file");
+    let _perm_guard = common::PermissionsGuard::new(&file_path, 0o600);
     fs::set_permissions(&file_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
 
     let err = read_tcc_fan_presets(&file_path)
         .expect_err("unreadable file must fail with PermissionDenied");
-
-    // Restore permissions so TempDir cleanup always succeeds.
-    let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
 
     assert!(
         matches!(err, ConfigError::PermissionDenied(_)),

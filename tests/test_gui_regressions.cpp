@@ -599,7 +599,10 @@ private slots:
     m_client.reset();
     if (m_daemon.state() != QProcess::NotRunning) {
       m_daemon.terminate();
-      m_daemon.waitForFinished();
+      if (!m_daemon.waitForFinished(5000)) {
+        m_daemon.kill();
+        m_daemon.waitForFinished(2000);
+      }
     }
   }
 
@@ -1061,9 +1064,20 @@ private slots:
   void experimental_hotkeys_loads_applies_and_rolls_back() {
     control(QStringLiteral("TestHotkeyActionsJson"),
             {QStringLiteral(R"({"fn_f2":"lock_screen","fn_f4":"emit_key_f15","fn_f6":"default","fn_f7":"default","camera":"toggle_webcam","fan_boost":"toggle_custom_max","mode_button":"cycle_profiles"})")});
-    QSettings("UniwillControlCenter", "desktop").setValue("experimentalRisksAcceptedPermanently", true);
-    const auto cleanupSettings = qScopeGuard([] {
-      QSettings("UniwillControlCenter", "desktop").remove("experimentalRisksAcceptedPermanently");
+    const QString kAcceptedKey = QStringLiteral("experimentalRisksAcceptedPermanently");
+    QSettings settings(QStringLiteral("UniwillControlCenter"), QStringLiteral("desktop"));
+    const bool hadAcceptedKey = settings.contains(kAcceptedKey);
+    const QVariant prevAcceptedValue = settings.value(kAcceptedKey);
+    settings.setValue(kAcceptedKey, true);
+    settings.sync();
+    const auto cleanupSettings = qScopeGuard([kAcceptedKey, hadAcceptedKey, prevAcceptedValue] {
+      QSettings restoreSettings(QStringLiteral("UniwillControlCenter"), QStringLiteral("desktop"));
+      if (hadAcceptedKey) {
+        restoreSettings.setValue(kAcceptedKey, prevAcceptedValue);
+      } else {
+        restoreSettings.remove(kAcceptedKey);
+      }
+      restoreSettings.sync();
     });
 
     ucc::MainWindow window;

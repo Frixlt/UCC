@@ -11,6 +11,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::fs;
@@ -1279,21 +1281,9 @@ fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
         .status()
         .is_ok_and(|s| s.success());
     if !ns_probe {
-        let env_truthy = |name: &str| {
-            std::env::var(name).ok().is_some_and(|v| {
-                let trimmed = v.trim();
-                !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("0")
-                    && !trimmed.eq_ignore_ascii_case("false")
-            })
-        };
-        // Fail loudly in CI (unless explicitly opted out via `UCC_ALLOW_SKIP_USERNS_TESTS=1`)
-        // or whenever `UCC_REQUIRE_USERNS_TESTS=1` is set; locally without either flag, skip safely.
-        let require_userns = env_truthy("UCC_REQUIRE_USERNS_TESTS")
-            || (env_truthy("CI") && !env_truthy("UCC_ALLOW_SKIP_USERNS_TESTS"));
         assert!(
-            !require_userns,
-            "unprivileged user/mount namespace probe failed (required under CI=1 unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
+            !common::require_userns_tests(),
+            "unprivileged user/mount namespace probe failed (required under CI/GITHUB_ACTIONS unless UCC_ALLOW_SKIP_USERNS_TESTS=1, or under UCC_REQUIRE_USERNS_TESTS=1)"
         );
         eprintln!(
             "skipping ucc-sleep namespace e2e test: unprivileged user/mount namespace unavailable"
@@ -1576,13 +1566,9 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let daemon = PrivateDbusDaemon::spawn();
     let bin = env!("CARGO_BIN_EXE_uccd");
     let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin, &daemon.address) else {
-        let ci = std::env::var("CI").ok().is_some_and(|v| {
-            let t = v.trim();
-            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
-        });
         assert!(
-            !ci,
-            "/run is writable and unshare -r -m isolation is unavailable under CI"
+            !common::require_run_isolation(),
+            "/run is writable and unshare -r -m isolation is unavailable under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
         );
         eprintln!(
             "skipping uccd_main_session_bus_name_contention_and_clean_sigterm: /run is writable without unshare isolation"

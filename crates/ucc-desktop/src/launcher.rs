@@ -16,8 +16,16 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os(env_var) {
         let p = PathBuf::from(explicit);
-        if is_executable_file(&p) {
-            return Some(p);
+        if !p.as_os_str().is_empty() {
+            if !p.is_absolute() {
+                tracing::warn!(
+                    env_var,
+                    path = %p.display(),
+                    "Ignoring non-absolute explicit binary override path"
+                );
+            } else if is_executable_file(&p) {
+                return Some(p);
+            }
         }
     }
 
@@ -436,6 +444,25 @@ mod tests {
         let _path_only_rel = EnvGuard::set("PATH", ":.:relative/dir");
         let not_found = find_binary_named("UCC_TEST_UNIQUE_BIN", "ucc-test-unique-bin", &[]);
         assert!(not_found.is_none());
+    }
+
+    #[test]
+    fn find_binary_named_rejects_relative_explicit_env_override() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = TempDirGuard::new("ucc-env-abs");
+        let abs_bin = tmp.path().join("ucc-test-env-bin");
+        std::fs::write(&abs_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _path = EnvGuard::set("PATH", "");
+        let _rel_override = EnvGuard::set("UCC_TEST_ENV_BIN", "./ucc-test-env-bin");
+        assert!(find_binary_named("UCC_TEST_ENV_BIN", "ucc-test-env-bin", &[]).is_none());
+
+        let _abs_override = EnvGuard::set("UCC_TEST_ENV_BIN", &abs_bin);
+        assert_eq!(
+            find_binary_named("UCC_TEST_ENV_BIN", "ucc-test-env-bin", &[]),
+            Some(abs_bin)
+        );
     }
 
     #[tokio::test]

@@ -66,11 +66,11 @@ RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
-SystemCallFilter=@system-service @raw-io ~@mount ~@reboot ~@swap ~@clock ~@module ~@debug ~@obsolete ~@cpu-emulation
+SystemCallFilter=@system-service ~@mount ~@reboot ~@swap ~@clock ~@module ~@debug ~@obsolete ~@cpu-emulation
 SystemCallErrorNumber=EPERM
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]

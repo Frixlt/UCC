@@ -15,8 +15,16 @@ use thiserror::Error;
 /// Standard Windows Named Pipe endpoint mirroring `com.uniwill.uccd`.
 pub const WINDOWS_NAMED_PIPE_PATH: &str = r"\\.\pipe\ucc-rusted";
 
-/// Maximum permitted IPC frame size in bytes (256 KiB, aliased to [`crate::MAX_JSON_PAYLOAD_BYTES`]).
+/// Maximum permitted incoming IPC request frame size in bytes (256 KiB, aliased to [`crate::MAX_JSON_PAYLOAD_BYTES`]).
 pub const MAX_IPC_FRAME_BYTES: usize = crate::MAX_JSON_PAYLOAD_BYTES;
+
+/// Maximum permitted IPC response frame size in bytes (16 MiB).
+///
+/// Incoming client requests remain strictly bounded by [`MAX_IPC_FRAME_BYTES`] (256 KiB)
+/// on the server for DoS protection, while daemon responses (such as `GetMonitorDataSince`
+/// binary history serialized as a JSON byte array, `GetProfilesJSON`, or `GetDiagnosticsJSON`)
+/// legitimately exceed 256 KiB and use this separate client-side ceiling.
+pub const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Forbidden manual water-cooler pump voltage code (`V12` is banned across all interfaces)
 /// and validator for allowed manual pump voltage codes (`0, 2, 3, 4`).
@@ -254,6 +262,12 @@ pub fn decode_frame_bounded<T: for<'de> Deserialize<'de>>(
         return Err(IpcFrameError::Empty);
     }
     serde_json::from_str(trimmed).map_err(IpcFrameError::Json)
+}
+
+/// Decodes a single newline-delimited UTF-8 JSON [`IpcResponse`] frame, enforcing
+/// [`MAX_IPC_RESPONSE_BYTES`].
+pub fn decode_response_frame(frame: &str) -> Result<IpcResponse, IpcFrameError> {
+    decode_frame_bounded(frame, MAX_IPC_RESPONSE_BYTES)
 }
 
 fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {

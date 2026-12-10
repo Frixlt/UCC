@@ -39,13 +39,15 @@ override_dh_auto_build:
 	fi; \
 	remap_src="--remap-path-prefix=$(CURDIR)=."; \
 	remap_cargo="--remap-path-prefix=$${CARGO_HOME:-$$HOME/.cargo}=/cargo"; \
+	relro_flag="-Clink-arg=-Wl,-z,relro"; \
+	now_flag="-Clink-arg=-Wl,-z,now"; \
 	if [ -n "$$encoded_rustflags" ]; then \
-		encoded_rustflags="$${encoded_rustflags}$${sep}$${remap_src}$${sep}$${remap_cargo}"; \
+		encoded_rustflags="$${encoded_rustflags}$${sep}$${remap_src}$${sep}$${remap_cargo}$${sep}$${relro_flag}$${sep}$${now_flag}"; \
 	else \
-		encoded_rustflags="$${remap_src}$${sep}$${remap_cargo}"; \
+		encoded_rustflags="$${remap_src}$${sep}$${remap_cargo}$${sep}$${relro_flag}$${sep}$${now_flag}"; \
 	fi; \
 	unset RUSTFLAGS; \
-	CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
+	CARGO_PROFILE_RELEASE_STRIP=none CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))

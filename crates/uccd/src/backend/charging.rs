@@ -1499,7 +1499,19 @@ impl LiveUccdBackend {
         if !write_ok {
             if !self.cooler_suspending.load(Ordering::SeqCst) {
                 if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                    let _ = self.write_charging_u8_checked(path, restore_target(), true);
+                    let restore_val = restore_target();
+                    if !self.write_charging_u8_checked(path, restore_val, true)
+                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            restore_val,
+                            "commit_direct_charging_u8 write-failure rollback failed; marking mode_reapply_pending and PartialDegraded"
+                        );
+                        self.mark_charging_degraded();
+                    }
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                         self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                     }
@@ -1558,7 +1570,19 @@ impl LiveUccdBackend {
         {
             if !self.cooler_suspending.load(Ordering::SeqCst) {
                 if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                    let _ = self.write_charging_u8_checked(path, restore_target(), true);
+                    let restore_val = restore_target();
+                    if !self.write_charging_u8_checked(path, restore_val, true)
+                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            restore_val,
+                            "commit_direct_charging_u8 rollback failed after settings rejection; marking mode_reapply_pending and PartialDegraded"
+                        );
+                        self.mark_charging_degraded();
+                    }
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                         self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                     }
@@ -1572,7 +1596,21 @@ impl LiveUccdBackend {
             && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
         {
-            let _ = self.write_charging_u8_checked(path, target, true);
+            if !self.write_charging_u8_checked(path, target, true) {
+                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        target,
+                        "commit_direct_charging_u8 drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                }
+                return false;
+            }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
@@ -1630,7 +1668,19 @@ impl LiveUccdBackend {
         if !write_ok {
             if !self.cooler_suspending.load(Ordering::SeqCst) {
                 if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                    let _ = self.write_charging_token_checked(path, &restore_target(), true);
+                    let restore_val = restore_target();
+                    if !self.write_charging_token_checked(path, &restore_val, true)
+                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            restore_val = %restore_val,
+                            "commit_direct_charging_token write-failure rollback failed; marking mode_reapply_pending and PartialDegraded"
+                        );
+                        self.mark_charging_degraded();
+                    }
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                         self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                     }
@@ -1690,7 +1740,19 @@ impl LiveUccdBackend {
         {
             if !self.cooler_suspending.load(Ordering::SeqCst) {
                 if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                    let _ = self.write_charging_token_checked(path, &restore_target(), true);
+                    let restore_val = restore_target();
+                    if !self.write_charging_token_checked(path, &restore_val, true)
+                        && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            restore_val = %restore_val,
+                            "commit_direct_charging_token rollback failed after settings rejection; marking mode_reapply_pending and PartialDegraded"
+                        );
+                        self.mark_charging_degraded();
+                    }
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                         self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                     }
@@ -1704,12 +1766,36 @@ impl LiveUccdBackend {
             && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
         {
-            let _ = self.write_charging_token_checked(path, target, true);
+            if !self.write_charging_token_checked(path, target, true) {
+                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        target = %target,
+                        "commit_direct_charging_token drift re-apply failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.mark_charging_degraded();
+                }
+                return false;
+            }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
         }
         !self.facade.is_profile_journal_blocked()
+    }
+
+    fn mark_charging_degraded(&self) {
+        self.set_mode_reapply_pending(true);
+        self.facade.state_store().commit_transition(|st| {
+            st.applied.mode_reapply_pending = true;
+            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+            }
+        });
     }
 
     /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).

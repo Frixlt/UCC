@@ -2436,7 +2436,7 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Mutex};
     use ucc_contracts::{CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope};
-    use ucc_daemon_core::{ArbiterError, ArbiterPriority, HardwareDomain};
+    use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
     use ucc_hardware::PlatformError;
 
     struct GatedEcPlatform {
@@ -2580,9 +2580,10 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
         .recv_timeout(Duration::from_secs(5))
         .expect("set_temp_profile must reach EC set_perf_profile I/O");
 
-    // While `set_temp_profile` is executing EC I/O, `PhysicalBus::EcAcpi` (shared by `Ec` and
-    // `HidLighting`) must remain locked by `HardwareArbiter`, blocking concurrent writers.
-    let conflict_res = backend.facade().arbiter().execute_sync(
+    // `run_arbited_write` acts as a non-blocking admission gate on `HardwareArbiter` so
+    // multi-phase profile transactions never AB-BA deadlock with `hw_reconcile_lock` while
+    // `HidLighting` runs concurrently on `PhysicalBus::EcAcpi`.
+    let concurrent_res = backend.facade().arbiter().execute_sync(
         HardwareDomain::HidLighting,
         ArbiterPriority::P2Interactive,
         None,
@@ -2590,8 +2591,8 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
         |_| (),
     );
     assert!(
-        matches!(conflict_res, Err(ArbiterError::TimedOut { .. })),
-        "expected HidLighting to time out while set_temp_profile holds EcAcpi bus, got {conflict_res:?}"
+        concurrent_res.is_ok(),
+        "expected admission-only run_arbited_write not to deadlock HidLighting, got {concurrent_res:?}"
     );
 
     let _ = release_tx.send(());

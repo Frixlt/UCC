@@ -129,6 +129,14 @@ pub fn run_shutdown_handoff_for_test(
         .map(|_| ())
 }
 
+#[doc(hidden)]
+pub fn clear_shutdown_registry_for_test(bus_name: &str) {
+    let mut map = shutdown_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(bus_name);
+}
+
 fn register_in_flight_shutdown(bus_name: &str) -> ShutdownHandoffGuard {
     let id = NEXT_SHUTDOWN_ID.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = watch::channel(ShutdownOutcome::Pending);
@@ -146,6 +154,7 @@ async fn wait_for_predecessor_shutdown(
 ) -> Result<Option<CpuDefaultsSnapshot>, String> {
     let mut first_error: Option<String> = None;
     let mut inherited_cpu_defaults: Option<CpuDefaultsSnapshot> = None;
+    let mut seen_ids = std::collections::HashSet::<u64>::new();
     loop {
         let pending: Vec<(u64, watch::Receiver<ShutdownOutcome>)> = {
             let mut map = shutdown_registry()
@@ -164,11 +173,23 @@ async fn wait_for_predecessor_shutdown(
                     None => Ok(inherited_cpu_defaults),
                 };
             }
-            entry.clone()
+            let unseen: Vec<(u64, watch::Receiver<ShutdownOutcome>)> = entry
+                .iter()
+                .filter(|(id, _)| !seen_ids.contains(id))
+                .cloned()
+                .collect();
+            if unseen.is_empty() {
+                return match first_error {
+                    Some(err) => Err(err),
+                    None => Ok(inherited_cpu_defaults),
+                };
+            }
+            unseen
         };
 
         let mut finished_ids = Vec::with_capacity(pending.len());
         for (id, mut rx) in pending {
+            seen_ids.insert(id);
             let outcome = {
                 let current = rx.borrow().clone();
                 match current {
@@ -191,15 +212,17 @@ async fn wait_for_predecessor_shutdown(
                     if inherited_cpu_defaults.is_none() {
                         inherited_cpu_defaults = unrestored;
                     }
+                    finished_ids.push(id);
                 }
                 ShutdownOutcome::Failed(reason) => {
                     if first_error.is_none() {
                         first_error = Some(reason);
                     }
+                    // Keep failed predecessor IDs latched in `shutdown_registry` so subsequent
+                    // `start_on_connection` attempts cannot bypass the fail-closed barrier (`R2-UCCD-04`).
                 }
                 ShutdownOutcome::Pending => {}
             }
-            finished_ids.push(id);
         }
 
         let mut map = shutdown_registry()
@@ -845,14 +868,12 @@ impl DaemonRuntime {
                         )));
                     }
                     Err(_) => {
-                        backend.mark_startup_degraded(true);
-                        if !backend.is_shutting_down() {
-                            backend.set_activation_pending(false);
+                        if backend.mark_startup_degraded_if_pending() {
+                            warn!(
+                                "Startup hardware activation exceeded {:?}; continuing in degraded startupState",
+                                activate_timeout
+                            );
                         }
-                        warn!(
-                            "Startup hardware activation exceeded {:?}; continuing in degraded startupState",
-                            activate_timeout
-                        );
                     }
                 }
             }

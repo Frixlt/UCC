@@ -350,6 +350,8 @@ enum JournalCheckOutcome {
     Unreadable(String),
 }
 
+const MAX_SYMLINK_RESOLVE_DEPTH: usize = 32;
+
 fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -358,37 +360,48 @@ fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
+    normalize_abs_path_inner(&abs, 0)
+}
+
+fn normalize_abs_path_inner(abs: &std::path::Path, depth: usize) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(abs) {
         return canon;
-    }
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-        suffix.push(name.to_os_string());
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for seg in suffix.into_iter().rev() {
-                if seg == "." {
-                    continue;
-                } else if seg == ".." {
-                    out.pop();
-                } else {
-                    out.push(seg);
-                }
-            }
-            return out;
-        }
-        cur = parent;
     }
     let mut out = PathBuf::new();
     for comp in abs.components() {
         match comp {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                out.pop();
+                if out.file_name().is_some() {
+                    out.pop();
+                }
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
             }
-            other => out.push(other.as_os_str()),
+            std::path::Component::Normal(seg) => {
+                out.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                } else if depth < MAX_SYMLINK_RESOLVE_DEPTH {
+                    if let Ok(target) = std::fs::read_link(&out) {
+                        let resolved_target = if target.is_absolute() {
+                            target
+                        } else if let Some(parent) = out.parent() {
+                            parent.join(target)
+                        } else {
+                            target
+                        };
+                        out = normalize_abs_path_inner(&resolved_target, depth + 1);
+                    }
+                }
+            }
         }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&out) {
+        return canon;
     }
     out
 }
@@ -1428,5 +1441,76 @@ mod tests {
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
         tampered.boot_id = Some("ffffffffffffffffffffffffffffffff".to_string());
         assert!(verify_journal_checksum(&tampered).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_03_normalize_abs_path_resolves_symlink_with_nonexistent_and_parent_dir(
+    ) -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "ucc_cli_r1_03_norm_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let real_dir = base.join("real_target");
+        let real_sub = real_dir.join("sub");
+        let link_dir = base.join("link_to_target");
+        let link_sub = base.join("link_to_sub");
+        let dangling_link = base.join("dangling_to_missing_sub");
+        std::fs::create_dir_all(&real_sub).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        std::os::unix::fs::symlink(&real_dir, &link_dir)
+            .map_err(|e| format!("symlink link_dir failed: {e}"))?;
+        std::os::unix::fs::symlink(&real_sub, &link_sub)
+            .map_err(|e| format!("symlink link_sub failed: {e}"))?;
+        std::os::unix::fs::symlink(real_dir.join("missing_sub"), &dangling_link)
+            .map_err(|e| format!("symlink dangling_link failed: {e}"))?;
+
+        let canon_real_dir = std::fs::canonicalize(&real_dir)
+            .map_err(|e| format!("canonicalize real_dir failed: {e}"))?;
+        let expected = canon_real_dir.join("settings.json");
+
+        // Case 1: <symlink>/nonexistent/../settings.json must resolve <symlink> before collapsing `..`.
+        let p1 = link_dir
+            .join("nonexistent")
+            .join("..")
+            .join("settings.json");
+        assert_eq!(normalize_abs_path(&p1), expected);
+
+        // Case 2: <symlink>/a/b/../../settings.json with multiple nonexistent segments.
+        let p2 = link_dir
+            .join("a")
+            .join("b")
+            .join("..")
+            .join("..")
+            .join("settings.json");
+        assert_eq!(normalize_abs_path(&p2), expected);
+
+        // Case 3: <symlink_to_sub>/../settings.json must resolve symlink first, then pop `sub`.
+        let p3 = link_sub.join("..").join("settings.json");
+        assert_eq!(normalize_abs_path(&p3), expected);
+
+        // Case 4: dangling symlink to <real_dir>/missing_sub followed by ../settings.json.
+        let p4 = dangling_link.join("..").join("settings.json");
+        assert_eq!(normalize_abs_path(&p4), expected);
+
+        // Case 5: parent-dir traversal above root stays anchored at root.
+        let p5 = PathBuf::from("/../../etc/ucc/settings.json");
+        let norm_etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
+        assert_eq!(normalize_abs_path(&p5), norm_etc_ucc.join("settings.json"));
+
+        // Case 6: symlink pointing to /etc/ucc with nonexistent/../settings.json is detected as live system config.
+        let link_etc = base.join("link_to_etc_ucc");
+        std::os::unix::fs::symlink("/etc/ucc", &link_etc)
+            .map_err(|e| format!("symlink link_etc failed: {e}"))?;
+        let disguised = link_etc
+            .join("nonexistent")
+            .join("..")
+            .join("settings.json");
+        assert!(is_live_system_config_target(Some(&disguised)));
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

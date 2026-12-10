@@ -565,16 +565,20 @@ impl LiveUccdBackend {
                 .spawn()
             {
                 const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
+                const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
                 let reader = child.stdout.take().and_then(|stdout| {
+                    let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::Builder::new()
                         .name("modinfo-read".into())
                         .spawn(move || {
                             let mut buf = Vec::new();
                             let mut limited = std::io::Read::take(stdout, MAX_MODINFO_STDOUT_BYTES);
                             let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
-                            buf
+                            drop(limited);
+                            let _ = tx.send(buf);
                         })
                         .ok()
+                        .map(|handle| (handle, rx))
                 });
                 let deadline = self.clock.now() + MODINFO_TIMEOUT;
                 let mut exit_status = None;
@@ -599,7 +603,25 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                let stdout_bytes = reader.and_then(|handle| handle.join().ok());
+                // Only collect stdout when the child exited normally, and bound the wait so a
+                // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
+                let stdout_bytes = if exit_status.is_some() {
+                    reader.and_then(|(handle, rx)| match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
+                        Ok(bytes) => {
+                            let _ = handle.join();
+                            Some(bytes)
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "Timed out draining modinfo stdout reader thread; detaching"
+                            );
+                            None
+                        }
+                    })
+                } else {
+                    drop(reader);
+                    None
+                };
                 if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
                     if status.success() {
                         result = String::from_utf8(bytes)

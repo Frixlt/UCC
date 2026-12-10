@@ -1513,7 +1513,8 @@ fn delete_custom_profile_restores_initial_tdps_and_revokes_leases() {
         None,
     );
     assert!(matches!(resp2.outcome, ActionOutcome::Applied { .. }));
-    assert!(rig.backend.set_active_profile(PROFILE_ID_OFFICE));
+    // R10-A2-01: legacy set_active_profile must not overwrite an active TempProfile lease.
+    assert!(!rig.backend.set_active_profile(PROFILE_ID_OFFICE));
     assert!(rig.backend.delete_custom_profile(&custom2.id));
     // Deleting non-existent profile returns false.
     assert!(!rig.backend.delete_custom_profile("does-not-exist"));
@@ -1687,15 +1688,54 @@ fn suspend_resume_lid_closed_stale_epochs_and_p0_triad_fault_isolation() {
 
         let ep = rig.backend.begin_sleep_epoch();
         rig.backend.on_system_suspend_epoch(ep);
+        assert!(
+            !rig.backend.was_hardware_activated(),
+            "startup-phase suspend must not mark hardware activated"
+        );
 
         // Stale suspend & resume epochs are ignored cleanly (backend.rs:2839, 2926).
         let newer = rig.backend.begin_sleep_epoch();
+        assert!(
+            newer > ep,
+            "subsequent sleep epoch must be strictly greater"
+        );
+        let lc_before_stale = rig
+            .backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .observed
+            .lifecycle;
         rig.backend.on_system_suspend_epoch(ep);
         rig.backend.on_system_resume_epoch(ep);
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .observed
+                .lifecycle,
+            lc_before_stale,
+            "stale suspend/resume epochs must not alter lifecycle state"
+        );
 
         // Clear faults and resume on `newer` epoch.
         rig.platform.reset_faults();
         rig.backend.on_system_resume_epoch(newer);
+        assert!(
+            rig.backend.was_hardware_activated(),
+            "resume on newer epoch after clearing faults must complete hardware activation"
+        );
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .observed
+                .lifecycle,
+            ucc_contracts::LifecycleState::Running,
+            "resume on newer epoch after clearing faults must transition lifecycle to Running"
+        );
     }
 
     // Part B: Activate with persisted lightbar config, suspend, close lid, resume with lid closed
@@ -1752,6 +1792,10 @@ fn suspend_resume_lid_closed_stale_epochs_and_p0_triad_fault_isolation() {
         let rig = build_rig(false);
         rig.backend.mark_suspending_immediate();
         rig.backend.activate_hardware();
+        assert!(
+            !rig.backend.was_hardware_activated(),
+            "activate_hardware must abort early without marking hardware activated when suspending"
+        );
     }
 }
 
@@ -2277,7 +2321,15 @@ fn lightbar_restart_restore_empty_state_map_dc_fallback_and_startup_emergency_ha
         rig.platform.p0_pwup_mode.store(1, Ordering::SeqCst); // Io error
         rig.platform.p0_mode_enable_mode.store(2, Ordering::SeqCst); // panic caught
         rig.platform.p0_fans_auto_mode.store(1, Ordering::SeqCst); // Io error
-        rig.backend.emergency_ec_handoff();
+        let handoff_res = rig.backend.emergency_ec_handoff_checked();
+        assert!(
+            handoff_res.is_err(),
+            "emergency_ec_handoff_checked must surface caught P0 triad panic as Err"
+        );
+        assert!(
+            !rig.backend.was_hardware_activated(),
+            "emergency_ec_handoff during Starting must not activate hardware"
+        );
     }
 
     // Part D: `delete_custom_profile` where fallback has `odm_profile_name = Some(...)` and

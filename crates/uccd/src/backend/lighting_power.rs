@@ -1454,7 +1454,7 @@ impl LiveUccdBackend {
                     "set_keyboard_backlight_states_json rejected: update_settings returned None"
                 );
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
-                    if !self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
+                    if self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
                         for (_, existing) in
                             self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
                         {
@@ -1462,6 +1462,21 @@ impl LiveUccdBackend {
                         }
                         *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
                         self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                    } else if self.kb_hw_writer_seq.load(Ordering::SeqCst) == seq
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        tracing::warn!(
+                            "set_keyboard_backlight_states_json rollback failed; marking mode_reapply_pending and PartialDegraded"
+                        );
+                        self.set_mode_reapply_pending(true);
+                        self.facade.state_store().commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                                *st.transition_status =
+                                    ucc_daemon_core::TransitionStatus::PartialDegraded;
+                            }
+                        });
                     }
                 }
                 return false;

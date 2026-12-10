@@ -369,10 +369,26 @@ impl ConfigManager {
         }
     }
 
+    fn validate_profile_map_key(section: &str, key: &str) -> Result<(), ConfigError> {
+        if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {section} key: {key:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Validates unified configuration invariants including global charging thresholds and profile structures.
     pub fn validate_settings(settings: &UccSettings) -> Result<(), ConfigError> {
         Self::validate_global_settings(settings)?;
         for (key, profile) in &settings.profiles {
+            Self::validate_profile_map_key("profiles", key)?;
+            if profile.id != *key {
+                return Err(ConfigError::Validation(format!(
+                    "profiles entry id '{}' does not match key '{}'",
+                    profile.id, key
+                )));
+            }
             profile.validate()?;
             validate_charging_thresholds(
                 profile.charging.start_threshold,
@@ -393,9 +409,18 @@ impl ConfigManager {
         let total_profiles = settings.profiles.len();
         let mut invalid_unreferenced = Vec::new();
         for (key, profile) in &settings.profiles {
-            let validation_res = profile
-                .validate()
-                .map_err(ConfigError::from)
+            let validation_res = Self::validate_profile_map_key("profiles", key)
+                .and_then(|()| {
+                    if profile.id != *key {
+                        Err(ConfigError::Validation(format!(
+                            "profiles entry id '{}' does not match key '{}'",
+                            profile.id, key
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| profile.validate().map_err(ConfigError::from))
                 .and_then(|()| {
                     validate_charging_thresholds(
                         profile.charging.start_threshold,
@@ -566,13 +591,20 @@ impl ConfigManager {
                 )));
             }
         }
+        if let Some(custom_kb) = &settings.custom_keyboard_profiles {
+            for (kb_id, kb_profile) in custom_kb {
+                Self::validate_profile_map_key("customKeyboardProfiles", kb_id)?;
+                if !kb_profile.id.is_empty() && kb_profile.id != *kb_id {
+                    return Err(ConfigError::Validation(format!(
+                        "customKeyboardProfiles entry id '{}' does not match key '{}'",
+                        kb_profile.id, kb_id
+                    )));
+                }
+            }
+        }
         if let Some(custom_fans) = &settings.custom_fan_profiles {
             for (fan_id, fan_profile) in custom_fans {
-                if fan_id.trim().is_empty() {
-                    return Err(ConfigError::Validation(
-                        "customFanProfiles key cannot be empty".to_string(),
-                    ));
-                }
+                Self::validate_profile_map_key("customFanProfiles", fan_id)?;
                 if !fan_profile.id.is_empty() && fan_profile.id != *fan_id {
                     return Err(ConfigError::Validation(format!(
                         "customFanProfiles entry id '{}' does not match key '{}'",
@@ -1079,5 +1111,82 @@ mod tests {
             matches!(mgr.save(&settings), Err(ConfigError::PermissionDenied(_))),
             "ConfigManager::save must reject in-directory symlink symmetrically with load"
         );
+    }
+
+    #[test]
+    fn validate_settings_checks_profile_and_keyboard_map_keys_and_id_match() {
+        use crate::settings::CustomKeyboardProfile;
+
+        // Mismatched profile key vs profile.id must fail
+        let mut settings = create_default_settings();
+        let mut p = settings
+            .profiles
+            .values()
+            .next()
+            .expect("default profile")
+            .clone();
+        p.id = "other-id".to_string();
+        settings.profiles.insert("key-id".to_string(), p);
+        assert!(ConfigManager::validate_settings(&settings).is_err());
+
+        // Control char or overly long profile key must fail
+        let mut settings = create_default_settings();
+        let mut p = settings
+            .profiles
+            .values()
+            .next()
+            .expect("default profile")
+            .clone();
+        let bad_key = "bad\nkey".to_string();
+        p.id = bad_key.clone();
+        settings.profiles.insert(bad_key, p);
+        assert!(ConfigManager::validate_settings(&settings).is_err());
+
+        let mut settings = create_default_settings();
+        let mut p = settings
+            .profiles
+            .values()
+            .next()
+            .expect("default profile")
+            .clone();
+        let long_key = "a".repeat(257);
+        p.id = long_key.clone();
+        settings.profiles.insert(long_key, p);
+        assert!(ConfigManager::validate_settings(&settings).is_err());
+
+        // customKeyboardProfiles: empty key, control char, oversized key, and mismatched id must fail
+        for (k, id) in [
+            ("   ".to_string(), "   ".to_string()),
+            ("kb\0id".to_string(), "kb\0id".to_string()),
+            ("k".repeat(257), "k".repeat(257)),
+            ("kb-1".to_string(), "kb-2".to_string()),
+        ] {
+            let mut s = create_default_settings();
+            let mut kb_map = std::collections::HashMap::new();
+            kb_map.insert(
+                k,
+                CustomKeyboardProfile {
+                    id,
+                    name: "Test".to_string(),
+                    json: serde_json::json!({}),
+                },
+            );
+            s.custom_keyboard_profiles = Some(kb_map);
+            assert!(ConfigManager::validate_settings(&s).is_err());
+        }
+
+        // Valid customKeyboardProfiles entry passes
+        let mut s = create_default_settings();
+        let mut kb_map = std::collections::HashMap::new();
+        kb_map.insert(
+            "kb-valid".to_string(),
+            CustomKeyboardProfile {
+                id: "kb-valid".to_string(),
+                name: "Valid".to_string(),
+                json: serde_json::json!({}),
+            },
+        );
+        s.custom_keyboard_profiles = Some(kb_map);
+        assert!(ConfigManager::validate_settings(&s).is_ok());
     }
 }
