@@ -628,6 +628,22 @@ class CausalVmRestoreTests(unittest.TestCase):
         self.assertNotIn("system_freezable_wq", code_only)
         self.assertRegex(code_only, r"uwcc_deadman\.shutting_down\s*\|\|\s*uwcc_deadman\.suspending")
 
+    def test_resolve_wmi_module_path_rejects_absolute_modules_dep_entry(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            outside = td_path / "outside"
+            outside.mkdir()
+            evil_mod = outside / "wmi.ko"
+            evil_mod.write_bytes(b"evil")
+            mod_root = td_path / "mods"
+            mod_root.mkdir()
+            (mod_root / "modules.dep").write_text(f"{evil_mod}:\n", encoding="utf-8")
+            resolved = RUNNER.resolve_wmi_module_path("6.12.0-test", (mod_root,))
+            self.assertNotEqual(resolved, evil_mod)
+            self.assertTrue(resolved.is_relative_to(mod_root))
+
 
 if __name__ == "__main__":
     unittest.main()

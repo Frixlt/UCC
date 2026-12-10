@@ -1158,7 +1158,8 @@ def resolve_wmi_module_path(
             try:
                 for line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
-                    if not mod_rel or ".." in pathlib.PurePosixPath(mod_rel).parts:
+                    rel_posix = pathlib.PurePosixPath(mod_rel)
+                    if not mod_rel or rel_posix.is_absolute() or ".." in rel_posix.parts:
                         continue
                     name = pathlib.PurePosixPath(mod_rel).name
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):

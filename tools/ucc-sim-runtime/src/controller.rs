@@ -823,6 +823,9 @@ impl FanSafetyController {
                     if let Some(op) = ports.execution.pending_ops.get(&op_id) {
                         let resource = op.command.resource.clone();
                         let target_value = op.command.target_value.clone();
+                        if controller.state.drifted_resources.len() < 1_024 {
+                            controller.state.drifted_resources.insert(resource.clone());
+                        }
                         if let Some(entry) = controller
                             .state
                             .last_tx_entries
@@ -835,9 +838,6 @@ impl FanSafetyController {
                                 .read_resource(&resource)
                                 .map(|slot| (slot.value.clone(), slot.rev))
                                 .unwrap_or((ResourceValue::Int(0), 0));
-                            if controller.state.drifted_resources.len() < 1_024 {
-                                controller.state.drifted_resources.insert(resource.clone());
-                            }
                             if controller.state.last_tx_entries.len() >= 1_024 {
                                 controller.state.last_tx_entries.remove(0);
                             }

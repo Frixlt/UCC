@@ -1,7 +1,7 @@
 # High-Assurance Simulation & Hardware Verification Report (Wave HA — Agent 3)
 
 - **Repository**: `Frixlt/UCC`
-- **Branch**: `polish/v1.2.1-agent3` (synced with `origin/polish/1.2.0` @ `b554f72a`)
+- **Branch**: `polish/v1.2.1-agent3` (synced with `origin/polish/1.2.0` @ `c104af1d`)
 - **Agent Scope**: Agent 3 (`tools/ucc-sim-runtime/**`, `tools/ucc-sim-cal/**`, `tools/ucc-sim-periph/**`, `tools/ucc-sim-verify/**`, `tools/ucc-safety-contract/**`, `tools/ucc-cleanroom-sim/**`, `tools/ucc-spec-gen/**`, `tools/cleanroom-stubs/**`, `tools/driver-in-vm/**`, `kernel/uwcc-rs/**`, `specs/hardware/**`, `docs/hardware/N133MRO62_GEN.md`, `docs/architecture/HIGH_ASSURANCE_SIMULATION_REPORT.md`)
 - **Engineering Rigor Standard**: Oriented toward DO-178C DAL A / DO-333 / DO-330 / ARP4754B / ARP4761A / IEC 61508 SIL 4 engineering practices (**explicitly no claim of formal certification or third-party qualification**).
 - **Evidence Integrity Rule**: Every verification claim below is backed by direct test execution, measured benchmarks, or explicit `BLOCKED` / `UNVERIFIED` classification where container/hardware prerequisites (QEMU, KVM, kernel headers, HIL, Kani, Syzkaller, 7-day real canary) are absent.
@@ -101,7 +101,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 - **Static C/Rust Fixes Applied**:
   - `ring_buffer.rs`: modular `wrapping_sub`/`wrapping_add` arithmetic across `u64::MAX`.
   - `uwcc_rs.rs`: `uwcc_rs_wmi_peek` returns `-22` (`-EINVAL`) on null output pointers + wrap-safe cursor fast-path.
-  - `acpi_shim.c`: `system_freezable_wq` for deferred restore during `suspending`; bytewise `readb` composition replacing unaligned `readw(tpnv + 0x31)`.
+  - `acpi_shim.c`: single-workqueue pinning (`UWCC_SYSTEM_WQ` only, deferred while `suspending=true` and re-armed on `PM_POST_*` — never `system_freezable_wq`); bytewise `readb` composition replacing unaligned `readw(tpnv + 0x31)`.
   - `run_driver_in_vm.py`: bounded `--timeout <= 600s`, `MAX_SERIAL_LINES = 200_000`, `MAX_OBS_LOG_BYTES = 16 MiB`, `--require-debug-kernel`, and expanded `DMESG_BAD_PATTERNS` (`BUG: KASAN:`, `BUG: KCSAN:`, `UBSAN:`, `lockdep_rcu_suspicious`, `possible circular locking`, `soft lockup`, `hard LOCKUP`, `BUG: sleeping function`, `slab-out-of-bounds`, `use-after-free`).
 - **Explicitly `BLOCKED` in Sandbox**: Live QEMU/KVM `driver-in-vm` boot, out-of-tree Kbuild compilation, KASAN/KCSAN/UBSAN/Lockdep/KCOV/Syzkaller runs (`qemu-system-x86_64`, `/dev/kvm`, `/usr/lib/modules`, `clang`, `syzkaller` are absent in this container).
 
@@ -114,7 +114,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 - **Total Categories Covered**: **15 / 15** (`C01`–`C15`)
 - **Target Classes Covered**: **3 / 3** (`Production`: 9 fault scenarios, `Simulator`: 5 fault scenarios, `Oracle`: 1 compound fault scenario covering null-exec bypass & limit weakening)
 - **Detection Result**: **15 / 15 negative-input / fault-injection scenarios caught, 0 undetected** (explicitly a deterministic hand-authored fault-injection suite, **not** an automated AST mutation kill rate from `cargo-mutants`)
-- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, 15/16 cases wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware`/`ucc-daemon-core` SUTs, 1/16 kernel `BUG-09` shadow check), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**11/11 PASS**, including `ucc-config` bounds parity).
+- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, 13/16 cases wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware`/`ucc-daemon-core` SUTs and 3/16 shadow-modeled checks for kernel `BUG-09`, Windows CTGP `BUG-11`, and FSM retry-loop `BUG-14`), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**11/11 PASS**, including `ucc-config` bounds parity).
 
 ---
 
@@ -183,12 +183,12 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 
 ## 15. External Audit Release-Blocker Remediation (`UCC-06`, `UCC-07`, `UCC-17`)
 
-Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, baseline audit SHA `ecf8b6ee60a8bab8d5b9b81a805463e05115a358`) and remediated all 3 Agent 3 release blockers:
+Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c104af1d`, baseline audit SHA `ecf8b6ee60a8bab8d5b9b81a805463e05115a358`) and remediated all 3 Agent 3 release blockers:
 
 1. **`UCC-06` (`kernel/uwcc-rs/src/acpi_shim.c`) — Write-Dispatch Authority Frontier & `OutcomeUnknown` Accounting**:
    - Added `uwcc_ec_write_dispatch_frontier_locked()` under `uwcc_ec_lock`, executed **after** any blocking RMW read (`uwcc_ec_read_locked`) and **immediately before every `acpi_evaluate_object(uwcc_ecrw_handle, ...)` attempt** (including retries).
    - Tracks `dispatched_any` across retry attempts; any post-dispatch fence/failure increments `uwcc_deadman.unknown_outcome_writes` and invalidates the fan cache via `uwcc_invalidate_fan_cache_locked()` so callers treat the in-flight write conservatively as `OutcomeUnknown` until retired.
-   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (25/25 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
+   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (29/29 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
 2. **`UCC-07` (`tools/ucc-safety-contract`, `tools/ucc-sim-runtime`) — Scoped Verdict Authority, Provenance & Contradiction Enforcement**:
    - `SimEventPayload::OracleAudit` is now strictly diagnostic and never promotes `self.oracle.verdict` to `Verdict::Pass`; added `SimRuntime::evaluate_run_verdict()` and wired `FourWayOracle::evaluate_scoped()` into `tools/ucc-sim-runtime/src/m16_integration.rs`.
    - Strengthened `OracleOriginProof` with zero-dependency pure-Rust SHA-256 `trace_observation_digest_sha256` / `bind_origin_proof`, per-channel non-SUT observer provenance (`channel_sources`), and same-timestamp cross/within-channel contradiction checks in `evaluate_scoped` while preserving `B6`/`C12` source hygiene (zero new dependencies, zero `macro_rules!`/`std::fs`/`include_str!`).
@@ -199,7 +199,7 @@ Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, base
 
 4. **`UCC-02` (`kernel/uwcc-rs/src/acpi_shim.c`, `tools/driver-in-vm/test_driver_in_vm.py`) — Kernel IOCTL Origin Verification (`owner_tgid`) & HIL Thermal Ceiling**:
    - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_HB_CLAIM` and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
-   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (25/25 pass). Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
+   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (29/29 pass) and wired for live VM execution via `deadman_foreign_tgid_rejected` in `guest_probe.c`. Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
 5. **`UCC-14` (dGPU D3cold / Power Rail Hardware Validation)**:
    - Userspace Linux PCI `power/runtime_status == "active"` pre-`dlopen` guard is closed in Agent 1 (`41b088f7`), and `kernel/uwcc-rs` strictly reads EC registers via ACPI `ECRR` without touching PCI GPU config space. Physical dGPU power-rail attribution and positive-control hardware validation on target Uniwill hardware remain **`VERIFICATION BLOCKED`** until HIL execution.
 

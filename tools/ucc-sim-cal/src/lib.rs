@@ -1323,6 +1323,35 @@ pub fn calibrate_thermal_plant_with_mode(
                 "train and holdout share identical run_id".to_owned(),
             ));
         }
+        // Reject overlapping original (pre-rebase) capture intervals in Certification mode (R9-R3-P3-2).
+        if dataset.train_provenance.rebased_from_start_ns.is_some()
+            || dataset.holdout_provenance.rebased_from_start_ns.is_some()
+        {
+            let orig_interval = |prov: &SeriesProvenance| -> Result<(u64, u64), CalibrationError> {
+                let dur = prov
+                    .interval_end_ns
+                    .checked_sub(prov.interval_start_ns)
+                    .ok_or_else(|| {
+                        CalibrationError::InvalidProvenance(
+                            "provenance interval_end_ns < interval_start_ns".to_owned(),
+                        )
+                    })?;
+                let start = prov.rebased_from_start_ns.unwrap_or(prov.interval_start_ns);
+                let end = start.checked_add(dur).ok_or_else(|| {
+                    CalibrationError::InvalidProvenance(
+                        "reconstructed original interval overflow".to_owned(),
+                    )
+                })?;
+                Ok((start, end))
+            };
+            let (orig_train_start, orig_train_end) = orig_interval(&dataset.train_provenance)?;
+            let (orig_hold_start, orig_hold_end) = orig_interval(&dataset.holdout_provenance)?;
+            if orig_train_start <= orig_hold_end && orig_hold_start <= orig_train_end {
+                return Err(CalibrationError::SplitTimestampOverlap {
+                    boot_ns: orig_train_start.max(orig_hold_start),
+                });
+            }
+        }
         if dataset
             .train_provenance
             .source_digest_sha256
