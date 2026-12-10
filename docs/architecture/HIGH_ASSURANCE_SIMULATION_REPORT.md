@@ -178,3 +178,29 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ### v1.3.0–v2.0.0 High-Assurance Roadmap
 - **v1.3.0**: Ingest real HIL thermal step-response captures into `ucc-sim-cal`, run full KASAN/KCSAN/Lockdep `driver-in-vm` CI gate, and add Kani proofs for `uwcc-rs` `no_std` modules.
 - **v2.0.0**: Full TLA+ specification of multi-domain `ProfileTx` + dead-man recovery with TLC model checking in CI, plus hardware-in-the-loop 7-day thermal/power canary automation.
+
+---
+
+## 15. External Audit Release-Blocker Remediation (`UCC-06`, `UCC-07`, `UCC-17`)
+
+Synchronized `polish/v1.2.1-agent3` with `origin/polish/1.2.0` (`c499dcf6`, baseline audit SHA `ecf8b6ee60a8bab8d5b9b81a805463e05115a358`) and remediated all 3 Agent 3 release blockers:
+
+1. **`UCC-06` (`kernel/uwcc-rs/src/acpi_shim.c`) — Write-Dispatch Authority Frontier & `OutcomeUnknown` Accounting**:
+   - Added `uwcc_ec_write_dispatch_frontier_locked()` under `uwcc_ec_lock`, executed **after** any blocking RMW read (`uwcc_ec_read_locked`) and **immediately before every `acpi_evaluate_object(uwcc_ecrw_handle, ...)` attempt** (including retries).
+   - Tracks `dispatched_any` across retry attempts; any post-dispatch fence/failure increments `uwcc_deadman.unknown_outcome_writes` and invalidates the fan cache via `uwcc_invalidate_fan_cache_locked()` so callers treat the in-flight write conservatively as `OutcomeUnknown` until retired.
+   - Covered by `test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown` in `tools/driver-in-vm/test_driver_in_vm.py` (22/22 pass). Live Kbuild/KASAN/KCSAN/QEMU verification remains **VERIFICATION BLOCKED** in container.
+2. **`UCC-07` (`tools/ucc-safety-contract`, `tools/ucc-sim-runtime`) — Scoped Verdict Authority, Provenance & Contradiction Enforcement**:
+   - `SimEventPayload::OracleAudit` is now strictly diagnostic and never promotes `self.oracle.verdict` to `Verdict::Pass`; added `SimRuntime::evaluate_run_verdict()` and wired `FourWayOracle::evaluate_scoped()` into `tools/ucc-sim-runtime/src/m16_integration.rs`.
+   - Strengthened `OracleOriginProof` with zero-dependency pure-Rust SHA-256 `trace_observation_digest_sha256` / `bind_origin_proof`, per-channel non-SUT observer provenance (`channel_sources`), and same-timestamp cross/within-channel contradiction checks in `evaluate_scoped` while preserving `B6`/`C12` source hygiene (zero new dependencies, zero `macro_rules!`/`std::fs`/`include_str!`).
+   - **Agent 4 Handoff (`tools/ucc-stand-ui`, out of Agent 3 scope)**: `tools/ucc-stand-ui/src/session.rs:795-803` treats `Verdict::Inconclusive` from `runtime.run_until()` as `StandUiError::SimulationFailed`, and `tools/ucc-stand-ui/src/lib.rs:525, 538, 545` asserts `Verdict::Pass` after single-step `OracleAudit`. Agent 4 must update Stand UI verdict consumption to distinguish diagnostic `Inconclusive` from `Violation` / `InfrastructureError` or invoke `SimRuntime::evaluate_run_verdict()`.
+3. **`UCC-17` (`tools/ucc-sim-runtime/src/plant.rs`) — Continuous-Interval Thermal Excursion Enclosure**:
+   - Upgraded `evaluate_thermal_margin` with exact Metzler-system ($\mu_\infty(A)=0$) Peano-kernel upper bound (`max(T0, T1) + 0.125 * h^2 * ||T''(0)||_inf + eps_rk4`) plus left-first adaptive branch-and-bound subdivision (`MAX_SUBDIV_DEPTH=28`, `MAX_SUBDIV_NODES=8192`, `MIN_SUBDIV_DT_S=1e-7`, fail-closed at left endpoint).
+   - Catches the exact non-monotonic inter-step excursion reproducer (`CPU=99 °C, GPU=25 °C, Sink=99.5 °C, Ambient=25 °C, limit=99.003 °C, dt=0.27 s`) across all tested step sizes (`0.5 s` down to `0.001 s`), verified by `ucc17_non_monotonic_inter_step_cpu_excursion_detected_at_coarse_step` and `ucc17_non_monotonic_inter_step_gpu_excursion_detected_at_coarse_step`.
+
+4. **`UCC-02` (`kernel/uwcc-rs/src/acpi_shim.c`, `tools/driver-in-vm/test_driver_in_vm.py`) — Kernel IOCTL Origin Verification (`owner_tgid`) & HIL Thermal Ceiling**:
+   - Bound `struct pid *owner_tgid` (`get_pid(task_tgid(current))`) on `UWCC_HB_CLAIM` and enforced `uwcc_deadman.owner_tgid == task_tgid(current)` in `uwcc_deadman_ioctl_heartbeat()`, `uwcc_deadman_check_manual_fan_write()`, and `uwcc_deadman_recheck_in_ec_lock()`, rejecting inherited/passed fds or foreign TGIDs with `-ESTALE`/`-EBUSY`. All owner clears route through `uwcc_deadman_clear_owner_locked()` with `put_pid(old_pid)` outside `uwcc_deadman_lock`.
+   - Covered statically by `test_ucc02_acpi_shim_ioctl_origin_tgid_binding` (23/23 pass). Live Kbuild/KASAN/KCSAN/QEMU and physical HIL thermal-ceiling validation remain **`VERIFICATION BLOCKED`** in container.
+5. **`UCC-14` (dGPU D3cold / Power Rail Hardware Validation)**:
+   - Userspace Linux PCI `power/runtime_status == "active"` pre-`dlopen` guard is closed in Agent 1 (`41b088f7`), and `kernel/uwcc-rs` strictly reads EC registers via ACPI `ECRR` without touching PCI GPU config space. Physical dGPU power-rail attribution and positive-control hardware validation on target Uniwill hardware remain **`VERIFICATION BLOCKED`** until HIL execution.
+
+- **Honest Verification Status**: **`LOCALLY CLEAN / VERIFICATION BLOCKED`** (local Rust/Python/C syntax checks green; QEMU/KVM, Kbuild, KASAN/KCSAN/UBSAN/Lockdep, HIL, and Kani/Loom/TLC unavailable in container).

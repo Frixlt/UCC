@@ -21,8 +21,100 @@ pub(super) struct NvmlPowerCache {
 impl LiveUccdBackend {
     /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
+    /// Lazily retries `NvmlWrapper::new` (`UCC-14`) after startup deferred initialization due
+    /// to `NvmlError::GpuSuspended` (D3cold). Because `NvmlWrapper::new` runs
+    /// `check_pre_load_power_guard` before loading `libnvidia-ml.so`, retrying while the GPU is
+    /// still suspended never loads NVML or wakes the dGPU.
+    pub(super) fn try_lazy_init_nvml_if_gpu_active(&self) -> bool {
+        self.try_lazy_init_nvml_with(|| {
+            ucc_hardware::NvmlWrapper::new(ucc_hardware::NvidiaPowerGuard::default())
+        })
+    }
+
+    /// Resets the permanent-unavailability latch so integration tests can exercise
+    /// `GpuSuspended -> retry -> NoGpuFound` deterministically on hosts without an NVIDIA GPU.
+    #[doc(hidden)]
+    pub fn reset_nvml_unavailable_for_test(&self) {
+        if let Some(handle) = self.take_nvml_init_handle() {
+            let _ = handle.join();
+        }
+        self.nvml_permanently_unavailable
+            .store(false, Ordering::Release);
+    }
+
+    /// Testable inner helper for lazy NVML initialization (`UCC-14`).
+    pub fn try_lazy_init_nvml_with<F>(&self, init: F) -> bool
+    where
+        F: FnOnce() -> Result<ucc_hardware::NvmlWrapper, ucc_hardware::NvmlError>,
+    {
+        if self.nvml.get().is_some()
+            || self.nvml_permanently_unavailable.load(Ordering::Acquire)
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        if self
+            .nvml_lazy_init_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        struct LazyInitGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for LazyInitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = LazyInitGuard(&self.nvml_lazy_init_in_flight);
+
+        if self.nvml.get().is_some()
+            || self.nvml_permanently_unavailable.load(Ordering::Acquire)
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+
+        match init() {
+            Ok(wrapper) => {
+                if self.write_aborted_by_shutdown() {
+                    return false;
+                }
+                let nvml = std::sync::Arc::new(wrapper);
+                if self.nvml.set(std::sync::Arc::clone(&nvml)).is_ok() {
+                    let mut tel = self.lock_mutex(&self.telemetry);
+                    let d0 = tel.dgpu_d0_metrics();
+                    *tel = ucc_hardware::TelemetryCollector::new(
+                        std::sync::Arc::clone(&self.sysfs),
+                        ucc_hardware::TelemetryConfig {
+                            sys_root: self.sys_root.clone(),
+                            nvml: Some(nvml),
+                            ..Default::default()
+                        },
+                        std::sync::Arc::clone(&self.history),
+                    );
+                    tel.set_dgpu_d0_metrics(d0);
+                    drop(tel);
+                    self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(ucc_hardware::NvmlError::GpuSuspended) => false,
+            Err(err) => {
+                self.nvml_permanently_unavailable
+                    .store(true, Ordering::Release);
+                tracing::debug!(%err, "Lazy NVML init permanently unavailable; disabling retries");
+                false
+            }
+        }
+    }
+
     pub(super) fn invalidate_nvml_power_caches(&self) {
-        if let Some(Some(nvml)) = self.nvml.get() {
+        if let Some(nvml) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
         }
         // Acquire `latest_telemetry` before `nvml_power_cache` (matching `poll_telemetry_once`
@@ -54,7 +146,7 @@ impl LiveUccdBackend {
     pub fn refresh_nvml_power_telemetry_if_cleared(&self) {
         if !self.sensor_data_collection.load(Ordering::SeqCst)
             || self.write_aborted_by_shutdown()
-            || self.nvml.get().and_then(|o| o.as_ref()).is_none()
+            || self.nvml.get().is_none()
         {
             return;
         }
@@ -82,7 +174,7 @@ impl LiveUccdBackend {
             || self.hardware_activation_pending.load(Ordering::SeqCst)
             || self.write_aborted_by_shutdown()
             || ucc_config::is_read_only_preview()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return;
@@ -150,7 +242,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
             || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0

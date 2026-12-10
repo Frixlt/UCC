@@ -54,11 +54,15 @@ impl LiveUccdBackend {
             }
             let still_admitted = match admitted_epoch {
                 Some(epoch) => {
-                    matches!(
-                        self.facade.arbiter().ownership_and_epoch(),
-                        (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
-                    ) && !self.facade.arbiter().p0_latch_active()
-                        && self.facade.allows_mutation()
+                    if self.was_hardware_activated() {
+                        self.facade.allows_claimed_runtime_mutation() == Some(epoch)
+                    } else {
+                        matches!(
+                            self.facade.arbiter().ownership_and_epoch(),
+                            (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
+                        ) && !self.facade.arbiter().p0_latch_active()
+                            && self.facade.allows_mutation()
+                    }
                 }
                 None => !self.was_hardware_activated() && self.facade.allows_mutation(),
             };
@@ -83,7 +87,7 @@ impl LiveUccdBackend {
         {
             IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, None))));
             let _reentrancy_guard = ReentrancyGuard;
-            return self.facade.allows_mutation().then(op);
+            return self.allows_runtime_mutation().then(op);
         }
 
         match self.facade.arbiter().execute_sync(
@@ -94,11 +98,15 @@ impl LiveUccdBackend {
             |token| (!token.is_cancelled()).then(|| token.issued_epoch()),
         ) {
             Ok(Some(admitted_epoch)) => {
-                let still_admitted = matches!(
-                    self.facade.arbiter().ownership_and_epoch(),
-                    (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
-                ) && !self.facade.arbiter().p0_latch_active()
-                    && self.facade.allows_mutation();
+                let still_admitted = if self.was_hardware_activated() {
+                    self.facade.allows_claimed_runtime_mutation() == Some(admitted_epoch)
+                } else {
+                    matches!(
+                        self.facade.arbiter().ownership_and_epoch(),
+                        (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
+                    ) && !self.facade.arbiter().p0_latch_active()
+                        && self.facade.allows_mutation()
+                };
                 if !still_admitted {
                     return None;
                 }
@@ -1106,7 +1114,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if !self.facade.allows_mutation()
+        if !self.allows_runtime_mutation()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1162,7 +1170,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if !self.facade.allows_mutation()
+        if !self.allows_runtime_mutation()
             || self.facade.active_temp_profile_lease_target().is_some()
         {
             return false;
@@ -1491,7 +1499,7 @@ impl UccdBackend for LiveUccdBackend {
                 let cleared = self
                     .update_settings(|s| {
                         if self.facade.is_profile_journal_blocked()
-                            || !self.facade.allows_mutation()
+                            || !self.allows_runtime_mutation()
                         {
                             return None;
                         }
@@ -1554,7 +1562,7 @@ impl UccdBackend for LiveUccdBackend {
                     let updated = self
                         .update_settings(|s| {
                             if self.facade.is_profile_journal_blocked()
-                                || !self.facade.allows_mutation()
+                                || !self.allows_runtime_mutation()
                                 || !s.profiles.contains_key(&prof.id)
                             {
                                 return None;
@@ -1685,7 +1693,7 @@ impl UccdBackend for LiveUccdBackend {
                     let updated = self
                         .update_settings(|s| {
                             if self.facade.is_profile_journal_blocked()
-                                || !self.facade.allows_mutation()
+                                || !self.allows_runtime_mutation()
                                 || updates.iter().any(|(_, prof_id)| {
                                     !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
                                 })
@@ -2999,6 +3007,7 @@ impl UccdBackend for LiveUccdBackend {
             (None, false)
         };
 
+        let pre_watcher_epoch = self.facade.is_dbus_session_lease_admitted_with_epoch();
         let env = match self.facade.prepare_action_envelope(
             request_json,
             caller,
@@ -3032,18 +3041,26 @@ impl UccdBackend for LiveUccdBackend {
                 })
             );
         let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
-        if !is_named_pipe && acquires_session_bound && !self.is_dbus_session_lease_admitted() {
-            drop(pre_registered_tracker);
-            let dto = ExecuteActionResponseDto {
-                contract_version: CONTRACT_VERSION,
-                correlation_id: env.correlation_id,
-                outcome: ActionOutcome::Rejected(ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "D-Bus disconnect watcher is degraded; refusing SessionBound lease admission",
-                )),
-            };
-            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
-        }
+        let admitted_watcher_epoch = if !is_named_pipe && acquires_session_bound {
+            let cur_epoch = self.facade.is_dbus_session_lease_admitted_with_epoch();
+            match (pre_watcher_epoch, cur_epoch) {
+                (Some(pre), Some(cur)) if pre == cur => Some(cur),
+                _ => {
+                    drop(pre_registered_tracker);
+                    let dto = ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: env.correlation_id,
+                        outcome: ActionOutcome::Rejected(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "D-Bus disconnect watcher is degraded; refusing SessionBound lease admission",
+                        )),
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+            }
+        } else {
+            None
+        };
         if acquires_session_bound && already_disconnected {
             drop(pre_registered_tracker);
             let dto = ExecuteActionResponseDto {
@@ -3099,7 +3116,7 @@ impl UccdBackend for LiveUccdBackend {
         // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
         let mut applied_temp_hw = false;
         let mut deferred_delete_profile_reconcile = false;
-        let dto = std::thread::scope(|scope| {
+        let mut dto = std::thread::scope(|scope| {
             let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
             let facade = &self.facade;
             let handle = match std::thread::Builder::new()
@@ -3237,10 +3254,16 @@ impl UccdBackend for LiveUccdBackend {
             && !is_named_pipe
             && acquires_session_bound
             && outcome_committed
-            && !self.is_dbus_session_lease_admitted()
+            && admitted_watcher_epoch.is_some_and(|admitted_epoch| {
+                self.facade.is_dbus_session_lease_admitted_with_epoch() != Some(admitted_epoch)
+            })
         {
-            let _ = self.revoke_all_dbus_session_leases_fail_closed();
+            let _ = self.facade.revoke_session_leases(caller);
             self.reconcile_expired_temp_profile_leases();
+            dto.outcome = ActionOutcome::Rejected(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
+            ));
             revoked_disconnected_caller = true;
         }
 
@@ -3376,6 +3399,16 @@ impl UccdBackend for LiveUccdBackend {
 }
 
 impl LiveUccdBackend {
+    /// Internal non-D-Bus temp-profile setter (e.g. WMI `toggle_custom_max`) bypassing the
+    /// D-Bus `NameOwnerChanged` watcher gate while enforcing runtime lifecycle/ownership gates (`R7`).
+    pub(super) fn set_temp_profile_internal(
+        &self,
+        profile_name: &str,
+        allow_during_resume: bool,
+    ) -> bool {
+        self.set_temp_profile_with_resume(profile_name, allow_during_resume)
+    }
+
     /// Internal resume-aware temp-profile setter shared by `UccdBackend::set_temp_profile`
     /// (`allow_during_resume = false`) and `apply_reconciled_lease_profile` (`#55`).
     pub(super) fn set_temp_profile_with_resume(
@@ -3393,9 +3426,9 @@ impl LiveUccdBackend {
         from_lease: bool,
     ) -> bool {
         let allowed = if allow_during_resume {
-            self.facade.allows_resume_reconcile()
+            self.allows_runtime_resume_reconcile()
         } else {
-            self.facade.allows_mutation()
+            self.allows_runtime_mutation()
         };
         if !allowed || (!from_lease && self.facade.active_temp_profile_lease_target().is_some()) {
             return false;
@@ -3428,9 +3461,9 @@ impl LiveUccdBackend {
                     let committed = {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
-                            self.facade.allows_resume_reconcile()
+                            self.allows_runtime_resume_reconcile()
                         } else {
-                            self.facade.allows_mutation()
+                            self.allows_runtime_mutation()
                         };
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
@@ -3625,6 +3658,12 @@ impl LiveUccdBackend {
                     None
                 };
                 let mut policy = self.write_rw(&self.power_policy);
+                if owner.starts_with(':')
+                    && ttl_ms.is_none()
+                    && !self.is_dbus_session_lease_admitted()
+                {
+                    return false;
+                }
                 let registered = policy.register_request(owner, name, reason, mode_val);
                 if registered {
                     let key = (owner.to_string(), name.to_string());
@@ -3730,7 +3769,7 @@ impl LiveUccdBackend {
             .to_string();
         let mut validation_err: Option<ActionError> = None;
         let persisted = self.update_settings(|s| {
-            if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+            if self.facade.is_profile_journal_blocked() || !self.allows_runtime_mutation() {
                 return None;
             }
             let Some(live_prof) = s.get_profile(&prof.id).cloned() else {

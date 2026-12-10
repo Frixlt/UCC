@@ -244,12 +244,21 @@ pub enum VerdictScope {
     SingleDomain(SafetyDomain),
 }
 
-/// Separate provenance proof demonstrating that the safety oracle is independent of the SUT (`A3-RC-003`).
+/// Separate provenance proof demonstrating that the safety oracle is independent of the SUT
+/// (`A3-RC-003`, `UCC-07`). Distinct string IDs alone are insufficient for run-level `Pass`:
+/// the proof must bind a matching SHA-256 observation digest of the evaluated `OracleTrace`
+/// and attest an independent non-SUT observer source for every required witness channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OracleOriginProof {
     pub oracle_origin_id: String,
     pub sut_origin_id: String,
+    /// Lowercase 64-hex SHA-256 digest of the canonical evaluated `OracleTrace`.
+    #[serde(default)]
+    pub observation_digest_sha256: Option<String>,
+    /// Independent observer provenance per witness channel (`channel_name -> observer_origin_id`).
+    #[serde(default)]
+    pub channel_sources: BTreeMap<String, String>,
 }
 
 impl OracleOriginProof {
@@ -259,6 +268,63 @@ impl OracleOriginProof {
         let o = self.oracle_origin_id.trim();
         let s = self.sut_origin_id.trim();
         !o.is_empty() && !s.is_empty() && o != s
+    }
+
+    /// Verifies full trace-bound observation provenance (`UCC-07`).
+    ///
+    /// Fails closed unless:
+    /// 1. `oracle_origin_id` and `sut_origin_id` are non-empty and distinct;
+    /// 2. `observation_digest_sha256` is a 64-hex digest matching `expected_trace_digest_sha256`;
+    /// 3. every required witness channel (or at least one channel if `required_witnesses` is empty)
+    ///    is attested in `channel_sources` by a non-empty observer distinct from `sut_origin_id`.
+    pub fn verify_provenance(
+        &self,
+        expected_trace_digest_sha256: &str,
+        required_witnesses: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        if !self.is_independent() {
+            return Err("oracle origin is not verified as distinct from SUT origin".to_owned());
+        }
+        let sut = self.sut_origin_id.trim();
+        let Some(digest) = self.observation_digest_sha256.as_deref().map(str::trim) else {
+            return Err(
+                "oracle origin proof missing observation_digest_sha256 binding to evaluated trace"
+                    .to_owned(),
+            );
+        };
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || digest != expected_trace_digest_sha256
+        {
+            return Err(
+                "oracle origin proof observation_digest_sha256 does not match evaluated trace"
+                    .to_owned(),
+            );
+        }
+        if required_witnesses.is_empty() && self.channel_sources.is_empty() {
+            return Err("oracle origin proof declares zero independent channel sources".to_owned());
+        }
+        for channel in required_witnesses {
+            let Some(src) = self.channel_sources.get(channel).map(|s| s.trim()) else {
+                return Err(format!(
+                    "oracle origin proof missing independent channel provenance for '{channel}'"
+                ));
+            };
+            if src.is_empty() || src == sut {
+                return Err(format!(
+                    "channel '{channel}' provenance is empty or matches SUT origin '{sut}'"
+                ));
+            }
+        }
+        for (channel, src) in &self.channel_sources {
+            let trimmed = src.trim();
+            if trimmed.is_empty() || trimmed == sut {
+                return Err(format!(
+                    "channel '{channel}' provenance is empty or matches SUT origin '{sut}'"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

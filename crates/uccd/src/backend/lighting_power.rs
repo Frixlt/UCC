@@ -900,7 +900,7 @@ impl LiveUccdBackend {
                 false,
             );
         }
-        if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+        if self.facade.is_profile_journal_blocked() || !self.allows_runtime_mutation() {
             if !closed
                 && !self.facade.is_profile_journal_blocked()
                 && !self.is_ec_poisoned()
@@ -921,7 +921,7 @@ impl LiveUccdBackend {
                     || self.is_ec_poisoned()
                     || self.facade.is_profile_journal_blocked()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.facade.allows_mutation()
+                    || !self.allows_runtime_mutation()
                 {
                     self.set_lightbar_animating(false);
                     if !self.write_aborted_by_shutdown()
@@ -960,6 +960,12 @@ impl LiveUccdBackend {
                     } else {
                         None
                     };
+                    if matches!(resume_res, Some(Ok(()))) {
+                        let mut st = self.lock_mutex(&self.lightbar_recovery);
+                        if st.sleep_epoch == epoch && st.commit_seq == current_commit_seq {
+                            st.needs_resume = false;
+                        }
+                    }
                     let needs_lid_open = lid_res.is_err();
                     let needs_resume = matches!(resume_res, Some(Err(_)));
                     if needs_lid_open || needs_resume {
@@ -977,7 +983,7 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
             {
                 let mut kb = self.lock_mutex(&self.keyboard_ctrl);
@@ -985,7 +991,7 @@ impl LiveUccdBackend {
                     && !self.is_ec_poisoned()
                     && !self.facade.is_profile_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && self.facade.allows_mutation()
+                    && self.allows_runtime_mutation()
                     && !self.is_lid_closed()
                     && self.keyboard_resume_pending.swap(false, Ordering::SeqCst)
                 {
@@ -994,7 +1000,7 @@ impl LiveUccdBackend {
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            self.restore_lid_lighting_inner(true);
+            self.restore_lid_lighting();
             return true;
         }
 
@@ -1010,7 +1016,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.facade.is_profile_journal_blocked()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || !self.is_lid_closed()
         {
             return;
@@ -1021,7 +1027,7 @@ impl LiveUccdBackend {
                 || self.is_ec_poisoned()
                 || self.facade.is_profile_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
             {
                 self.set_lightbar_animating(false);
             } else if self.is_lid_closed() {
@@ -1040,7 +1046,7 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && self.is_lid_closed()
             {
                 if !ctrl.is_available() {
@@ -1081,7 +1087,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && self.is_lid_closed()
             {
                 let current_rgb = cooler.desired_rgb_target();
@@ -1167,16 +1173,12 @@ impl LiveUccdBackend {
 
     /// Restores keyboard backlight and water cooler LED previously blanked by lid close (`M8.10`).
     pub fn restore_lid_lighting(&self) {
-        self.restore_lid_lighting_inner(false);
-    }
-
-    fn restore_lid_lighting_inner(&self, require_allows_mutation: bool) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.facade.is_profile_journal_blocked()
-            || (require_allows_mutation && !self.facade.allows_mutation())
+            || !self.allows_runtime_mutation()
         {
             return;
         }
@@ -1186,7 +1188,7 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && (!require_allows_mutation || self.facade.allows_mutation())
+                && self.allows_runtime_mutation()
             {
                 let _ = lb.set_lid_closed(self.is_lid_closed());
                 self.set_lightbar_animating(lb.is_animating());
@@ -1198,7 +1200,7 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && (!require_allows_mutation || self.facade.allows_mutation())
+                && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
             {
                 let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
@@ -1230,7 +1232,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
-                && (!require_allows_mutation || self.facade.allows_mutation())
+                && self.allows_runtime_mutation()
                 && !self.is_lid_closed()
             {
                 let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
@@ -1835,6 +1837,7 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
             || self.facade.is_profile_journal_blocked()
             || self.is_lid_closed()
+            || !self.allows_runtime_mutation()
         {
             return false;
         }
@@ -1847,12 +1850,25 @@ impl LiveUccdBackend {
     /// Returns the remaining backoff duration before the next pending lightbar recovery retry,
     /// or `None` when no recovery retry is pending (`UCC-13`).
     pub(crate) fn lightbar_recovery_wait_duration(&self) -> Option<std::time::Duration> {
-        if !self.has_pending_lightbar_recovery() {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
+            || self.is_lid_closed()
+        {
             return None;
         }
         let now = self.clock.now();
         let st = self.lock_mutex(&self.lightbar_recovery);
-        if !st.is_pending() {
+        let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        if !self.allows_runtime_mutation()
+            || !st.is_pending()
+            || st.sleep_epoch != epoch
+            || st.commit_seq != commit_seq
+        {
             return None;
         }
         Some(st.next_retry_at.map_or(std::time::Duration::ZERO, |due| {
@@ -1875,7 +1891,7 @@ impl LiveUccdBackend {
             *started_at = None;
             return;
         }
-        if !self.facade.allows_mutation() {
+        if !self.allows_runtime_mutation() {
             // During LifecycleState::Resuming, keep `lightbar_animating` intact so the
             // lightbar worker resumes ticking once `mark_running()` completes.
             if self.facade.state_store().snapshot().observed.lifecycle
@@ -1932,20 +1948,28 @@ impl LiveUccdBackend {
             };
             let now = self.clock.now();
             let mut st = self.lock_mutex(&self.lightbar_recovery);
-            if st.sleep_epoch == epoch && st.commit_seq == commit_seq {
+            let current_epoch = self.sleep_epoch.load(Ordering::SeqCst);
+            let current_commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+            if current_epoch == epoch
+                && current_commit_seq == commit_seq
+                && st.sleep_epoch == epoch
+                && st.commit_seq == commit_seq
+            {
                 if !lid_failed && !resume_failed {
                     st.clear();
                 } else {
-                    st.needs_lid_open = lid_failed;
-                    st.needs_resume = resume_failed;
                     st.attempts = st.attempts.saturating_add(1);
                     if st.attempts >= super::LIGHTBAR_RECOVERY_MAX_ATTEMPTS {
                         tracing::warn!(
                             attempts = st.attempts,
                             "Lightbar recovery exhausted max retry attempts for current epoch"
                         );
+                        st.needs_resume = false;
+                        st.needs_lid_open = false;
                         st.next_retry_at = None;
                     } else {
+                        st.needs_lid_open = lid_failed;
+                        st.needs_resume = resume_failed;
                         let shift = u32::from(st.attempts.saturating_sub(1).min(5));
                         let backoff_ms = 50u64.saturating_mul(1u64 << shift);
                         st.next_retry_at = Some(now + std::time::Duration::from_millis(backoff_ms));

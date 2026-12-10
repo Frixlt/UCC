@@ -844,12 +844,17 @@ mod unix_io {
             match fsync(dir) {
                 Ok(()) => return Ok(()),
                 Err(Errno::EINTR) => continue,
-                Err(Errno::EINVAL | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
-                    tracing::debug!(
+                Err(errno @ (Errno::EINVAL | Errno::EOPNOTSUPP | Errno::ENOSYS)) => {
+                    let io_err = std::io::Error::from_raw_os_error(errno as i32);
+                    tracing::warn!(
                         path = %parent.display(),
-                        "Parent directory fsync unsupported on underlying filesystem"
+                        error = %io_err,
+                        "Parent directory fsync unsupported on underlying filesystem; durability uncertain"
                     );
-                    return Ok(());
+                    return Err(ConfigError::DurabilityUncertain {
+                        path: parent.to_path_buf(),
+                        source: io_err,
+                    });
                 }
                 Err(err) => {
                     let io_err = std::io::Error::from(err);
@@ -1332,7 +1337,7 @@ fn write_atomic_with_gate_inner(
                     opts.open(&temp_path)
                 }
             };
-            let mut temp_file = open_res.map_err(|e| {
+            let temp_file = open_res.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     ConfigError::PermissionDenied(format!(
                         "Permission denied writing temp file {}: {}",
@@ -1344,9 +1349,12 @@ fn write_atomic_with_gate_inner(
                 }
             })?;
             let guard = TempFileGuard::new(temp_path.clone());
-            temp_file.write_all(content)?;
-            temp_file.flush()?;
-            temp_file.sync_all()?;
+            {
+                let mut temp_file = temp_file;
+                temp_file.write_all(content)?;
+                temp_file.flush()?;
+                temp_file.sync_all()?;
+            }
             guard
         };
 
@@ -1362,12 +1370,26 @@ fn write_atomic_with_gate_inner(
             bak_tmp_name.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
             let bak_tmp_path = bak_parent.join(bak_tmp_name);
             let mut bak_guard = {
-                let mut opts = fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                let mut f = opts.open(&bak_tmp_path)?;
+                let open_res = {
+                    #[cfg(windows)]
+                    {
+                        windows_io::open_temp_write_through(&bak_tmp_path)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        opts.open(&bak_tmp_path)
+                    }
+                };
+                let f = open_res?;
                 let guard = TempFileGuard::new(bak_tmp_path.clone());
-                f.write_all(src_content)?;
-                f.sync_all()?;
+                {
+                    let mut f = f;
+                    f.write_all(src_content)?;
+                    f.flush()?;
+                    f.sync_all()?;
+                }
                 guard
             };
             fs::rename(bak_guard.path(), dest_path)?;
@@ -1669,16 +1691,19 @@ pub(crate) fn write_atomic_restore(
                     opts.open(&temp_path)
                 }
             };
-            let mut temp_file = open_res.map_err(|e| {
+            let temp_file = open_res.map_err(|e| {
                 map_io_err(
                     e,
                     &format!("Permission denied creating {}", temp_path.display()),
                 )
             })?;
             let guard = TempFileGuard::new(temp_path.clone());
-            temp_file.write_all(content)?;
-            temp_file.flush()?;
-            temp_file.sync_all()?;
+            {
+                let mut temp_file = temp_file;
+                temp_file.write_all(content)?;
+                temp_file.flush()?;
+                temp_file.sync_all()?;
+            }
             guard
         };
         check_parent_and_target(parent, target_path)?;

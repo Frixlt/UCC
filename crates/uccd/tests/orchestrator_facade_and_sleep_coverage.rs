@@ -811,9 +811,19 @@ fn facade_suspend_degraded_and_lifecycle_error_paths() {
     let (second_res, _) = facade.suspend_with_platform(h.platform.clone(), false);
     assert!(second_res.is_err());
 
-    // Transition to Resuming without completing resume preconditions, then try_mark_running.
+    // Transition to Resuming without completing resume preconditions: try_mark_running must reject
+    // Resuming -> Running (R6-P1), and only try_mark_running_from_resume with AutoVerified succeeds.
     facade.mark_resuming();
-    assert!(facade.try_mark_running(false));
+    assert!(!facade.try_mark_running(false));
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        LifecycleState::Resuming
+    );
+    assert!(facade.try_mark_running_from_resume(
+        false,
+        ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified,
+        true,
+    ));
     assert_eq!(
         facade.state_store().load().observed.lifecycle,
         LifecycleState::Running
@@ -2189,5 +2199,189 @@ fn ucc13_lightbar_transient_resume_and_lid_open_retry_and_settings_cancel() {
     assert!(
         h.lighting.ops().is_empty(),
         "UCC-13: cancelled stale retry must not overwrite newly committed lightbar settings"
+    );
+}
+
+#[test]
+fn ucc13_lightbar_recovery_backoff_exhaustion_clears_flags_and_prevents_lid_open_resurrection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
+    h.backend.activate_hardware();
+
+    assert!(
+        h.backend.set_lightbar_settings_json(
+            r#"{"managed":true,"silent_mode":false,"welcome_anim":false}"#,
+        ),
+        "initial managed lightbar configuration must succeed"
+    );
+
+    // Measure the op count of a single lightbar idle apply for non-resurrection verification.
+    h.backend.on_system_suspend();
+    h.lighting.clear_ops();
+    h.backend.on_system_resume();
+    let single_apply_ops = h.lighting.ops().len();
+    assert!(
+        single_apply_ops > 0,
+        "clean lightbar resume must emit at least one transport write"
+    );
+
+    // Arm resume recovery with persistent write failures.
+    h.backend.on_system_suspend();
+    h.lighting.clear_ops();
+    h.lighting.set_fail_on_lightbar_write(true);
+    h.backend.on_system_resume();
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: failed resume must arm pending lightbar recovery"
+    );
+
+    // Deterministic exponential backoff across 5 attempts: 50ms, 100ms, 200ms, 400ms.
+    let mut started_at = None;
+    let backoff_schedule_ms: [u64; 4] = [50, 100, 200, 400];
+    for (idx, delay_ms) in backoff_schedule_ms.iter().enumerate() {
+        h.backend.tick_lightbar_animation(&mut started_at);
+        assert!(
+            h.backend.has_pending_lightbar_recovery(),
+            "UCC-13: recovery must remain pending after failed attempt {}",
+            idx + 1
+        );
+
+        // One millisecond before the backoff deadline, the retry must not execute.
+        h.clock.advance(Duration::from_millis(delay_ms - 1));
+        h.lighting.set_fail_on_lightbar_write(false);
+        h.lighting.clear_ops();
+        h.backend.tick_lightbar_animation(&mut started_at);
+        assert!(
+            h.backend.has_pending_lightbar_recovery(),
+            "UCC-13: retry must not execute before {delay_ms}ms MockClock backoff expires"
+        );
+        assert!(
+            h.lighting.ops().is_empty(),
+            "UCC-13: transport must not be written before {delay_ms}ms backoff expires"
+        );
+
+        // Re-enable fault injection and cross the exact backoff boundary for the next attempt.
+        h.lighting.set_fail_on_lightbar_write(true);
+        h.clock.advance(Duration::from_millis(1));
+    }
+
+    // 5th failed attempt exhausts LIGHTBAR_RECOVERY_MAX_ATTEMPTS and clears both flags.
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: exhausting 5 recovery attempts must clear pending recovery"
+    );
+
+    // Advancing MockClock well past backoff with writes healed must not trigger any further retry.
+    h.clock.advance(Duration::from_secs(10));
+    h.lighting.set_fail_on_lightbar_write(false);
+    h.lighting.clear_ops();
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        h.lighting.ops().is_empty(),
+        "UCC-13: exhausted recovery must not fire on subsequent ticks"
+    );
+
+    // Subsequent lid-close -> failing lid-open in the same sleep epoch must schedule ONLY
+    // `needs_lid_open` without resurrecting the exhausted `needs_resume` flag.
+    h.lighting.set_fail_on_lightbar_write(true);
+    assert!(h.backend.on_lid_state_changed(true));
+    assert!(h.backend.on_lid_state_changed(false));
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: failing lid-open must arm fresh lid-open recovery"
+    );
+
+    h.lighting.set_fail_on_lightbar_write(false);
+    h.lighting.clear_ops();
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: lid-open recovery tick must clear pending state once writes succeed"
+    );
+    let recovery_ops = h.lighting.ops().len();
+    assert!(
+        recovery_ops > 0 && recovery_ops < single_apply_ops,
+        "UCC-13: lid-open recovery must run only set_lid_closed(false) ({recovery_ops} ops) without resurrecting exhausted on_resume() ({single_apply_ops} ops)"
+    );
+}
+
+#[test]
+fn ucc13_lightbar_pending_recovery_hidden_when_runtime_mutation_disallowed() {
+    use ucc_contracts::OwnershipState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
+    h.backend.activate_hardware();
+
+    assert!(
+        h.backend.set_lightbar_settings_json(
+            r#"{"managed":true,"silent_mode":false,"welcome_anim":false}"#,
+        ),
+        "initial managed lightbar configuration must succeed"
+    );
+
+    // Arm lightbar recovery via a failed resume write.
+    h.backend.on_system_suspend();
+    h.lighting.set_fail_on_lightbar_write(true);
+    h.backend.on_system_resume();
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: failed resume must arm pending recovery while Claimed"
+    );
+
+    // Post-activation Free disallows runtime mutation: worker must see false and park.
+    let _ = h
+        .backend
+        .facade()
+        .arbiter()
+        .release_ownership(OwnershipState::Free);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: has_pending_lightbar_recovery must be false when !allows_runtime_mutation() (post-activation Free)"
+    );
+
+    let mut started_at = None;
+    h.lighting.set_fail_on_lightbar_write(false);
+    h.lighting.clear_ops();
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        h.lighting.ops().is_empty(),
+        "UCC-13: tick_lightbar_animation must not write hardware while post-activation Free"
+    );
+
+    // Fenced arbiter must also hide pending recovery and block hardware writes.
+    let _ = h
+        .backend
+        .facade()
+        .arbiter()
+        .engage_p0_fence(OwnershipState::Fenced(0));
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: has_pending_lightbar_recovery must be false while Fenced"
+    );
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        h.lighting.ops().is_empty(),
+        "UCC-13: tick_lightbar_animation must not write hardware while Fenced"
+    );
+
+    // Once ownership is reclaimed, pending recovery becomes visible again and completes on tick.
+    assert!(
+        h.backend.facade().arbiter().claim_ownership().is_ok(),
+        "reclaiming arbiter ownership must succeed"
+    );
+    assert!(
+        h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: pending recovery must resume once runtime mutation is allowed again"
+    );
+    h.backend.tick_lightbar_animation(&mut started_at);
+    assert!(
+        !h.backend.has_pending_lightbar_recovery(),
+        "UCC-13: recovery tick after reclaiming ownership must complete and clear pending state"
+    );
+    assert!(
+        !h.lighting.ops().is_empty(),
+        "UCC-13: recovery tick after reclaiming ownership must restore lightbar hardware"
     );
 }

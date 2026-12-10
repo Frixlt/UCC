@@ -1767,7 +1767,12 @@ fn r2_w6_1_mark_reconciled_and_pending_degraded_starts_preserve_epoch_gate() {
         facade.suspend_with_platform(Arc::clone(&platform) as Arc<dyn PlatformBackend>, true);
     assert!(susp_res.is_ok(), "suspend_with_platform must succeed");
     facade.mark_resuming();
-    assert!(facade.try_mark_running(true));
+    assert!(!facade.try_mark_running(true));
+    assert!(facade.try_mark_running_from_resume(
+        true,
+        ucc_daemon_core::lifecycle::ResumeSafetyCheck::AutoVerified,
+        true,
+    ));
     assert!(
         facade.state_store().load().observed.arbiter_epoch > degraded_epoch,
         "degraded resume must claim a strictly newer arbiter_epoch"

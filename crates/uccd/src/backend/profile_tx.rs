@@ -296,9 +296,9 @@ impl LiveUccdBackend {
         deleted_profile_name_out: Option<&mut Option<String>>,
     ) -> ApplyOutcome {
         let lifecycle_ok = if allow_during_resume {
-            self.facade.allows_resume_reconcile()
+            self.allows_runtime_resume_reconcile()
         } else {
-            self.facade.allows_mutation()
+            self.allows_runtime_mutation()
         };
         if self.shutting_down.load(Ordering::SeqCst)
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -328,24 +328,12 @@ impl LiveUccdBackend {
         }
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
 
-        // #57 / W-R2 P0-2: Write a real durable `NotStarted` intent to persistent `TxJournal`
-        // BEFORE hardware dispatch (fail-closed on unwritable/ENOSPC storage), and commit the
-        // terminal `ConfirmedApplied`/`Compensated` record on exit without mutating `StateStore`
+        // #57 / W-R2 P0-2 / R4-P1 #1: `apply_profile_txn_inner` opens a settings-only durable
+        // `NotStarted` intent on the software-only active-lease fast-path and a full 3-resource
+        // durable `NotStarted` intent before hardware dispatch (fail-closed on unwritable/ENOSPC
+        // storage), committing the terminal record on exit without mutating `StateStore`
         // prematurely.
-        let mut journal_tx_guard = if !self.is_vendor_unsupported() {
-            match self.begin_durable_profile_journal_intent(&committed_profile.id) {
-                Some(guard) => Some(guard),
-                None => {
-                    warn!(
-                        profile_id = %committed_profile.id,
-                        "Profile apply blocked: durable TxJournal intent write failed before hardware dispatch"
-                    );
-                    return ApplyOutcome::Failed;
-                }
-            }
-        } else {
-            None
-        };
+        let mut journal_tx_guard: Option<DurableProfileJournalGuard<'_>> = None;
         let mut rollback_failed = false;
         let outcome = self.apply_profile_txn_inner(
             &committed_profile,
@@ -357,7 +345,7 @@ impl LiveUccdBackend {
             delete_profile_id,
             &temp_profile_op,
             allow_during_resume,
-            journal_tx_guard.as_mut(),
+            &mut journal_tx_guard,
             &mut rollback_failed,
             deleted_profile_name_out,
         );
@@ -540,9 +528,9 @@ impl LiveUccdBackend {
             ));
         }
         let lifecycle_ok = if allow_during_resume {
-            self.facade.allows_resume_reconcile()
+            self.allows_runtime_resume_reconcile()
         } else {
-            self.facade.allows_mutation()
+            self.allows_runtime_mutation()
         };
         if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() || !lifecycle_ok {
             *rollback_failed = true;
@@ -553,8 +541,8 @@ impl LiveUccdBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_profile_txn_inner(
-        &self,
+    fn apply_profile_txn_inner<'a>(
+        &'a self,
         committed_profile: &UccProfile,
         emit_signal: bool,
         persist_state_updates: Option<&[(String, String)]>,
@@ -564,7 +552,7 @@ impl LiveUccdBackend {
         delete_profile_id: Option<&str>,
         temp_profile_op: &TempProfileOp,
         allow_during_resume: bool,
-        mut journal_tx_guard: Option<&mut DurableProfileJournalGuard<'_>>,
+        journal_tx_guard: &mut Option<DurableProfileJournalGuard<'a>>,
         rollback_failed: &mut bool,
         mut deleted_profile_name_out: Option<&mut Option<String>>,
     ) -> ApplyOutcome {
@@ -609,15 +597,32 @@ impl LiveUccdBackend {
                             });
                         if lease_still_defers {
                             let lifecycle_ok = if allow_during_resume {
-                                self.facade.allows_resume_reconcile()
+                                self.allows_runtime_resume_reconcile()
                             } else {
-                                self.facade.allows_mutation()
+                                self.allows_runtime_mutation()
                             };
                             if self.write_aborted_by_shutdown() || !lifecycle_ok {
                                 return ApplyOutcome::Failed;
                             }
                             if self.facade.is_profile_journal_blocked() {
                                 return ApplyOutcome::OutcomeUnknown;
+                            }
+                            if !self.is_vendor_unsupported() {
+                                match self.begin_durable_profile_journal_intent_inner(
+                                    &committed_profile.id,
+                                    true,
+                                ) {
+                                    Some(jg) => {
+                                        *journal_tx_guard = Some(jg);
+                                    }
+                                    None => {
+                                        warn!(
+                                            profile_id = %committed_profile.id,
+                                            "Profile settings-only apply blocked: durable TxJournal intent write failed"
+                                        );
+                                        return ApplyOutcome::Failed;
+                                    }
+                                }
                             }
                             let mut stale_err = false;
                             let mut deleted_name: Option<String> = None;
@@ -689,6 +694,11 @@ impl LiveUccdBackend {
                                 Some(())
                             });
                             if updated.is_none() {
+                                if let Some(jg) = journal_tx_guard.as_mut() {
+                                    if !jg.finish(ucc_contracts::WriteState::ConfirmedNotApplied) {
+                                        return ApplyOutcome::OutcomeUnknown;
+                                    }
+                                }
                                 return if stale_err {
                                     ApplyOutcome::StaleRevision
                                 } else {
@@ -737,9 +747,9 @@ impl LiveUccdBackend {
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                 let lifecycle_ok = if allow_during_resume {
-                    self.facade.allows_resume_reconcile()
+                    self.allows_runtime_resume_reconcile()
                 } else {
-                    self.facade.allows_mutation()
+                    self.allows_runtime_mutation()
                 };
                 if self.write_aborted_by_shutdown() || !lifecycle_ok {
                     return ApplyOutcome::Failed;
@@ -873,6 +883,21 @@ impl LiveUccdBackend {
                 );
             }
             return ApplyOutcome::Committed;
+        }
+
+        if !self.is_vendor_unsupported() && journal_tx_guard.is_none() {
+            match self.begin_durable_profile_journal_intent(&committed_profile.id) {
+                Some(jg) => {
+                    *journal_tx_guard = Some(jg);
+                }
+                None => {
+                    warn!(
+                        profile_id = %committed_profile.id,
+                        "Profile apply blocked: durable TxJournal intent write failed before hardware dispatch"
+                    );
+                    return ApplyOutcome::Failed;
+                }
+            }
         }
 
         let tx_id = self
@@ -1074,9 +1099,9 @@ impl LiveUccdBackend {
 
         let txn_lifecycle_ok = || -> bool {
             if allow_during_resume {
-                self.facade.allows_resume_reconcile()
+                self.allows_runtime_resume_reconcile()
             } else {
-                self.facade.allows_mutation()
+                self.allows_runtime_mutation()
             }
         };
         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
@@ -2519,9 +2544,9 @@ impl LiveUccdBackend {
             }
 
             let phase3_lifecycle_ok = if allow_during_resume {
-                self.facade.allows_resume_reconcile()
+                self.allows_runtime_resume_reconcile()
             } else {
-                self.facade.allows_mutation()
+                self.allows_runtime_mutation()
             };
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -2608,6 +2633,20 @@ impl LiveUccdBackend {
                         }
                         ok
                     });
+                    let save_res = match save_res {
+                        Ok(Some(saved_path))
+                            if INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN
+                                .with(|flag| flag.replace(false)) =>
+                        {
+                            Err(ucc_config::ConfigError::DurabilityUncertain {
+                                path: saved_path,
+                                source: std::io::Error::other(
+                                    "injected post-rename parent-dir fsync DurabilityUncertain",
+                                ),
+                            })
+                        }
+                        other => other,
+                    };
                     match save_res {
                         Ok(Some(_)) => {
                             self.has_persisted_config.store(true, Ordering::Release);
@@ -2792,19 +2831,69 @@ impl LiveUccdBackend {
                 *slot = pending_deleted_name;
             }
             if deferred_by_active_lease {
-                if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                let rollback_ok = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                if !rollback_ok {
                     *rollback_failed = true;
                 }
                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                 self.notify_power_event();
-                return if persist_state_updates.is_some()
+                if !rollback_ok {
+                    if let Some(jg) = journal_tx_guard.as_mut() {
+                        let settings_state = if jg.is_stage_applied(JOURNAL_RES_SETTINGS) {
+                            ucc_contracts::WriteState::ConfirmedApplied
+                        } else {
+                            ucc_contracts::WriteState::OutcomeUnknown
+                        };
+                        let _ = jg.finish_with_states(
+                            ucc_contracts::WriteState::CompensationFailed,
+                            settings_state,
+                            ucc_contracts::WriteState::CompensationFailed,
+                        );
+                    }
+                    self.facade.mark_journal_durability_unknown();
+                    return ApplyOutcome::OutcomeUnknown;
+                }
+                if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
                 {
-                    ApplyOutcome::Committed
-                } else {
-                    ApplyOutcome::Failed
-                };
+                    if let Some(jg) = journal_tx_guard.as_mut() {
+                        let settings_applied = jg.is_stage_applied(JOURNAL_RES_SETTINGS);
+                        let settings_state = if settings_applied {
+                            ucc_contracts::WriteState::ConfirmedApplied
+                        } else {
+                            ucc_contracts::WriteState::Compensated
+                        };
+                        if !jg.finish_with_states(
+                            ucc_contracts::WriteState::Compensated,
+                            settings_state,
+                            ucc_contracts::WriteState::Compensated,
+                        ) {
+                            return ApplyOutcome::OutcomeUnknown;
+                        }
+                        // `compute_tx_outcome` classifies mixed
+                        // `(Compensated, ConfirmedApplied, Compensated)` as `PartiallyApplied`
+                        // with only `profile:settings` unresolved; commit a settings-only
+                        // `ConfirmedApplied` record so startup replay resolves it without ever
+                        // marking `profile:active` or `profile:fan_device` as `ConfirmedApplied`.
+                        if settings_applied {
+                            let Some(mut settings_jg) = self
+                                .begin_durable_profile_journal_intent_inner(
+                                    &committed_profile.id,
+                                    true,
+                                )
+                            else {
+                                self.facade.mark_journal_durability_unknown();
+                                return ApplyOutcome::OutcomeUnknown;
+                            };
+                            if !settings_jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                                return ApplyOutcome::OutcomeUnknown;
+                            }
+                        }
+                    }
+                    return ApplyOutcome::Committed;
+                }
+                return ApplyOutcome::Failed;
             }
 
             let prev_active_for_delete = delete_profile_id.and_then(|del_id| {
@@ -2825,9 +2914,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                     {
-                        if !self.write_aborted_by_shutdown() {
-                            tdp_restore_ok = false;
-                        }
+                        tdp_restore_ok = false;
                     } else {
                         let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
                         let channels = prev_active
@@ -2839,9 +2926,7 @@ impl LiveUccdBackend {
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || self.is_ec_poisoned()
                             {
-                                if !self.write_aborted_by_shutdown() {
-                                    tdp_restore_ok = false;
-                                }
+                                tdp_restore_ok = false;
                                 break;
                             }
                             // If fallback applied an ODM profile and the EC already reset
@@ -3118,9 +3203,9 @@ impl LiveUccdBackend {
         allow_during_resume: bool,
     ) -> bool {
         let lifecycle_ok = if allow_during_resume {
-            self.facade.allows_resume_reconcile()
+            self.allows_runtime_resume_reconcile()
         } else {
-            self.facade.allows_mutation()
+            self.allows_runtime_mutation()
         };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
@@ -3594,7 +3679,7 @@ impl LiveUccdBackend {
     ) -> bool {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
             || profile_json.len() > MAX_PROFILE_JSON_BYTES
         {
@@ -3702,7 +3787,7 @@ impl LiveUccdBackend {
             };
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
                 return false;
@@ -3740,7 +3825,7 @@ impl LiveUccdBackend {
     pub(super) fn delete_custom_profile_impl(&self, profile_id: &str) -> (bool, bool) {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return (false, false);
@@ -3828,7 +3913,7 @@ impl LiveUccdBackend {
             };
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
                 return (false, false);
@@ -3880,6 +3965,11 @@ const JOURNAL_RES_ACTIVE: &str = "profile:active";
 const JOURNAL_RES_SETTINGS: &str = "profile:settings";
 const JOURNAL_RES_FAN_DEVICE: &str = "profile:fan_device";
 
+thread_local! {
+    static INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 struct DurableProfileJournalGuard<'a> {
     journal: &'a ucc_daemon_core::TxJournal,
     io_lock: &'a std::sync::Mutex<(usize, bool)>,
@@ -3887,6 +3977,7 @@ struct DurableProfileJournalGuard<'a> {
     tx_id: u64,
     entries: Vec<ucc_contracts::JournalEntry>,
     inner: Option<ucc_daemon_core::JournalTransactionGuard<'a>>,
+    in_flight_counted: bool,
 }
 
 impl DurableProfileJournalGuard<'_> {
@@ -3975,16 +4066,28 @@ impl DurableProfileJournalGuard<'_> {
             return true;
         };
         let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let requested_states = [active_state, settings_state, fan_device_state];
+        let state_for = |resource: &str| match resource {
+            JOURNAL_RES_ACTIVE => active_state,
+            JOURNAL_RES_SETTINGS => settings_state,
+            JOURNAL_RES_FAN_DEVICE => fan_device_state,
+            _ => active_state,
+        };
 
         // Enforce 1-hop `WriteState::can_transition_to` DAG transitions before calling
         // `JournalTransactionGuard::finish` (`A1-RC-002` / `C05` / `UCC-05`).
         let needs_dispatch = !guard.is_dispatched()
-            && requested_states
-                .iter()
-                .any(|s| !matches!(s, WriteState::ConfirmedNotApplied | WriteState::Superseded));
+            && self.entries.iter().any(|entry| {
+                !matches!(
+                    state_for(&entry.resource.0),
+                    WriteState::ConfirmedNotApplied | WriteState::Superseded
+                )
+            });
         if needs_dispatch {
             if let Err(err) = guard.mark_dispatched() {
+                if self.in_flight_counted {
+                    io_state.0 = io_state.0.saturating_sub(1);
+                    self.in_flight_counted = false;
+                }
                 io_state.1 = false;
                 drop(io_state);
                 warn!(
@@ -4002,8 +4105,8 @@ impl DurableProfileJournalGuard<'_> {
 
         let mut inter_batch: Vec<ucc_contracts::JournalEntry> = Vec::new();
         let mut final_states: Vec<WriteState> = Vec::with_capacity(self.entries.len());
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let mut target = requested_states.get(idx).copied().unwrap_or(active_state);
+        for entry in &self.entries {
+            let mut target = state_for(&entry.resource.0);
             // Never emit an illegal ConfirmedApplied -> OutcomeUnknown transition for a stage
             // that was already durably recorded as ConfirmedApplied.
             if entry.state == WriteState::ConfirmedApplied && target == WriteState::OutcomeUnknown {
@@ -4037,6 +4140,10 @@ impl DurableProfileJournalGuard<'_> {
 
         if !inter_batch.is_empty() {
             if let Err(err) = self.journal.append_durable_batch(self.tx_id, &inter_batch) {
+                if self.in_flight_counted {
+                    io_state.0 = io_state.0.saturating_sub(1);
+                    self.in_flight_counted = false;
+                }
                 io_state.1 = false;
                 drop(io_state);
                 warn!(
@@ -4053,6 +4160,10 @@ impl DurableProfileJournalGuard<'_> {
             entry.state = target;
         }
         if let Err(err) = guard.finish(&self.entries) {
+            if self.in_flight_counted {
+                io_state.0 = io_state.0.saturating_sub(1);
+                self.in_flight_counted = false;
+            }
             io_state.1 = false;
             drop(io_state);
             warn!(
@@ -4066,7 +4177,10 @@ impl DurableProfileJournalGuard<'_> {
             // Unconditionally decrement the in-flight counter; preservation of unresolved
             // crash-recovery records is guaranteed by `!self.facade.is_profile_journal_blocked()`
             // and `r.unresolved_tx_ids.is_empty()` inside `replay_and_recover()`.
-            io_state.0 = io_state.0.saturating_sub(1);
+            if self.in_flight_counted {
+                io_state.0 = io_state.0.saturating_sub(1);
+                self.in_flight_counted = false;
+            }
             if io_state.0 == 0
                 && !self.facade.is_profile_journal_blocked()
                 && !ucc_config::is_read_only_preview()
@@ -4091,6 +4205,11 @@ impl DurableProfileJournalGuard<'_> {
 
 impl Drop for DurableProfileJournalGuard<'_> {
     fn drop(&mut self) {
+        if self.in_flight_counted {
+            self.in_flight_counted = false;
+            let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            io_state.0 = io_state.0.saturating_sub(1);
+        }
         if self.inner.is_some() {
             // W2-R2 P1-2 / A1-RC-002: Do NOT synthesize `Compensated` on panic unwind;
             // dropping `self.inner` leaves the durable `NotStarted`/`Dispatched` intent
@@ -4105,39 +4224,65 @@ impl Drop for DurableProfileJournalGuard<'_> {
 }
 
 impl LiveUccdBackend {
+    /// Injects a one-shot `ConfigError::DurabilityUncertain` right after `save_with_gate`
+    /// replaces `settings.json` on the current thread (for UCC-23 integration tests).
+    #[doc(hidden)]
+    pub fn inject_next_settings_durability_uncertain_for_test(&self) {
+        INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN.with(|flag| flag.set(true));
+    }
+
     fn begin_durable_profile_journal_intent(
         &self,
         target_profile_id: &str,
     ) -> Option<DurableProfileJournalGuard<'_>> {
+        self.begin_durable_profile_journal_intent_inner(target_profile_id, false)
+    }
+
+    fn begin_durable_profile_journal_intent_inner(
+        &self,
+        target_profile_id: &str,
+        settings_only: bool,
+    ) -> Option<DurableProfileJournalGuard<'_>> {
         let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
         let expected_rev = self.facade.state_store().load().published_revision;
-        let entries = vec![
-            ucc_contracts::JournalEntry {
+        let entries = if settings_only {
+            vec![ucc_contracts::JournalEntry {
                 op_id: ucc_contracts::OpId(1),
-                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_ACTIVE),
-                expected_resource_rev: expected_rev,
-                baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
-                target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
-                state: ucc_contracts::WriteState::NotStarted,
-            },
-            ucc_contracts::JournalEntry {
-                op_id: ucc_contracts::OpId(2),
                 resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_SETTINGS),
-                expected_resource_rev: expected_rev,
-                baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
-                target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
-                state: ucc_contracts::WriteState::NotStarted,
-            },
-            ucc_contracts::JournalEntry {
-                op_id: ucc_contracts::OpId(3),
-                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_FAN_DEVICE),
                 expected_resource_rev: expected_rev,
                 baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
                 target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
                 state: ucc_contracts::WriteState::NotStarted,
-            },
-        ];
+            }]
+        } else {
+            vec![
+                ucc_contracts::JournalEntry {
+                    op_id: ucc_contracts::OpId(1),
+                    resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_ACTIVE),
+                    expected_resource_rev: expected_rev,
+                    baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
+                    target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                    state: ucc_contracts::WriteState::NotStarted,
+                },
+                ucc_contracts::JournalEntry {
+                    op_id: ucc_contracts::OpId(2),
+                    resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_SETTINGS),
+                    expected_resource_rev: expected_rev,
+                    baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id.clone()),
+                    target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                    state: ucc_contracts::WriteState::NotStarted,
+                },
+                ucc_contracts::JournalEntry {
+                    op_id: ucc_contracts::OpId(3),
+                    resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_FAN_DEVICE),
+                    expected_resource_rev: expected_rev,
+                    baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
+                    target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+                    state: ucc_contracts::WriteState::NotStarted,
+                },
+            ]
+        };
         let guard = {
             let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
             if !io_state.1 {
@@ -4175,6 +4320,7 @@ impl LiveUccdBackend {
             tx_id,
             entries,
             inner: Some(guard),
+            in_flight_counted: true,
         })
     }
 }

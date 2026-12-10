@@ -957,6 +957,7 @@ impl DaemonRuntime {
             tasks.push(tokio::spawn(async move {
                 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
                 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+                const NOC_DBUS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
                 let mut current_stream = early_noc_stream;
                 let mut backoff = INITIAL_BACKOFF;
 
@@ -1000,11 +1001,23 @@ impl DaemonRuntime {
                         biased;
                         _ = rx_noc_stop.changed() => return,
                         res = async {
-                            let dbus_proxy = zbus::fdo::DBusProxy::new(&noc_conn).await?;
-                            let stream = dbus_proxy
-                                .receive_name_owner_changed_with_args(&[(2, "")])
-                                .await?;
-                            Ok::<_, zbus::Error>((dbus_proxy, stream))
+                            let dbus_proxy = tokio::time::timeout(
+                                NOC_DBUS_RPC_TIMEOUT,
+                                zbus::fdo::DBusProxy::new(&noc_conn),
+                            )
+                            .await
+                            .map_err(|_| "DBusProxy::new timed out".to_string())?
+                            .map_err(|err| err.to_string())?;
+                            let stream = tokio::time::timeout(
+                                NOC_DBUS_RPC_TIMEOUT,
+                                dbus_proxy.receive_name_owner_changed_with_args(&[(2, "")]),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "receive_name_owner_changed_with_args timed out".to_string()
+                            })?
+                            .map_err(|err| err.to_string())?;
+                            Ok::<_, String>((dbus_proxy, stream))
                         } => res,
                     };
 
@@ -1024,20 +1037,32 @@ impl DaemonRuntime {
                                 let has_owner_res = tokio::select! {
                                     biased;
                                     _ = rx_noc_stop.changed() => return,
-                                    res = dbus_proxy.name_has_owner(bus_name) => res,
+                                    res = tokio::time::timeout(
+                                        NOC_DBUS_RPC_TIMEOUT,
+                                        dbus_proxy.name_has_owner(bus_name),
+                                    ) => res,
                                 };
                                 match has_owner_res {
-                                    Ok(true) => {}
-                                    Ok(false) => {
+                                    Ok(Ok(true)) => {}
+                                    Ok(Ok(false)) => {
                                         if b_noc.record_dbus_client_disconnected(&owner) {
                                             any_revoked = true;
                                         }
                                     }
-                                    Err(err) => {
+                                    Ok(Err(err)) => {
                                         warn!(
                                             owner = %owner,
                                             error = %err,
                                             "NameHasOwner check failed during NameOwnerChanged watcher recovery"
+                                        );
+                                        reconcile_ok = false;
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            owner = %owner,
+                                            timeout_secs = NOC_DBUS_RPC_TIMEOUT.as_secs(),
+                                            "NameHasOwner check timed out during NameOwnerChanged watcher recovery"
                                         );
                                         reconcile_ok = false;
                                         break;
@@ -1262,10 +1287,14 @@ impl DaemonRuntime {
                             if lb_backend.is_shutting_down() {
                                 break;
                             }
-                            if !lb_backend.is_lightbar_animating()
-                                && !lb_backend.has_pending_lightbar_recovery()
-                            {
-                                anim_started = None;
+                            let allows_mutation = lb_backend.facade().allows_mutation();
+                            let animating = allows_mutation && lb_backend.is_lightbar_animating();
+                            let pending_recovery =
+                                allows_mutation && lb_backend.has_pending_lightbar_recovery();
+                            if !animating && !pending_recovery {
+                                if !lb_backend.is_lightbar_animating() {
+                                    anim_started = None;
+                                }
                                 if *stop.0.lock().unwrap_or_else(|e| e.into_inner()) {
                                     break;
                                 }
@@ -1273,8 +1302,9 @@ impl DaemonRuntime {
                                 let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
                                     if lb_backend.is_shutting_down()
-                                        || lb_backend.is_lightbar_animating()
-                                        || lb_backend.has_pending_lightbar_recovery()
+                                        || (lb_backend.facade().allows_mutation()
+                                            && (lb_backend.is_lightbar_animating()
+                                                || lb_backend.has_pending_lightbar_recovery()))
                                     {
                                         break;
                                     }
@@ -1285,14 +1315,13 @@ impl DaemonRuntime {
                                 next_tick = now;
                                 continue;
                             }
-                            let wait_dur = if lb_backend.is_lightbar_animating()
-                                || !lb_backend.facade().allows_mutation()
-                            {
+                            let wait_dur = if animating {
                                 next_tick.saturating_duration_since(now)
                             } else {
-                                lb_backend
-                                    .lightbar_recovery_wait_duration()
-                                    .unwrap_or_else(|| next_tick.saturating_duration_since(now))
+                                let Some(dur) = lb_backend.lightbar_recovery_wait_duration() else {
+                                    continue;
+                                };
+                                dur
                             };
                             {
                                 let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1309,8 +1338,9 @@ impl DaemonRuntime {
                                     }
                                 }
                             }
-                            if !lb_backend.is_lightbar_animating()
-                                && !lb_backend.has_pending_lightbar_recovery()
+                            if !lb_backend.facade().allows_mutation()
+                                || (!lb_backend.is_lightbar_animating()
+                                    && !lb_backend.has_pending_lightbar_recovery())
                             {
                                 continue;
                             }

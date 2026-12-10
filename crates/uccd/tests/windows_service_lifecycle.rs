@@ -1154,3 +1154,200 @@ fn ucc_18_windows_stop_triggers_begin_shutdown_and_p0_before_hung_ipc_worker_exi
         .map_err(|e| format!("mark_stopped failed: {e}"))?;
     Ok(())
 }
+
+#[test]
+fn r1_p3_begin_bound_backend_shutdown_covers_reporter_failure_shutdown_and_all_states(
+) -> Result<(), String> {
+    use std::path::Path;
+    use std::sync::Arc;
+    use ucc_config::ConfigManager;
+    use ucc_hardware::{
+        default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+        PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
+    };
+    use ucc_lighting::MockLightingTransport;
+    use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+
+    let make_backend = |root: &Path| -> Arc<LiveUccdBackend> {
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            root.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+            "3200000",
+        );
+        sysfs.set_file(root.join("sys/devices/system/cpu/present"), "0-1");
+        sysfs.set_file(root.join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs.set_file(root.join("sys/class/power_supply/AC/online"), "1");
+        let caps = PlatformCapabilities {
+            backend: PlatformBackendKind::Mock,
+            device: DeviceCapabilities {
+                vendor: DeviceVendor::Uniwill,
+                number_of_fans: 2,
+                ..Default::default()
+            },
+            tdp_channels: 3,
+            perf_profiles_available: 3,
+        };
+        Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test WinSvc R1-P3".into(),
+            platform: Arc::new(MockPlatformBackend::new(caps)),
+            sysfs,
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(root.join("settings.json")),
+            sys_root: root.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: root.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                root.join("sys"),
+                root.join("proc"),
+                default_process_runner(),
+                root.join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        }))
+    };
+
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+
+    // 1. Reporter failure in begin_stop() (via Stop and Shutdown from Running & StartPending)
+    // must still set stop_requested and invoke backend.begin_shutdown().
+    for (start_running, control) in [
+        (true, ServiceControl::Stop),
+        (true, ServiceControl::Shutdown),
+        (false, ServiceControl::Stop),
+        (false, ServiceControl::Shutdown),
+    ] {
+        let backend = make_backend(tmp.path());
+        let mut lifecycle = ServiceLifecycle::new(
+            WindowsServiceConfig::default(),
+            MockServiceStatusReporter::new(),
+        );
+        lifecycle
+            .begin_start()
+            .map_err(|e| format!("begin_start failed: {e}"))?;
+        if start_running {
+            lifecycle
+                .mark_running()
+                .map_err(|e| format!("mark_running failed: {e}"))?;
+        }
+        lifecycle.attach_backend(Arc::clone(&backend));
+        assert!(!backend.is_shutting_down());
+
+        lifecycle.reporter().set_fail_next(true);
+        let res = lifecycle.handle_control(control);
+        assert!(
+            matches!(res, Err(ServiceError::ReporterFailed(_))),
+            "expected ReporterFailed for {control:?} (running={start_running}), got {res:?}"
+        );
+        assert!(
+            lifecycle.is_stop_requested(),
+            "stop_requested must be set despite reporter failure for {control:?}"
+        );
+        assert!(
+            backend.is_shutting_down(),
+            "backend.is_shutting_down() must be true despite reporter failure for {control:?}"
+        );
+        lifecycle.detach_backend();
+    }
+
+    // 2. ServiceControl::Shutdown in Running transitions to StopPending and begins backend shutdown.
+    {
+        let backend = make_backend(tmp.path());
+        let mut lifecycle = ServiceLifecycle::new(
+            WindowsServiceConfig::default(),
+            MockServiceStatusReporter::new(),
+        );
+        lifecycle
+            .begin_start()
+            .map_err(|e| format!("begin_start failed: {e}"))?;
+        lifecycle
+            .mark_running()
+            .map_err(|e| format!("mark_running failed: {e}"))?;
+        lifecycle.attach_backend(Arc::clone(&backend));
+        assert!(!backend.is_shutting_down());
+
+        let state = lifecycle
+            .handle_control(ServiceControl::Shutdown)
+            .map_err(|e| format!("handle_control(Shutdown) in Running failed: {e}"))?;
+        assert_eq!(state, ServiceState::StopPending);
+        assert!(lifecycle.is_stop_requested());
+        assert!(backend.is_shutting_down());
+        lifecycle.detach_backend();
+    }
+
+    // 3. Stop and Shutdown in StartPending transition to StopPending and begin backend shutdown.
+    for control in [ServiceControl::Stop, ServiceControl::Shutdown] {
+        let backend = make_backend(tmp.path());
+        let mut lifecycle = ServiceLifecycle::new(
+            WindowsServiceConfig::default(),
+            MockServiceStatusReporter::new(),
+        );
+        lifecycle
+            .begin_start()
+            .map_err(|e| format!("begin_start failed: {e}"))?;
+        lifecycle.attach_backend(Arc::clone(&backend));
+        assert_eq!(lifecycle.state(), ServiceState::StartPending);
+        assert!(!backend.is_shutting_down());
+
+        let state = lifecycle
+            .handle_control(control)
+            .map_err(|e| format!("handle_control({control:?}) in StartPending failed: {e}"))?;
+        assert_eq!(state, ServiceState::StopPending);
+        assert!(lifecycle.is_stop_requested());
+        assert!(backend.is_shutting_down());
+        lifecycle.detach_backend();
+    }
+
+    // 4. Stop and Shutdown in StopPending begin shutdown on a bound backend.
+    for control in [ServiceControl::Stop, ServiceControl::Shutdown] {
+        let backend = make_backend(tmp.path());
+        let mut lifecycle = ServiceLifecycle::new(
+            WindowsServiceConfig::default(),
+            MockServiceStatusReporter::new(),
+        );
+        lifecycle
+            .begin_start()
+            .map_err(|e| format!("begin_start failed: {e}"))?;
+        lifecycle
+            .mark_running()
+            .map_err(|e| format!("mark_running failed: {e}"))?;
+        lifecycle
+            .begin_stop()
+            .map_err(|e| format!("begin_stop failed: {e}"))?;
+        assert_eq!(lifecycle.state(), ServiceState::StopPending);
+
+        lifecycle.attach_backend(Arc::clone(&backend));
+        assert!(!backend.is_shutting_down());
+
+        let state = lifecycle
+            .handle_control(control)
+            .map_err(|e| format!("handle_control({control:?}) in StopPending failed: {e}"))?;
+        assert_eq!(state, ServiceState::StopPending);
+        assert!(lifecycle.is_stop_requested());
+        assert!(backend.is_shutting_down());
+        lifecycle.detach_backend();
+    }
+
+    // 5. Stop and Shutdown in Stopped remain Stopped, set stop_requested, and begin backend shutdown.
+    for control in [ServiceControl::Stop, ServiceControl::Shutdown] {
+        let backend = make_backend(tmp.path());
+        let mut lifecycle = ServiceLifecycle::new(
+            WindowsServiceConfig::default(),
+            MockServiceStatusReporter::new(),
+        );
+        assert_eq!(lifecycle.state(), ServiceState::Stopped);
+        lifecycle.attach_backend(Arc::clone(&backend));
+        assert!(!backend.is_shutting_down());
+
+        let state = lifecycle
+            .handle_control(control)
+            .map_err(|e| format!("handle_control({control:?}) in Stopped failed: {e}"))?;
+        assert_eq!(state, ServiceState::Stopped);
+        assert!(lifecycle.is_stop_requested());
+        assert!(backend.is_shutting_down());
+        lifecycle.detach_backend();
+    }
+
+    Ok(())
+}

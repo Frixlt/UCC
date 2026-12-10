@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ucc_safety_contract::{
     aggregate_verdicts, validate_catalog, BootLeaseObservation, CatalogValidationError,
     ContractTxOutcome, ContractWriteState, DeadmanBudget, DeadmanObservation, DeadmanState,
@@ -2175,9 +2177,8 @@ fn ha3_oracle_covers_remaining_negative_branches_and_limits_serde() {
 fn a3_rc_003_scoped_verdict_completeness_partial_thermal_controls_and_r1_fixes() {
     use std::collections::BTreeSet;
     use ucc_safety_contract::{
-        BatteryThresholdObservation, OracleOriginProof, RunCompletenessSpec,
-        SuspendLifecycleObservation, VerdictScope, INV_HW_BATTERY_CHARGE_THRESHOLDS,
-        INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+        BatteryThresholdObservation, RunCompletenessSpec, SuspendLifecycleObservation,
+        VerdictScope, INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
     };
 
     let oracle = FourWayOracle::default();
@@ -2225,10 +2226,29 @@ fn a3_rc_003_scoped_verdict_completeness_partial_thermal_controls_and_r1_fixes()
         require_positive_control: true,
         require_negative_control: true,
         negative_control_verified: true,
-        origin_proof: OracleOriginProof {
-            oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
-            sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
-        },
+        origin_proof: ucc_safety_contract::bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &clean_baseline_trace(),
+            BTreeMap::from([
+                (
+                    "plant_samples".to_owned(),
+                    "independent-thermal-probe".to_owned(),
+                ),
+                (
+                    "tx_records".to_owned(),
+                    "independent-tx-observer".to_owned(),
+                ),
+                (
+                    "ownership_events".to_owned(),
+                    "independent-arbiter-observer".to_owned(),
+                ),
+                (
+                    "deadman_observations".to_owned(),
+                    "independent-deadman-observer".to_owned(),
+                ),
+            ]),
+        ),
     };
     let empty_assess = oracle.evaluate_scoped(&OracleTrace::default(), &full_spec);
     assert_eq!(empty_assess.overall_verdict, Verdict::Inconclusive);
@@ -2444,8 +2464,8 @@ fn f44_and_f22_battery_charge_thresholds_enforce_start_max_95_and_hysteresis() {
 fn f22_builtin_negative_control_self_check_ignores_spoofed_flag() {
     use std::collections::BTreeSet;
     use ucc_safety_contract::{
-        CatalogValidationError, EcRegisterSafetyRule, OracleOriginProof, RunCompletenessSpec,
-        VerdictScope, INV_HW_CPU_TEMP_CEILING,
+        CatalogValidationError, EcRegisterSafetyRule, RunCompletenessSpec, VerdictScope,
+        INV_HW_CPU_TEMP_CEILING,
     };
 
     // 1. Default oracle passes built-in negative-control self-check independently of spec flag.
@@ -2459,10 +2479,29 @@ fn f22_builtin_negative_control_self_check_ignores_spoofed_flag() {
         require_positive_control: true,
         require_negative_control: true,
         negative_control_verified: false,
-        origin_proof: OracleOriginProof {
-            oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
-            sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
-        },
+        origin_proof: ucc_safety_contract::bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &clean_baseline_trace(),
+            BTreeMap::from([
+                (
+                    "plant_samples".to_owned(),
+                    "independent-thermal-probe".to_owned(),
+                ),
+                (
+                    "tx_records".to_owned(),
+                    "independent-tx-observer".to_owned(),
+                ),
+                (
+                    "ownership_events".to_owned(),
+                    "independent-arbiter-observer".to_owned(),
+                ),
+                (
+                    "deadman_observations".to_owned(),
+                    "independent-deadman-observer".to_owned(),
+                ),
+            ]),
+        ),
     };
     let assess_ok = oracle.evaluate_scoped(&clean_baseline_trace(), &spec_flag_false);
     assert_eq!(assess_ok.overall_verdict, Verdict::Pass);
@@ -2644,6 +2683,8 @@ fn polish_r3_regressions_thermal_tolerance_ownership_rmw_limits_and_scope() {
     let origin = OracleOriginProof {
         oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
         sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+        observation_digest_sha256: None,
+        channel_sources: BTreeMap::new(),
     };
 
     // 5. P3 regression: PartialThermalOnly includes SAFE-HW-005 sensor plausibility
@@ -2780,6 +2821,8 @@ fn polish_r3_v2_rmw_force_clear_prior_value_and_partial_thermal_completeness() {
         origin_proof: OracleOriginProof {
             oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
             sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+            observation_digest_sha256: None,
+            channel_sources: BTreeMap::new(),
         },
     };
     let scoped = oracle.evaluate_scoped(&gap_trace, &partial_spec);
@@ -2932,4 +2975,109 @@ fn edge_e3_p2_overlapping_sut_force_clear_and_forbidden_bits_with_prior_value() 
     });
     let fail_report = oracle.evaluate(&fail_trace);
     assert_eq!(fail_report.verdict, Verdict::Violation);
+}
+
+#[test]
+fn ucc07_scoped_oracle_rejects_unverified_origin_strings_and_contradictions() {
+    use ucc_safety_contract::{
+        bind_origin_proof, EcWriteObservation, OracleOriginProof, RunCompletenessSpec, VerdictScope,
+    };
+
+    let oracle = FourWayOracle::default();
+    let baseline = clean_baseline_trace();
+    let req_invs = BTreeSet::from([
+        InvariantId::from(INV_HW_CPU_TEMP_CEILING),
+        InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK),
+        InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED),
+    ]);
+    let req_witnesses = BTreeSet::from([
+        "plant_samples".to_owned(),
+        "tx_records".to_owned(),
+        "ownership_events".to_owned(),
+        "deadman_observations".to_owned(),
+    ]);
+
+    // 1. Distinct strings alone WITHOUT trace-bound digest & channel sources MUST NOT Pass.
+    let string_only_spec = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: req_invs.clone(),
+        required_witnesses: req_witnesses.clone(),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: OracleOriginProof {
+            oracle_origin_id: "oracle-a".to_owned(),
+            sut_origin_id: "sut-b".to_owned(),
+            observation_digest_sha256: None,
+            channel_sources: BTreeMap::new(),
+        },
+    };
+    let res_strings_only = oracle.evaluate_scoped(&baseline, &string_only_spec);
+    assert_eq!(res_strings_only.overall_verdict, Verdict::Inconclusive);
+    assert!(!res_strings_only.run_level_pass_eligible);
+    assert!(!res_strings_only.independent_oracle_origin_verified);
+
+    // 2. Channel provenance claiming SUT as observer MUST fail closed.
+    let mut bad_channels = BTreeMap::from([
+        ("plant_samples".to_owned(), "sut-b".to_owned()),
+        ("tx_records".to_owned(), "obs-tx".to_owned()),
+        ("ownership_events".to_owned(), "obs-own".to_owned()),
+        ("deadman_observations".to_owned(), "obs-dm".to_owned()),
+    ]);
+    let sut_channel_spec = RunCompletenessSpec {
+        origin_proof: bind_origin_proof("oracle-a", "sut-b", &baseline, bad_channels.clone()),
+        ..string_only_spec.clone()
+    };
+    let res_sut_chan = oracle.evaluate_scoped(&baseline, &sut_channel_spec);
+    assert_eq!(res_sut_chan.overall_verdict, Verdict::Inconclusive);
+    assert!(!res_sut_chan.independent_oracle_origin_verified);
+
+    // 3. Mismatched observation_digest_sha256 (tampered trace) MUST fail closed.
+    bad_channels.insert("plant_samples".to_owned(), "obs-plant".to_owned());
+    let mut tampered_proof =
+        bind_origin_proof("oracle-a", "sut-b", &baseline, bad_channels.clone());
+    tampered_proof.observation_digest_sha256 = Some("0".repeat(64));
+    let tampered_spec = RunCompletenessSpec {
+        origin_proof: tampered_proof,
+        ..string_only_spec.clone()
+    };
+    let res_tampered = oracle.evaluate_scoped(&baseline, &tampered_spec);
+    assert_eq!(res_tampered.overall_verdict, Verdict::Inconclusive);
+    assert!(!res_tampered.independent_oracle_origin_verified);
+
+    // 4. Contradictory observation (EC write enables manual fan at same timestamp where plant
+    // sample claims fan_manual_mode == false) MUST NOT yield RunLevel Pass.
+    let mut contra = baseline.clone();
+    let sample_ts = contra.samples[0].timestamp_ns;
+    contra.samples[0].fan_manual_mode = false;
+    contra.extended.ec_writes.push(EcWriteObservation {
+        timestamp_ns: sample_ts,
+        addr: 0x07C6,
+        value: 0x01,
+        allowlisted: true,
+        forbidden_bits_mask: 0xF8,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    });
+    let contra_spec = RunCompletenessSpec {
+        origin_proof: bind_origin_proof("oracle-a", "sut-b", &contra, bad_channels.clone()),
+        ..string_only_spec.clone()
+    };
+    let res_contra = oracle.evaluate_scoped(&contra, &contra_spec);
+    assert_eq!(res_contra.overall_verdict, Verdict::Inconclusive);
+    assert!(!res_contra.run_level_pass_eligible);
+    assert!(res_contra
+        .reasons
+        .iter()
+        .any(|r| r.contains("contradictory observation")));
+
+    // 5. Full positive scenario with trace-bound independent provenance achieves RunLevel Pass.
+    let valid_spec = RunCompletenessSpec {
+        origin_proof: bind_origin_proof("oracle-a", "sut-b", &baseline, bad_channels),
+        ..string_only_spec
+    };
+    let res_pass = oracle.evaluate_scoped(&baseline, &valid_spec);
+    assert_eq!(res_pass.overall_verdict, Verdict::Pass);
+    assert!(res_pass.run_level_pass_eligible);
+    assert!(res_pass.independent_oracle_origin_verified);
 }

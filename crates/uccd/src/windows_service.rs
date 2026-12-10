@@ -1163,9 +1163,6 @@ mod win32_scm {
                 return ERROR_CALL_NOT_IMPLEMENTED;
             };
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(parsed, ServiceControl::Stop | ServiceControl::Shutdown) {
-                guard.begin_bound_backend_shutdown();
-            }
             match guard.handle_control(parsed) {
                 Ok(_) => NO_ERROR,
                 Err(ServiceError::ControlRejected { .. }) => ERROR_CALL_NOT_IMPLEMENTED,
