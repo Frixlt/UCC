@@ -278,6 +278,7 @@ impl ActionExecutor {
             Ok(r) => Ok(r.applied),
             Err(e) => Err(e),
         };
+        let mut fan_did_io = false;
         let fan_res = if profile_switched {
             let out = self.reconcile_temp_fan_after_profile_switch(
                 pre_key,
@@ -297,23 +298,28 @@ impl ActionExecutor {
                 .fan_curves_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let had_prior_io = matches!(&temp_res, Ok(Some(_)));
             match self.reconcile_temp_fan_curves_io_locked(
                 true,
                 false,
                 (!profile_degraded).then_some(false),
-                had_prior_io,
+                false,
             ) {
                 Ok(out) if out.degraded => Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "TempFanCurves reconciliation exhausted retry passes",
                 )),
-                Ok(_) => Ok(()),
+                Ok(out) => {
+                    fan_did_io = out.did_io;
+                    Ok(())
+                }
                 Err(e) => Err(e),
             }
         } else {
             Ok(())
         };
+        if profile_degraded && !profile_switched && fan_did_io {
+            self.mark_reconcile_partial_degraded();
+        }
         if !profile_degraded && fan_res.is_ok() {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
