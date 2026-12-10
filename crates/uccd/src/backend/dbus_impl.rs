@@ -3169,6 +3169,9 @@ impl UccdBackend for LiveUccdBackend {
                     Some((id, from_lease)) if *from_lease && id == &resolved_lease_id
                 );
                 if !temp_matches_lease {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let base_id = self.base_profile_id_for_current_power_state();
                     let _ = self.apply_reconciled_lease_profile(&lease_target, &base_id, false);
                 }
@@ -3442,6 +3445,7 @@ impl LiveUccdBackend {
                 return false;
             }
             let owner = if sender.is_empty() { "local" } else { sender };
+            let _ = self.expire_due_power_requests();
             let ok = {
                 let _disc_guard = if owner.starts_with(':') {
                     let disconnected = self.lock_mutex(&self.disconnected_senders);

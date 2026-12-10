@@ -908,6 +908,9 @@ impl LiveUccdBackend {
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
         // Snapshot the power-device revision and effective mode before Phase 1 so any
         // concurrent update during Phases 1-3 remains pending for the reconciler.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
         let phase1_effective = self
             .current_decision_state_for(self.detect_physical_power_source())
             .effective;
@@ -2668,6 +2671,9 @@ impl LiveUccdBackend {
             if persist_state_updates.is_some()
                 || (target_state_key.is_some() && matches!(temp_profile_op, TempProfileOp::Clear))
             {
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
+                }
                 let decision = self.current_decision_state_for(self.detect_physical_power_source());
                 if let Some(applied_state) = target_state_key {
                     if decision.profile_state.as_str() == applied_state {
