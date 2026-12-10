@@ -99,5 +99,30 @@ pub async fn register_uccd_service<B: UccdBackend>(
         .at(DBUS_PATH_ALT, legacy_alt)
         .await?;
 
+    // zbus::Connection::object_server() lazily spawns the ObjectServer dispatch
+    // task without waiting for it to register its MethodCall match rule. Probe
+    // org.freedesktop.DBus.Peer.Ping on our own unique name with bounded retries
+    // so callers (and request_name in uccd) never race a dropped first method call.
+    if let Some(unique_name) = connection.unique_name().map(|n| n.to_owned()) {
+        tokio::task::yield_now().await;
+        for _ in 0..40 {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                connection.call_method(
+                    Some(unique_name.as_str()),
+                    DBUS_PATH,
+                    Some("org.freedesktop.DBus.Peer"),
+                    "Ping",
+                    &(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => break,
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+    }
+
     Ok(())
 }
