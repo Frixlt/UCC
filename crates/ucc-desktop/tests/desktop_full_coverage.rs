@@ -597,13 +597,35 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
     // 2. SelectProfile -> Reject, then TransientErr
     let office_id = find_id(&items, "Office");
     state.lock().unwrap().set_profile_mode = WriteMode::Reject;
+    let profile_calls_before = state.lock().unwrap().profile_calls.len();
     click_menu_item(&client, &sni_name, office_id).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().profile_calls.len() <= profile_calls_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.lock().unwrap().profile_calls.len(),
+        profile_calls_before + 1,
+        "Reject SetActiveProfile RPC must reach MockUccd"
+    );
     assert_eq!(state.lock().unwrap().active_id, "gaming");
 
     state.lock().unwrap().set_profile_mode = WriteMode::TransientErr;
+    let profile_calls_before = state.lock().unwrap().profile_calls.len();
     click_menu_item(&client, &sni_name, office_id).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().profile_calls.len() <= profile_calls_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.lock().unwrap().profile_calls.len(),
+        profile_calls_before + 1,
+        "TransientErr SetActiveProfile RPC must reach MockUccd"
+    );
     assert_eq!(state.lock().unwrap().active_id, "gaming");
 
     // 3. ToggleFanAuto -> Accept (Auto->Max), TransientErr, then Accept (Max->Auto)
@@ -617,8 +639,27 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
 
     state.lock().unwrap().fan_mode = WriteMode::TransientErr;
     let items2 = get_tray_menu_items(&client, &sni_name).await;
+    let fan_calls_before = {
+        let st = state.lock().unwrap();
+        st.fan_apply_calls + st.fan_revert_calls
+    };
     click_menu_item(&client, &sni_name, find_id(&items2, "Fan:")).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while {
+        let st = state.lock().unwrap();
+        st.fan_apply_calls + st.fan_revert_calls
+    } <= fan_calls_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        {
+            let st = state.lock().unwrap();
+            st.fan_apply_calls + st.fan_revert_calls
+        } > fan_calls_before,
+        "TransientErr fan toggle RPC must reach MockUccd"
+    );
     assert!(state.lock().unwrap().fan_temp_curves);
 
     state.lock().unwrap().fan_mode = WriteMode::Accept;
@@ -641,8 +682,19 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
 
     state.lock().unwrap().wc_mode = WriteMode::TransientErr;
     let items4 = get_tray_menu_items(&client, &sni_name).await;
+    let wc_calls_before = state.lock().unwrap().wc_calls.len();
     click_menu_item(&client, &sni_name, find_id(&items4, "Water Cooler:")).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().wc_calls.len() <= wc_calls_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.lock().unwrap().wc_calls.len(),
+        wc_calls_before + 1,
+        "TransientErr EnableWaterCooler RPC must reach MockUccd"
+    );
     assert!(state.lock().unwrap().wc_enabled);
 
     // 5. StatusNotifierItem.Activate -> OpenGui (twice to exercise aborting previous open_gui_task)
@@ -747,9 +799,16 @@ async fn tray_reconnects_on_late_uccd_appearance_and_handles_disconnect_error() 
     let gaming_id = gaming_id.expect("tray must reconnect and populate Gaming profile");
 
     // Click Gaming when MockUccd returns fdo::Error::Disconnected -> exercises FDO disconnect path.
+    let profile_calls_before = state.lock().unwrap().profile_calls.len();
     click_menu_item(&client, &sni_name, gaming_id).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while state.lock().unwrap().profile_calls.len() <= profile_calls_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(state.lock().unwrap().profile_calls, vec!["gaming"]);
+    assert_eq!(state.lock().unwrap().active_id, "office");
 
     let pid = nix::unistd::Pid::from_raw(tray.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();

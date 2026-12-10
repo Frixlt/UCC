@@ -1679,6 +1679,7 @@ mod dbus_and_auth_tests {
         panic_on_action: AtomicBool,
         block_action: AtomicBool,
         action_entered: Arc<tokio::sync::Notify>,
+        action_entered_count: AtomicUsize,
         action_gate: Arc<tokio::sync::Notify>,
         action_released: AtomicBool,
         revoked_senders: Mutex<Vec<String>>,
@@ -1694,6 +1695,7 @@ mod dbus_and_auth_tests {
                 panic_on_action: AtomicBool::new(false),
                 block_action: AtomicBool::new(false),
                 action_entered: Arc::new(tokio::sync::Notify::new()),
+                action_entered_count: AtomicUsize::new(0),
                 action_gate: Arc::new(tokio::sync::Notify::new()),
                 action_released: AtomicBool::new(false),
                 revoked_senders: Mutex::new(Vec::new()),
@@ -1705,6 +1707,7 @@ mod dbus_and_auth_tests {
         }
 
         fn block_until_released(&self) {
+            self.action_entered_count.fetch_add(1, Ordering::SeqCst);
             self.action_entered.notify_waiters();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -2232,10 +2235,20 @@ mod dbus_and_auth_tests {
             let r = disp_req.clone();
             blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
         }
-        // Wait for at least one worker to enter and let all 4 acquire permits.
-        let _ =
-            tokio::time::timeout(Duration::from_secs(2), backend.action_entered.notified()).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Wait for all 4 Display-lane workers to enter and hold permits.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = backend.action_entered.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                if backend.action_entered_count.load(Ordering::SeqCst) >= 4 {
+                    break;
+                }
+                n.await;
+            }
+        })
+        .await
+        .expect("all 4 Display-lane workers should enter before timeout");
 
         // 1) 5th call with short deadline_ms (40ms) -> times out waiting on Display lane -> CancelledBeforeExecution (212, 4232-4240).
         let short_dl_req =

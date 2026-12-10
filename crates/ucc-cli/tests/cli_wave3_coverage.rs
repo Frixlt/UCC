@@ -847,6 +847,8 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         ]);
 
         let entered = state.set_profile_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
         let child = ChildGuard(
             cli_command_on_bus(&bus.address, &svc)
                 .args([

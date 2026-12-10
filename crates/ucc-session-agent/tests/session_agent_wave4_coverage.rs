@@ -285,12 +285,14 @@ impl MockUccd {
 
 struct MockLogin1 {
     lid_closed: Arc<StdMutex<Result<bool, String>>>,
+    reads: Arc<StdMutex<usize>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogin1 {
     #[zbus(property, name = "LidClosed")]
     async fn lid_closed(&self) -> zbus::fdo::Result<bool> {
+        *self.reads.lock().unwrap() += 1;
         match &*self.lid_closed.lock().unwrap() {
             Ok(v) => Ok(*v),
             Err(msg) => Err(zbus::fdo::Error::Failed(msg.clone())),
@@ -300,12 +302,14 @@ impl MockLogin1 {
 
 struct MockUpower {
     lid_closed: Arc<StdMutex<Result<bool, String>>>,
+    reads: Arc<StdMutex<usize>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl MockUpower {
     #[zbus(property, name = "LidIsClosed")]
     async fn lid_is_closed(&self) -> zbus::fdo::Result<bool> {
+        *self.reads.lock().unwrap() += 1;
         match &*self.lid_closed.lock().unwrap() {
             Ok(v) => Ok(*v),
             Err(msg) => Err(zbus::fdo::Error::Failed(msg.clone())),
@@ -604,6 +608,7 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
     // Start both login1 and UPower failing their initial LidClosed / LidIsClosed reads so
     // `lid_seeded` remains `false` on startup.
     let login1_lid = Arc::new(StdMutex::new(Err("initial login1 lid error".to_string())));
+    let login1_reads = Arc::new(StdMutex::new(0usize));
     let login1_conn = zbus::connection::Builder::address(bus.address.as_str())
         .unwrap()
         .name("org.freedesktop.login1")
@@ -612,6 +617,7 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
             "/org/freedesktop/login1",
             MockLogin1 {
                 lid_closed: Arc::clone(&login1_lid),
+                reads: Arc::clone(&login1_reads),
             },
         )
         .unwrap()
@@ -620,6 +626,7 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
         .unwrap();
 
     let upower_lid = Arc::new(StdMutex::new(Err("initial upower lid error".to_string())));
+    let upower_reads = Arc::new(StdMutex::new(0usize));
     let upower_conn = zbus::connection::Builder::address(bus.address.as_str())
         .unwrap()
         .name("org.freedesktop.UPower")
@@ -628,6 +635,7 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
             "/org/freedesktop/UPower",
             MockUpower {
                 lid_closed: Arc::clone(&upower_lid),
+                reads: Arc::clone(&upower_reads),
             },
         )
         .unwrap()
@@ -691,28 +699,57 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
     // 1. Emit LidIsClosed error on UPower (hits main.rs:2585) and LidClosed error on login1
     //    (hits main.rs:2566), then flip login1 to Ok(false) and emit PropertiesChanged to seed
     //    lid state via login1 while !lid_seeded (hits main.rs:2560-2561).
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            *upower_reads.lock().unwrap() >= 1 && *login1_reads.lock().unwrap() >= 1
+        })
+        .await,
+        "agent should complete initial lid probes on UPower and login1"
+    );
+
     let upower_iface = upower_conn
         .object_server()
         .interface::<_, MockUpower>("/org/freedesktop/UPower")
         .await
         .unwrap();
-    let _ = upower_iface
-        .get()
-        .await
-        .lid_is_closed_changed(upower_iface.signal_emitter())
-        .await;
+    let upower_reads_before = *upower_reads.lock().unwrap();
+    zbus::fdo::Properties::properties_changed(
+        upower_iface.signal_emitter(),
+        zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.UPower"),
+        std::collections::HashMap::new(),
+        std::borrow::Cow::Borrowed(&["LidIsClosed"]),
+    )
+    .await
+    .expect("invalidate UPower LidIsClosed while failing");
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            *upower_reads.lock().unwrap() > upower_reads_before
+        })
+        .await,
+        "UPower LidIsClosed invalidation must trigger a failing property read"
+    );
 
     let login1_iface = login1_conn
         .object_server()
         .interface::<_, MockLogin1>("/org/freedesktop/login1")
         .await
         .unwrap();
-    let _ = login1_iface
-        .get()
-        .await
-        .lid_closed_changed(login1_iface.signal_emitter())
-        .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let login1_reads_before = *login1_reads.lock().unwrap();
+    zbus::fdo::Properties::properties_changed(
+        login1_iface.signal_emitter(),
+        zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.login1.Manager"),
+        std::collections::HashMap::new(),
+        std::borrow::Cow::Borrowed(&["LidClosed"]),
+    )
+    .await
+    .expect("invalidate login1 LidClosed while failing");
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            *login1_reads.lock().unwrap() > login1_reads_before
+        })
+        .await,
+        "login1 LidClosed invalidation must trigger a failing property read"
+    );
 
     *login1_lid.lock().unwrap() = Ok(false);
     login1_iface

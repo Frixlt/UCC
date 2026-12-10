@@ -798,30 +798,73 @@ async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
         .expect("login1 iface");
 
     // 1. UPower property change while failing -> hits line 2585.
-    let _ = upower_iface
-        .get()
-        .await
-        .lid_is_closed_changed(upower_iface.signal_emitter())
-        .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let upower_reads_before = upower_state.lock().unwrap().reads;
+    zbus::fdo::Properties::properties_changed(
+        upower_iface.signal_emitter(),
+        zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.UPower"),
+        std::collections::HashMap::new(),
+        std::borrow::Cow::Borrowed(&["LidIsClosed"]),
+    )
+    .await
+    .expect("invalidate UPower LidIsClosed while failing");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while upower_state.lock().unwrap().reads <= upower_reads_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        upower_state.lock().unwrap().reads > upower_reads_before,
+        "timed out waiting for failing UPower lid read (reads={}, before={})",
+        upower_state.lock().unwrap().reads,
+        upower_reads_before
+    );
 
     // 2. UPower property change succeeding while !lid_seeded -> hits lines 2579-2580.
     upower_state.lock().unwrap().fail = false;
     upower_state.lock().unwrap().closed = false;
-    let _ = upower_iface
+    let upower_reads_before = upower_state.lock().unwrap().reads;
+    upower_iface
         .get()
         .await
         .lid_is_closed_changed(upower_iface.signal_emitter())
-        .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+        .await
+        .expect("emit UPower LidIsClosed changed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while upower_state.lock().unwrap().reads <= upower_reads_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        upower_state.lock().unwrap().reads > upower_reads_before,
+        "timed out waiting for succeeding UPower lid read (reads={}, before={})",
+        upower_state.lock().unwrap().reads,
+        upower_reads_before
+    );
 
     // 3. login1 property change while failing -> hits line 2566.
-    let _ = login1_iface
-        .get()
-        .await
-        .lid_closed_changed(login1_iface.signal_emitter())
-        .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let login1_reads_before = login1_state.lock().unwrap().reads;
+    zbus::fdo::Properties::properties_changed(
+        login1_iface.signal_emitter(),
+        zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.login1.Manager"),
+        std::collections::HashMap::new(),
+        std::borrow::Cow::Borrowed(&["LidClosed"]),
+    )
+    .await
+    .expect("invalidate login1 LidClosed while failing");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while login1_state.lock().unwrap().reads <= login1_reads_before
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        login1_state.lock().unwrap().reads > login1_reads_before,
+        "timed out waiting for failing login1 lid read (reads={}, before={})",
+        login1_state.lock().unwrap().reads,
+        login1_reads_before
+    );
 
     // 4. login1 property change succeeding while !login1_active -> activates login1 and
     // deactivates UPower (hits lines 2556-2557).

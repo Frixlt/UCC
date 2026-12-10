@@ -3429,13 +3429,15 @@ impl LiveUccdBackend {
                         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || self.is_ec_poisoned();
-                        let _ = self.facade.sync_committed_base_profile_at_epoch(
-                            &committed.id,
-                            false,
-                            reapply_pending,
-                            Some((&self.profile_commit_epoch, commit_epoch)),
-                        );
-                        let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
+                        let _ = self
+                            .facade
+                            .sync_committed_base_profile_at_epoch_with_options(
+                                &committed.id,
+                                false,
+                                true,
+                                reapply_pending,
+                                Some((&self.profile_commit_epoch, commit_epoch)),
+                            );
                         self.emit_profile_changed(&committed);
                         true
                     };
@@ -3445,6 +3447,9 @@ impl LiveUccdBackend {
                     let policy_json = self.current_decision_for(phys_src).status.to_string();
                     *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
                     self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                    if self.facade.needs_temp_fan_curves_reconcile() {
+                        self.notify_power_event();
+                    }
                     return true;
                 }
                 return self.reconcile_power_state_checked(true, allow_during_resume);
@@ -3755,18 +3760,22 @@ impl LiveUccdBackend {
             CoreCommand::SetChargeThresholds {
                 start_percent,
                 end_percent,
-            } => self
-                .run_arbited_write(
-                    HardwareDomain::SysfsDevice,
-                    ArbiterPriority::P2Interactive,
-                    || self.set_charge_thresholds_pair(*start_percent, *end_percent),
-                )
+            } => {
+                let domain = if self.has_charge_threshold_sysfs_pair() {
+                    HardwareDomain::SysfsDevice
+                } else {
+                    HardwareDomain::Ec
+                };
+                self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
+                    self.set_charge_thresholds_pair(*start_percent, *end_percent)
+                })
                 .unwrap_or_else(|| {
                     Err(ActionError::retryable(
                         ActionErrorCode::HardwareUnavailable,
                         "hardware controller rejected or failed command",
                     ))
-                }),
+                })
+            }
             CoreCommand::SetMuxBootMode { mode } => {
                 let mode_str = match mode {
                     0 => "mshybrid",

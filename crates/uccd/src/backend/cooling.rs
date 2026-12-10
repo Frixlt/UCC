@@ -2039,6 +2039,7 @@ impl LiveUccdBackend {
                     active.fan.fan_profile = orig_fp_id;
                     active.clone()
                 };
+                self.sync_latest_committed_profile(&updated);
                 let resolved = self.fan_profile_from_ucc_profile(&updated);
                 self.lock_mutex(&self.fan_controller).set_profile(resolved);
                 self.emit_profile_changed(&updated);

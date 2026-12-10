@@ -284,14 +284,17 @@ impl PowerEventDispatcher {
                                         worker_backend.on_system_suspend_epoch(epoch);
                                     }
                                 }
-                                PendingSleepTask::Resume { epoch } => {
+                                PendingSleepTask::Resume { epoch }
+                                    if worker_backend.was_hardware_activated() =>
+                                {
                                     if let Some(_g) = worker_backend.enter_worker_hw_op() {
                                         worker_backend.on_system_resume_epoch(epoch);
                                     }
                                 }
+                                PendingSleepTask::Resume { .. } => {}
                             }
                         }
-                        if power_changed {
+                        if power_changed && worker_backend.was_hardware_activated() {
                             ticks_since_power_reconcile = 0;
                             worker_backend.notify_power_event();
                             if !worker_backend.is_shutting_down()
@@ -305,6 +308,7 @@ impl PowerEventDispatcher {
                             }
                         }
                         if periodic_tick
+                            && worker_backend.was_hardware_activated()
                             && !worker_backend.is_shutting_down()
                             && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
                         {
@@ -695,6 +699,9 @@ struct BackendShutdownGuard<'a> {
 impl Drop for BackendShutdownGuard<'_> {
     fn drop(&mut self) {
         self.backend.begin_shutdown();
+        if !self.backend.was_hardware_activated() {
+            return;
+        }
         let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
         if !self.backend.wait_in_flight_hw_ops_until(deadline) {
             self.backend.mark_shutdown_wait_expired();
@@ -728,74 +735,34 @@ pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
     run_named_pipe_server_lifecycle_with_readiness(server, backend, || {})
 }
 
-/// Activates hardware on `backend`, invokes `on_ready` once initialization has completed,
-/// serves `server` until its shutdown flag is set or its transport drains, and guarantees
-/// `backend.shutdown()` on exit (normal, error, or panic) (`R4-1`).
-fn run_named_pipe_server_body_with_readiness<T, F>(
-    server: &NamedPipeServer<T>,
-    backend: &LiveUccdBackend,
-    on_ready: F,
-) -> Result<ServerStats, NamedPipeError>
-where
-    T: NamedPipeTransport,
-    F: FnOnce(),
-{
-    server.prepare_listener()?;
-    if server.is_shutdown() {
-        return Ok(ServerStats::default());
-    }
-    backend.activate_hardware();
-    if server.is_shutdown() {
-        return Ok(ServerStats::default());
-    }
-    on_ready();
-    if server.is_shutdown() {
-        return Ok(ServerStats::default());
-    }
-    server.run_until_shutdown()
-}
-
-pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
-    server: &NamedPipeServer<T>,
-    backend: &LiveUccdBackend,
-    on_ready: F,
-) -> Result<ServerStats, NamedPipeError>
-where
-    T: NamedPipeTransport,
-    F: FnOnce(),
-{
-    let _shutdown_guard = BackendShutdownGuard { backend };
-    if server.is_shutdown() {
-        return Ok(ServerStats::default());
-    }
-    run_named_pipe_server_body_with_readiness(server, backend, on_ready)
-}
-
-/// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] accepting `Arc<LiveUccdBackend>`
-/// that runs a non-scoped periodic maintenance worker (`uccd-win-periodic`) for console mode
-/// (`A2-R9-01`, `A2-R9-02`).
-///
-/// Shutdown ordering on exit (normal, error, or panic):
-/// 1. Signal the worker stop flag and wake its condvar.
-/// 2. Call `backend.begin_shutdown()` before waiting on the worker thread so in-flight hardware
-///    operations abort and EC fan handoff is guaranteed.
-/// 3. Join `uccd-win-periodic` with a bounded 2-second deadline (`join_thread_with_deadline`),
-///    followed by [`BackendShutdownGuard`] completing hardware handoff.
-pub fn run_named_pipe_server_lifecycle_arc_with_readiness<T, F>(
-    server: &NamedPipeServer<T>,
+struct PeriodicWorkerStopGuard {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     backend: Arc<LiveUccdBackend>,
-    on_ready: F,
-) -> Result<ServerStats, NamedPipeError>
-where
-    T: NamedPipeTransport,
-    F: FnOnce(),
-{
-    let _shutdown_guard = BackendShutdownGuard {
-        backend: backend.as_ref(),
-    };
-    if server.is_shutdown() {
-        return Ok(ServerStats::default());
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PeriodicWorkerStopGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *closed = true;
+            cvar.notify_all();
+        }
+        self.backend.begin_shutdown();
+        if let Some(handle) = self.worker.take() {
+            let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
+            crate::backend::join_thread_with_deadline(
+                "uccd-win-periodic",
+                handle,
+                deadline,
+                self.backend.clock.as_ref(),
+            );
+        }
     }
+}
+
+fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGuard {
     let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let worker_stop = Arc::clone(&stop);
     let worker_backend = Arc::clone(&backend);
@@ -825,7 +792,8 @@ where
                     next_tick = (next_tick + PERIODIC_TICK_INTERVAL).max(now);
                 }
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !worker_backend.is_shutting_down()
+                    if worker_backend.was_hardware_activated()
+                        && !worker_backend.is_shutting_down()
                         && !worker_backend.cooler_suspending.load(Ordering::SeqCst)
                     {
                         ticks_since_power_reconcile = ticks_since_power_reconcile.saturating_add(1);
@@ -850,39 +818,90 @@ where
             }
         })
         .ok();
-
-    struct PeriodicWorkerStopGuard {
-        stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        backend: Arc<LiveUccdBackend>,
-        worker: Option<std::thread::JoinHandle<()>>,
-    }
-    impl Drop for PeriodicWorkerStopGuard {
-        fn drop(&mut self) {
-            {
-                let (lock, cvar) = &*self.stop;
-                let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *closed = true;
-                cvar.notify_all();
-            }
-            self.backend.begin_shutdown();
-            if let Some(handle) = self.worker.take() {
-                let deadline = self.backend.clock.now() + std::time::Duration::from_secs(2);
-                crate::backend::join_thread_with_deadline(
-                    "uccd-win-periodic",
-                    handle,
-                    deadline,
-                    self.backend.clock.as_ref(),
-                );
-            }
-        }
-    }
-
-    let _periodic_guard = PeriodicWorkerStopGuard {
+    PeriodicWorkerStopGuard {
         stop,
-        backend: Arc::clone(&backend),
+        backend,
         worker,
+    }
+}
+
+/// Activates hardware on `backend`, invokes `on_ready` once initialization has completed,
+/// optionally spawns `uccd-win-periodic` after hardware activation, serves `server` until
+/// its shutdown flag is set or its transport drains, and guarantees `backend.shutdown()` on
+/// exit (normal, error, or panic) (`R4-1`, `R7-R9-02`).
+fn run_named_pipe_server_body_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+    periodic_backend: Option<Arc<LiveUccdBackend>>,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    server.prepare_listener()?;
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    backend.activate_hardware();
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    on_ready();
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    let _periodic_guard = periodic_backend.map(spawn_periodic_worker);
+    server.run_until_shutdown()
+}
+
+pub fn run_named_pipe_server_lifecycle_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: &LiveUccdBackend,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard { backend };
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(server, backend, None, on_ready)
+}
+
+/// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] accepting `Arc<LiveUccdBackend>`
+/// that runs a non-scoped periodic maintenance worker (`uccd-win-periodic`) for console mode
+/// (`A2-R9-01`, `A2-R9-02`, `R7-R9-02`).
+///
+/// Shutdown ordering on exit (normal, error, or panic):
+/// 1. Signal the worker stop flag and wake its condvar.
+/// 2. Call `backend.begin_shutdown()` before waiting on the worker thread so in-flight hardware
+///    operations abort and EC fan handoff is guaranteed.
+/// 3. Join `uccd-win-periodic` with a bounded 2-second deadline (`join_thread_with_deadline`),
+///    followed by [`BackendShutdownGuard`] completing hardware handoff.
+pub fn run_named_pipe_server_lifecycle_arc_with_readiness<T, F>(
+    server: &NamedPipeServer<T>,
+    backend: Arc<LiveUccdBackend>,
+    on_ready: F,
+) -> Result<ServerStats, NamedPipeError>
+where
+    T: NamedPipeTransport,
+    F: FnOnce(),
+{
+    let _shutdown_guard = BackendShutdownGuard {
+        backend: backend.as_ref(),
     };
-    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), on_ready)
+    if server.is_shutdown() {
+        return Ok(ServerStats::default());
+    }
+    run_named_pipe_server_body_with_readiness(
+        server,
+        backend.as_ref(),
+        Some(Arc::clone(&backend)),
+        on_ready,
+    )
 }
 
 /// Variant of [`run_named_pipe_server_lifecycle_with_readiness`] that binds the active
@@ -906,7 +925,7 @@ where
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
-    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), on_ready)
+    run_named_pipe_server_body_with_readiness(server, backend.as_ref(), None, on_ready)
 }
 
 /// Drives a [`ServiceLifecycle`] through `Stopped -> StartPending -> Running -> StopPending -> Stopped`
@@ -926,7 +945,11 @@ where
     lifecycle.begin_start()?;
     let stop_flag = lifecycle.stop_flag();
     if stop_flag.load(Ordering::SeqCst) {
-        backend.shutdown();
+        if backend.was_hardware_activated() {
+            backend.shutdown();
+        } else {
+            backend.begin_shutdown();
+        }
         lifecycle.mark_stopped(0)?;
         return Ok(Ok(ServerStats::default()));
     }
@@ -959,7 +982,7 @@ where
             Arc::clone(&backend) as Arc<dyn UccdBackend>,
             Arc::clone(&stop_flag),
         );
-        run_named_pipe_server_body_with_readiness(&server, backend.as_ref(), || {
+        run_named_pipe_server_body_with_readiness(&server, backend.as_ref(), None, || {
             if let Err(err) = detach_guard.lifecycle.mark_running() {
                 stop_flag.store(true, Ordering::SeqCst);
                 ready_err = Some(err);

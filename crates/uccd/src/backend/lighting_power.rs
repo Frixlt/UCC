@@ -1727,11 +1727,13 @@ impl LiveUccdBackend {
                     let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                     let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
                     if let Err(err) = lb.configure(&rollback_json) {
-                        rollback_failed = true;
-                        tracing::warn!(
-                            error = %err,
-                            "Lightbar hardware rollback failed after settings persistence error"
-                        );
+                        if !matches!(err, ucc_lighting::LightingError::Unavailable) {
+                            rollback_failed = true;
+                            tracing::warn!(
+                                error = %err,
+                                "Lightbar hardware rollback failed after settings persistence error"
+                            );
+                        }
                     }
                     self.set_lightbar_animating(
                         !self.write_aborted_by_shutdown() && lb.is_animating(),

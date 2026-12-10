@@ -2069,6 +2069,16 @@ impl LiveUccdBackend {
 }
 
 impl LiveUccdBackend {
+    /// Returns `true` when both battery charge-threshold sysfs nodes exist and
+    /// `set_charge_thresholds_pair` will target sysfs rather than the platform EC backend.
+    pub(super) fn has_charge_threshold_sysfs_pair(&self) -> bool {
+        self.discover_battery_dir().is_some_and(|bat| {
+            self.sysfs
+                .exists(&bat.join("charge_control_start_threshold"))
+                && self.sysfs.exists(&bat.join("charge_control_end_threshold"))
+        })
+    }
+
     /// Applies and persists a `(start_percent, end_percent)` charge threshold pair under one
     /// coordinated transaction (`#63`).
     ///

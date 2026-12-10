@@ -438,18 +438,13 @@ impl LiveUccdBackend {
                 && (persist_state_updates.is_some() || delete_profile_id.is_some());
             let (synced, emitted) = self
                 .facade
-                .sync_committed_base_profile_at_epoch_with_emission(
+                .sync_committed_base_profile_at_epoch_with_options(
                     &committed_profile.id,
                     revoke_profile_bound_leases,
+                    true,
                     reapply_pending,
                     Some((&self.profile_commit_epoch, commit_epoch)),
                 );
-            if synced
-                && !revoke_profile_bound_leases
-                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
-            {
-                let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
-            }
             // R4-W5-1 / R4-W6-1: When `execute_profile_tx` already wrote `committed_profile.id`
             // into `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
             // returns `emitted == false`. Publish `SystemEvent::ProfileApplied` once here without
@@ -2779,7 +2774,14 @@ impl LiveUccdBackend {
                 }
                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                 self.notify_power_event();
-                return ApplyOutcome::Committed;
+                return if persist_state_updates.is_some()
+                    || persist_profile_update.is_some()
+                    || delete_profile_id.is_some()
+                {
+                    ApplyOutcome::Committed
+                } else {
+                    ApplyOutcome::Failed
+                };
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
@@ -3549,10 +3551,10 @@ impl LiveUccdBackend {
                             }
                             return true;
                         }
-                        ApplyOutcome::SupersededReconciled => continue,
-                        ApplyOutcome::StaleRevision
-                        | ApplyOutcome::Failed
-                        | ApplyOutcome::OutcomeUnknown => return false,
+                        ApplyOutcome::SupersededReconciled | ApplyOutcome::StaleRevision => {
+                            continue;
+                        }
+                        ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 }
             }

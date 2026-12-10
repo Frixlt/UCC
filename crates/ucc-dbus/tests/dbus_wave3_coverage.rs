@@ -534,9 +534,19 @@ mod unix_dbus_tests {
         }
 
         async fn wait_until_blocked(&self, n: usize) {
-            while self.blocked_count.load(Ordering::SeqCst) < n {
-                self.entered.notified().await;
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = self.entered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.blocked_count.load(Ordering::SeqCst) >= n {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("GatedDisplayBackend::wait_until_blocked timed out");
         }
     }
 
@@ -943,19 +953,33 @@ mod unix_dbus_tests {
                 None,
             );
             let _ = proxy.execute_action_json(&warm_req).await.expect("warm");
+            backend.execute_action_calls.store(0, Ordering::SeqCst);
 
             // Arm GatedAuthorizer so we can disconnect client_disc before liveness check.
             auth.arm();
             let entered = auth.entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
             let req_clone = session_req_no_dl.clone();
             let handle = tokio::spawn(async move { proxy.execute_action_json(&req_clone).await });
-            entered.await;
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .expect("authorizer should be entered in Subcase A");
 
             let _ = client_disc.close().await;
             wait_until_name_unowned(&server_conn, &unique).await;
             auth.resume.notify_waiters();
             let _ = handle.await;
             tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                backend.execute_action_calls.load(Ordering::SeqCst),
+                0,
+                "disconnected SessionBound caller must not execute backend action"
+            );
+            assert!(
+                backend.disconnected_senders.lock().unwrap().is_empty(),
+                "disconnected_senders should remain empty when no session lease was acquired"
+            );
         }
 
         // Connect persistent client for timeout subcases.
@@ -991,15 +1015,31 @@ mod unix_dbus_tests {
             ]);
             auth.arm();
             let entered = auth.entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
             let p = proxy.clone();
             let r = session_req_1s.clone();
-            let h = tokio::spawn(async move { p.execute_action_json(&r).await });
-            entered.await;
+            let mut h = tokio::spawn(async move { p.execute_action_json(&r).await });
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .expect("authorizer should be entered in Subcase B");
             bus.signal("STOP");
             auth.resume.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            bus.signal("CONT");
-            let resp_expired = h.await.unwrap().expect("session liveness expired");
+            let resp_expired = match tokio::time::timeout(Duration::from_millis(300), &mut h).await
+            {
+                Ok(res) => {
+                    bus.signal("CONT");
+                    res.unwrap().expect("session liveness expired")
+                }
+                Err(_) => {
+                    bus.signal("CONT");
+                    tokio::time::timeout(Duration::from_secs(5), h)
+                        .await
+                        .expect("session liveness expired rpc should finish after SIGCONT")
+                        .unwrap()
+                        .expect("session liveness expired")
+                }
+            };
             let dto_expired: ExecuteActionResponseDto =
                 serde_json::from_str(&resp_expired).unwrap();
             assert!(
@@ -1020,15 +1060,30 @@ mod unix_dbus_tests {
             ]);
             auth.arm();
             let entered = auth.entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
             let p = proxy.clone();
             let r = session_req_1s.clone();
-            let h = tokio::spawn(async move { p.execute_action_json(&r).await });
-            entered.await;
+            let mut h = tokio::spawn(async move { p.execute_action_json(&r).await });
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .expect("authorizer should be entered in Subcase C");
             bus.signal("STOP");
             auth.resume.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            bus.signal("CONT");
-            let resp_queue = h.await.unwrap().expect("session liveness queue full");
+            let resp_queue = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
+                Ok(res) => {
+                    bus.signal("CONT");
+                    res.unwrap().expect("session liveness queue full")
+                }
+                Err(_) => {
+                    bus.signal("CONT");
+                    tokio::time::timeout(Duration::from_secs(5), h)
+                        .await
+                        .expect("session liveness queue full rpc should finish after SIGCONT")
+                        .unwrap()
+                        .expect("session liveness queue full")
+                }
+            };
             let dto_queue: ExecuteActionResponseDto = serde_json::from_str(&resp_queue).unwrap();
             match dto_queue.outcome {
                 ActionOutcome::Rejected(err) => {
@@ -1099,16 +1154,30 @@ mod unix_dbus_tests {
 
         auth.arm();
         let entered = auth.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
         let p = proxy.clone();
         let r = req_1s.clone();
-        let h = tokio::spawn(async move { p.execute_action_json(&r).await });
-        entered.await;
+        let mut h = tokio::spawn(async move { p.execute_action_json(&r).await });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("authorizer should be entered in uid lookup timeout test");
         bus.signal("STOP");
         auth.resume.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        bus.signal("CONT");
-
-        let resp = h.await.unwrap().expect("rpc ok");
+        let resp = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
+            Ok(res) => {
+                bus.signal("CONT");
+                res.unwrap().expect("rpc ok")
+            }
+            Err(_) => {
+                bus.signal("CONT");
+                tokio::time::timeout(Duration::from_secs(5), h)
+                    .await
+                    .expect("uid lookup timeout rpc should finish after SIGCONT")
+                    .unwrap()
+                    .expect("rpc ok")
+            }
+        };
         let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
         assert!(
             matches!(
@@ -1269,7 +1338,11 @@ mod unix_dbus_tests {
         {
             *state.mode.lock().unwrap() = PolkitMode::SleepAndCancelOk;
             let entered = state.check_entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
             let cancelled = state.cancel_called.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
             let conn_clone = client_conn.clone();
             let sender_clone = sender.clone();
             let task = tokio::spawn(async move {
@@ -1277,7 +1350,9 @@ mod unix_dbus_tests {
                 a.check_auth(&conn_clone, Some(&sender_clone), AuthAction::Control)
                     .await
             });
-            entered.await;
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .expect("CheckAuthorization should be entered");
             task.abort();
             let _ = task.await;
             tokio::time::timeout(Duration::from_secs(2), cancelled)

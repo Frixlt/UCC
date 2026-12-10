@@ -586,7 +586,7 @@
 - Усиление Win32-транспорта (`Win32NamedPipeTransport`, `NamedPipeServer`):
   - Создание канала с `FILE_FLAG_FIRST_PIPE_INSTANCE` (для первого экземпляра) и `PIPE_REJECT_REMOTE_CLIENTS`; клиент открывает канал с `PIPE_CLIENT_ACCESS = 0x0012019b` и `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
   - Fail-closed идентификация клиента через `ImpersonateNamedPipeClient` с проверкой уровня имперсонации `>= SECURITY_IDENTIFICATION` (`1`): `SY`/`BA` получают `is_privileged = true` (`Read`/`Control`/`ManageHardware`), `IU` получает `is_privileged = false` (`Read`/`Control`, отказ на `ManageHardware`), удалённые клиенты (`is_local = false`) всегда отклоняются.
-  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), кумулятивный таймаут сессии `DEFAULT_CONNECTION_TIMEOUT = 300 с` (пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при закрытии соединения (предотвращает утечку `RegisterPowerRequest`).
+  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), отдельный таймаут ожидания первого валидного фрейма `FIRST_FRAME_IO_TIMEOUT_MS = 5 с`, таймаут простоя (idle) соединения `DEFAULT_CONNECTION_TIMEOUT = 300 с` (обновляется при каждом валидном запросе и пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при закрытии соединения (предотвращает утечку `RegisterPowerRequest`).
 
 ---
 

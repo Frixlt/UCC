@@ -1004,16 +1004,23 @@ impl UccdFacade {
             }
             Ok(Some(target_id.to_string()))
         });
-        if let Ok((rev, _, Some(profile_id))) = commit_res {
-            self.event_bus.emit_state(SystemEvent::ProfileApplied {
-                profile_id,
-                keyboard_profile_id: String::new(),
-                fan_profile_id: String::new(),
-                generation: rev,
-            });
-            return true;
+        match commit_res {
+            Ok((rev, _, Some(profile_id))) => {
+                self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                    profile_id,
+                    keyboard_profile_id: String::new(),
+                    fan_profile_id: String::new(),
+                    generation: rev,
+                });
+                self.event_bus.notify_stream(rev);
+                true
+            }
+            Ok((rev, _, None)) => {
+                self.event_bus.notify_stream(rev);
+                false
+            }
+            Err(_) => false,
         }
-        false
     }
 
     /// Synchronizes `StateStore` (`desired.base_profile_id` and `desired.active_profile_id` when
@@ -1089,6 +1096,25 @@ impl UccdFacade {
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
     ) -> (bool, bool) {
+        self.sync_committed_base_profile_at_epoch_with_options(
+            profile_id,
+            revoke_profile_bound_leases,
+            revoke_profile_bound_leases,
+            mode_reapply_pending,
+            commit_epoch_guard,
+        )
+    }
+
+    /// Epoch-guarded variant allowing independent revocation of profile-bound `TempProfile`
+    /// and `TempFanCurves` leases before convergence preconditions are evaluated (`R7-R10-A2-01`).
+    pub fn sync_committed_base_profile_at_epoch_with_options(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_temp_profile: bool,
+        revoke_profile_bound_temp_fan_curves: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> (bool, bool) {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
                 return (false, false);
@@ -1104,22 +1130,25 @@ impl UccdFacade {
                     return Err(());
                 }
             }
-            let mut revoked_fan_leases = false;
-            if revoke_profile_bound_leases {
+            if revoke_profile_bound_temp_profile {
                 let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
                     &LeaseResource::TempProfile,
                     now_ns,
                     now_boot,
                 );
-                revoked_fan_leases = !self
+            }
+            let revoked_fan_leases = if revoke_profile_bound_temp_fan_curves {
+                !self
                     .lease_manager
                     .revoke_profile_bound_with_snapshots_dual(
                         &LeaseResource::TempFanCurves,
                         now_ns,
                         now_boot,
                     )
-                    .is_empty();
-            }
+                    .is_empty()
+            } else {
+                false
+            };
             let active_lease_target = self
                 .lease_manager
                 .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)

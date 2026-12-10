@@ -1541,16 +1541,33 @@ void MainWindow::connectSignals()
     }
   } );
 
-  // Enforce TDP ordering: sustained <= boost <= peak without re-entrant signal cascades
+  // Enforce TDP prefix consistency (non-zero prefix only) and ordering
+  // (sustained <= boost <= peak) without re-entrant signal cascades
   connect( m_odmPowerLimit1Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
-    if ( value > m_odmPowerLimit2Slider->value() )
+    if ( value <= 0 )
+    {
+      if ( m_odmPowerLimit2Slider->value() != 0 )
+      {
+        const QSignalBlocker tdp2Blocker( m_odmPowerLimit2Slider );
+        m_odmPowerLimit2Slider->setValue( 0 );
+        onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
+      }
+      if ( m_odmPowerLimit3Slider->value() != 0 )
+      {
+        const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
+        m_odmPowerLimit3Slider->setValue( 0 );
+        onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
+      }
+      return;
+    }
+    if ( m_odmPowerLimit2Slider->value() > 0 && value > m_odmPowerLimit2Slider->value() )
     {
       const QSignalBlocker tdp2Blocker( m_odmPowerLimit2Slider );
       m_odmPowerLimit2Slider->setValue( value );
       onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
     }
-    if ( value > m_odmPowerLimit3Slider->value() )
+    if ( m_odmPowerLimit3Slider->value() > 0 && value > m_odmPowerLimit3Slider->value() )
     {
       const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
       m_odmPowerLimit3Slider->setValue( value );
@@ -1560,13 +1577,23 @@ void MainWindow::connectSignals()
 
   connect( m_odmPowerLimit2Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
-    if ( value < m_odmPowerLimit1Slider->value() )
+    if ( value <= 0 )
+    {
+      if ( m_odmPowerLimit3Slider->value() != 0 )
+      {
+        const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
+        m_odmPowerLimit3Slider->setValue( 0 );
+        onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
+      }
+      return;
+    }
+    if ( m_odmPowerLimit1Slider->value() <= 0 || value < m_odmPowerLimit1Slider->value() )
     {
       const QSignalBlocker tdp1Blocker( m_odmPowerLimit1Slider );
-      m_odmPowerLimit1Slider->setValue( value );
+      m_odmPowerLimit1Slider->setValue( std::min( value, m_odmPowerLimit1Slider->maximum() ) );
       onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
     }
-    if ( value > m_odmPowerLimit3Slider->value() )
+    if ( m_odmPowerLimit3Slider->value() > 0 && value > m_odmPowerLimit3Slider->value() )
     {
       const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
       m_odmPowerLimit3Slider->setValue( value );
@@ -1576,16 +1603,19 @@ void MainWindow::connectSignals()
 
   connect( m_odmPowerLimit3Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
-    if ( value < m_odmPowerLimit2Slider->value() )
+    if ( value <= 0 )
+      return;
+    if ( m_odmPowerLimit2Slider->value() <= 0 || value < m_odmPowerLimit2Slider->value() )
     {
       const QSignalBlocker tdp2Blocker( m_odmPowerLimit2Slider );
-      m_odmPowerLimit2Slider->setValue( value );
+      m_odmPowerLimit2Slider->setValue( std::min( value, m_odmPowerLimit2Slider->maximum() ) );
       onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
     }
-    if ( value < m_odmPowerLimit1Slider->value() )
+    const int targetPl1 = std::min( value, m_odmPowerLimit2Slider->value() );
+    if ( m_odmPowerLimit1Slider->value() <= 0 || targetPl1 < m_odmPowerLimit1Slider->value() )
     {
       const QSignalBlocker tdp1Blocker( m_odmPowerLimit1Slider );
-      m_odmPowerLimit1Slider->setValue( value );
+      m_odmPowerLimit1Slider->setValue( std::min( targetPl1, m_odmPowerLimit1Slider->maximum() ) );
       onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
     }
   } );
@@ -4094,32 +4124,35 @@ QString MainWindow::buildProfileJSON() const
     m_odmPowerLimit3Slider
   };
   const std::size_t supportedTdpCount = std::min< std::size_t >( hardwareLimits.size(), 3 );
-  QJsonArray tdpArray;
-  int prevTdp = 0;
-  for ( std::size_t i = 0; i < supportedTdpCount; ++i )
+  if ( supportedTdpCount > 0 )
   {
-    if ( !tdpSliders[i] )
-      continue;
-    const int rawVal = tdpSliders[i]->value();
-    if ( rawVal <= 0 )
-      continue;
-    const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
-    int clamped = std::clamp( rawVal, 1, hwMax );
-    if ( prevTdp > 0 && clamped < prevTdp )
-      clamped = prevTdp;
-    clamped = std::clamp( clamped, 1, 500 );
-    tdpArray.append( clamped );
-    prevTdp = clamped;
-  }
-  if ( !tdpArray.isEmpty() )
-  {
-    QJsonObject odmObj = existingObj.value( QStringLiteral( "odmPowerLimits" ) ).toObject();
-    odmObj[QStringLiteral( "tdpValues" )] = tdpArray;
-    profileObj[QStringLiteral( "odmPowerLimits" )] = odmObj;
-  }
-  else
-  {
-    profileObj.remove( QStringLiteral( "odmPowerLimits" ) );
+    QJsonArray tdpArray;
+    int prevTdp = 0;
+    for ( std::size_t i = 0; i < supportedTdpCount; ++i )
+    {
+      if ( !tdpSliders[i] )
+        break;
+      const int rawVal = tdpSliders[i]->value();
+      if ( rawVal <= 0 )
+        break;
+      const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
+      int clamped = std::clamp( rawVal, 1, hwMax );
+      if ( prevTdp > 0 && clamped < prevTdp )
+        clamped = prevTdp;
+      clamped = std::clamp( clamped, 1, 500 );
+      tdpArray.append( clamped );
+      prevTdp = clamped;
+    }
+    if ( !tdpArray.isEmpty() )
+    {
+      QJsonObject odmObj = existingObj.value( QStringLiteral( "odmPowerLimits" ) ).toObject();
+      odmObj[QStringLiteral( "tdpValues" )] = tdpArray;
+      profileObj[QStringLiteral( "odmPowerLimits" )] = odmObj;
+    }
+    else
+    {
+      profileObj.remove( QStringLiteral( "odmPowerLimits" ) );
+    }
   }
 
   // GPU Power (cTGP) - embed cTGP offset directly in the profile

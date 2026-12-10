@@ -1253,10 +1253,16 @@ impl LiveUccdBackend {
     /// Synchronizes `latest_committed_profile` in-place when a direct setter commits a
     /// field mutation onto the currently active profile, preventing stale rollback targets.
     pub(super) fn sync_latest_committed_profile(&self, updated: &UccProfile) {
+        let saved_fan_profile_id = self
+            .lock_mutex(&self.temporary_saved_fan_profile_id)
+            .clone();
         let mut latest = self.lock_mutex(&self.latest_committed_profile);
         if let Some(ref mut rec) = *latest {
             if rec.profile.id == updated.id {
                 rec.profile = updated.clone();
+                if let Some(orig_id) = saved_fan_profile_id {
+                    rec.profile.fan.fan_profile = orig_id;
+                }
             }
         }
     }
