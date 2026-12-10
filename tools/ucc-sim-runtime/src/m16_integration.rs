@@ -844,13 +844,22 @@ fn execute_pinned_baseline(
                         plane.step_profile_applied.is_none(),
                     )
                 } else {
+                    let changed = plane.active_temp_profile.as_deref() != Some(profile_id.as_str());
                     plane.active_temp_profile = Some(profile_id.clone());
-                    plane.step_profile_applied = Some(profile_id.clone());
-                    plane.active_lease_count = plane.active_lease_count.saturating_add(1);
+                    if changed {
+                        plane.step_profile_applied = Some(profile_id.clone());
+                    }
+                    // Mirror LeaseManager singleton TempProfile upsert semantics.
+                    plane.active_lease_count = plane.active_lease_count.max(1);
                     plane.record_observation(&spec.scenario_id);
                     let obs = plane.effects.last().expect("observation recorded");
-                    let witness = plane.step_profile_applied.as_deref()
-                        == Some(profile_id.as_str())
+                    let write_ok = if changed {
+                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                    } else {
+                        plane.step_profile_applied.is_none()
+                    };
+                    let witness = write_ok
+                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
                         && obs.active_lease_count >= 1;
                     (NormalizedOutcome::Committed, witness)
                 }
@@ -949,10 +958,11 @@ fn execute_m16_candidate(
     let mut summaries = Vec::with_capacity(scenarios.len());
 
     for spec in scenarios {
-        {
+        let prev_active_profile = {
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.begin_scenario();
-        }
+            plane.active_temp_profile.clone()
+        };
         let (cmd, lease_spec) = scenario_action_to_core_command(&spec.action);
 
         let resp = harness.execute_core_command(
@@ -973,7 +983,13 @@ fn execute_m16_candidate(
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        let changed = prev_active_profile.as_deref() != Some(profile_id.as_str());
+                        let write_ok = if changed {
+                            plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        } else {
+                            plane.step_profile_applied.is_none()
+                        };
+                        write_ok
                             && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
                             && obs.active_lease_count >= 1
                     }
