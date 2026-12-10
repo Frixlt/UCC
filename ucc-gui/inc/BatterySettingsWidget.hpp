@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "UccdClient.hpp"
+#include "AsyncOpSlot.hpp"
 #include "AsyncRead.hpp"
 #include "PreviewMode.hpp"
 #include "FluentTheme.hpp"
@@ -34,23 +35,25 @@ public:
     form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setWordWrap(true);form->addRow(m_status);
     m_form=form;
     connect(m_apply,&QPushButton::clicked,this,[this]{apply();});
-    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {++m_generation;setControlsEnabled(false);setStatusText(QStringLiteral("Service unavailable"));}});
+    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){m_op.reset();if(connected) reload();else {setControlsEnabled(false);setStatusText(QStringLiteral("Service unavailable"));}});
     reload();
   }
   void reload(const QString& statusOverride={}) {
-    const auto generation=++m_generation;
+    if(m_op.busy) return;
     setControlsEnabled(false);
     if(!m_client || !m_client->isConnected()) {
+      m_op.reset();
       setStatusText(statusOverride.isEmpty() ? QStringLiteral("Service unavailable") : statusOverride);
       return;
     }
+    const auto gen=m_op.beginRead();
     readUccdBatch(this,{
       QStringLiteral("GetChargingProfilesAvailable"),QStringLiteral("GetCurrentChargingProfile"),
       QStringLiteral("GetChargingPrioritiesAvailable"),QStringLiteral("GetCurrentChargingPriority"),
       QStringLiteral("GetChargeStartAvailableThresholds"),QStringLiteral("GetChargeEndAvailableThresholds"),
       QStringLiteral("GetChargeType"),QStringLiteral("GetChargeStartThreshold"),QStringLiteral("GetChargeEndThreshold")},
-      [this,generation,statusOverride](const QVariantMap& data) {
-        if(generation!=m_generation || !m_client || !m_client->isConnected()) return;
+      [this,gen,statusOverride](const QVariantMap& data) {
+        if(!m_op.isCurrentRead(gen) || !m_client || !m_client->isConnected()) return;
         applyLoadedData(data, statusOverride);
       });
   }
@@ -76,19 +79,21 @@ public:
     const auto ends=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
     m_hasStartThreshold=!starts.isEmpty();
     m_thresholds=!ends.isEmpty();
-    m_form->setRowVisible(m_limit,m_thresholds);
-    m_limit->clear();
-    m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
-    if(m_hasStartThreshold) {
-      m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
-      m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
-    } else {
-      m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
-      m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
-    }
     const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
     const QString chargeType=data.value(QStringLiteral("GetChargeType")).toString();
     m_hasChargeType=!chargeType.isEmpty();
+    m_limit->clear();
+    const bool fullOk = m_hasChargeType || ends.contains(100);
+    const bool reducedOk = ends.contains(90) && (!m_hasStartThreshold || starts.contains(60));
+    const bool stationaryOk = ends.contains(80) && (!m_hasStartThreshold || starts.contains(40));
+    if(fullOk) m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
+    if(m_hasStartThreshold) {
+      if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
+      if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
+    } else {
+      if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
+      if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
+    }
     const bool custom=m_hasChargeType ? (chargeType==QLatin1String("Custom")) : (end>=0 && end<100);
     QString preset=QStringLiteral("full");
     if(m_hasStartThreshold) {
@@ -98,7 +103,17 @@ public:
       preset=custom && end==80 ? QStringLiteral("stationary") : custom && end==90 ? QStringLiteral("reduced") : QStringLiteral("full");
       if(custom && preset==QLatin1String("full") && end>=0) {m_limit->addItem(QStringLiteral("Current (%1%)").arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
     }
-    m_limit->setCurrentIndex(m_limit->findData(preset));
+    int presetIdx = m_limit->findData(preset);
+    if(presetIdx < 0 && end >= 0) {
+      const QString label = (m_hasStartThreshold && start >= 0)
+        ? QStringLiteral("Current (%1–%2%)").arg(start).arg(end)
+        : QStringLiteral("Current (%1%)").arg(end);
+      m_limit->addItem(label, QStringLiteral("current"));
+      presetIdx = m_limit->findData(QStringLiteral("current"));
+    }
+    m_thresholds = m_thresholds && m_limit->count() > 0;
+    m_form->setRowVisible(m_limit,m_thresholds);
+    if(m_limit->count() > 0) m_limit->setCurrentIndex(presetIdx >= 0 ? presetIdx : 0);
     const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
     setControlsEnabled(available);
     if(!statusOverride.isEmpty()) setStatusText(statusOverride);
@@ -106,7 +121,7 @@ public:
   }
 private:
   void setControlsEnabled(bool enabled) {
-    const bool interactive=enabled && !readOnlyPreview && m_client && m_client->isConnected();
+    const bool interactive=enabled && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();
     if(m_mode) m_mode->setEnabled(interactive);
     if(m_priority) m_priority->setEnabled(interactive);
     if(m_limit) m_limit->setEnabled(interactive);
@@ -116,7 +131,7 @@ private:
     if(m_status->text()!=text) m_status->setText(text);
   }
   void apply() {
-    if(readOnlyPreview || !m_apply->isEnabled() || !m_client || !m_client->isConnected()) return;
+    if(readOnlyPreview || m_op.busy || !m_apply->isEnabled() || !m_client || !m_client->isConnected()) return;
     struct PendingOp {
       std::function<void(std::function<void(bool, const QString&)>)> dispatch;
     };
@@ -138,7 +153,10 @@ private:
           if(m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Standard")) {
             ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Standard", this, std::move(cb)); }});
           }
-        } else if(ends.contains(100) && curEnd!=100) {
+        } else if(!ends.contains(100)) {
+          setStatusText(QStringLiteral("This charge limit is not supported by the battery."));
+          return;
+        } else if(curEnd!=100) {
           ops.push_back({[this](auto cb){ m_client->setChargeEndThresholdAsync(100, this, std::move(cb)); }});
         }
       } else {
@@ -170,16 +188,22 @@ private:
       quint64 generation=0;
       qsizetype index=0;
       void runNext() {
-        if(!self || generation!=self->m_generation || !self->m_client || !self->m_client->isConnected()) return;
+        if(!self || !self->m_op.isCurrent(generation)) return;
+        if(!self->m_client || !self->m_client->isConnected()) {
+          self->m_op.finish(generation);
+          return;
+        }
         if(index>=ops.size()) {
+          self->m_op.finish(generation);
           self->reload(QStringLiteral("Charging settings saved."));
           return;
         }
         const auto current=index++;
         auto keepAlive=shared_from_this();
         ops[current].dispatch([keepAlive](bool ok,const QString& errMsg) {
-          if(!keepAlive->self || keepAlive->generation!=keepAlive->self->m_generation) return;
+          if(!keepAlive->self || !keepAlive->self->m_op.isCurrent(keepAlive->generation)) return;
           if(!ok) {
+            keepAlive->self->m_op.finish(keepAlive->generation);
             const QString errorText=errMsg.isEmpty()
               ? QStringLiteral("Failed to save charging settings.")
               : QStringLiteral("Failed to save charging settings: %1").arg(errMsg);
@@ -190,7 +214,7 @@ private:
         });
       }
     };
-    const auto gen=++m_generation;
+    const auto gen=m_op.begin();
     auto chain=std::make_shared<ApplyChain>();
     chain->self=this;
     chain->ops=std::move(ops);
@@ -205,7 +229,7 @@ private:
   QPushButton* m_apply;
   QLabel* m_status;
   QVariantMap m_current;
-  quint64 m_generation=0;
+  AsyncOpSlot m_op;
   bool m_hasChargeType=false;
   bool m_hasStartThreshold=false;
   bool m_thresholds=false;

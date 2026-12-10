@@ -3,41 +3,16 @@
 //!
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
-/// Maximum payload length for `UWCC_IOC_SMRW` (matches `UWCC_SMRW_MAX_LEN`).
-pub(crate) const UWCC_SMRW_MAX_LEN: u16 = 64;
+pub(crate) use super::validation_gen::{
+    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
+    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
+    UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
+    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL, UWCC_SMRW_MAX_LEN,
+    UWCC_SMRW_TABLE_LIMIT,
+};
 
-/// Maximum addressable byte size of the Uniwill SMRW factory limits table (8-bit REOF offset).
-pub(crate) const UWCC_SMRW_TABLE_LIMIT: u16 = 0x0100;
-
-/// Maximum allowed `PWUP` boost level (3-bit `0x07C7 BIT(4..2)` field).
-pub(crate) const UWCC_PWUP_MAX_LEVEL: u32 = 7;
-
-/// `UWCC_IOC_GPU_POWER` op: NVIDIA NPCF Base TGP (`PWBT`).
-pub(crate) const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;
-
-/// `UWCC_IOC_GPU_POWER` op: NVIDIA NPCF Dynamic Boost (`PWDB`).
-pub(crate) const UWCC_GPU_POWER_OP_DYNAMIC_BOOST: u32 = 2;
-
-/// Maximum permitted `PWBT` value in `1/8 W` units (`300 W * 8 = 2400`, matches `NPCF.ACBT`).
-pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 2400;
-
-/// Maximum permitted `PWDB` value in `1/8 W` units (`100 W * 8 = 800`, matches `NPCF.AMAT`).
-pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 800;
-
-/// Maximum raw PWM duty value for IT5571 hardware `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
-pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
-
-/// Minimum valid BIOS MUX boot mode (`MXDM`).
-pub(crate) const UWCC_MUX_MODE_MIN: u32 = 1;
-
-/// Maximum valid BIOS MUX boot mode (`MXDM`).
-pub(crate) const UWCC_MUX_MODE_MAX: u32 = 4;
-
-/// Minimum readable Uniwill EC register address.
-pub(crate) const EC_READ_ADDR_MIN: u16 = 0x0400;
-
-/// Maximum readable Uniwill EC register address.
-pub(crate) const EC_READ_ADDR_MAX: u16 = 0x18FF;
+const _: () = assert!(EC_READ_ADDR_MIN <= EC_READ_ADDR_MAX);
+const _: () = assert!(UWCC_DEADMAN_MAX_GEN_JUMP >= 1);
 
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -71,119 +46,47 @@ impl ValidationError {
 /// Returns `true` if `addr` is within the readable Uniwill EC register space.
 #[inline]
 pub(crate) const fn is_valid_ec_read_addr(addr: u16) -> bool {
-    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX
+    super::validation_gen::is_valid_ec_read_addr_gen(addr)
 }
+
+/// Compile-time O(1) lookup table for page `0x07xx` EC write masks, derived directly from SSOT.
+const PAGE_07_WRITE_MASK: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let addr = 0x0700 | (i as u16);
+        let mask = super::validation_gen::ec_write_mask_gen(addr);
+        assert!((mask != 0) == super::validation_gen::is_valid_ec_write_addr_gen(addr));
+        table[i] = mask;
+        i += 1;
+    }
+    table
+};
 
 /// Returns `true` if `addr` is on the explicit allowlist of safe writable EC registers.
-///
-/// Read-only sensor registers (`0x043E` CPU temp, `0x044F` GPU temp,
-/// `0x0464`/`0x0465` and `0x046C`/`0x046D` tachometer RPM), read-only chassis
-/// identity (`0x0740` `EC_ADDR_PROJECT_ID`), dangerous VRM/BIOS/OEM registers
-/// (`0x0753`, `0x0762`, `0x07A4`, `0x07A5`), read-only PWM readback (`0x075B`/`0x075C`),
-/// read-only capability masks (`0x0765`/`0x0766`), read-only ROMID (`0x0770..=0x077D`),
-/// low firmware/BIOS registers (`< 0x0400`), and unmapped regions are strictly rejected.
 #[inline]
 pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
-    match addr {
-        // Uniwill 0x1A EC activation / Custom mode init (0x0706 CUSTOM_MODE, 0x0708..=0x0709)
-        0x0706 | 0x0708 | 0x0709 => true,
-        // Uniwill 0x1A Custom power mode control (0x0726) & CUME enable (0x0727);
-        // kernel enforces atomic RMW masks via `ec_write_mask()`.
-        0x0726 | 0x0727 => true,
-        // AP_OEM manual control latch (0x0741) & cTGP/DB controls (0x0743..=0x0746, incl. DB_MAX_TGP)
-        0x0741 | 0x0743..=0x0746 => true,
-        // Lightbar AC control & RGB registers (0x0748..=0x074B) and Fn Lock (0x074E, RMW BIT(4))
-        0x0748..=0x074B | 0x074E => true,
-        // Manual fan mode / perf controls (0x0751, 0x0752); excludes dangerous 0x0753 (VRM limit)
-        // and read-only PWM 0x075B/0x075C
-        0x0751 | 0x0752 => true,
-        // USB sleep charging / trigger clear (0x0767) and lid logo RGB (0x0769..=0x076B);
-        // excludes dangerous 0x0762 and read-only 0x0765/0x0766 (SUPPORT_1/2) & 0x0768 (SWITCH_STATUS)
-        0x0767 | 0x0769..=0x076B => true,
-        // Upstream Uniwill TDP limits (0x0783 PL1, 0x0784 PL2, 0x0785 PL4), TCC/fan default (0x0786),
-        // FAN_SWITCH_SPEED (0x0787), and lid logo EC commit trigger (0x078C);
-        // excludes read-only ROMID (0x0770..=0x077D)
-        0x0783..=0x0787 | 0x078C => true,
-        // Battery mode (0x07A6), lid logo brightness (0x07AB), OEM byte 5 (0x07C5),
-        // AP_OEM_6 (0x07C6 fan curve latch), and liquid-cooler status (0x07C7);
-        // excludes dangerous 0x07A4 (RO BIOS) and 0x07A5 (OEM_3)
-        0x07A6 | 0x07AB | 0x07C5..=0x07C7 => true,
-        // Battery charge threshold (0x07B9 CHARGE_CTRL), priority (0x07CC CHARGE_PRIO),
-        // and lower charge threshold (0x07D0 CHARGE_LIMIT_DOWN)
-        0x07B9 | 0x07CC | 0x07D0 => true,
-        // Battery-mode lightbar control & RGB registers (0x07E2..=0x07E5) and
-        // AC-replug shadow of CUME (0x07E8, RMW BIT(5) = 0x20)
-        0x07E2..=0x07E5 | 0x07E8 => true,
-        // RamFan 1.5 96-byte 16-point CPU/GPU curve tables + factory table handshake (0x0F5D..=0x0F5F)
-        0x0F00..=0x0F5F => true,
-        // Legacy Uniwill CPU/GPU fan duty registers
-        0x1804 | 0x1809 => true,
-        _ => false,
+    if (addr & 0xFF00) == 0x0700 {
+        PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize] != 0
+    } else {
+        super::validation_gen::is_valid_ec_write_addr_gen(addr)
     }
 }
 
-/// Returns the kernel-enforced atomic RMW write bitmask for EC register `addr`.
-///
-/// Only bits set to `1` in the returned mask may be modified by userspace writes;
-/// all `0` bits are strictly preserved via atomic read-modify-write under `uwcc_ec_lock`.
-/// Returns `0x00` for addresses outside the write allowlist.
+/// Returns the permitted write bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
-    match addr {
-        // ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection.
-        0x0726 => 0x88,
-        // ONLY BIT(6) CUME; strictly preserve BIT(7) PL4D and all other bits.
-        0x0727 => 0x40,
-        // BIT(0) AP_EXIST, BIT(2) activation ACK, BIT(3) reactive kbd; preserve BIT(5) FAN_ABNORMAL.
-        0x0741 => 0x0D,
-        // ONLY BIT(2..0) cTGP/DB enable flags.
-        0x0743 => 0x07,
-        // ONLY BIT(4) Fn Lock.
-        0x074E => 0x10,
-        // ONLY BIT(7..4) (UFME/BOOST/HIGH/TBME); preserve BIT(3..0) against concurrent EC RMW.
-        0x0751 => 0xF0,
-        // ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger; preserve active EC trigger flags BIT(7,5,3,2,1).
-        0x0767 => 0x11,
-        // ONLY BIT(4) lid logo commit trigger; preserve BIT(7..5) level/mode and BIT(3..0) EC status flags.
-        0x078C => 0x10,
-        // ONLY BIT(5..4) battery charging profile (0x00/0x10/0x20); preserve BIT(6) EC inhibit,
-        // BIT(3), BIT(1), and BIT(0) SCI 0xB0 trigger on N133MRO62.
-        0x07A6 => 0x30,
-        // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
-        0x07AB => 0xE1,
-        // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
-        0x07B9 => 0x7F,
-        // ONLY BIT(7..5) (split tables / Whisper Mode / lid logo); BIT(4) fan safety disable is
-        // force-cleared to 0 and undocumented BIT(3..0) are preserved via atomic RMW.
-        0x07C5 => 0xE0,
-        // ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level;
-        // strictly preserve BIT(6) X6AR power-button and BIT(3..4).
-        0x07C6 => 0x07,
-        // ONLY BIT(1) LC_CONNECTED; preserve EC-published RO BIT(4..2) OC power level.
-        0x07C7 => 0x02,
-        // ONLY BIT(7) USB-C power priority.
-        0x07CC => 0x80,
-        // ONLY BIT(5) AC-replug shadow of CUME (prevents AC reconnect from dropping Custom mode).
-        0x07E8 => 0x20,
-        _ if is_valid_ec_write_addr(addr) => 0xFF,
-        _ => 0x00,
+    if (addr & 0xFF00) == 0x0700 {
+        PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize]
+    } else {
+        super::validation_gen::ec_write_mask_gen(addr)
     }
 }
 
-/// Returns the kernel-enforced bitmask of bits that MUST always be cleared to `0` on write.
-///
-/// Unlike preserved bits in `ec_write_mask()` (which keep their prior EC value), bits set in
-/// `ec_write_clear_mask()` are unconditionally forced to `0` even if they were `1` in the
-/// current EC register value:
-/// - `0x07B9 BIT(7)` (`CHARGE_CTRL_REACHED`): EC status flag that MUST NEVER be written back.
-/// - `0x07C5 BIT(4)` (fan thermal safety disable): MUST ALWAYS be cleared to `0` on write.
+/// Returns the unconditional force-clear bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {
-    match addr {
-        0x07B9 => 0x80,
-        0x07C5 => 0x10,
-        _ => 0x00,
-    }
+    super::validation_gen::ec_write_clear_mask_gen(addr)
 }
 
 /// Pure RMW bit calculation mirroring `uwcc_acpi_ec_rmw()` in `acpi_shim.c`.
@@ -193,6 +96,7 @@ pub(crate) const fn apply_ec_rmw(cur: u8, write_mask: u8, force_clear_mask: u8, 
 }
 
 /// Validates an `UWCC_IOC_EC_READ` request.
+#[inline]
 pub(crate) const fn validate_ec_read(addr: u16, pad: u8) -> Result<(), ValidationError> {
     if pad != 0 {
         return Err(ValidationError::InvalidArgument);
@@ -207,6 +111,7 @@ pub(crate) const fn validate_ec_read(addr: u16, pad: u8) -> Result<(), Validatio
 ///
 /// Enforces both file descriptor write permission (`FMODE_WRITE`) and
 /// `CAP_SYS_ADMIN` before checking the explicit EC write allowlist.
+#[inline]
 pub(crate) const fn validate_ec_write(
     addr: u16,
     pad: u8,
@@ -231,18 +136,21 @@ pub(crate) const fn validate_ec_write(
 /// Validates hardware value bounds for EC writes after address/permission checks.
 ///
 /// Rejects raw duty values `> 200` on direct IT5571 `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
+#[inline]
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
         0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
         }
+        0x07D0 if val != 0 && (val < 20 || val > 95) => Err(ValidationError::InvalidArgument),
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
         _ => Ok(()),
     }
 }
 
 /// Validates an `UWCC_IOC_SMRW` table read request.
+#[inline]
 pub(crate) const fn validate_smrw(offset: u16, len: u16) -> Result<(), ValidationError> {
     if len == 0 || len > UWCC_SMRW_MAX_LEN {
         return Err(ValidationError::InvalidLength);
@@ -254,6 +162,7 @@ pub(crate) const fn validate_smrw(offset: u16, len: u16) -> Result<(), Validatio
 }
 
 /// Validates an `UWCC_IOC_PWUP` liquid-cooler power boost request.
+#[inline]
 pub(crate) const fn validate_pwup(
     enable: u32,
     level: u32,
@@ -273,6 +182,7 @@ pub(crate) const fn validate_pwup(
 }
 
 /// Validates an `UWCC_IOC_GPU_POWER` (`PWBT` / `PWDB`) request.
+#[inline]
 pub(crate) const fn validate_gpu_power(
     op: u32,
     value: u32,
@@ -292,6 +202,7 @@ pub(crate) const fn validate_gpu_power(
 /// Validates an `UWCC_IOC_MUX_SET` (`MXDM`) request.
 ///
 /// Requires `active_gpu == 0` so callers only request reboot-safe BIOS mode changes (`1..=4`).
+#[inline]
 pub(crate) const fn validate_mux_set(
     active_gpu: u32,
     boot_mode: u32,
@@ -307,25 +218,7 @@ pub(crate) const fn validate_mux_set(
     Ok(())
 }
 
-/// Minimum dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_MIN_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5_000;
-
-/// Maximum dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_MAX_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MAX_MS: u32 = 30_000;
-
-/// Default dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_DEFAULT_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;
-
-/// `UWCC_IOC_HEARTBEAT` flag: claim ownership and clear `DEADMAN_TRIPPED` (`UWCC_HB_CLAIM`).
-#[allow(dead_code)]
-pub(crate) const UWCC_HB_CLAIM: u32 = 1 << 0;
-
-/// Maximum permitted `owner_generation` jump per `CLAIM` (`UWCC_DEADMAN_MAX_GEN_JUMP`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+// Dead-man constants are re-exported from `super::validation_gen` above.
 
 /// Error returned by the pure `no_std` dead-man switch state machine.
 #[allow(dead_code)]
@@ -333,7 +226,7 @@ pub(crate) const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
 pub(crate) enum DeadmanError {
     /// Caller lacks `FMODE_WRITE` or `CAP_SYS_ADMIN` (`-EPERM`).
     PermissionDenied,
-    /// Invalid timeout, unknown flags, invalid generation (`0`/`u64::MAX`), or non-increasing `seq` (`-EINVAL`).
+    /// Invalid timeout, unknown flags, non-zero caller `owner_generation` on `CLAIM`, token exhaustion, or non-increasing `seq` (`-EINVAL`).
     InvalidArgument,
     /// Dead-man switch is tripped, restore is pending, deadline expired, or `owner_generation` / owner context is stale (`-ESTALE`).
     Stale,
@@ -365,25 +258,30 @@ impl DeadmanError {
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
-    matches!(
-        addr,
-        0x0751 | 0x0786 | 0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809
-    )
+    super::validation_gen::is_manual_fan_ec_addr_gen(addr)
 }
 
-/// Returns `true` if writing `val` to `addr` is a safe auto-fan reset write
-/// (`0x0751` clearing manual/boost bits `0xC0`, or `0x07C6` clearing custom curve latch `0x04`).
+/// Returns `true` if writing `val` to `addr` activates manual fan control
+/// and requires an active dead-man lease.
 ///
-/// Mirrors `uwcc_ec_write_is_safe_fan_auto()` in `acpi_shim.c` (Rev 4 P2-2):
-/// permitted even when `DEADMAN_TRIPPED` or without an active owner.
+/// On `0x0751`, only `BIT(6)` (`FAN_MODE_BOOST`, mask `0x40`) is gated by the
+/// dead-man switch; non-boost performance-profile writes (`(val & 0x40) == 0`)
+/// and `0x0786` (`TCC_OFFSET_C`) are outside the manual-fan dead-man domain.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn is_manual_fan_write(addr: u16, val: u8) -> bool {
+    if addr == 0x0751 {
+        (val & 0x40) != 0
+    } else {
+        is_manual_fan_ec_addr(addr)
+    }
+}
+
+/// Returns `true` if writing `val` to `addr` is a safe auto-fan reset write.
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write(addr: u16, val: u8) -> bool {
-    match addr {
-        0x0751 => (val & 0xF0) == 0,
-        0x07C6 => (val & 0x07) == 0,
-        _ => false,
-    }
+    super::validation_gen::is_safe_fan_auto_write_gen(addr, val)
 }
 
 /// Pure `no_std` state machine mirroring the hardened kernel dead-man switch in `acpi_shim.c`.
@@ -403,6 +301,7 @@ pub(crate) struct DeadmanState {
     armed: bool,
     tripped: bool,
     suspending: bool,
+    rebooting: bool,
     shutting_down: bool,
     restore_pending: bool,
 }
@@ -421,6 +320,7 @@ impl DeadmanState {
             armed: false,
             tripped: false,
             suspending: false,
+            rebooting: false,
             shutting_down: false,
             restore_pending: false,
         }
@@ -448,25 +348,27 @@ impl DeadmanState {
         }
     }
 
-    /// Handles a `CLAIM` (`flags & UWCC_HB_CLAIM`) request.
+    /// Handles a `CLAIM` (`flags & UWCC_HB_CLAIM`) request under C03.
     ///
-    /// Rejects `suspending`/`shutting_down` (`-EBUSY`), `owner_generation == 0 || u64::MAX`
-    /// (`-EINVAL`, Rev 4 P1-2), `restore_pending` (`-EAGAIN`), hijacking an active untripped
-    /// owner (`-EBUSY`, Rev 4 P0-5), and non-increasing `owner_generation` (`-ESTALE`).
-    /// On success, clears `DEADMAN_TRIPPED`, binds `caller_id`, and arms `deadline_ns`.
+    /// Rejects `suspending`/`shutting_down` (`-EBUSY`), non-zero caller-supplied
+    /// `owner_generation` or `seq == u64::MAX` (`-EINVAL`), `restore_pending` (`-EAGAIN`),
+    /// hijacking an active untripped owner (`-EBUSY`), and token exhaustion (`>= u64::MAX - 1`).
+    /// On success, issues a strictly monotonic kernel token (`owner_generation + 1`),
+    /// clears `DEADMAN_TRIPPED`, binds `caller_id`, arms `deadline_ns`, and returns
+    /// `(issued_generation, eff_timeout_ms)`.
     pub(crate) fn claim(
         &mut self,
         caller_id: core::num::NonZeroU64,
-        owner_generation: u64,
+        caller_owner_generation: u64,
         seq: u64,
         timeout_ms: u32,
         now_ns: u64,
-    ) -> Result<u32, DeadmanError> {
+    ) -> Result<(u64, u32), DeadmanError> {
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if owner_generation == 0 || owner_generation == u64::MAX || seq == u64::MAX {
+        if caller_owner_generation != 0 || seq == u64::MAX {
             return Err(DeadmanError::InvalidArgument);
         }
         if self.restore_pending {
@@ -482,20 +384,18 @@ impl DeadmanState {
             }
             return Err(DeadmanError::Busy);
         }
-        if owner_generation <= self.owner_generation {
-            return Err(DeadmanError::Stale);
-        }
-        if (owner_generation - self.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP {
+        if self.owner_generation >= u64::MAX - 1 {
             return Err(DeadmanError::InvalidArgument);
         }
+        let issued_gen = self.owner_generation + 1;
         self.owner_id = Some(caller_id);
-        self.owner_generation = owner_generation;
+        self.owner_generation = issued_gen;
         self.last_seq = seq;
         self.timeout_ms = eff_timeout;
         self.deadline_ns = now_ns.saturating_add(u64::from(eff_timeout) * 1_000_000);
         self.armed = true;
         self.tripped = false;
-        Ok(eff_timeout)
+        Ok((issued_gen, eff_timeout))
     }
 
     /// Handles a regular `HEARTBEAT` (`flags == 0`) request.
@@ -512,7 +412,7 @@ impl DeadmanState {
         now_ns: u64,
     ) -> Result<u32, DeadmanError> {
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
         if self.tripped || self.restore_pending {
@@ -521,7 +421,10 @@ impl DeadmanState {
         if !self.armed {
             return Err(DeadmanError::BrokenLease);
         }
-        if self.owner_id != Some(caller_id) || self.owner_generation != owner_generation {
+        if self.owner_id != Some(caller_id)
+            || owner_generation == 0
+            || self.owner_generation != owner_generation
+        {
             return Err(DeadmanError::Stale);
         }
         if now_ns >= self.deadline_ns {
@@ -531,7 +434,7 @@ impl DeadmanState {
             self.restore_pending = true;
             return Err(DeadmanError::Stale);
         }
-        if seq <= self.last_seq {
+        if seq == u64::MAX || seq <= self.last_seq {
             return Err(DeadmanError::InvalidArgument);
         }
         self.last_seq = seq;
@@ -543,16 +446,19 @@ impl DeadmanState {
     /// Transitions the state machine when the watchdog timer expires.
     #[inline]
     pub(crate) fn on_timeout(&mut self) {
+        if self.shutting_down || !self.armed || self.tripped {
+            return;
+        }
         self.owner_id = None;
         self.armed = false;
         self.tripped = true;
         self.restore_pending = true;
     }
 
-    /// Transitions the state machine on `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE`.
+    /// Transitions the state machine on `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` / `PM_RESTORE_PREPARE`.
     ///
     /// Closes admission (`suspending = true`), disarms the lease, schedules restore, and
-    /// latches `DEADMAN_TRIPPED` so resume requires an explicit `CLAIM(new_owner_generation)`.
+    /// latches `DEADMAN_TRIPPED` so resume requires an explicit `CLAIM(owner_generation=0)`.
     #[inline]
     pub(crate) fn on_suspend(&mut self) {
         self.suspending = true;
@@ -562,7 +468,7 @@ impl DeadmanState {
         self.restore_pending = true;
     }
 
-    /// Transitions the state machine on `PM_POST_SUSPEND` / `PM_POST_HIBERNATION`.
+    /// Transitions the state machine on `PM_POST_SUSPEND` / `PM_POST_HIBERNATION` / `PM_POST_RESTORE`.
     ///
     /// Re-opens `CLAIM` admission while keeping `tripped = true` until explicit `CLAIM`.
     #[inline]
@@ -570,14 +476,27 @@ impl DeadmanState {
         self.suspending = false;
     }
 
-    /// Transitions the state machine on `SYS_RESTART` / `SYS_HALT` / `SYS_POWER_OFF`.
+    /// Transitions the state machine on `SYS_RESTART` / `SYS_HALT` / `SYS_POWER_OFF`
+    /// (`uwcc_reboot_notify`: permanently closes admission via sticky `rebooting = true`
+    /// immune to `on_resume()`, while keeping `shutting_down = false` so deferred restore
+    /// retries are not suppressed).
+    #[inline]
+    pub(crate) fn on_reboot(&mut self) {
+        self.rebooting = true;
+        self.owner_id = None;
+        self.armed = false;
+        self.tripped = true;
+        self.restore_pending = true;
+    }
+
+    /// Transitions the state machine on module teardown (`uwcc_acpi_exit`).
     #[inline]
     pub(crate) fn on_shutdown(&mut self) {
         self.shutting_down = true;
         self.owner_id = None;
         self.armed = false;
         self.tripped = true;
-        self.restore_pending = true;
+        self.restore_pending = false;
     }
 
     /// Clears `restore_pending` once the EC auto-fan restore finishes.
@@ -608,17 +527,17 @@ impl DeadmanState {
     /// All other manual fan writes require an active, non-expired, non-restoring owner lease
     /// with no legacy `owner_generation == 0` bypass (Rev 4 P0-1, P0-4).
     #[inline]
-    pub(crate) const fn can_write_manual_fan(
-        &self,
+    pub(crate) fn can_write_manual_fan(
+        &mut self,
         caller_id: core::num::NonZeroU64,
         addr: u16,
         val: u8,
         now_ns: u64,
     ) -> Result<(), DeadmanError> {
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if is_safe_fan_auto_write(addr, val) {
+        if !is_manual_fan_write(addr, val) || is_safe_fan_auto_write(addr, val) {
             return Ok(());
         }
         if self.tripped || self.restore_pending {
@@ -632,6 +551,10 @@ impl DeadmanState {
                 if now_ns < self.deadline_ns {
                     Ok(())
                 } else {
+                    self.owner_id = None;
+                    self.armed = false;
+                    self.tripped = true;
+                    self.restore_pending = true;
                     Err(DeadmanError::Stale)
                 }
             }
@@ -652,6 +575,11 @@ impl DeadmanState {
     #[inline]
     pub(crate) const fn is_suspending(&self) -> bool {
         self.suspending
+    }
+
+    #[inline]
+    pub(crate) const fn is_rebooting(&self) -> bool {
+        self.rebooting
     }
 
     #[inline]
@@ -937,6 +865,16 @@ mod tests {
             validate_ec_write_value(0x07B9, 120),
             Err(ValidationError::InvalidArgument)
         );
+        // 0x07D0 (CHARGE_LIMIT_DOWN): 0 (off) or 20..=95 valid; 1..19 and 96..=255 invalid
+        for val in [0, 20, 75, 95] {
+            assert_eq!(validate_ec_write_value(0x07D0, val), Ok(()));
+        }
+        for val in [1, 19, 96, 100, 255] {
+            assert_eq!(
+                validate_ec_write_value(0x07D0, val),
+                Err(ValidationError::InvalidArgument)
+            );
+        }
         assert_eq!(validate_ec_write_value(0x0745, 255), Ok(()));
 
         // All other allowlisted registers receive full 0xFF write mask (incl. 0x0786/0x0787 whose BIT(7) is enable).
@@ -1154,22 +1092,24 @@ mod tests {
 
     #[test]
     fn deadman_no_legacy_bypass_and_safe_auto_reset() {
-        let dm = DeadmanState::new();
+        let mut dm = DeadmanState::new();
         assert!(!dm.is_armed());
         assert!(!dm.is_tripped());
         assert_eq!(dm.owner_generation(), 0);
 
         // Rev 4 P0-1 / P0-4: legacy bypass at owner_generation == 0 is removed.
         for (addr, val) in [
-            (0x0751, 0x80),
             (0x0751, 0x40),
             (0x0751, 0xC0),
+            (0x0751, 0x50),
+            (0x0787, 0x01),
             (0x07C6, 0x04),
             (0x07C6, 0x07),
             (0x1804, 100),
             (0x1809, 100),
             (0x0F00, 0x55),
         ] {
+            assert!(is_manual_fan_write(addr, val));
             assert!(!is_safe_fan_auto_write(addr, val));
             assert_eq!(
                 dm.can_write_manual_fan(nz(100), addr, val, 1_000),
@@ -1178,10 +1118,31 @@ mod tests {
             );
         }
 
-        // Safe auto-fan resets (all writable control bits cleared) remain allowed even without an owner.
+        // F-14: Non-boost 0x0751 writes ((val & 0x40) == 0) and 0x0786 (TCC_OFFSET_C)
+        // are outside the manual-fan dead-man domain and do not require an active lease.
+        for (addr, val) in [
+            (0x0751, 0x00),
+            (0x0751, 0x10),
+            (0x0751, 0x3F),
+            (0x0751, 0x80),
+            (0x0751, 0xB0),
+            (0x0786, 0x00),
+            (0x0786, 0x0A),
+        ] {
+            assert!(!is_manual_fan_write(addr, val));
+            assert_eq!(
+                dm.can_write_manual_fan(nz(100), addr, val, 1_000),
+                Ok(()),
+                "expected non-manual write 0x{addr:04X}=0x{val:02X} to succeed without deadman"
+            );
+        }
+
+        // Safe auto-fan resets (all writable control bits cleared, plus TCC reset 0x0786=0x00)
+        // remain allowed even without an owner.
         for (addr, val) in [
             (0x0751, 0x00),
             (0x0751, 0x0F),
+            (0x0786, 0x00),
             (0x07C6, 0x00),
             (0x07C6, 0xF8),
         ] {
@@ -1192,8 +1153,11 @@ mod tests {
                 "expected safe auto write to be allowed for 0x{addr:04X}=0x{val:02X}"
             );
         }
-        // Control bits (0x0751 BIT(5..4), 0x07C6 BIT(1..0)) MUST NOT bypass dead-man switch.
-        for (addr, val) in [(0x0751, 0x10), (0x0751, 0x3F), (0x07C6, 0x03)] {
+        assert!(!is_safe_fan_auto_write(0x0786, 0x01));
+
+        // Manual-fan control bits (0x0751 BIT(6) boost, 0x07C6 BIT(1..0)) MUST NOT bypass dead-man switch.
+        for (addr, val) in [(0x0751, 0x7F), (0x07C6, 0x03)] {
+            assert!(is_manual_fan_write(addr, val));
             assert!(!is_safe_fan_auto_write(addr, val));
             assert_eq!(
                 dm.can_write_manual_fan(nz(100), addr, val, 1_000),
@@ -1203,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn deadman_claim_u64_max_dos_and_active_owner_hijack_protection() {
+    fn deadman_claim_kernel_issued_token_and_active_owner_hijack_protection() {
         let mut dm = DeadmanState::new();
         // Regular heartbeat without CLAIM fails with BrokenLease (-EPIPE).
         assert_eq!(
@@ -1211,9 +1175,9 @@ mod tests {
             Err(DeadmanError::BrokenLease)
         );
 
-        // Generation 0 and u64::MAX are invalid on CLAIM (Rev 4 P1-2 DoS protection).
+        // C03: Caller-supplied non-zero owner_generation or seq == u64::MAX is rejected on CLAIM.
         assert_eq!(
-            dm.claim(nz(100), 0, 0, 0, 1_000),
+            dm.claim(nz(100), 1, 0, 0, 1_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
@@ -1221,13 +1185,13 @@ mod tests {
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
-            dm.claim(nz(100), 1, u64::MAX, 0, 1_000),
+            dm.claim(nz(100), 0, u64::MAX, 0, 1_000),
             Err(DeadmanError::InvalidArgument)
         );
 
-        // First CLAIM with generation 1 and default timeout (0 -> 15000 ms).
+        // First CLAIM with owner_generation == 0 and default timeout (0 -> 15000 ms) issues token 1.
         let t0 = 1_000_000_000u64;
-        assert_eq!(dm.claim(nz(100), 1, 0, 0, t0), Ok(15_000));
+        assert_eq!(dm.claim(nz(100), 0, 0, 0, t0), Ok((1, 15_000)));
         assert!(dm.is_armed());
         assert!(!dm.is_tripped());
         assert_eq!(dm.owner_id(), Some(nz(100)));
@@ -1249,9 +1213,9 @@ mod tests {
             Ok(())
         );
 
-        // Rev 4 P0-5: another caller cannot hijack an active untripped lease even with higher gen.
+        // Another caller cannot hijack an active untripped lease.
         assert_eq!(
-            dm.claim(nz(200), 2, 10, 10_000, t0 + 2_000),
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(dm.owner_id(), Some(nz(100)));
@@ -1259,26 +1223,25 @@ mod tests {
 
         // Active owner cannot re-CLAIM while armed (must renew via HEARTBEAT).
         assert_eq!(
-            dm.claim(nz(100), 1, 0, 10_000, t0 + 3_000),
-            Err(DeadmanError::Busy)
-        );
-        assert_eq!(
-            dm.claim(nz(100), 2, 5, 10_000, t0 + 4_000),
+            dm.claim(nz(100), 0, 0, 10_000, t0 + 3_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(dm.owner_generation(), 1);
 
-        // Once active owner releases and restore completes, another daemon can claim gen 3.
+        // Once active owner releases and restore completes, another daemon receives monotonic token 2.
         assert!(dm.on_owner_release(nz(100)));
         assert!(dm.is_restore_pending());
         assert_eq!(
-            dm.claim(nz(200), 3, 10, 10_000, t0 + 5_000),
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 5_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
-        assert_eq!(dm.claim(nz(200), 3, 10, 10_000, t0 + 6_000), Ok(10_000));
+        assert_eq!(
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 6_000),
+            Ok((2, 10_000))
+        );
         assert_eq!(dm.owner_id(), Some(nz(200)));
-        assert_eq!(dm.owner_generation(), 3);
+        assert_eq!(dm.owner_generation(), 2);
         assert_eq!(
             dm.can_write_manual_fan(nz(200), 0x1804, 120, t0 + 7_000),
             Ok(())
@@ -1287,14 +1250,23 @@ mod tests {
             dm.can_write_manual_fan(nz(100), 0x1804, 120, t0 + 7_000),
             Err(DeadmanError::Busy)
         );
-        // Old owner heartbeat is rejected as Stale.
+        // Old owner heartbeat with old token is rejected as Stale.
+        assert_eq!(
+            dm.heartbeat(nz(100), 1, 11, 10_000, t0 + 7_000),
+            Err(DeadmanError::Stale)
+        );
+        // Even if old owner guesses token 2, wrong fd ctx is rejected.
         assert_eq!(
             dm.heartbeat(nz(100), 2, 11, 10_000, t0 + 7_000),
             Err(DeadmanError::Stale)
         );
-        // Even if old owner guesses generation 3, wrong fd ctx is rejected.
+        // Current owner with token 0 or stale token 1 is rejected as Stale.
         assert_eq!(
-            dm.heartbeat(nz(100), 3, 11, 10_000, t0 + 7_000),
+            dm.heartbeat(nz(200), 0, 11, 10_000, t0 + 7_000),
+            Err(DeadmanError::Stale)
+        );
+        assert_eq!(
+            dm.heartbeat(nz(200), 1, 11, 10_000, t0 + 7_000),
             Err(DeadmanError::Stale)
         );
     }
@@ -1303,38 +1275,42 @@ mod tests {
     fn deadman_heartbeat_strict_seq_deadline_and_inherited_fd() {
         let mut dm = DeadmanState::new();
         let t0 = 5_000_000_000u64;
-        assert_eq!(dm.claim(nz(42), 1, 5, 10_000, t0), Ok(10_000));
+        let (tok, eff) = dm.claim(nz(42), 0, 5, 10_000, t0).expect("claim");
+        assert_eq!((tok, eff), (1, 10_000));
         let deadline = dm.deadline_ns();
 
-        // Strict progression: seq == last_seq or seq < last_seq is rejected.
+        // Strict progression: seq == last_seq, seq < last_seq, and seq == u64::MAX are rejected.
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 5, 10_000, t0 + 1_000),
+            dm.heartbeat(nz(42), tok, u64::MAX, 10_000, t0 + 1_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 4, 10_000, t0 + 1_000),
+            dm.heartbeat(nz(42), tok, 5, 10_000, t0 + 1_000),
             Err(DeadmanError::InvalidArgument)
         );
-        assert_eq!(dm.heartbeat(nz(42), 1, 6, 8_000, t0 + 2_000), Ok(8_000));
+        assert_eq!(
+            dm.heartbeat(nz(42), tok, 4, 10_000, t0 + 1_000),
+            Err(DeadmanError::InvalidArgument)
+        );
+        assert_eq!(dm.heartbeat(nz(42), tok, 6, 8_000, t0 + 2_000), Ok(8_000));
         assert_eq!(dm.last_seq(), 6);
         assert_eq!(dm.timeout_ms(), 8_000);
         assert_ne!(dm.deadline_ns(), deadline);
 
-        // Inherited fd (e.g. forked child sharing owner_id=42 and generation=1)
-        // replaying stale seq=6 without progressing seq cannot extend the lease.
+        // Inherited fd replaying stale seq=6 cannot extend the lease.
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 6, 30_000, t0 + 3_000),
+            dm.heartbeat(nz(42), tok, 6, 30_000, t0 + 3_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(dm.timeout_ms(), 8_000);
         assert_eq!(dm.last_seq(), 6);
 
         // Next strictly increasing seq succeeds before deadline.
-        assert_eq!(dm.heartbeat(nz(42), 1, 7, 12_000, t0 + 4_000), Ok(12_000));
+        assert_eq!(dm.heartbeat(nz(42), tok, 7, 12_000, t0 + 4_000), Ok(12_000));
         assert_eq!(dm.last_seq(), 7);
         let new_deadline = dm.deadline_ns();
 
-        // Manual fan write at or past deadline is rejected with Stale (Rev 4 P0-1).
+        // Manual fan write at or past deadline trips the switch and is rejected with Stale.
         assert_eq!(
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline - 1),
             Ok(())
@@ -1343,26 +1319,42 @@ mod tests {
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline),
             Err(DeadmanError::Stale)
         );
+        assert!(dm.is_tripped());
+        assert!(!dm.is_armed());
+        assert!(dm.is_restore_pending());
+        assert_eq!(dm.owner_id(), None);
         assert_eq!(
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline + 1),
             Err(DeadmanError::Stale)
         );
-        // Heartbeat at or past deadline trips the switch and marks restore_pending.
+
+        // Heartbeat at or past deadline on an active armed lease trips the switch directly.
+        dm.on_restore_complete();
+        let (tok2, _) = dm
+            .claim(nz(42), 0, 10, 12_000, new_deadline + 10)
+            .expect("re-claim after restore");
+        assert_eq!(tok2, 2);
+        let deadline2 = dm.deadline_ns();
+        assert!(!dm.is_tripped());
+        assert!(dm.is_armed());
+        assert!(!dm.is_restore_pending());
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 8, 12_000, new_deadline),
+            dm.heartbeat(nz(42), tok2, 11, 12_000, deadline2),
             Err(DeadmanError::Stale)
         );
         assert!(dm.is_tripped());
         assert!(!dm.is_armed());
         assert!(dm.is_restore_pending());
+        assert_eq!(dm.owner_id(), None);
     }
 
     #[test]
     fn deadman_timeout_trip_and_restore_pending_gate() {
         let mut dm = DeadmanState::new();
         let t0 = 10_000_000_000u64;
-        assert_eq!(dm.claim(nz(7), 3, 1, 5_000, t0), Ok(5_000));
-        assert_eq!(dm.heartbeat(nz(7), 3, 2, 5_000, t0 + 1_000), Ok(5_000));
+        let (tok1, eff1) = dm.claim(nz(7), 0, 1, 5_000, t0).expect("claim 1");
+        assert_eq!((tok1, eff1), (1, 5_000));
+        assert_eq!(dm.heartbeat(nz(7), tok1, 2, 5_000, t0 + 1_000), Ok(5_000));
 
         // Watchdog expires -> DEADMAN_TRIPPED + restore_pending.
         dm.on_timeout();
@@ -1386,7 +1378,7 @@ mod tests {
 
         // CLAIM while restore_pending returns TryAgain (-EAGAIN).
         assert_eq!(
-            dm.claim(nz(7), 4, 0, 15_000, t0 + 2_000),
+            dm.claim(nz(7), 0, 0, 15_000, t0 + 2_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
@@ -1394,29 +1386,25 @@ mod tests {
 
         // Regular heartbeat cannot clear DEADMAN_TRIPPED.
         assert_eq!(
-            dm.heartbeat(nz(7), 3, 3, 5_000, t0 + 3_000),
+            dm.heartbeat(nz(7), tok1, 3, 5_000, t0 + 3_000),
             Err(DeadmanError::Stale)
         );
         assert!(dm.is_tripped());
 
-        // CLAIM with old or equal generation cannot clear DEADMAN_TRIPPED.
-        assert_eq!(
-            dm.claim(nz(7), 2, 0, 5_000, t0 + 3_000),
-            Err(DeadmanError::Stale)
-        );
-        assert_eq!(
-            dm.claim(nz(7), 3, 0, 5_000, t0 + 3_000),
-            Err(DeadmanError::Stale)
-        );
-        assert!(dm.is_tripped());
-
-        // Explicit CLAIM with strictly newer generation clears trip and re-arms.
-        assert_eq!(dm.claim(nz(7), 4, 0, 15_000, t0 + 4_000), Ok(15_000));
+        // Explicit CLAIM issues strictly newer token (2), clears trip, and re-arms.
+        let (tok2, eff2) = dm.claim(nz(7), 0, 0, 15_000, t0 + 4_000).expect("claim 2");
+        assert_eq!((tok2, eff2), (2, 15_000));
+        assert!(tok2 > tok1);
         assert!(!dm.is_tripped());
         assert!(dm.is_armed());
         assert_eq!(
             dm.can_write_manual_fan(nz(7), 0x1804, 100, t0 + 5_000),
             Ok(())
+        );
+        // Old token is rejected after re-CLAIM.
+        assert_eq!(
+            dm.heartbeat(nz(7), tok1, 1, 15_000, t0 + 5_000),
+            Err(DeadmanError::Stale)
         );
     }
 
@@ -1424,8 +1412,12 @@ mod tests {
     fn deadman_pm_suspend_shutdown_and_owner_release() {
         let mut dm = DeadmanState::new();
         let t0 = 20_000_000_000u64;
-        assert_eq!(dm.claim(nz(11), 1, 0, 15_000, t0), Ok(15_000));
-        assert_eq!(dm.heartbeat(nz(11), 1, 1, 15_000, t0 + 1_000), Ok(15_000));
+        let (tok1, _) = dm.claim(nz(11), 0, 0, 15_000, t0).expect("claim 1");
+        assert_eq!(tok1, 1);
+        assert_eq!(
+            dm.heartbeat(nz(11), tok1, 1, 15_000, t0 + 1_000),
+            Ok(15_000)
+        );
 
         // PM_SUSPEND_PREPARE closes admission (suspending=true), disarms, sets tripped + restore_pending.
         dm.on_suspend();
@@ -1438,11 +1430,11 @@ mod tests {
             Err(DeadmanError::Busy)
         );
         assert_eq!(
-            dm.claim(nz(11), 2, 0, 15_000, t0 + 2_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(
-            dm.heartbeat(nz(11), 1, 2, 15_000, t0 + 2_000),
+            dm.heartbeat(nz(11), tok1, 2, 15_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         // During suspend/shutdown, all EC writes (including safe auto reset) return Busy.
@@ -1455,23 +1447,19 @@ mod tests {
         dm.on_resume();
         assert!(!dm.is_suspending());
         assert_eq!(
-            dm.claim(nz(11), 2, 0, 15_000, t0 + 3_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 3_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
 
-        // Post-resume regular heartbeat or old-gen claim must fail with Stale.
+        // Post-resume regular heartbeat must fail with Stale.
         assert_eq!(
-            dm.heartbeat(nz(11), 1, 2, 15_000, t0 + 4_000),
-            Err(DeadmanError::Stale)
-        );
-        assert_eq!(
-            dm.claim(nz(11), 1, 0, 15_000, t0 + 4_000),
+            dm.heartbeat(nz(11), tok1, 2, 15_000, t0 + 4_000),
             Err(DeadmanError::Stale)
         );
 
-        // Explicit CLAIM with new generation restores control after resume.
-        assert_eq!(dm.claim(nz(11), 2, 0, 15_000, t0 + 5_000), Ok(15_000));
+        // Explicit CLAIM issues fresh kernel token (2) and restores control after resume.
+        assert_eq!(dm.claim(nz(11), 0, 0, 15_000, t0 + 5_000), Ok((2, 15_000)));
         assert!(!dm.is_tripped());
         assert!(dm.is_armed());
 
@@ -1490,12 +1478,26 @@ mod tests {
             Err(DeadmanError::Stale)
         );
 
-        // Shutdown permanently closes admission with Busy (-EBUSY).
+        // Reboot permanently closes admission via sticky rebooting=true (immune to on_resume())
+        // while scheduling restore_pending=true.
         dm.on_restore_complete();
+        dm.on_reboot();
+        assert!(dm.is_rebooting());
+        assert!(dm.is_restore_pending());
+        assert!(!dm.is_shutting_down());
+        dm.on_resume();
+        assert!(dm.is_rebooting());
+        assert_eq!(
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 6_500),
+            Err(DeadmanError::Busy)
+        );
+
+        // Module exit / shutdown permanently closes admission and clears restore_pending.
         dm.on_shutdown();
         assert!(dm.is_shutting_down());
+        assert!(!dm.is_restore_pending());
         assert_eq!(
-            dm.claim(nz(11), 3, 0, 15_000, t0 + 7_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 7_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(
@@ -1507,32 +1509,39 @@ mod tests {
             Err(DeadmanError::Busy)
         );
 
-        // Verify manual fan register classification.
-        for addr in [
-            0x0751, 0x0786, 0x0787, 0x07C6, 0x0F00, 0x0F5F, 0x1804, 0x1809,
-        ] {
+        // Verify manual fan register classification (0x0786 TCC_OFFSET_C is non-manual per F-14).
+        for addr in [0x0751, 0x0787, 0x07C6, 0x0F00, 0x0F5F, 0x1804, 0x1809] {
             assert!(is_manual_fan_ec_addr(addr));
         }
-        for addr in [0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x07B9, 0x07C5] {
+        for addr in [
+            0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x0786, 0x07B9, 0x07C5,
+        ] {
             assert!(!is_manual_fan_ec_addr(addr));
         }
     }
 
     #[test]
-    fn test_deadman_claim_rejects_generation_jump_dos() {
+    fn test_deadman_claim_rejects_caller_supplied_gen_and_exhaustion() {
         let mut dm = DeadmanState::new();
         let owner = core::num::NonZeroU64::new(1).unwrap();
-        assert_eq!(dm.claim(owner, 1, 0, 15_000, 1_000), Ok(15_000));
-        // Release & restore before testing generation jump cap on re-CLAIM
-        assert!(dm.on_owner_release(owner));
-        dm.on_restore_complete();
-        // Jump of exactly 1_000_000 is allowed
-        assert_eq!(dm.claim(owner, 1_000_001, 1, 15_000, 2_000), Ok(15_000));
-        assert!(dm.on_owner_release(owner));
-        dm.on_restore_complete();
-        // Jump of 1_000_001 (> 1_000_000) is rejected as InvalidArgument
         assert_eq!(
-            dm.claim(owner, 2_000_002, 2, 15_000, 3_000),
+            dm.claim(owner, 42, 0, 15_000, 1_000),
+            Err(DeadmanError::InvalidArgument)
+        );
+        assert_eq!(dm.claim(owner, 0, 0, 15_000, 1_000), Ok((1, 15_000)));
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
+        // Last valid token boundary: u64::MAX - 2 increments to u64::MAX - 1.
+        dm.owner_generation = u64::MAX - 2;
+        assert_eq!(
+            dm.claim(owner, 0, 1, 15_000, 2_000),
+            Ok((u64::MAX - 1, 15_000))
+        );
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
+        // Exhaustion boundary: u64::MAX - 1 cannot increment further.
+        assert_eq!(
+            dm.claim(owner, 0, 2, 15_000, 3_000),
             Err(DeadmanError::InvalidArgument)
         );
     }
@@ -1541,11 +1550,11 @@ mod tests {
     fn deadman_rejects_same_owner_reclaim_before_and_after_deadline() {
         let owner = core::num::NonZeroU64::new(1).unwrap();
         let mut st = DeadmanState::new();
-        assert_eq!(st.claim(owner, 1, 0, 5_000, 1_000_000_000), Ok(5_000));
+        assert_eq!(st.claim(owner, 0, 0, 5_000, 1_000_000_000), Ok((1, 5_000)));
 
         // Same owner re-CLAIM before deadline must fail with Busy (must use heartbeat).
         assert_eq!(
-            st.claim(owner, 2, 0, 5_000, 2_000_000_000),
+            st.claim(owner, 0, 0, 5_000, 2_000_000_000),
             Err(DeadmanError::Busy)
         );
         assert!(st.is_armed());
@@ -1553,15 +1562,15 @@ mod tests {
 
         // Same owner re-CLAIM after deadline (before timer fires) must trip and return Stale.
         assert_eq!(
-            st.claim(owner, 2, 0, 5_000, 7_000_000_000),
+            st.claim(owner, 0, 0, 5_000, 7_000_000_000),
             Err(DeadmanError::Stale)
         );
         assert!(st.is_tripped());
         assert!(st.is_restore_pending());
         assert!(!st.is_armed());
 
-        // Once restore finishes, explicit CLAIM with higher generation succeeds.
+        // Once restore finishes, explicit CLAIM issues monotonic token 2.
         st.on_restore_complete();
-        assert_eq!(st.claim(owner, 2, 0, 5_000, 8_000_000_000), Ok(5_000));
+        assert_eq!(st.claim(owner, 0, 0, 5_000, 8_000_000_000), Ok((2, 5_000)));
     }
 }

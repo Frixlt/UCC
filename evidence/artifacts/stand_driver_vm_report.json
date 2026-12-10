@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "requirement_id": "STAND.DRIVER",
+  "isolation_layer": "L4:Driver-in-VM",
+  "host_device_passthrough": false,
+  "git_revision": "a468d5155331ca6b9f09cdd80e69857b32746407",
+  "guest_kernel_release": "7.3.8-1-cachyos",
+  "qemu_version": "QEMU emulator version 11.1.4",
+  "qemu_accel": "kvm",
+  "uwcc_rs_ko_sha256": "50c18c7a0c815f9fc89a4b68436547efa0d13aa745acb30ae8aff51d627a3985",
+  "ssdt_aml_sha256": "50fa01d7e85b7fa9845a5639d0add09a718addf52984ee6d5a73d1839fe747f6",
+  "unload_verified": true,
+  "dmesg_clean": true,
+  "guest_report": {
+    "info": {
+      "api_version": 1,
+      "project_id": 26,
+      "ec_version": 34304,
+      "flags": 1535
+    },
+    "tests": [
+      {
+        "name": "probe_and_info",
+        "passed": true,
+        "detail": "api=1 project_id=0x1a ec_version=0x8600 flags=0x5ff legacy_deadman=0"
+      },
+      {
+        "name": "hwmon_telemetry",
+        "passed": true,
+        "detail": "t1=52000 t2=46000 f1=3000 f2=2800 p1=128 p2=102"
+      },
+      {
+        "name": "ioctl_ec_smrw_pwup_wmi_gpu_mux",
+        "passed": true,
+        "detail": "ec_read,smrw,pwup,wmi(0xC3,0xC0),gpu_power(920,200),mux(3->2)"
+      },
+      {
+        "name": "deadman_c03_timeout",
+        "passed": true,
+        "detail": "tok1=1 tok2=2 timeout_auto_restored=1"
+      },
+      {
+        "name": "deadman_sigkill_restore",
+        "passed": true,
+        "detail": "tok3=3 sigkill_auto_restored=1"
+      },
+      {
+        "name": "pm_suspend_resume_restore",
+        "passed": true,
+        "detail": "tok4=4 tok5=5 acpi_s3_wake_restored=1"
+      },
+      {
+        "name": "f14_non_boost_and_tcc_no_deadman",
+        "passed": true,
+        "detail": "non_boost_0751=0x80 tcc_0786=0x0a persisted_15s=1 teardown_0786_00=1"
+      }
+    ],
+    "all_passed": true
+  },
+  "independent_host_observer": {
+    "total_events": 32,
+    "auto_fan_restore_pairs": 6,
+    "physical_progress_episodes": 3,
+    "causal_phase_witnesses": [
+      {
+        "phase": "deadman_c03_timeout",
+        "c03_token": 1,
+        "manual_start_idx": 8,
+        "restore_idx": 12,
+        "physical_progress": true
+      },
+      {
+        "phase": "deadman_sigkill_restore",
+        "c03_token": 3,
+        "manual_start_idx": 15,
+        "restore_idx": 19,
+        "physical_progress": true
+      },
+      {
+        "phase": "pm_suspend_resume_restore",
+        "c03_token": 4,
+        "manual_start_idx": 20,
+        "restore_idx": 23,
+        "physical_progress": true
+      }
+    ],
+    "f14_verified": true,
+    "final_ec_07c6": "0x00",
+    "final_ec_0751": "0x00",
+    "events": [
+      {
+        "tag": "P",
+        "addr": "0000",
+        "val": "0003"
+      },
+      {
+        "tag": "Q",
+        "addr": "0000",
+        "val": "00C3"
+      },
+      {
+        "tag": "P",
+        "addr": "0000",
+        "val": "0000"
+      },
+      {
+        "tag": "Q",
+        "addr": "0000",
+        "val": "00C0"
+      },
+      {
+        "tag": "B",
+        "addr": "0000",
+        "val": "0398"
+      },
+      {
+        "tag": "D",
+        "addr": "0000",
+        "val": "00C8"
+      },
+      {
+        "tag": "M",
+        "addr": "0000",
+        "val": "0002"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0040"
+      },
+      {
+        "tag": "W",
+        "addr": "1804",
+        "val": "0096"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "00C0"
+      },
+      {
+        "tag": "W",
+        "addr": "1804",
+        "val": "00A0"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0080"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0040"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0080"
+      },
+      {
+        "tag": "W",
+        "addr": "0786",
+        "val": "000A"
+      },
+      {
+        "tag": "W",
+        "addr": "0786",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      }
+    ],
+    "qmp_acpi_s3_suspend_observed": true,
+    "qmp_acpi_s3_wakeup_observed": true
+  }
+}

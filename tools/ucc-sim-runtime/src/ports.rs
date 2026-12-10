@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::clock::{OpDeadline, SimClock};
 use crate::fault::{FaultEngine, FaultKind, FaultPoint};
-use crate::math::{canonicalize_f64, serialize_canonical_f64};
+use crate::math::canonicalize_f64;
 
 /// Canonical hardware resource key (strictly `Ord` for `BTreeMap`, serialized as canonical string
 /// so JSON map keys are deterministic and valid in `serde_json`).
@@ -31,10 +31,22 @@ impl ResourceKey {
     pub fn canonical_label(&self) -> Cow<'static, str> {
         match self {
             Self::FanMode => Cow::Borrowed("fan_mode"),
+            Self::FanDuty(0) => Cow::Borrowed("fan_duty_0"),
+            Self::FanDuty(1) => Cow::Borrowed("fan_duty_1"),
+            Self::FanDuty(2) => Cow::Borrowed("fan_duty_2"),
+            Self::FanDuty(3) => Cow::Borrowed("fan_duty_3"),
+            Self::FanDuty(4) => Cow::Borrowed("fan_duty_4"),
+            Self::FanDuty(5) => Cow::Borrowed("fan_duty_5"),
+            Self::FanDuty(6) => Cow::Borrowed("fan_duty_6"),
+            Self::FanDuty(7) => Cow::Borrowed("fan_duty_7"),
             Self::FanDuty(idx) => Cow::Owned(format!("fan_duty_{idx}")),
             Self::Pwup => Cow::Borrowed("pwup"),
             Self::ModeEnable => Cow::Borrowed("mode_enable"),
             Self::OdmProfile => Cow::Borrowed("odm_profile"),
+            Self::CpuTdp(0) => Cow::Borrowed("cpu_tdp_0"),
+            Self::CpuTdp(1) => Cow::Borrowed("cpu_tdp_1"),
+            Self::CpuTdp(2) => Cow::Borrowed("cpu_tdp_2"),
+            Self::CpuTdp(3) => Cow::Borrowed("cpu_tdp_3"),
             Self::CpuTdp(ch) => Cow::Owned(format!("cpu_tdp_{ch}")),
             Self::ChargingStart => Cow::Borrowed("charging_start"),
             Self::ChargingEnd => Cow::Borrowed("charging_end"),
@@ -139,6 +151,7 @@ pub struct AuthToken {
 
 /// Typed hardware mutation command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectCommand {
     pub tx_id: u64,
     pub resource: ResourceKey,
@@ -215,6 +228,7 @@ pub enum CasOutcome {
 
 /// A single simulated hardware resource slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceSlot {
     pub value: ResourceValue,
     pub rev: u64,
@@ -226,15 +240,28 @@ pub struct ResourceSlot {
 
 /// Serializable hardware state stored in `WorldSnapshot::hardware_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HardwareState {
     pub resources: BTreeMap<ResourceKey, ResourceSlot>,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_th_base: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_th: f64,
     pub deadman_tripped: bool,
 }
@@ -323,6 +350,7 @@ impl Default for HardwareState {
 
 /// In-flight operation record tracked in `ExecutionState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingOp {
     pub op_id: u64,
     pub command: EffectCommand,
@@ -333,6 +361,7 @@ pub struct PendingOp {
 
 /// Serializable execution port state stored in `WorldSnapshot::execution_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionState {
     pub lifecycle: LifecycleState,
     pub ownership: OwnershipState,
@@ -343,6 +372,7 @@ pub struct ExecutionState {
 
 /// A durable journal record stored in `PersistenceState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DurableJournalRecord {
     pub seq: u64,
     pub tx_id: u64,
@@ -356,6 +386,7 @@ pub struct DurableJournalRecord {
 
 /// Serializable persistence state stored in `WorldSnapshot::persistence_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersistenceState {
     pub records: Vec<DurableJournalRecord>,
     pub journal_corrupted: bool,
@@ -438,6 +469,86 @@ impl SimExecutionPorts {
         }
     }
 
+    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn.
+    pub(crate) fn dispatch_and_execute(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> Result<(OpReceipt, ExecutionOutcome, PersistOutcome), DispatchReject> {
+        let op = self.admit_pending_op(cmd, auth)?;
+        let receipt = OpReceipt {
+            op_id: op.op_id,
+            owner_generation: op.owner_generation,
+            deadline: op.command.deadline,
+        };
+        let (exec_outcome, persist_outcome) = self.execute_pending_op(op, clock, faults);
+        Ok((receipt, exec_outcome, persist_outcome))
+    }
+
+    fn admit_pending_op(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+    ) -> Result<PendingOp, DispatchReject> {
+        if !auth.authorized {
+            return Err(DispatchReject::Unauthorized);
+        }
+        match self.execution.lifecycle {
+            LifecycleState::Suspending | LifecycleState::Suspended => {
+                return Err(DispatchReject::Suspending);
+            }
+            LifecycleState::Resuming => {
+                return Err(DispatchReject::Resuming);
+            }
+            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
+                return Err(DispatchReject::RuntimeShuttingDown);
+            }
+            LifecycleState::Starting | LifecycleState::Running => {}
+        }
+
+        let actual_gen = self.current_generation();
+        match self.execution.ownership {
+            OwnershipState::Claimed(g) if g > 0 && g == auth.owner_generation => {}
+            _ => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.owner_generation,
+                    actual: actual_gen,
+                });
+            }
+        }
+
+        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        }
+
+        let op_id = self.execution.next_op_id;
+        let Some(next_id) = op_id.checked_add(1) else {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        };
+        if self.execution.pending_ops.contains_key(&op_id) {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        }
+        self.execution.next_op_id = next_id;
+        Ok(PendingOp {
+            op_id,
+            command: cmd,
+            owner_generation: auth.owner_generation,
+            started: false,
+            retired: false,
+        })
+    }
+
     /// Executes a dispatched operation through all 4 `FaultPoint` boundaries.
     pub fn execute_op(
         &mut self,
@@ -445,7 +556,7 @@ impl SimExecutionPorts {
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
-        let Some(mut op) = self.execution.pending_ops.remove(&op_id) else {
+        let Some(op) = self.execution.pending_ops.remove(&op_id) else {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
                     reason: "operation not found or already cancelled".to_owned(),
@@ -453,10 +564,61 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         };
+        self.execute_pending_op(op, clock, faults)
+    }
 
-        let t_ns = clock.awake_now().as_nanos();
-        let res_label = op.command.resource.canonical_label();
-
+    fn execute_pending_op(
+        &mut self,
+        mut op: PendingOp,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> (ExecutionOutcome, PersistOutcome) {
+        let op_id = op.op_id;
+        if op.retired {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "operation already retired".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if op.started {
+            return (
+                ExecutionOutcome::OutcomeUnknown {
+                    reason: "operation already started / in-flight".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        // Re-verify lifecycle and ownership fencing before executing a queued op (C01/C02).
+        if !matches!(
+            self.execution.lifecycle,
+            LifecycleState::Starting | LifecycleState::Running
+        ) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: format!(
+                        "lifecycle {:?} no longer permits execution",
+                        self.execution.lifecycle
+                    ),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if !matches!(
+            self.execution.ownership,
+            OwnershipState::Claimed(g) if g > 0 && g == op.owner_generation
+        ) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: format!(
+                        "stale or fenced owner generation (op={}, current={:?})",
+                        op.owner_generation, self.execution.ownership
+                    ),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
         // Check deadline before start.
         if clock.is_expired(&op.command.deadline) {
             return (
@@ -466,6 +628,9 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         }
+
+        let t_ns = clock.awake_now().as_nanos();
+        let res_label = op.command.resource.canonical_label();
 
         // FaultPoint::BeforeStart
         if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
@@ -717,6 +882,30 @@ impl SimExecutionPorts {
         )
     }
 
+    /// Returns `Some(actual_rev)` if another host transaction (or safe reset) has
+    /// superseded `resource` since `expected_resource_rev`, so callers can transition
+    /// directly from `ConfirmedApplied | OutcomeUnknown -> Superseded` without
+    /// entering `CompensationPending`.
+    pub fn superseded_rev(
+        &self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+    ) -> Option<u64> {
+        let slot = self.hardware.resources.get(resource)?;
+        if slot.rev != expected_resource_rev
+            && slot.last_origin != WriteOrigin::EcAutonomous
+            && (matches!(
+                slot.last_origin,
+                WriteOrigin::Normal(other_tx) | WriteOrigin::Compensation(other_tx)
+                    if other_tx != tx_id
+            ) || slot.last_origin == WriteOrigin::SafeReset)
+        {
+            return Some(slot.rev);
+        }
+        None
+    }
+
     /// Performs a CAS compensation write for `resource` (Contract C04 / §2.1):
     /// - Checks `expected_resource_rev` first (unless `last_origin == EcAutonomous`, which is
     ///   an external firmware override and must yield `Conflict`, not `StaleRev`).
@@ -788,7 +977,12 @@ impl SimExecutionPorts {
         if slot.rev != expected_resource_rev && slot.last_origin != WriteOrigin::EcAutonomous {
             // If current value is already baseline and rev matches expected, it's AlreadyBaseline;
             // if a newer Normal tx updated rev, it's StaleRev.
-            if matches!(slot.last_origin, WriteOrigin::Normal(other_tx) if other_tx != tx_id) {
+            if matches!(
+                slot.last_origin,
+                WriteOrigin::Normal(other_tx) | WriteOrigin::Compensation(other_tx)
+                    if other_tx != tx_id
+            ) || slot.last_origin == WriteOrigin::SafeReset
+            {
                 return CasOutcome::StaleRev {
                     actual_rev: slot.rev,
                 };
@@ -859,7 +1053,9 @@ impl SimExecutionPorts {
         if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
             match kind {
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
+                    let obs = ResourceValue::Int(override_value);
+                    self.inject_ec_autonomous_write(resource, obs.clone());
+                    return CasOutcome::Conflict { observed: obs };
                 }
                 FaultKind::Enospc => {
                     self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
@@ -885,8 +1081,33 @@ impl SimExecutionPorts {
         self.hardware.cpu_temp_c = canonicalize_f64(temp_c);
     }
 
-    /// Returns current fan duty percentage (clamped `0..=100`).
+    /// Returns current effective fan duty percentage (clamped `0..=100`).
+    ///
+    /// When `ResourceKey::FanMode` is explicitly `"auto"` (e.g. after safe-triad reset),
+    /// returns a deterministic safe auto-cooling curve driven by `cpu_temp_c` so restoring
+    /// auto mode causally restores cooling even if `FanDuty(0)` was previously `0`.
     pub fn current_fan_duty_pct(&self) -> u8 {
+        if let Some(mode_slot) = self.hardware.resources.get(&ResourceKey::FanMode) {
+            if matches!(&mode_slot.value, ResourceValue::Text(mode) if mode == "auto") {
+                let t = self.hardware.cpu_temp_c;
+                let auto_duty = if !t.is_finite() || t >= 85.0 {
+                    100
+                } else if t <= 50.0 {
+                    30
+                } else {
+                    let duty = 30.0 + ((t - 50.0) / 35.0) * 70.0;
+                    duty.round().clamp(30.0, 100.0) as u8
+                };
+                if let Some(fan_slot) = self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
+                    if fan_slot.thermal_override_active {
+                        if let ResourceValue::Int(v) = fan_slot.value {
+                            return auto_duty.max(v.clamp(0, 100) as u8);
+                        }
+                    }
+                }
+                return auto_duty;
+            }
+        }
         match self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
             Some(slot) => match slot.value {
                 ResourceValue::Int(v) => v.clamp(0, 100) as u8,
@@ -903,59 +1124,14 @@ impl CommandPort for SimExecutionPorts {
         cmd: EffectCommand,
         auth: &AuthToken,
     ) -> Result<OpReceipt, DispatchReject> {
-        if !auth.authorized {
-            return Err(DispatchReject::Unauthorized);
-        }
-        match self.execution.lifecycle {
-            LifecycleState::Suspending | LifecycleState::Suspended => {
-                return Err(DispatchReject::Suspending);
-            }
-            LifecycleState::Resuming => {
-                return Err(DispatchReject::Resuming);
-            }
-            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
-                return Err(DispatchReject::RuntimeShuttingDown);
-            }
-            LifecycleState::Starting | LifecycleState::Running => {}
-        }
-
-        let actual_gen = self.current_generation();
-        match self.execution.ownership {
-            OwnershipState::Claimed(g) if g == auth.owner_generation => {}
-            _ => {
-                return Err(DispatchReject::StaleGeneration {
-                    expected: auth.owner_generation,
-                    actual: actual_gen,
-                });
-            }
-        }
-
-        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
-            return Err(DispatchReject::Backpressure {
-                lane: cmd.lane,
-                limit: self.execution.max_in_flight,
-            });
-        }
-
-        let op_id = self.execution.next_op_id;
-        self.execution.next_op_id = self.execution.next_op_id.saturating_add(1);
-        let deadline = cmd.deadline;
-        self.execution.pending_ops.insert(
-            op_id,
-            PendingOp {
-                op_id,
-                command: cmd,
-                owner_generation: auth.owner_generation,
-                started: false,
-                retired: false,
-            },
-        );
-
-        Ok(OpReceipt {
-            op_id,
-            owner_generation: auth.owner_generation,
-            deadline,
-        })
+        let op = self.admit_pending_op(cmd, auth)?;
+        let receipt = OpReceipt {
+            op_id: op.op_id,
+            owner_generation: op.owner_generation,
+            deadline: op.command.deadline,
+        };
+        self.execution.pending_ops.insert(op.op_id, op);
+        Ok(receipt)
     }
 
     fn cancel(&mut self, op_id: u64) -> CancelOutcome {

@@ -179,16 +179,16 @@ pub async fn run_keyboard(
             } else {
                 outln!()?;
                 outln!(
-                    "  {:<6} {:<6} {:<14} {:<12}",
+                    "  {:<6} {:<10} {:<14} {:<12}",
                     "Zone",
                     "Mode",
                     "Color",
                     "Brightness"
                 )?;
                 outln!(
-                    "  {:<6} {:<6} {:<14} {:<12}",
+                    "  {:<6} {:<10} {:<14} {:<12}",
                     "----",
-                    "----",
+                    "--------",
                     "-----------",
                     "----------"
                 )?;
@@ -206,7 +206,7 @@ pub async fn run_keyboard(
                         _ => "?",
                     };
                     let color = format!("({r},{g},{b})");
-                    outln!("  {:<6} {:<6} {:<14} {:<12}", i + 1, m_str, color, zb)?;
+                    outln!("  {:<6} {:<10} {:<14} {:<12}", i + 1, m_str, color, zb)?;
                 }
             }
 
@@ -279,17 +279,21 @@ pub async fn run_keyboard(
                 emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
             })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
 
             if json_mode {
                 return print_json(&val);
             }
 
-            let arr = match val.as_array() {
-                Some(a) if !a.is_empty() => a,
-                _ => {
-                    return outln!("No custom keyboard profiles found.");
-                }
-            };
+            if arr.is_empty() {
+                return outln!("No custom keyboard profiles found.");
+            }
 
             outln!("Keyboard profiles:")?;
             for v in arr {
@@ -311,24 +315,36 @@ pub async fn run_keyboard(
                     emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
                 })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    if item.get("id").and_then(Value::as_str) == Some(id)
-                        || item.get("name").and_then(Value::as_str) == Some(id)
-                    {
-                        if let Some(json_content) = item.get("json").and_then(json_field_to_string)
-                        {
-                            return client
-                                .run_write_rpc(
-                                    client
-                                        .proxy()
-                                        .set_keyboard_backlight_states_json(&json_content),
-                                    json_mode,
-                                )
-                                .await;
-                        }
-                    }
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
+            let matched = arr
+                .iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                .or_else(|| {
+                    arr.iter()
+                        .find(|item| item.get("name").and_then(Value::as_str) == Some(id))
+                });
+            if let Some(item) = matched {
+                if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
+                    return client
+                        .run_write_rpc(
+                            client
+                                .proxy()
+                                .set_keyboard_backlight_states_json(&json_content),
+                            json_mode,
+                        )
+                        .await;
                 }
+                return Err(err_json(
+                    &format!("Keyboard profile '{id}' is missing valid backlight JSON"),
+                    json_mode,
+                    1,
+                ));
             }
             Err(err_json("Keyboard profile not found", json_mode, 1))
         }

@@ -19,6 +19,9 @@
 #include <QDebug>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
@@ -225,16 +228,44 @@ QString detectKeyboardLayout()
 
   if ( auto output = runBounded( QStringLiteral( "localectl" ), {} ) )
   {
+    auto isPlaceholderValue = []( const QString &value ) -> bool {
+      const QString lower = value.trimmed().toLower();
+      return lower.isEmpty() || lower == QLatin1String( "n/a" ) ||
+             lower == QLatin1String( "(unset)" ) || lower == QLatin1String( "none" );
+    };
+
+    QString x11Layout;
+    QString vcKeymap;
     for ( const QString &line : output->split( '\n' ) )
     {
-      if ( line.contains( "X11 Layout:" ) || line.contains( "VC Keymap:" ) )
+      if ( line.contains( QLatin1String( "X11 Layout:" ) ) )
       {
-        QString layout = line.split( ':' ).value( 1 ).trimmed();
-        QString normalized = extractPrimaryLayout( layout );
-        if ( !normalized.isEmpty() )
-          return normalized;
+        const QString raw = line.section( ':', 1 ).trimmed();
+        if ( !isPlaceholderValue( raw ) )
+        {
+          const QString normalized = extractPrimaryLayout( raw );
+          if ( !isPlaceholderValue( normalized ) )
+            x11Layout = normalized;
+        }
+      }
+      else if ( line.contains( QLatin1String( "VC Keymap:" ) ) )
+      {
+        const QString raw = line.section( ':', 1 ).trimmed();
+        if ( !isPlaceholderValue( raw ) )
+        {
+          QString base = raw.section( ',', 0, 0 ).trimmed().section( '-', 0, 0 ).trimmed();
+          if ( base.compare( QLatin1String( "uk" ), Qt::CaseInsensitive ) == 0 )
+            base = QStringLiteral( "gb" );
+          const QString normalized = extractPrimaryLayout( base );
+          if ( !isPlaceholderValue( normalized ) )
+            vcKeymap = normalized;
+        }
       }
     }
+    if ( !x11Layout.isEmpty() )
+      return x11Layout;
+    if ( !vcKeymap.isEmpty() )
+      return vcKeymap;
   }
 
   if ( isInterrupted() )
@@ -263,19 +294,40 @@ QString detectKeyboardLayout()
            QStringLiteral( "swaymsg" ),
            { QStringLiteral( "-t" ), QStringLiteral( "get_inputs" ) } ) )
     {
-      const QStringList supportedLayouts = { "tr", "fr", "es", "it", "ar", "de", "us", "en" };
-      for ( const QString &layout : supportedLayouts )
+      auto matchSwayLayoutName = []( const QString &rawName ) -> QString {
+        const QString lower = rawName.trimmed().toLower();
+        if ( lower.isEmpty() )
+          return {};
+        if ( lower.contains( QStringLiteral( "turkish" ) ) || lower.contains( QStringLiteral( "türkçe" ) ) || lower == QLatin1String( "tr" ) )
+          return QStringLiteral( "tr" );
+        if ( lower.contains( QStringLiteral( "french" ) ) || lower.contains( QStringLiteral( "français" ) ) || lower == QLatin1String( "fr" ) )
+          return QStringLiteral( "fr" );
+        if ( lower.contains( QStringLiteral( "spanish" ) ) || lower.contains( QStringLiteral( "español" ) ) || lower == QLatin1String( "es" ) )
+          return QStringLiteral( "es" );
+        if ( lower.contains( QStringLiteral( "italian" ) ) || lower.contains( QStringLiteral( "italiano" ) ) || lower == QLatin1String( "it" ) )
+          return QStringLiteral( "it" );
+        if ( lower.contains( QStringLiteral( "arabic" ) ) || lower.contains( QStringLiteral( "العربية" ) ) || lower == QLatin1String( "ar" ) )
+          return QStringLiteral( "ar" );
+        if ( lower.contains( QStringLiteral( "german" ) ) || lower.contains( QStringLiteral( "deutsch" ) ) || lower == QLatin1String( "de" ) )
+          return QStringLiteral( "de" );
+        if ( lower.contains( QStringLiteral( "english" ) ) || lower == QLatin1String( "us" ) || lower == QLatin1String( "en" ) )
+          return QStringLiteral( "us" );
+        return {};
+      };
+
+      QJsonParseError parseErr;
+      const QJsonDocument doc = QJsonDocument::fromJson( output->toUtf8(), &parseErr );
+      if ( parseErr.error == QJsonParseError::NoError && doc.isArray() )
       {
-        if ( output->contains( "\"" + layout + "\"" ) || output->contains( "'" + layout + "'" ) ||
-             ( layout == "tr" && ( output->contains( "\"turkish\"" ) || output->contains( "'turkish'" ) || output->contains( "\"türkçe\"" ) || output->contains( "'türkçe'" ) ) ) ||
-             ( layout == "fr" && ( output->contains( "\"french\"" ) || output->contains( "'french'" ) || output->contains( "\"français\"" ) || output->contains( "'français'" ) ) ) ||
-             ( layout == "es" && ( output->contains( "\"spanish\"" ) || output->contains( "'spanish'" ) || output->contains( "\"español\"" ) || output->contains( "'español'" ) ) ) ||
-             ( layout == "it" && ( output->contains( "\"italian\"" ) || output->contains( "'italian'" ) || output->contains( "\"italiano\"" ) || output->contains( "'italiano'" ) ) ) ||
-             ( layout == "ar" && ( output->contains( "\"arabic\"" ) || output->contains( "'arabic'" ) || output->contains( "\"العربية\"" ) || output->contains( "'العربية'" ) ) ) ||
-             ( layout == "de" && ( output->contains( "\"deutsch\"" ) || output->contains( "'deutsch'" ) || output->contains( "\"german\"" ) || output->contains( "'german'" ) ) ) ||
-             ( layout == "us" && ( output->contains( "\"english\"" ) || output->contains( "'english'" ) || output->contains( "\"en\"" ) || output->contains( "'en'" ) ) ) )
+        for ( const QJsonValue &entry : doc.array() )
         {
-          return layout;
+          const QJsonObject obj = entry.toObject();
+          if ( obj.value( QStringLiteral( "type" ) ).toString() != QLatin1String( "keyboard" ) )
+            continue;
+          const QString matched = matchSwayLayoutName(
+            obj.value( QStringLiteral( "xkb_active_layout_name" ) ).toString() );
+          if ( !matched.isEmpty() )
+            return matched;
         }
       }
     }

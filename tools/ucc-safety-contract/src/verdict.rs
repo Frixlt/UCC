@@ -2,7 +2,7 @@
 //! 5-outcome `Verdict`, per-invariant `InvariantOutcome`, and `OracleReport` (Contract C11).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,8 @@ pub enum Verdict {
     Inconclusive,
     /// Simulation, solver, or test harness failure prevented trustworthy evaluation.
     InfrastructureError,
-    /// Target platform, capability, or applicability matrix marks the check unsupported.
+    /// Target platform, capability, or applicability matrix marks the check unsupported
+    /// (corresponds to `NotApplicable` in Contract C11 / `ARCHITECTURE_CONTRACTS.md`).
     Unsupported,
 }
 
@@ -227,4 +228,78 @@ pub struct OracleReport {
     pub trace_gaps: usize,
     /// Number of positive witnesses recorded in this run.
     pub positive_witnesses: usize,
+}
+
+/// Explicit evaluation scope distinguishing full run-level certification from partial results (`A3-RC-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum VerdictScope {
+    /// Full run-level assessment eligible for run-level `Pass` only when all required invariants,
+    /// witnesses, positive/negative controls, and independent oracle origin are satisfied.
+    RunLevel,
+    /// Partial thermal-only trace evaluation; produces a dedicated `PartialThermalTraceResult`
+    /// and is never eligible for run-level `Pass`.
+    PartialThermalOnly,
+    /// Scoped evaluation limited to a single safety domain; not eligible for run-level `Pass`.
+    SingleDomain(SafetyDomain),
+}
+
+/// Separate provenance proof demonstrating that the safety oracle is independent of the SUT (`A3-RC-003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OracleOriginProof {
+    pub oracle_origin_id: String,
+    pub sut_origin_id: String,
+}
+
+impl OracleOriginProof {
+    /// Returns `true` iff both origin identifiers are non-empty and strictly distinct.
+    #[must_use]
+    pub fn is_independent(&self) -> bool {
+        let o = self.oracle_origin_id.trim();
+        let s = self.sut_origin_id.trim();
+        !o.is_empty() && !s.is_empty() && o != s
+    }
+}
+
+/// Requirements specification for scoped/run-level verdict completeness (`A3-RC-003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunCompletenessSpec {
+    pub scope: VerdictScope,
+    pub required_invariants: BTreeSet<InvariantId>,
+    pub required_witnesses: BTreeSet<String>,
+    pub require_positive_control: bool,
+    pub require_negative_control: bool,
+    /// Legacy caller-supplied flag retained for schema compatibility; [`crate::FourWayOracle::evaluate_scoped`]
+    /// always executes [`crate::FourWayOracle::run_negative_control_self_check`] independently (F-22).
+    pub negative_control_verified: bool,
+    pub origin_proof: OracleOriginProof,
+}
+
+/// Dedicated trace output for partial thermal-only evaluations (`A3-RC-003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialThermalTraceResult {
+    pub sample_count: usize,
+    pub thermal_verdict: Verdict,
+    pub note: String,
+}
+
+/// Complete scoped verdict assessment with witness/control/origin audit fields (`A3-RC-003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunVerdictAssessment {
+    pub scope: VerdictScope,
+    pub report: OracleReport,
+    pub overall_verdict: Verdict,
+    pub run_level_pass_eligible: bool,
+    pub observed_witnesses: BTreeSet<String>,
+    pub missing_witnesses: BTreeSet<String>,
+    pub missing_required_invariants: BTreeSet<InvariantId>,
+    pub positive_control_present: bool,
+    pub negative_control_verified: bool,
+    pub independent_oracle_origin_verified: bool,
+    pub partial_thermal_result: Option<PartialThermalTraceResult>,
+    pub reasons: Vec<String>,
 }

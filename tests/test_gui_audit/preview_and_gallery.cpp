@@ -137,7 +137,7 @@ void GuiAudit::renderReferencePages() {
     }
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
-    auto *profilesCombo=window.findChild<QComboBox*>("profileName");QVERIFY(profilesCombo);QCOMPARE(profilesCombo->count(),3);
+    auto *profilesCombo=window.findChild<QComboBox*>("profileName");QVERIFY(profilesCombo);QTRY_COMPARE_WITH_TIMEOUT(profilesCombo->count(),3,3000);
     auto *keyboard=window.findChild<ucc::KeyboardVisualizerWidget*>();QVERIFY(keyboard);
     QVERIFY(window.findChild<ucc::FanControlTab*>()->isWaterCoolerEnabled());
     auto settle = [capturing](int ms) {
@@ -286,7 +286,9 @@ void GuiAudit::aboutTabStaysPinnedToSidebarBottom() {
     ucc::MainWindow window;
     window.resize(1024,768);
     window.show();
-    QTest::qWait(50);
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QTRY_COMPARE_WITH_TIMEOUT(window.size(),QSize(1024,768),2000);
+    QCoreApplication::processEvents();
     auto *navigation=window.findChild<QListWidget*>("navigation");
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");
     auto *footer=window.findChild<QWidget*>("sidebarFooter");
@@ -301,7 +303,8 @@ void GuiAudit::aboutTabStaysPinnedToSidebarBottom() {
     QVERIFY2(footerTopSmall-(ySmall+aboutBtn->height())<=24,"About button must be magnetized above sidebar footer");
 
     window.resize(1280,1100);
-    QTest::qWait(50);
+    QTRY_COMPARE_WITH_TIMEOUT(window.size(),QSize(1280,1100),2000);
+    QTRY_VERIFY_WITH_TIMEOUT(aboutBtn->mapTo(&window,QPoint(0,0)).y()>ySmall+200,2000);
     const int yLarge=aboutBtn->mapTo(&window,QPoint(0,0)).y();
     const int footerTopLarge=footer->mapTo(&window,QPoint(0,0)).y();
     QVERIFY2(yLarge>ySmall+200,"About button must track window bottom when height grows");

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
-use std::{fs, sync::Arc};
+#[cfg(unix)]
+use std::fs;
+use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarCapabilities, LightbarController,
@@ -9,6 +12,7 @@ use ucc_lighting::{
     MECHREVO_ENTER_LED_ID, MECHREVO_EXPECTED_ZONES, MECHREVO_LCTRL_LED_ID, MECHREVO_LSHIFT_LED_ID,
 };
 
+#[cfg(unix)]
 #[test]
 fn keyboard_reports_a_failed_buffer_release() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +175,7 @@ fn mechrevo_126_zone_profile_preserves_physical_led_ids_when_a_zone_is_missing()
     assert_eq!(written[pos_enter], RgbColor::new(0, 0, 33));
 }
 
+#[cfg(unix)]
 #[test]
 fn compact_keyboard_update_preserves_unmentioned_zone_colors() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,6 +207,7 @@ fn compact_keyboard_update_preserves_unmentioned_zone_colors() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_keyboard_readback_sorts_zones_numerically_and_hydrates_controller() {
     let dir = tempfile::tempdir().unwrap();
@@ -426,7 +432,7 @@ fn keyboard_apply_states_json_and_profile_json_validation() {
                 blue: 100,
             },
             KeyboardBacklightState {
-                brightness: 50,
+                brightness: 0,
                 red: 255,
                 green: 0,
                 blue: 42,
@@ -480,7 +486,7 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
             "ac": {
                 "enabled": true,
                 "brightness_val": 1,
-                "anim": "none",
+                "mode": "Pulse (stays on)",
                 "color_mode": [255, 255, 255]
             }
         }
@@ -503,13 +509,13 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
             "ac": {
                 "enabled": true,
                 "brightness_val": 0,
-                "anim": "none",
+                "mode": "Pulse (stays on)",
                 "color_mode": [255, 255, 255]
             }
         }
     }))
     .expect("configure zero lightbar");
-    assert!(lb.trigger(true));
+    assert!(!lb.trigger(true));
     assert!(
         lb_mock
             .ops()
@@ -558,4 +564,350 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
     .expect("apply partial unclamped state");
     assert_eq!(kbd.current_states()[0].brightness, 50);
     assert_eq!(kbd.current_states()[1].brightness, 50);
+}
+
+#[test]
+fn w16_07_08_10_lightbar_probe_retry_pending_front_off_and_keyboard_changed_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_lighting::{
+        KeyboardCapabilities, LightbarCapabilities, LightbarController, LightingError,
+        LightingTransport, RgbColor,
+    };
+
+    struct FaultyLightbarTransport {
+        fail_has_lid_logo: AtomicBool,
+        fail_front_write: AtomicBool,
+        kbd_color: std::sync::Mutex<RgbColor>,
+        front_brightness_writes: std::sync::Mutex<Vec<u32>>,
+        lid_logo_writes: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl LightingTransport for FaultyLightbarTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+            Ok(Some(200))
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Err(LightingError::Unavailable)
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(vec![*self.kbd_color.lock().unwrap()])
+        }
+        fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+            Err(LightingError::Unavailable)
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(Some(LightbarCapabilities {
+                zones: 4,
+                max_brightness: 255,
+            }))
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front fail".into()));
+            }
+            self.front_brightness_writes
+                .lock()
+                .unwrap()
+                .push(brightness);
+            Ok(())
+        }
+        fn write_lightbar_color(&self, _color: RgbColor) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front color fail".into()));
+            }
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            if self.fail_has_lid_logo.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("transient probe err".into()));
+            }
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            _color: RgbColor,
+            _brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes.lock().unwrap().push(enabled);
+            Ok(())
+        }
+    }
+
+    let tr = Arc::new(FaultyLightbarTransport {
+        fail_has_lid_logo: AtomicBool::new(true),
+        fail_front_write: AtomicBool::new(false),
+        kbd_color: std::sync::Mutex::new(RgbColor::new(100, 100, 100)),
+        front_brightness_writes: std::sync::Mutex::new(Vec::new()),
+        lid_logo_writes: std::sync::Mutex::new(Vec::new()),
+    });
+
+    // W16-07: transient has_lid_logo failure during new()/discover() must be retried on configure().
+    let mut lb = LightbarController::new(Arc::clone(&tr) as _);
+    assert_eq!(lb.status_json()["hasLidLogo"], false);
+    tr.fail_has_lid_logo.store(false, Ordering::SeqCst);
+    lb.configure(&json!({
+        "managed": true,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 200,
+                "mode": "Pulse (stays on)",
+                "color_mode": "Auto"
+            }
+        },
+        "lid_logo": {
+            "enabled": true,
+            "brightness": 255,
+            "color_mode": "Auto"
+        }
+    }))
+    .expect("configure retries has_lid_logo");
+    assert_eq!(lb.status_json()["hasLidLogo"], true);
+    assert_eq!(*tr.lid_logo_writes.lock().unwrap(), vec![true]);
+
+    // W16-10: keyboard_changed must preserve front-bar error even when lid_logo succeeds.
+    *tr.kbd_color.lock().unwrap() = RgbColor::new(200, 50, 10);
+    tr.fail_front_write.store(true, Ordering::SeqCst);
+    lb.keyboard_changed();
+    let st = lb.status_json();
+    assert_eq!(
+        st["ok"], false,
+        "keyboard_changed must retain front-bar ok=false even when lid logo succeeds"
+    );
+    assert!(
+        !st["error"].as_str().unwrap_or("").is_empty(),
+        "keyboard_changed must retain front-bar error even when lid logo succeeds, got {st:?}"
+    );
+
+    // W16-08: managed true -> false with failed front turn-off must retry via apply_current().
+    let err = lb.configure(&json!({
+        "managed": false,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 200,
+                "mode": "Pulse (stays on)",
+                "color_mode": "Auto"
+            }
+        }
+    }));
+    assert!(err.is_err());
+    tr.front_brightness_writes.lock().unwrap().clear();
+    tr.fail_front_write.store(false, Ordering::SeqCst);
+    lb.apply_current().expect("retry pending front off");
+    assert!(
+        tr.front_brightness_writes.lock().unwrap().contains(&0),
+        "apply_current must retry pending front-bar shutdown after failed managed->false"
+    );
+}
+
+#[test]
+fn w16_09_keyboard_restore_hardware_state_uses_current_states_brightness_fallback() {
+    let mock = Arc::new(MockLightingTransport::new());
+    mock.set_keyboard_caps(Some(KeyboardCapabilities {
+        zones: 2,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: vec![0, 1],
+    }));
+    let mut kbd = KeyboardBacklightController::new(Arc::clone(&mock) as _);
+    kbd.init().expect("init");
+    kbd.apply_states(&[
+        KeyboardBacklightState {
+            brightness: 180,
+            red: 10,
+            green: 20,
+            blue: 30,
+        },
+        KeyboardBacklightState {
+            brightness: 180,
+            red: 40,
+            green: 50,
+            blue: 60,
+        },
+    ])
+    .expect("apply initial");
+
+    // Simulate failed zone write on subsequent apply_states so restore_hardware_state runs.
+    mock.clear_ops();
+    mock.set_fail_on_keyboard_zones(true);
+    let err = kbd.apply_states(&[
+        KeyboardBacklightState {
+            brightness: 90,
+            red: 1,
+            green: 2,
+            blue: 3,
+        },
+        KeyboardBacklightState {
+            brightness: 90,
+            red: 4,
+            green: 5,
+            blue: 6,
+        },
+    ]);
+    assert!(err.is_err());
+    assert!(
+        mock.ops()
+            .contains(&LightingOp::WriteKeyboardBrightness(180)),
+        "rollback must restore previous brightness 180, got {:?}",
+        mock.ops()
+    );
+}
+
+#[test]
+fn w17_10_11_12_13_lightbar_probe_errors_rollback_resume_and_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_lighting::LightingTransport;
+
+    struct W17LightbarTransport {
+        fail_detect: AtomicBool,
+        fail_has_lid_logo: AtomicBool,
+        fail_front_write: AtomicBool,
+        front_brightness_writes: std::sync::Mutex<Vec<u32>>,
+        lid_logo_writes: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl LightingTransport for W17LightbarTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, _zones: &[RgbColor]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(vec![RgbColor::new(100, 100, 100)])
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            if self.fail_detect.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("detect fail".into()));
+            }
+            Ok(Some(LightbarCapabilities {
+                zones: 1,
+                max_brightness: 255,
+            }))
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front br fail".into()));
+            }
+            self.front_brightness_writes
+                .lock()
+                .unwrap()
+                .push(brightness);
+            Ok(())
+        }
+        fn write_lightbar_color(&self, _color: RgbColor) -> Result<(), LightingError> {
+            if self.fail_front_write.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("front color fail".into()));
+            }
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            if self.fail_has_lid_logo.load(Ordering::SeqCst) {
+                return Err(LightingError::WriteFailed("lid logo probe fail".into()));
+            }
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            _color: RgbColor,
+            _brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes.lock().unwrap().push(enabled);
+            Ok(())
+        }
+    }
+
+    let tr = Arc::new(W17LightbarTransport {
+        fail_detect: AtomicBool::new(false),
+        fail_has_lid_logo: AtomicBool::new(true),
+        fail_front_write: AtomicBool::new(false),
+        front_brightness_writes: std::sync::Mutex::new(Vec::new()),
+        lid_logo_writes: std::sync::Mutex::new(Vec::new()),
+    });
+
+    // W17-10: managed mode with lid_logo: Some(...) must NOT swallow has_lid_logo() probe failure.
+    let mut lb = LightbarController::new(Arc::clone(&tr) as _);
+    let managed_with_logo = json!({
+        "managed": true,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 180,
+                "mode": "Pulse (stays on)",
+                "color_mode": "Auto"
+            }
+        },
+        "lid_logo": {
+            "enabled": true,
+            "brightness": 255,
+            "color_mode": "Auto"
+        }
+    });
+    assert!(
+        lb.configure(&managed_with_logo).is_err(),
+        "managed configure with lid_logo must fail when has_lid_logo probe fails"
+    );
+    assert_eq!(lb.status_json()["ok"], false);
+
+    // Recover lid logo probe and succeed.
+    tr.fail_has_lid_logo.store(false, Ordering::SeqCst);
+    lb.apply_current()
+        .expect("apply_current recovers after probe");
+    assert_eq!(lb.status_json()["ok"], true);
+    assert_eq!(*tr.lid_logo_writes.lock().unwrap(), vec![true]);
+
+    // W17-11 & W17-12: managed true -> false fails (arms pending_front_off), then failed managed=true
+    // + restore_config_preserving_error(prev) must keep pending_front_off armed for on_resume().
+    tr.fail_front_write.store(true, Ordering::SeqCst);
+    assert!(lb.configure(&json!({ "managed": false })).is_err());
+    let prev_unmanaged = lb.settings().clone();
+    assert!(!prev_unmanaged.managed);
+    assert!(lb.configure(&managed_with_logo).is_err());
+    lb.restore_config_preserving_error(prev_unmanaged);
+
+    // on_resume() with detect failure must fail closed rather than silently succeeding.
+    tr.fail_detect.store(true, Ordering::SeqCst);
+    assert!(lb.on_resume().is_err());
+
+    // Once hardware recovers, on_resume() must flush pending_front_off.
+    tr.fail_detect.store(false, Ordering::SeqCst);
+    tr.fail_front_write.store(false, Ordering::SeqCst);
+    tr.front_brightness_writes.lock().unwrap().clear();
+    lb.on_resume().expect("on_resume flushes pending_front_off");
+    assert!(
+        tr.front_brightness_writes.lock().unwrap().contains(&0),
+        "on_resume must turn off front lightbar when pending_front_off is armed"
+    );
+
+    // W17-13: shutdown() must also turn off front lightbar when pending_front_off is armed.
+    lb.configure(&managed_with_logo).expect("re-enable managed");
+    tr.fail_front_write.store(true, Ordering::SeqCst);
+    assert!(lb.configure(&json!({ "managed": false })).is_err());
+    tr.fail_front_write.store(false, Ordering::SeqCst);
+    tr.front_brightness_writes.lock().unwrap().clear();
+    lb.shutdown().expect("shutdown flushes pending_front_off");
+    assert!(
+        tr.front_brightness_writes.lock().unwrap().contains(&0),
+        "shutdown must turn off front lightbar when pending_front_off is armed"
+    );
 }

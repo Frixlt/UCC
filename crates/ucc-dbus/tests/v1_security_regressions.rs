@@ -30,7 +30,7 @@ fn p0_required_access_level_is_fail_closed_for_unknown_methods() {
         "unknown IPC methods must return None (fail-closed)"
     );
 
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
     // Must be rejected for BOTH unprivileged and privileged callers
     for is_priv in [false, true] {
         let resp = dispatch_json_rpc_authorized(&backend, &unknown_req, is_priv);
@@ -48,7 +48,7 @@ fn p0_required_access_level_is_fail_closed_for_unknown_methods() {
 
 #[test]
 fn p0_turn_off_water_cooler_pump_and_fan_require_manage_hardware() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
 
     for method in ["TurnOffWaterCoolerPump", "TurnOffWaterCoolerFan"] {
         let req = IpcRequest {
@@ -960,7 +960,7 @@ fn p1_profile_requires_manage_hardware_fails_closed_on_malformed_json() {
 
 #[test]
 fn r3_ipc_payload_size_limit_and_error_truncation() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
     let oversized = "x".repeat(ucc_dbus::MAX_IPC_FRAME_BYTES + 1);
 
     for (method, key) in [("GetFanProfile", "name"), ("SetMuxBootMode", "mode")] {

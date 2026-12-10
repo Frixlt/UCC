@@ -1,6 +1,6 @@
 # UCC-Rusted — Единый план миграции (Single Source of Truth)
 
-> **Статус:** Цикл миграции C++ → Rust (`M0`–`M15`, релиз-кандидат **`v1.0.0-rc2`**) и стабилизация **`hardening/v1.0-ga`** (срез `e46bfb7`) **завершены** в коде, упаковке и CI (**10 Rust-крейтов**, **11 доменных модулей** `uccd/src/backend/`, **130 D-Bus методов + 7 сигналов**, **1 196** Rust-тестов + **13** `no_std`-тестов ядра + **27** CTest, **401/401** SPDX `100%`, **8 версионируемых манифестов**, **6** SHA-pinned CI-воркфлоу).
+> **Статус:** Цикл миграции C++ → Rust (`M0`–`M15`, релиз-кандидат **`v1.0.0-rc2`**) и стабилизация **`hardening/v1.0-ga`** (срез `e46bfb7`) **завершены** в коде, упаковке и CI (**10 Rust-крейтов**, **11 доменных модулей** `crates/uccd/src/backend/`, **130 D-Bus методов + 7 сигналов**, **1 196** Rust-тестов + **13** `no_std`-тестов ядра + **27** CTest, **401/401** SPDX `100%`, **8 версионируемых манифестов**, **6** SHA-pinned CI-воркфлоу).
 >
 > **Нормативная иерархия развития `v1.1 → v2.0` (после архитектурного аудита ARB):**
 > - Реестр обязательных требований (`75` требований, `Locked`): [`docs/architecture/REQUIREMENTS_TRACEABILITY.toml`](../architecture/REQUIREMENTS_TRACEABILITY.toml)
@@ -10,12 +10,12 @@
 > - Целевая архитектура и технологические решения: [`docs/architecture/TARGET_ARCHITECTURE.md`](../architecture/TARGET_ARCHITECTURE.md), [`docs/architecture/TECHNOLOGY_DECISIONS.md`](../architecture/TECHNOLOGY_DECISIONS.md)
 > - Операционный мастер-план (`v4.4`, ARB Audit-Aligned): [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md)
 > - Историческая спецификация M16 (`Historical / Superseded where conflicting`): [`docs/architecture/M16_ARCHITECTURE_PLAN_V1_1.md`](../architecture/M16_ARCHITECTURE_PLAN_V1_1.md)
-> - Смежные технические документы: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журналы hardening: [`docs/hardening/`](../hardening/), решения `ADR-01..06`: [`docs/rust/execution/decisions/`](execution/decisions/).
+> - Смежные технические документы: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журналы hardening: [`docs/hardening/`](../hardening/), решения `ADR-01..06`, `ADR-15a`, `ADR-15b`, `ADR-16`: [`docs/rust/execution/decisions/`](execution/decisions/).
 
 ## 1. Текущая архитектура (`v1.0.0-rc2`) и целевой переход (`v1.2 → v2.0`)
 
 - **100% Rust в фоне (0 МБ Qt/KF6/QML/Bluetooth в фоновых процессах):**
-  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **130 D-Bus методов + 7 сигналов**, Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
+  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **135 D-Bus методов + 7 сигналов** (130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification), Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
   - `ucc-cli` — кросс-платформенная CLI-утилита и диагностика.
   - `ucc-desktop-tray` — лёгкий SNI-трей на Rust (без Qt/KDE).
   - `ucc-session-agent` — пользовательский агент сессии (уведомления, Wayland/Hyprland/KDE refresh, `LidDisplayHandler` DPMS).
@@ -33,7 +33,7 @@
 | **M2** | Доменная модель (`ucc-core`, `ucc-config`) | **Done** | Типы, валидация, атомарная `O_NOFOLLOW`-персистентность (`openat`/`renameat`), `platform_paths`, оффлайн-импорт в `0700`/`0600`. |
 | **M3** | D-Bus API (**130 методов, 7 сигналов**) и `ucc-cli` | **Done** | Двойной алиас `com/de.uniwill.uccd`, Polkit `system-bus-name` с rate-limiting, offload-линии, `ucc-cli`. |
 | **M4** | Аппаратный слой (`ucc-hardware`, `ucc-lighting`) | **Done** | `PlatformBackend`, CPU/RAPL, устройства, охлаждение, BLE LCT22002 (`PumpStabilizer`), 126-зонная RGB-клавиатура, Lightbar. |
-| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, декомпозиция `uccd/src/backend/` на **11 доменных модулей**, транзакции профилей с откатом, sleep/resume, wakeup policy. |
+| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, декомпозиция `crates/uccd/src/backend/` на **11 доменных модулей**, транзакции профилей с откатом, sleep/resume, wakeup policy. |
 | **M7** | Телеметрия CPU/GPU и 10-серийная история | **Done (Code/CI)** | Код, единый `NvmlPowerCache`, D3cold-безопасный NVML (`unsafe with_library_path`) и кодек готовы; живая верификация `D3cold` остаётся в аппаратной приёмке (HIL). |
 | **M8** | Расширенная валидация, fuzz/proptest/stress | **Done** | Property/fuzz/stress-сьют интегрирован и проходит в CI. |
 | **M9** | Desktop & Session (`ucc-desktop-tray`, `ucc-session-agent`) | **Done (Code/CI)** | SNI-трей (`HasTemporaryFanCurves`), Wayland/KDE/Hyprland refresh, DPMS, `pidfd`, `ActivateWithToken` готовы; `M9.5` (X11) — **Deferred**. |
@@ -61,7 +61,7 @@
 
 ## 4. План миграции `v1.0 → v1.2 → v2.0` (Strangler Fig + правила аудита ARB)
 
-Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`130 D-Bus методов + 7 сигналов` и `settings.json` v1):
+Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`135 D-Bus методов + 7 сигналов` — 130 базовых `v1.0` + 5 аддитивных M16/уведомлений — и `settings.json` v1):
 
 ### 4.1. Инварианты процесса и запрет усечения требований (`A01-01`, `A01-02`)
 1. **Единый реестр объёма (`REQUIREMENTS_TRACEABILITY.toml`):** все **75 обязательных требований** (`v1.2.0 GA` и `v2.0.0 GA`) зафиксированы в машиночитаемом реестре и привязаны к контрактам `C01–C13` и доказательным гейтам `F01–F20` / `G-PROCESS..G-RELEASE`.
@@ -70,7 +70,7 @@
    - Базовый production workspace сохраняет **MSRV `1.89`** (`edition = "2021"`).
    - **Slint `1.19.1`** требует отдельный package MSRV **`1.95`** (в `ucc-gui` / стенде); **Wasmtime `51` / Cranelift `0.138`** требует отдельный package MSRV **`1.97`** (в изолированном процессе `ucc-extension-host`).
    - Запрет `async-io` ограничивается **привилегированным демоном `uccd`**; в Linux GUI Slint с accessibility (`accesskit_unix → zbus 5.19 → async-io 2.6`) граф проверяется отдельно с сохранением запрета на `wgpu`/GPU-пробуждение в CPU-first артефакте.
-4. **Автоматический гейт согласованности (`K-1`, `A01-03`):** `scripts/check_arch_docs.py` в CI проверяет обязательное наличие всех нормативных документов, замкнутость всех переходов `WriteState`/FSM (необъявленное состояние = fail), отсутствие лазеек усечения scope, целостность `REQUIREMENTS_TRACEABILITY.toml` и точное совпадение живого количества D-Bus методов/сигналов и `8` манифестов.
+4. **Автоматический гейт согласованности (`K-1`, `A01-03`):** `scripts/check_arch_docs.py` в CI проверяет обязательное наличие всех нормативных документов, замкнутость всех переходов `WriteState`/FSM (необъявленное состояние = fail), отсутствие лазеек усечения scope, целостность `REQUIREMENTS_TRACEABILITY.toml` и точное совпадение живого количества D-Bus методов/сигналов и 10 манифестов.
 
 ### 4.2. Пошаговая траектория миграции (нормативный roadmap — [`FINAL_ROADMAP.md`](../architecture/FINAL_ROADMAP.md), `Stage 0 → Stage 7`)
 
@@ -88,5 +88,5 @@
 
 ## 5. Критерии готовности и аварийный откат
 
-- **Контроль качества в CI:** зелёные прогоны `.github/workflows/build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`, `scorecard.yml`, `coverage.yml`, валидатор `scripts/check_arch_docs.py` (`K-1`) и контрактные тесты упаковки (`crates/xtask/tests/packaging_contracts.rs`, `tests/test_contrib_packaging.py`).
+- **Контроль качества в CI:** зелёные прогоны `.github/workflows/build.yml`, `windows-check.yml`, `codeql.yml`, `nix.yml`, `release.yml`, `scorecard.yml`, `coverage.yml`, валидатор `scripts/check_arch_docs.py` (`K-1`) и контрактные тесты упаковки (`crates/xtask/tests/packaging_contracts.rs`, `tests/test_contrib_packaging.py`).
 - **Аварийный откат:** процедура возврата на `tuxedo-drivers`, проверка `ucc-hardware --fan-auto` и восстановление резервных копий `/etc/ucc/` описаны в [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md).

@@ -76,6 +76,10 @@ elif [ -n "${UCC_LDD_OUTPUT_FILE:-}" ]; then
     echo "ERROR: UCC_LDD_OUTPUT_FILE does not exist: $UCC_LDD_OUTPUT_FILE" >&2
     exit 2
   fi
+  if [ ! -r "$UCC_LDD_OUTPUT_FILE" ]; then
+    echo "ERROR: UCC_LDD_OUTPUT_FILE is not readable: $UCC_LDD_OUTPUT_FILE" >&2
+    exit 2
+  fi
   ldd_out="$(<"$UCC_LDD_OUTPUT_FILE")"
 else
   if [ -z "$bin" ]; then
@@ -130,6 +134,8 @@ check_forbidden() {
   fi
 }
 
+check_forbidden "statically linked" '(^|[[:space:]])statically linked([[:space:]]|$)'
+check_forbidden "not a dynamic executable" '(^|[[:space:]])not a dynamic executable([[:space:]]|$)'
 check_forbidden "not found" '(^|[[:space:]])not found([[:space:]]|$)'
 check_forbidden "KF6" '(lib)?KF6[A-Za-z0-9_.-]*'
 check_forbidden "Qt6Qml" 'Qt6Qml'
@@ -139,6 +145,20 @@ check_forbidden "libucc-dbus.so" 'libucc-dbus(-preview)?\.so'
 
 if [ "$violations" -gt 0 ]; then
   echo "ERROR: $violations ldd invariant violation(s) found for $target_label (M12.7 / ADR-01)" >&2
+  exit 1
+fi
+
+has_resolved_lib=0
+resolved_pattern='=>[[:space:]]+/[^[:space:]]+\.so(\.[0-9]+)*([[:space:]]|$)'
+while IFS= read -r line || [ -n "$line" ]; do
+  if [[ "$line" =~ $resolved_pattern ]]; then
+    has_resolved_lib=1
+    break
+  fi
+done <<< "$ldd_out"
+
+if [ "$has_resolved_lib" -eq 0 ]; then
+  echo "ERROR: no resolved dynamic library entries found in ldd output for $target_label" >&2
   exit 1
 fi
 

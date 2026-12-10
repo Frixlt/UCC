@@ -22,7 +22,6 @@
 #include <linux/acpi.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -30,6 +29,7 @@
 #include <linux/minmax.h>
 #include <linux/fs.h>
 #include <linux/hwmon.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
@@ -55,6 +55,11 @@
 #endif
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define UWCC_SYSTEM_WQ system_percpu_wq
+#else
+#define UWCC_SYSTEM_WQ system_wq
+#endif
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 #include <linux/wmi.h>
 #endif
@@ -88,11 +93,31 @@
 #define UWCC_EC_REG_PWM1         0x075BU
 #define UWCC_EC_REG_PWM2         0x075CU
 #define UWCC_EC_PWM_MAX_RAW      200U
-#define UWCC_DEADMAN_MAX_GEN_JUMP	1000000ULL
 
 #define UWCC_EC_MAX_RETRIES     3U
 #define UWCC_HWMON_CACHE_TTL_MS 350U
 #define UWCC_FAN_SEQ_MAX_MS     50U
+
+/*
+ * DSDT TPNV OperationRegion layout (AMI BIOS / Uniwill X6AR55xY) used as a
+ * verified fallback when BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only.
+ */
+#define UWCC_TPNV_OFF_VEND       0x31U
+#define UWCC_TPNV_OFF_DPMF       0x35U
+#define UWCC_TPNV_OFF_SDMF       0x36U
+#define UWCC_TPNV_MIN_LEN        0x37U
+#define UWCC_TPNV_MAX_LEN        0x1000U
+#define UWCC_AMI_SWSMI_PORT      0xB2U
+#define UWCC_AMI_SWSMI_MUX_CMD   0xB8U
+#define UWCC_CF9_RESET_PORT      0x0CF9ULL
+#define UWCC_CF9_RESET_HARD      0x06U
+#define UWCC_CF9_RESET_FULL      0x0EU
+
+enum uwcc_mux_backend_kind {
+	UWCC_MUX_BACKEND_NONE = 0,
+	UWCC_MUX_BACKEND_ACPI_METHODS = 1,
+	UWCC_MUX_BACKEND_DSDT_TPNV = 2,
+};
 
 enum uwcc_hwmon_cache_slot {
 	UWCC_CACHE_TEMP0 = 0,
@@ -129,7 +154,6 @@ struct uwcc_file_ctx;
 
 struct uwcc_deadman_state {
 	struct uwcc_file_ctx *owner_ctx;
-	pid_t owner_tgid;
 	u64 owner_generation;
 	u64 last_seq;
 	u64 restore_epoch;
@@ -139,6 +163,7 @@ struct uwcc_deadman_state {
 	bool armed;
 	bool tripped;
 	bool suspending;
+	bool rebooting;
 	bool shutting_down;
 	bool restore_pending;
 	bool restore_only_if_idle;
@@ -158,14 +183,35 @@ static struct uwcc_fan_rpm_seq uwcc_fan_rpm_seq[2];
 static struct uwcc_hwmon_cache_entry uwcc_hwmon_cache[UWCC_CACHE_COUNT];
 
 static acpi_handle uwcc_acpi_handle;
-static bool uwcc_has_ecrr;
-static bool uwcc_has_ecrw;
-static bool uwcc_has_smrw;
-static bool uwcc_has_pwup;
-static bool uwcc_has_pwbt;
-static bool uwcc_has_pwdb;
+static acpi_handle uwcc_ecrr_handle;
+static acpi_handle uwcc_ecrw_handle;
+static acpi_handle uwcc_smrw_handle;
+static acpi_handle uwcc_pwup_handle;
+static acpi_handle uwcc_pwbt_handle;
+static acpi_handle uwcc_pwdb_handle;
 static acpi_handle uwcc_mux_handle;
-static bool uwcc_has_mux;
+static acpi_handle uwcc_mxds_handle;
+static acpi_handle uwcc_mxdm_handle;
+static enum uwcc_mux_backend_kind uwcc_mux_backend;
+static acpi_handle uwcc_vend_handle;
+static acpi_handle uwcc_dpmf_handle;
+static acpi_handle uwcc_sdmf_handle;
+static acpi_handle uwcc_blsc_handle;
+static phys_addr_t uwcc_tpnv_phys;
+static size_t uwcc_tpnv_len;
+static atomic_t uwcc_mux_cold_reboot_pending = ATOMIC_INIT(0);
+static u32 uwcc_mux_staged_mode; /* Protected by uwcc_ec_lock */
+
+static acpi_handle uwcc_resolve_method_handle(acpi_handle parent, const char *name)
+{
+	acpi_handle h = NULL;
+
+	if (!parent)
+		return NULL;
+	if (ACPI_FAILURE(acpi_get_handle(parent, (acpi_string)name, &h)))
+		return NULL;
+	return h;
+}
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 static bool uwcc_wmi_registered;
 static atomic_t uwcc_wmi_bound = ATOMIC_INIT(0);
@@ -195,7 +241,7 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 	unsigned int attempt;
 	acpi_status status;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle)
 		return -ENODEV;
 
 	arg.type = ACPI_TYPE_INTEGER;
@@ -205,7 +251,7 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 	params.pointer = &arg;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
-		status = acpi_evaluate_integer(uwcc_acpi_handle, "ECRR", &params, &result);
+		status = acpi_evaluate_integer(uwcc_ecrr_handle, NULL, &params, &result);
 		if (ACPI_SUCCESS(status)) {
 			*out_val = (u8)(result & 0xFFU);
 			return 0;
@@ -228,21 +274,26 @@ static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 	       addr == 0x1804U || addr == 0x1809U;
 }
 
-static bool uwcc_ec_reg_is_manual_fan(u16 addr)
+static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 {
-	return addr == 0x0751U || addr == 0x0786U || addr == 0x0787U ||
-	       addr == 0x07C6U || (addr >= 0x0F00U && addr <= 0x0F5FU) ||
+	if (addr == 0x0751U)
+		return (val & 0x40U) != 0U;
+	return addr == 0x0787U || addr == 0x07C6U ||
+	       (addr >= 0x0F00U && addr <= 0x0F5FU) ||
 	       addr == 0x1804U || addr == 0x1809U;
 }
 
 /*
- * Safe auto-fan reset writes (clearing manual/boost bits on 0x0751 or custom
- * curve latch on 0x07C6) remain permitted even when tripped or unclaimed (C03).
+ * Safe auto-fan reset writes (clearing manual/boost bits on 0x0751, resetting
+ * TCC offset 0x0786 to 0x00, or clearing custom curve latch on 0x07C6) remain
+ * permitted even when tripped or unclaimed (C03 / F-14).
  */
 static bool uwcc_ec_write_is_safe_fan_auto(u16 addr, u8 val)
 {
 	if (addr == 0x0751U)
 		return (val & 0xF0U) == 0U;
+	if (addr == 0x0786U)
+		return val == 0U;
 	if (addr == 0x07C6U)
 		return (val & 0x07U) == 0U;
 	return false;
@@ -255,7 +306,7 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	unsigned int attempt;
 	acpi_status status;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrw)
+	if (!uwcc_acpi_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
 
 	args[0].type = ACPI_TYPE_INTEGER;
@@ -267,7 +318,7 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	params.pointer = args;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
-		status = acpi_evaluate_object(uwcc_acpi_handle, "ECRW", &params, NULL);
+		status = acpi_evaluate_object(uwcc_ecrw_handle, NULL, &params, NULL);
 		if (ACPI_SUCCESS(status)) {
 			if (uwcc_ec_reg_affects_fan_cache(addr)) {
 				unsigned int i;
@@ -293,12 +344,13 @@ static bool uwcc_hwmon_cache_try_get(enum uwcc_hwmon_cache_slot slot,
 				     long *val, int *out_ret)
 {
 	struct uwcc_hwmon_cache_entry *entry;
+	ktime_t now = ktime_get_boottime();
 	bool hit = false;
 
 	spin_lock(&uwcc_cache_lock);
 	entry = &uwcc_hwmon_cache[slot];
 	if (entry->valid &&
-	    ktime_before(ktime_get_boottime(),
+	    ktime_before(now,
 			 ktime_add_ms(entry->last_read, UWCC_HWMON_CACHE_TTL_MS))) {
 		*out_ret = entry->err;
 		if (!entry->err)
@@ -314,7 +366,8 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 {
 	struct uwcc_hwmon_cache_entry *entry;
 	enum uwcc_hwmon_cache_slot slot;
-	ktime_t now;
+	ktime_t now = 0;
+	bool have_now = false;
 	long computed = 0;
 	int err = 0;
 
@@ -357,6 +410,7 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 		struct uwcc_fan_rpm_seq *seq = &uwcc_fan_rpm_seq[idx];
 
 		now = ktime_get_boottime();
+		have_now = true;
 		if (seq->stage == 2 &&
 		    raw == seq->hi &&
 		    ktime_before(now, ktime_add_ms(seq->hi_time, UWCC_FAN_SEQ_MAX_MS))) {
@@ -396,11 +450,14 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 		return;
 	}
 
+	if (!have_now)
+		now = ktime_get_boottime();
+
 	spin_lock(&uwcc_cache_lock);
 	entry = &uwcc_hwmon_cache[slot];
 	entry->value = computed;
 	entry->err = err;
-	entry->last_read = ktime_get_boottime();
+	entry->last_read = now;
 	entry->valid = true;
 	spin_unlock(&uwcc_cache_lock);
 }
@@ -450,9 +507,11 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 	return uwcc_ec_write_locked(addr, next);
 }
 
-static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val);
+static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
+					   u16 addr, u8 val);
 
-int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
+int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
+		     u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	int ret;
 
@@ -462,12 +521,10 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (uwcc_ec_reg_is_manual_fan(addr)) {
-		ret = uwcc_deadman_recheck_in_ec_lock(addr, val);
-		if (ret) {
-			mutex_unlock(&uwcc_ec_lock);
-			return ret;
-		}
+	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
+	if (ret) {
+		mutex_unlock(&uwcc_ec_lock);
+		return ret;
 	}
 
 	ret = uwcc_ec_rmw_locked(addr, write_mask, force_clear_mask, val);
@@ -481,15 +538,16 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	int ret1, ret2;
 	unsigned int i;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr || !uwcc_has_ecrw)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
 
 	/*
-	 * Clear 0x07C6 BIT(2) (mask 0x04) and 0x0751 BIT(7)|BIT(6) (mask 0xC0)
-	 * to hand fan control back to EC firmware automatic mode.
+	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 BIT(6) (FAN_MODE_BOOST,
+	 * mask 0x40) via RMW to hand fan control back to EC firmware automatic
+	 * mode without clobbering non-manual performance-mode bits on 0x0751 (F-14).
 	 */
-	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x04U, 0x04U, 0x00U);
-	ret2 = uwcc_ec_rmw_locked(0x0751U, 0xC0U, 0xC0U, 0x00U);
+	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x07U, 0x07U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(0x0751U, 0x40U, 0x40U, 0x00U);
 
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
@@ -500,23 +558,14 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	return ret1 ? ret1 : ret2;
 }
 
-static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
+static int uwcc_acpi_restore_fan_auto(void)
 {
 	int ret;
 
 	mutex_lock(&uwcc_ec_lock);
-	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
-		mutex_unlock(&uwcc_ec_lock);
-		return 0;
-	}
 	ret = uwcc_ec_restore_fan_auto_locked();
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
-}
-
-int uwcc_acpi_restore_fan_auto(void)
-{
-	return uwcc_acpi_restore_fan_auto_common(false);
 }
 
 static unsigned int uwcc_deadman_backoff_ms(u8 step)
@@ -546,7 +595,7 @@ static void uwcc_deadman_schedule_restore_locked(bool only_if_idle, unsigned lon
 	uwcc_deadman.backoff_step = 0;
 	uwcc_deadman.scheduled_deadline = ktime_add_ms(ktime_get_boottime(),
 						       jiffies_to_msecs(delay_jiffies));
-	mod_delayed_work(system_wq, &uwcc_deadman_work, delay_jiffies);
+	mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, delay_jiffies);
 }
 
 static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
@@ -616,7 +665,9 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	if (uwcc_deadman.restore_pending &&
 	    uwcc_deadman.restore_epoch == epoch &&
 	    !uwcc_deadman.shutting_down)
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq
+							 : UWCC_SYSTEM_WQ,
+				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 
@@ -670,8 +721,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
 				atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
 				spin_unlock(&uwcc_deadman_lock);
+				wake_up_all(&uwcc_bounded_restore_wq);
 				return;
 			}
 			if (uwcc_deadman.restore_pending &&
@@ -684,8 +735,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			}
 			uwcc_bounded_restore_active = false;
 			atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
 			spin_unlock(&uwcc_deadman_lock);
+			wake_up_all(&uwcc_bounded_restore_wq);
 			return;
 		}
 		usleep_range(2000, 3000);
@@ -704,8 +755,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
 	atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
 	spin_unlock(&uwcc_deadman_lock);
+	wake_up_all(&uwcc_bounded_restore_wq);
 }
 
 static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
@@ -713,7 +764,7 @@ static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
 /*
  * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
  * offloads the synchronous ACPI EC restore onto `system_wq` and waits at most
- * `max_retries * 10 ms` via `wait_for_completion_timeout()`, ensuring that a
+ * `max_retries * 10 ms` via `wait_event_timeout()`, ensuring that a
  * wedged ACPICA evaluator can never hang a reboot or suspend notifier.
  */
 static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
@@ -745,7 +796,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		spin_unlock(&uwcc_deadman_lock);
 
 		if (queued)
-			queue_work(system_wq, &uwcc_bounded_restore_work);
+			queue_work(UWCC_SYSTEM_WQ, &uwcc_bounded_restore_work);
 
 		now = jiffies;
 		if (time_after_eq(now, deadline)) {
@@ -773,7 +824,8 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
+				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 
@@ -798,19 +850,18 @@ static void uwcc_deadman_rearm_if_armed_locked(void)
 		if (rem_ms < 1)
 			rem_ms = 1;
 		uwcc_deadman.scheduled_deadline = uwcc_deadman.deadline;
-		mod_delayed_work(system_wq, &uwcc_deadman_work,
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 				 msecs_to_jiffies((unsigned long)rem_ms));
 	} else {
 		/* Deadline already elapsed while restore was running -> trip immediately. */
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman.restore_pending = true;
 		uwcc_deadman.restore_only_if_idle = false;
 		uwcc_deadman.backoff_step = 0;
 		uwcc_deadman.restore_epoch++;
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 	}
 }
 
@@ -842,11 +893,10 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			if (rem_ms < 1)
 				rem_ms = 1;
 			uwcc_deadman.scheduled_deadline = uwcc_deadman.deadline;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 					 msecs_to_jiffies((unsigned long)rem_ms));
 		} else {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman.restore_pending = true;
@@ -870,8 +920,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			delay_ms = uwcc_deadman_backoff_ms(uwcc_deadman.backoff_step);
 			if (uwcc_deadman.backoff_step < 3)
 				uwcc_deadman.backoff_step++;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
-					 msecs_to_jiffies(delay_ms));
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
+					 &uwcc_deadman_work, msecs_to_jiffies(delay_ms));
 			rescheduled = true;
 		} else {
 			uwcc_deadman_rearm_if_armed_locked();
@@ -932,7 +982,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
 			uwcc_deadman.backoff_step = 3;
-			mod_delayed_work(system_wq, &uwcc_deadman_work, msecs_to_jiffies(1000U));
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : UWCC_SYSTEM_WQ,
+					 &uwcc_deadman_work, msecs_to_jiffies(1000U));
 			rescheduled = true;
 		} else {
 			uwcc_deadman_rearm_if_armed_locked();
@@ -945,26 +996,29 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 }
 
 /* Re-authorize under uwcc_ec_lock immediately before ACPI EC write (eliminates TOCTOU). */
-static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
+static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
+					   u16 addr, u8 val)
 {
 	ktime_t now;
 	int ret = 0;
 
-	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	now = ktime_get_boottime();
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
-	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
+	} else if (!uwcc_ec_write_is_manual_fan(addr, val) ||
+		   uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
 	} else if (uwcc_deadman.tripped || uwcc_deadman.restore_pending) {
 		ret = -ESTALE;
 	} else if (!uwcc_deadman.armed || uwcc_deadman.owner_generation == 0ULL) {
 		ret = -EPIPE;
-	} else if (uwcc_deadman.owner_tgid != task_tgid_nr(current)) {
+	} else if (uwcc_deadman.owner_ctx != owner_ctx) {
 		ret = -EBUSY;
+	} else if (uwcc_deadman.owner_generation != expected_gen) {
+		ret = -ESTALE;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -974,14 +1028,18 @@ static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
 	return ret;
 }
 
-static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 addr, u8 val)
+static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 addr, u8 val,
+					       u64 *out_owner_gen)
 {
 	ktime_t now;
 	int ret = 0;
 
-	now = ktime_get_boottime();
+	if (out_owner_gen)
+		*out_owner_gen = 0ULL;
+
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	now = ktime_get_boottime();
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
@@ -993,18 +1051,32 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 		ret = -EBUSY;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
 		ret = -ESTALE;
+	} else if (out_owner_gen) {
+		*out_owner_gen = uwcc_deadman.owner_generation;
 	}
 	spin_unlock(&uwcc_deadman_lock);
 	return ret;
 }
 
+static void uwcc_deadman_abort_claim(struct uwcc_file_ctx *ctx, u64 issued_gen)
+{
+	spin_lock(&uwcc_deadman_lock);
+	if (uwcc_deadman.armed && uwcc_deadman.owner_ctx == ctx &&
+	    uwcc_deadman.owner_generation == issued_gen) {
+		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.armed = false;
+		uwcc_deadman.tripped = true;
+		uwcc_deadman_schedule_restore_locked(false, 0);
+	}
+	spin_unlock(&uwcc_deadman_lock);
+}
+
 static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
-					const struct uwcc_heartbeat *hb)
+					struct uwcc_heartbeat *hb)
 {
 	u32 eff_timeout_ms;
 	bool is_claim;
@@ -1029,22 +1101,24 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	}
 
 	is_claim = (hb->flags & UWCC_HB_CLAIM) != 0U;
-	now = ktime_get_boottime();
-	new_deadline = ktime_add_ms(now, eff_timeout_ms);
 
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	now = ktime_get_boottime();
+	new_deadline = ktime_add_ms(now, eff_timeout_ms);
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (is_claim) {
-		if (hb->owner_generation == 0ULL || hb->owner_generation == U64_MAX ||
-		    hb->seq == U64_MAX) {
+		/*
+		 * C03: CLAIM is kernel-issued. Caller MUST pass owner_generation == 0;
+		 * kernel issues a monotonic token bound to ctx and returns it via _IOWR.
+		 */
+		if (hb->owner_generation != 0ULL || hb->seq == U64_MAX) {
 			ret = -EINVAL;
 		} else if (uwcc_deadman.restore_pending) {
 			ret = -EAGAIN;
 		} else if (uwcc_deadman.armed && !uwcc_deadman.tripped) {
 			if (!ktime_before(now, uwcc_deadman.deadline)) {
 				uwcc_deadman.owner_ctx = NULL;
-				uwcc_deadman.owner_tgid = 0;
 				uwcc_deadman.armed = false;
 				uwcc_deadman.tripped = true;
 				uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1053,15 +1127,12 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 				/* Active owner MUST renew via HEARTBEAT, not repeated CLAIM. */
 				ret = -EBUSY;
 			}
-		} else if (hb->owner_generation <= uwcc_deadman.owner_generation) {
-			ret = -ESTALE;
-		} else if ((hb->owner_generation - uwcc_deadman.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP) {
-			/* Prevent single-call generation exhaustion DoS (U64_MAX - 1). */
+		} else if (uwcc_deadman.owner_generation >= (U64_MAX - 1ULL)) {
+			/* Prevent token wraparound / exhaustion. */
 			ret = -EINVAL;
 		} else {
+			uwcc_deadman.owner_generation += 1ULL;
 			uwcc_deadman.owner_ctx = ctx;
-			uwcc_deadman.owner_tgid = task_tgid_nr(current);
-			uwcc_deadman.owner_generation = hb->owner_generation;
 			uwcc_deadman.last_seq = hb->seq;
 			uwcc_deadman.timeout_ms = eff_timeout_ms;
 			uwcc_deadman.deadline = new_deadline;
@@ -1069,7 +1140,8 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			uwcc_deadman.armed = true;
 			uwcc_deadman.tripped = false;
 			uwcc_deadman.backoff_step = 0;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
+			hb->owner_generation = uwcc_deadman.owner_generation;
+			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 					 msecs_to_jiffies(eff_timeout_ms));
 		}
 	} else {
@@ -1078,16 +1150,16 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 		} else if (!uwcc_deadman.armed) {
 			ret = -EPIPE;
 		} else if (uwcc_deadman.owner_ctx != ctx ||
+			   hb->owner_generation == 0ULL ||
 			   hb->owner_generation != uwcc_deadman.owner_generation) {
 			ret = -ESTALE;
 		} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman_schedule_restore_locked(false, 0);
 			ret = -ESTALE;
-		} else if (hb->seq <= uwcc_deadman.last_seq) {
+		} else if (hb->seq == U64_MAX || hb->seq <= uwcc_deadman.last_seq) {
 			ret = -EINVAL;
 		} else {
 			uwcc_deadman.last_seq = hb->seq;
@@ -1096,7 +1168,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			/* Only re-arm timer eagerly if deadline shortened; work_fn lazily reschedules otherwise. */
 			if (ktime_before(new_deadline, uwcc_deadman.scheduled_deadline)) {
 				uwcc_deadman.scheduled_deadline = new_deadline;
-				mod_delayed_work(system_wq, &uwcc_deadman_work,
+				mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work,
 						 msecs_to_jiffies(eff_timeout_ms));
 			}
 		}
@@ -1121,7 +1193,7 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !uwcc_has_smrw) {
+	if (!uwcc_acpi_handle || !uwcc_smrw_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1147,16 +1219,28 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	params.pointer = &arg;
 
 	for (pos = 0; pos < len; ) {
-		struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+		union {
+			union acpi_object obj;
+			u8 raw[sizeof(union acpi_object) + UWCC_SMRW_MAX_LEN];
+		} resp_buf;
+		struct acpi_buffer output = { sizeof(resp_buf), &resp_buf };
+		bool allocated = false;
 		union acpi_object *obj;
 		acpi_status status;
 		u16 cur_off = offset + pos;
 
 		uwcc_smrw_req_buf[1] = (u8)cur_off;
 
-		status = acpi_evaluate_object(uwcc_acpi_handle, "SMRW", &params, &output);
+		status = acpi_evaluate_object(uwcc_smrw_handle, NULL, &params, &output);
+		if (status == AE_BUFFER_OVERFLOW) {
+			output.length = ACPI_ALLOCATE_BUFFER;
+			output.pointer = NULL;
+			allocated = true;
+			status = acpi_evaluate_object(uwcc_smrw_handle, NULL, &params, &output);
+		}
 		if (ACPI_FAILURE(status) || !output.pointer) {
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			ret = -EIO;
 			break;
 		}
@@ -1167,22 +1251,26 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 			size_t chunk = min_t(size_t, 4U, (size_t)(len - pos));
 
 			memcpy(out_buf + pos, &dword, chunk);
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			pos += (u16)chunk;
 		} else if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.pointer) {
 			size_t copy_len = min_t(size_t, (size_t)(len - pos),
 						(size_t)obj->buffer.length);
 
 			if (copy_len == 0) {
-				kfree(output.pointer);
+				if (allocated)
+					kfree(output.pointer);
 				ret = -EPROTO;
 				break;
 			}
 			memcpy(out_buf + pos, obj->buffer.pointer, copy_len);
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			pos += (u16)copy_len;
 		} else {
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			ret = -EPROTO;
 			break;
 		}
@@ -1209,7 +1297,7 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !uwcc_has_pwup) {
+	if (!uwcc_acpi_handle || !uwcc_pwup_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1221,7 +1309,7 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_object(uwcc_acpi_handle, "PWUP", &params, NULL);
+	status = acpi_evaluate_object(uwcc_pwup_handle, NULL, &params, NULL);
 	if (ACPI_FAILURE(status))
 		ret = -EIO;
 
@@ -1233,21 +1321,18 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 {
 	union acpi_object arg;
 	struct acpi_object_list params;
-	const char *method;
-	const bool *has_method;
+	const acpi_handle *method_handle;
 	acpi_status status;
 	int ret = 0;
 
 	if (op == UWCC_GPU_POWER_OP_BASE_TGP) {
 		if (value > UWCC_PWBT_MAX_WATTS)
 			return -EINVAL;
-		method = "PWBT";
-		has_method = &uwcc_has_pwbt;
+		method_handle = &uwcc_pwbt_handle;
 	} else if (op == UWCC_GPU_POWER_OP_DYNAMIC_BOOST) {
 		if (value > UWCC_PWDB_MAX_WATTS)
 			return -EINVAL;
-		method = "PWDB";
-		has_method = &uwcc_has_pwdb;
+		method_handle = &uwcc_pwdb_handle;
 	} else {
 		return -EINVAL;
 	}
@@ -1255,7 +1340,7 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !*has_method) {
+	if (!uwcc_acpi_handle || !*method_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1265,7 +1350,7 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_object(uwcc_acpi_handle, (char *)method, &params, NULL);
+	status = acpi_evaluate_object(*method_handle, NULL, &params, NULL);
 	if (ACPI_FAILURE(status))
 		ret = -EIO;
 
@@ -1273,13 +1358,75 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	return ret;
 }
 
-int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
+static int uwcc_acpi_mux_get_locked(u32 *out_active_gpu, u32 *out_boot_mode)
 {
 	union acpi_object arg;
 	struct acpi_object_list params;
 	unsigned long long active_val = 0;
 	unsigned long long mode_val = 0;
+	unsigned long long blsc_val = 0;
 	acpi_status status;
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_ACPI_METHODS) {
+		if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle)
+			return -ENODEV;
+
+		arg.type = ACPI_TYPE_INTEGER;
+		arg.integer.value = 0ULL;
+		params.count = 1;
+		params.pointer = &arg;
+
+		if (out_active_gpu) {
+			status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
+			if (ACPI_FAILURE(status))
+				return -EIO;
+			*out_active_gpu = (u32)(active_val & 0x0FU);
+		}
+
+		if (out_boot_mode) {
+			status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
+			if (ACPI_FAILURE(status))
+				return -EIO;
+			*out_boot_mode = (u32)(mode_val & 0x07U);
+		}
+
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_DSDT_TPNV) {
+		if (!uwcc_dpmf_handle)
+			return -ENODEV;
+
+		status = acpi_evaluate_integer(uwcc_dpmf_handle, NULL, NULL, &mode_val);
+		if (ACPI_FAILURE(status))
+			return -EIO;
+
+		{
+			u32 mode = (u32)(mode_val & 0x07U);
+
+			if (out_boot_mode)
+				*out_boot_mode = mode;
+			if (out_active_gpu) {
+				if (mode == UWCC_MUX_MODE_DGPU_ONLY)
+					*out_active_gpu = UWCC_MUX_ACTIVE_DGPU;
+				else if (mode == UWCC_MUX_MODE_IGPU_ONLY)
+					*out_active_gpu = UWCC_MUX_ACTIVE_IGPU;
+				else if (uwcc_blsc_handle &&
+					 ACPI_SUCCESS(acpi_evaluate_integer(uwcc_blsc_handle, NULL, NULL, &blsc_val)))
+					*out_active_gpu = blsc_val ? UWCC_MUX_ACTIVE_DGPU : UWCC_MUX_ACTIVE_IGPU;
+				else
+					*out_active_gpu = UWCC_MUX_ACTIVE_UNKNOWN;
+			}
+		}
+		return 0;
+	}
+
+	return -ENODEV;
+}
+
+int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
+{
+	int ret;
 
 	if (!out_active_gpu || !out_boot_mode)
 		return -EINVAL;
@@ -1287,33 +1434,9 @@ int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_has_mux) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -ENODEV;
-	}
-
-	arg.type = ACPI_TYPE_INTEGER;
-	arg.integer.value = 0ULL;
-	params.count = 1;
-	params.pointer = &arg;
-
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDS", &params, &active_val);
-	if (ACPI_FAILURE(status)) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
-	}
-
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDM", &params, &mode_val);
-	if (ACPI_FAILURE(status)) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
-	}
-
-	*out_active_gpu = (u32)(active_val & 0x0FU);
-	*out_boot_mode = (u32)(mode_val & 0x07U);
-
+	ret = uwcc_acpi_mux_get_locked(out_active_gpu, out_boot_mode);
 	mutex_unlock(&uwcc_ec_lock);
-	return 0;
+	return ret;
 }
 
 int uwcc_acpi_mux_set(u32 boot_mode)
@@ -1321,6 +1444,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	union acpi_object arg;
 	struct acpi_object_list params;
 	unsigned long long result = 0;
+	u32 prev_mode = UWCC_MUX_MODE_UNKNOWN;
 	acpi_status status;
 
 	if (boot_mode < UWCC_MUX_MODE_IGPU_ONLY || boot_mode > UWCC_MUX_MODE_DYNAMIC)
@@ -1329,32 +1453,125 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_has_mux) {
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_NONE) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
 
 	/*
-	 * Call MXDM(boot_mode) to persist the BIOS MUX mode via SMI 0xB8 for next reboot.
-	 * Never invokes live MXDS GPIO switching to avoid blank-screen/display-link races.
+	 * AMI SW SMI 0xB8 (both via SSDT MXDM and direct DSDT TPNV fallback) toggles
+	 * TpvSetup[0] (pending-change flag) back to 0 if invoked a second time with the
+	 * already-staged mode in the same boot, cancelling the pending MUX switch.
+	 * Guard both backends idempotently so repeated calls with the same target are
+	 * safe no-ops and preserve the armed transition and cold-reboot flag.
 	 */
-	arg.type = ACPI_TYPE_INTEGER;
-	arg.integer.value = (u64)(boot_mode & 0x07U);
-	params.count = 1;
-	params.pointer = &arg;
-
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDM", &params, &result);
-	if (ACPI_FAILURE(status)) {
+	if (uwcc_mux_staged_mode == boot_mode) {
 		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
+		return 0;
 	}
-	if (result == 0ULL) {
+
+	(void)uwcc_acpi_mux_get_locked(NULL, &prev_mode);
+	if (uwcc_mux_staged_mode == UWCC_MUX_MODE_UNKNOWN && prev_mode == boot_mode) {
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_ACPI_METHODS) {
+		if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENODEV;
+		}
+
+		/*
+		 * Call MXDM(boot_mode) to persist the BIOS MUX mode via SMI 0xB8 for next reboot.
+		 * Never invokes live MXDS GPIO switching to avoid blank-screen/display-link races.
+		 */
+		arg.type = ACPI_TYPE_INTEGER;
+		arg.integer.value = (u64)(boot_mode & 0x07U);
+		params.count = 1;
+		params.pointer = &arg;
+
+		status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &result);
+		if (ACPI_FAILURE(status)) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+		if (result == 0ULL) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EOPNOTSUPP;
+		}
+
+		uwcc_mux_staged_mode = boot_mode;
+		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
+
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_DSDT_TPNV) {
+#ifdef CONFIG_X86
+		unsigned long long vend_val = 0;
+		unsigned long long dpmf_val = 0;
+		unsigned long long sdmf_after = 0;
+		void __iomem *tpnv;
+		u16 mem_vend;
+		u8 mem_dpmf;
+
+		if (!uwcc_vend_handle || !uwcc_dpmf_handle || !uwcc_sdmf_handle ||
+		    !uwcc_tpnv_phys || uwcc_tpnv_len < UWCC_TPNV_MIN_LEN) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENODEV;
+		}
+
+		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_vend_handle, NULL, NULL, &vend_val)) ||
+		    ACPI_FAILURE(acpi_evaluate_integer(uwcc_dpmf_handle, NULL, NULL, &dpmf_val))) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+
+		tpnv = acpi_os_map_iomem(uwcc_tpnv_phys, uwcc_tpnv_len);
+		if (!tpnv) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENOMEM;
+		}
+
+		mem_vend = (u16)readb(tpnv + UWCC_TPNV_OFF_VEND) |
+			   ((u16)readb(tpnv + UWCC_TPNV_OFF_VEND + 1) << 8);
+		mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
+		if (mem_vend != (u16)(vend_val & 0xFFFFU) ||
+		    mem_dpmf != (u8)(dpmf_val & 0xFFU)) {
+			acpi_os_unmap_iomem(tpnv, uwcc_tpnv_len);
+			mutex_unlock(&uwcc_ec_lock);
+			pr_warn("uwcc_rs: DSDT TPNV layout mismatch before SDMF write\n");
+			return -EIO;
+		}
+
+		writeb((u8)(boot_mode & 0x07U), tpnv + UWCC_TPNV_OFF_SDMF);
+		wmb();
+		acpi_os_unmap_iomem(tpnv, uwcc_tpnv_len);
+
+		/* Mirror vendor SSDT25 MXDM(): persist SDMF via AMI SW SMI 0xB8 on port 0xB2. */
+		outb((u8)UWCC_AMI_SWSMI_MUX_CMD, UWCC_AMI_SWSMI_PORT);
+
+		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_sdmf_handle, NULL, NULL, &sdmf_after)) ||
+		    (u32)(sdmf_after & 0x07U) != (boot_mode & 0x07U)) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+
+		uwcc_mux_staged_mode = boot_mode;
+		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
+
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+#else
 		mutex_unlock(&uwcc_ec_lock);
 		return -EOPNOTSUPP;
+#endif
 	}
 
 	mutex_unlock(&uwcc_ec_lock);
-	return 0;
+	return -ENODEV;
 }
 
 /* --------------------------------------------------------------------------
@@ -1464,7 +1681,6 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.owner_ctx == ctx) {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman.restore_pending = true;
@@ -1531,16 +1747,19 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		struct uwcc_file_ctx *ctx = filp->private_data;
 		struct uwcc_ec_reg reg;
 		bool sys_admin;
+		u64 expected_gen = 0ULL;
 
 		if (!writable)
 			return -EPERM;
 		sys_admin = capable(CAP_SYS_ADMIN);
 		if (!sys_admin)
 			return -EPERM;
+
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		if (uwcc_ec_reg_is_manual_fan(reg.addr)) {
-			ret = uwcc_deadman_check_manual_fan_write(ctx, reg.addr, reg.val);
+		if (uwcc_ec_write_is_manual_fan(reg.addr, reg.val)) {
+			ret = uwcc_deadman_check_manual_fan_write(ctx, reg.addr, reg.val,
+								  &expected_gen);
 			if (ret)
 				return ret;
 		}
@@ -1549,14 +1768,15 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		 * concurrent ioctl() calls on the same fd cannot race on fan_touched
 		 * rollback, and uwcc_fan_writers is already > 0 before the EC write.
 		 */
-		if (ctx && uwcc_ec_reg_is_manual_fan(reg.addr) &&
+		if (ctx && uwcc_ec_write_is_manual_fan(reg.addr, reg.val) &&
 		    !uwcc_ec_write_is_safe_fan_auto(reg.addr, reg.val) &&
 		    atomic_read_acquire(&ctx->fan_touched) == 0) {
 			if (mutex_lock_interruptible(&ctx->fan_lock))
 				return -ERESTARTSYS;
 			if (atomic_read(&ctx->fan_touched) == 0) {
 				atomic_inc(&uwcc_fan_writers);
-				ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+				ret = uwcc_rs_ioctl_ec_write(ctx, expected_gen, &reg,
+							     writable, sys_admin);
 				if (ret == 0) {
 					atomic_set_release(&ctx->fan_touched, 1);
 				} else if (atomic_dec_and_test(&uwcc_fan_writers)) {
@@ -1571,7 +1791,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 					    ret != -EPIPE && ret != -ERESTARTSYS) {
 						spin_lock(&uwcc_deadman_lock);
 						should_restore = !uwcc_deadman.armed &&
-								 !uwcc_deadman.suspending &&
+								 !uwcc_deadman.suspending && !uwcc_deadman.rebooting &&
 								 !uwcc_deadman.shutting_down;
 						spin_unlock(&uwcc_deadman_lock);
 					}
@@ -1583,7 +1803,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			}
 			mutex_unlock(&ctx->fan_lock);
 		}
-		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+		return uwcc_rs_ioctl_ec_write(ctx, expected_gen, &reg, writable, sys_admin);
 	}
 
 	case UWCC_IOC_SMRW: {
@@ -1661,7 +1881,14 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&hb, argp, sizeof(hb)))
 			return -EFAULT;
-		return uwcc_deadman_ioctl_heartbeat(ctx, &hb);
+		ret = uwcc_deadman_ioctl_heartbeat(ctx, &hb);
+		if (ret)
+			return ret;
+		if ((hb.flags & UWCC_HB_CLAIM) != 0U && copy_to_user(argp, &hb, sizeof(hb))) {
+			uwcc_deadman_abort_claim(ctx, hb.owner_generation);
+			return -EFAULT;
+		}
+		return 0;
 	}
 
 	default:
@@ -1700,7 +1927,8 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 				return -EFAULT;
 			}
 
-			if (cur_seq < next_seq)
+			if ((u64)(next_seq - cur_seq) > 0ULL &&
+			    (u64)(next_seq - cur_seq) <= (1ULL << 63))
 				atomic64_set(&ctx->read_seq, (s64)next_seq);
 
 			mutex_unlock(&ctx->read_lock);
@@ -1714,8 +1942,10 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 
 		mutex_unlock(&ctx->read_lock);
 
-		if (peek_ret < 0)
+		if (peek_ret == -1)
 			return 0;
+		if (peek_ret < -1)
+			return peek_ret;
 
 		if (filp->f_flags & O_NONBLOCK)
 			return -EAGAIN;
@@ -1950,17 +2180,21 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		break;
 	}
 
-	spin_lock(&uwcc_cache_lock);
-	entry = &uwcc_hwmon_cache[slot];
 	if (!ret || ret == -ENODATA) {
+		ktime_t now = ktime_get_boottime();
+
+		spin_lock(&uwcc_cache_lock);
+		entry = &uwcc_hwmon_cache[slot];
 		entry->value = computed;
 		entry->err = ret;
-		entry->last_read = ktime_get_boottime();
+		entry->last_read = now;
 		entry->valid = true;
+		spin_unlock(&uwcc_cache_lock);
 	} else {
-		entry->valid = false;
+		spin_lock(&uwcc_cache_lock);
+		uwcc_hwmon_cache[slot].valid = false;
+		spin_unlock(&uwcc_cache_lock);
 	}
-	spin_unlock(&uwcc_cache_lock);
 
 	if (!ret)
 		*val = computed;
@@ -2026,7 +2260,7 @@ int uwcc_hwmon_register(void)
 	if (uwcc_hwmon_dev)
 		return 0;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle)
 		return -ENODEV;
 
 	adev = acpi_get_acpi_dev(uwcc_acpi_handle);
@@ -2100,7 +2334,6 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
@@ -2149,14 +2382,13 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 	case SYS_HALT:
 	case SYS_POWER_OFF:
 		/*
-		 * Close CLAIM/HEARTBEAT admission via `suspending = true` while keeping
-		 * `shutting_down = false` until `uwcc_acpi_exit()` so deferred restore
-		 * retries are NOT suppressed if `uwcc_ec_lock` is momentarily contended.
+		 * Close CLAIM/HEARTBEAT admission via `rebooting = true` without setting
+		 * `suspending = true` so deferred restore retries stay on `system_wq`
+		 * (not `system_freezable_wq`) and are not suppressed during reboot.
 		 */
 		spin_lock(&uwcc_deadman_lock);
-		uwcc_deadman.suspending = true;
+		uwcc_deadman.rebooting = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
@@ -2169,6 +2401,21 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 
 		cancel_delayed_work(&uwcc_deadman_work);
 		uwcc_deadman_trigger_restore_bounded(5);
+
+		if (action == SYS_RESTART && atomic_read(&uwcc_mux_cold_reboot_pending)) {
+			reboot_mode = REBOOT_COLD;
+#ifdef CONFIG_X86
+			if (acpi_gbl_FADT.reset_register.space_id == ACPI_ADR_SPACE_SYSTEM_IO &&
+			    acpi_gbl_FADT.reset_register.address == UWCC_CF9_RESET_PORT &&
+			    acpi_gbl_FADT.reset_value == UWCC_CF9_RESET_HARD) {
+				acpi_gbl_FADT.reset_value = UWCC_CF9_RESET_FULL;
+				pr_info("uwcc_rs: upgraded ACPI FADT CF9 reset_value 0x06 -> 0x0e (FULL_RST) for pending Display MUX change\n");
+			} else
+#endif
+			{
+				pr_info("uwcc_rs: forcing REBOOT_COLD for pending Display MUX boot mode transition\n");
+			}
+		}
 		break;
 	default:
 		break;
@@ -2210,47 +2457,132 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = found;
-	uwcc_has_ecrr = acpi_has_method(found, "ECRR");
-	uwcc_has_ecrw = acpi_has_method(found, "ECRW");
-	uwcc_has_smrw = acpi_has_method(found, "SMRW");
-	uwcc_has_pwup = acpi_has_method(found, "PWUP");
-	uwcc_has_pwbt = acpi_has_method(found, "PWBT");
-	uwcc_has_pwdb = acpi_has_method(found, "PWDB");
+	uwcc_ecrr_handle = uwcc_resolve_method_handle(found, "ECRR");
+	uwcc_ecrw_handle = uwcc_resolve_method_handle(found, "ECRW");
+	uwcc_smrw_handle = uwcc_resolve_method_handle(found, "SMRW");
+	uwcc_pwup_handle = uwcc_resolve_method_handle(found, "PWUP");
+	uwcc_pwbt_handle = uwcc_resolve_method_handle(found, "PWBT");
+	uwcc_pwdb_handle = uwcc_resolve_method_handle(found, "PWDB");
 
-	if (!uwcc_has_ecrr) {
+	if (!uwcc_ecrr_handle) {
 		uwcc_acpi_handle = NULL;
+		uwcc_ecrw_handle = NULL;
+		uwcc_smrw_handle = NULL;
+		uwcc_pwup_handle = NULL;
+		uwcc_pwbt_handle = NULL;
+		uwcc_pwdb_handle = NULL;
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
 
-	flags |= UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN;
-	if (uwcc_has_smrw)
+	/* C03: advertise UWCC_FLAG_HAS_DEADMAN_TOKEN (not legacy UWCC_FLAG_HAS_DEADMAN) so stale clients fail closed. */
+	flags |= UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN;
+	if (uwcc_smrw_handle)
 		flags |= UWCC_FLAG_HAS_SMRW;
-	if (uwcc_has_pwup)
+	if (uwcc_pwup_handle)
 		flags |= UWCC_FLAG_HAS_PWUP;
-	if (uwcc_has_pwbt)
+	if (uwcc_pwbt_handle)
 		flags |= UWCC_FLAG_HAS_PWBT;
-	if (uwcc_has_pwdb)
+	if (uwcc_pwdb_handle)
 		flags |= UWCC_FLAG_HAS_PWDB;
-	if (uwcc_has_pwbt || uwcc_has_pwdb)
+	if (uwcc_pwbt_handle || uwcc_pwdb_handle)
 		flags |= UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
 
 	/* Discover NVIDIA DDS / Parade PS8461E MUX device (MXDS + MXDM) */
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
-	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle)) &&
-	    acpi_has_method(uwcc_mux_handle, "MXDS") &&
-	    acpi_has_method(uwcc_mux_handle, "MXDM")) {
-		uwcc_has_mux = true;
-	} else {
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
+	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle))) {
+		uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
+		uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
+	}
+	if (!uwcc_mxds_handle || !uwcc_mxdm_handle) {
 		uwcc_mux_handle = NULL;
+		uwcc_mxds_handle = NULL;
+		uwcc_mxdm_handle = NULL;
 		acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, 8,
 				    uwcc_find_mux_cb, NULL, &uwcc_mux_handle, NULL);
-		if (uwcc_mux_handle)
-			uwcc_has_mux = true;
+		if (uwcc_mux_handle) {
+			uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
+			uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
+			if (!uwcc_mxds_handle || !uwcc_mxdm_handle) {
+				uwcc_mux_handle = NULL;
+				uwcc_mxds_handle = NULL;
+				uwcc_mxdm_handle = NULL;
+			}
+		}
 	}
-	if (uwcc_has_mux)
+	if (uwcc_mux_handle && uwcc_mxds_handle && uwcc_mxdm_handle) {
+		uwcc_mux_backend = UWCC_MUX_BACKEND_ACPI_METHODS;
 		flags |= UWCC_FLAG_HAS_MUX;
+	} else {
+#ifdef CONFIG_X86
+		/*
+		 * Fallback when AMI BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only:
+		 * validate root DSDT TPNV (\TPNB, \TPNL, \VEND, \DPMF, \SDMF, \SSMP).
+		 */
+		acpi_handle h_tpnb = NULL, h_tpnl = NULL, h_ssmp = NULL;
+		acpi_handle h_vend = NULL, h_dpmf = NULL, h_sdmf = NULL, h_blsc = NULL;
+		unsigned long long tpnb = 0, tpnl = 0, vend = 0, dpmf = 0, sdmf = 0;
+
+		if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNL", &h_tpnl)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\VEND", &h_vend)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\DPMF", &h_dpmf)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SDMF", &h_sdmf)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SSMP", &h_ssmp)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnb, NULL, NULL, &tpnb)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnl, NULL, NULL, &tpnl)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_vend, NULL, NULL, &vend)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_dpmf, NULL, NULL, &dpmf)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_sdmf, NULL, NULL, &sdmf)) &&
+		    tpnb != 0ULL && tpnl >= UWCC_TPNV_MIN_LEN && tpnl <= UWCC_TPNV_MAX_LEN &&
+		    tpnb <= (u64)PHYS_ADDR_MAX && tpnb <= (u64)PHYS_ADDR_MAX - tpnl &&
+		    dpmf >= UWCC_MUX_MODE_IGPU_ONLY && dpmf <= UWCC_MUX_MODE_DYNAMIC &&
+		    sdmf <= 0xFFULL) {
+			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);
+
+			if (tpnv) {
+				u16 mem_vend = (u16)readb(tpnv + UWCC_TPNV_OFF_VEND) |
+					       ((u16)readb(tpnv + UWCC_TPNV_OFF_VEND + 1) << 8);
+				u8 mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
+				u8 mem_sdmf = readb(tpnv + UWCC_TPNV_OFF_SDMF);
+
+				acpi_os_unmap_iomem(tpnv, (size_t)tpnl);
+				if (mem_vend == (u16)(vend & 0xFFFFU) &&
+				    mem_dpmf == (u8)(dpmf & 0xFFU) &&
+				    mem_sdmf == (u8)(sdmf & 0xFFU)) {
+					(void)acpi_get_handle(NULL, "\\_SB.PC00.LPCB.EC0.BLSC", &h_blsc);
+					uwcc_mux_backend = UWCC_MUX_BACKEND_DSDT_TPNV;
+					uwcc_vend_handle = h_vend;
+					uwcc_dpmf_handle = h_dpmf;
+					uwcc_sdmf_handle = h_sdmf;
+					uwcc_blsc_handle = h_blsc;
+					uwcc_tpnv_phys = (phys_addr_t)tpnb;
+					uwcc_tpnv_len = (size_t)tpnl;
+					if (sdmf >= UWCC_MUX_MODE_IGPU_ONLY &&
+					    sdmf <= UWCC_MUX_MODE_DYNAMIC &&
+					    sdmf != dpmf) {
+						uwcc_mux_staged_mode = (u32)sdmf;
+						atomic_set(&uwcc_mux_cold_reboot_pending, 1);
+					}
+					flags |= UWCC_FLAG_HAS_MUX;
+					pr_info("uwcc_rs: using DSDT TPNV fallback for Display MUX (dpmf=%llu, sdmf=%llu)\n",
+						dpmf, sdmf);
+				}
+			}
+		}
+#endif
+	}
 
 	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0)
 		out_caps->project_id = proj;
@@ -2310,14 +2642,24 @@ err_unwind:
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = NULL;
-	uwcc_has_ecrr = false;
-	uwcc_has_ecrw = false;
-	uwcc_has_smrw = false;
-	uwcc_has_pwup = false;
-	uwcc_has_pwbt = false;
-	uwcc_has_pwdb = false;
+	uwcc_ecrr_handle = NULL;
+	uwcc_ecrw_handle = NULL;
+	uwcc_smrw_handle = NULL;
+	uwcc_pwup_handle = NULL;
+	uwcc_pwbt_handle = NULL;
+	uwcc_pwdb_handle = NULL;
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
 }
@@ -2349,7 +2691,6 @@ void uwcc_acpi_exit(void)
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.shutting_down = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman.restore_pending = false;
@@ -2359,6 +2700,9 @@ void uwcc_acpi_exit(void)
 	}
 	cancel_delayed_work_sync(&uwcc_deadman_work);
 	cancel_work_sync(&uwcc_bounded_restore_work);
+	spin_lock(&uwcc_deadman_lock);
+	uwcc_bounded_restore_active = false;
+	spin_unlock(&uwcc_deadman_lock);
 
 	ret = uwcc_acpi_restore_fan_auto();
 	if (ret && ret != -ENODEV)
@@ -2370,14 +2714,24 @@ void uwcc_acpi_exit(void)
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = NULL;
-	uwcc_has_ecrr = false;
-	uwcc_has_ecrw = false;
-	uwcc_has_smrw = false;
-	uwcc_has_pwup = false;
-	uwcc_has_pwbt = false;
-	uwcc_has_pwdb = false;
+	uwcc_ecrr_handle = NULL;
+	uwcc_ecrw_handle = NULL;
+	uwcc_smrw_handle = NULL;
+	uwcc_pwup_handle = NULL;
+	uwcc_pwbt_handle = NULL;
+	uwcc_pwdb_handle = NULL;
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
 	mutex_unlock(&uwcc_ec_lock);
 
 	atomic_set(&uwcc_fan_writers, 0);

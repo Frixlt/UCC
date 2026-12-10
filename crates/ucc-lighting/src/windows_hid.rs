@@ -356,6 +356,7 @@ impl From<&WinHidDeviceRecord> for CachedHidMeta {
 /// Windows USB HID [`HidDeviceTransport`] backed by [`WinHidSysApi`].
 pub struct WindowsHidTransport {
     sys: Arc<dyn WinHidSysApi>,
+    enumerate_lock: Mutex<()>,
     device_cache: Mutex<BTreeMap<String, CachedHidMeta>>,
 }
 
@@ -363,11 +364,30 @@ impl WindowsHidTransport {
     pub fn new(sys: Arc<dyn WinHidSysApi>) -> Self {
         Self {
             sys,
+            enumerate_lock: Mutex::new(()),
             device_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn refresh_cache(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+    fn lookup_cached_field<T: Copy>(
+        cache: &BTreeMap<String, CachedHidMeta>,
+        path: &str,
+        extract: &impl Fn(CachedHidMeta) -> T,
+    ) -> Option<T> {
+        cache
+            .get(path)
+            .or_else(|| {
+                if path.bytes().any(|b| b.is_ascii_uppercase()) {
+                    cache.get(&path.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .copied()
+            .map(extract)
+    }
+
+    fn refresh_cache_locked(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
         let mut records = self.sys.enumerate_hid_devices()?;
         let mut cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
@@ -376,6 +396,14 @@ impl WindowsHidTransport {
             cache.insert(rec.path.clone(), CachedHidMeta::from(&*rec));
         }
         Ok(records)
+    }
+
+    fn refresh_cache(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+        let _enum_guard = self
+            .enumerate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache_locked()
     }
 
     fn invalidate_cache(&self) {
@@ -390,23 +418,23 @@ impl WindowsHidTransport {
         path: &str,
         extract: impl Fn(CachedHidMeta) -> T,
     ) -> Result<T, LightingError> {
-        if let Some(val) = {
+        {
             let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .get(path)
-                .or_else(|| {
-                    if path.bytes().any(|b| b.is_ascii_uppercase()) {
-                        cache.get(&path.to_ascii_lowercase())
-                    } else {
-                        None
-                    }
-                })
-                .copied()
-                .map(&extract)
-        } {
-            return Ok(val);
+            if let Some(val) = Self::lookup_cached_field(&cache, path, &extract) {
+                return Ok(val);
+            }
         }
-        let records = self.refresh_cache()?;
+        let _enum_guard = self
+            .enumerate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = Self::lookup_cached_field(&cache, path, &extract) {
+                return Ok(val);
+            }
+        }
+        let records = self.refresh_cache_locked()?;
         records
             .iter()
             .find(|r| r.path.eq_ignore_ascii_case(path))
@@ -464,11 +492,16 @@ impl HidDeviceTransport for WindowsHidTransport {
 
     fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
         const STACK_REPORT_CAP: usize = 65;
-        let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
-        if feature_len == 0 {
+        if len == 0 {
             return Err(LightingError::InvalidConfig(
-                "HID device reports FeatureReportByteLength == 0".to_string(),
+                "HID feature report read length cannot be 0".to_string(),
             ));
+        }
+        let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
+        if feature_len <= 1 {
+            return Err(LightingError::InvalidConfig(format!(
+                "HID device reports FeatureReportByteLength == {feature_len} (must be > 1)"
+            )));
         }
         if feature_len <= STACK_REPORT_CAP {
             let mut raw = [0u8; STACK_REPORT_CAP];
@@ -516,9 +549,101 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 }
 
+/// Validates that a Windows HID device interface path is non-empty, contains no interior NUL
+/// characters, and begins with the `\\?\hid#` device interface prefix (ASCII case-insensitive).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn validate_windows_hid_device_path(path: &str) -> Result<(), LightingError> {
+    const HID_PREFIX: &str = r"\\?\hid#";
+    if path.is_empty() {
+        return Err(LightingError::InvalidConfig(
+            "Windows HID device path must not be empty".to_string(),
+        ));
+    }
+    if path.contains('\0') {
+        return Err(LightingError::InvalidConfig(
+            "Windows HID device path must not contain NUL characters".to_string(),
+        ));
+    }
+    let prefix_matches = path
+        .as_bytes()
+        .get(..HID_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(HID_PREFIX.as_bytes()));
+    if !prefix_matches {
+        return Err(LightingError::InvalidConfig(format!(
+            "Windows HID device path must start with {HID_PREFIX}: {path}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies `HidD_GetAttributes` results against the enumerated `(vendor_id, product_id)` for
+/// `path`, failing closed with a retryable `LightingError::Io(ErrorKind::NotFound)` on invalid
+/// HID handles, unknown/unenumerated paths, or VID/PID mismatches so upper layers invalidate
+/// caches and re-enumerate after USB/HID replug.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn verify_windows_hid_attributes(
+    path: &str,
+    attr_ok: bool,
+    actual_id: (u16, u16),
+    expected_id: Option<(u16, u16)>,
+) -> Result<(), LightingError> {
+    if !attr_ok {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Opened handle is not a valid HID device: {path}"),
+        )));
+    }
+    let Some((expected_vid, expected_pid)) = expected_id else {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Unable to verify expected Windows HID VID/PID for {path}"),
+        )));
+    };
+    let (actual_vid, actual_pid) = actual_id;
+    if actual_vid != expected_vid || actual_pid != expected_pid {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "Windows HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Pre-checks that `normalized_key` was enumerated in `known_ids` before opening a Windows HID
+/// handle, then verifies `HidD_GetAttributes` against the expected `(vendor_id, product_id)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn open_verified_windows_hid_handle<H>(
+    known_ids: &Mutex<BTreeMap<String, (u16, u16)>>,
+    path: &str,
+    normalized_key: &str,
+    open_handle: impl FnOnce(&str) -> Result<H, LightingError>,
+    get_attributes: impl FnOnce(&H) -> (bool, (u16, u16)),
+) -> Result<H, LightingError> {
+    let expected_id = known_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(normalized_key)
+        .copied()
+        .ok_or_else(|| {
+            LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("HID device path not enumerated: {path}"),
+            ))
+        })?;
+    let handle = open_handle(path)?;
+    let (attr_ok, actual_id) = get_attributes(&handle);
+    verify_windows_hid_attributes(path, attr_ok, actual_id, Some(expected_id))?;
+    Ok(handle)
+}
+
 #[cfg(windows)]
 mod win_hid_ffi {
-    use super::{WinHidDeviceRecord, WinHidSysApi};
+    use super::{
+        open_verified_windows_hid_handle, validate_windows_hid_device_path, WinHidDeviceRecord,
+        WinHidSysApi,
+    };
     use crate::handle_cache::HandleSlotCache;
     use crate::transport::LightingError;
     use core::ffi::c_void;
@@ -609,12 +734,6 @@ mod win_hid_ffi {
             report_buffer: *const c_void,
             report_buffer_length: u32,
         ) -> Boolean;
-        #[allow(dead_code)]
-        fn HidD_SetOutputReport(
-            hid_device_object: Handle,
-            report_buffer: *const c_void,
-            report_buffer_length: u32,
-        ) -> Boolean;
         fn HidD_GetFeature(
             hid_device_object: Handle,
             report_buffer: *mut c_void,
@@ -698,6 +817,7 @@ mod win_hid_ffi {
         }
 
         fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
+            validate_windows_hid_device_path(path)?;
             const STACK_WIDE_CAP: usize = 260;
             let mut stack_buf = [0u16; STACK_WIDE_CAP];
             let mut len = 0usize;
@@ -797,6 +917,7 @@ mod win_hid_ffi {
     #[derive(Debug, Default)]
     pub struct LiveWinHidSysApi {
         open_handles: HandleSlotCache<WinHandleGuard>,
+        known_ids: std::sync::Mutex<std::collections::BTreeMap<String, (u16, u16)>>,
     }
 
     impl LiveWinHidSysApi {
@@ -809,6 +930,7 @@ mod win_hid_ffi {
             path: &str,
             mut op: impl FnMut(&WinHandleGuard) -> Result<T, LightingError>,
         ) -> Result<T, LightingError> {
+            validate_windows_hid_device_path(path)?;
             let key: Cow<'_, str> = if path.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(path.to_ascii_lowercase())
             } else {
@@ -816,7 +938,25 @@ mod win_hid_ffi {
             };
             self.open_handles.with_handle(
                 &key,
-                || WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE),
+                || {
+                    open_verified_windows_hid_handle(
+                        &self.known_ids,
+                        path,
+                        key.as_ref(),
+                        |p| WinHandleGuard::open(p, GENERIC_READ | GENERIC_WRITE),
+                        |handle| {
+                            let mut attrs = HiddAttributes {
+                                size: size_of::<HiddAttributes>() as u32,
+                                vendor_id: 0,
+                                product_id: 0,
+                                version_number: 0,
+                            };
+                            let attr_ok =
+                                unsafe { HidD_GetAttributes(handle.as_raw(), &mut attrs) };
+                            (attr_ok != 0, (attrs.vendor_id, attrs.product_id))
+                        },
+                    )
+                },
                 |handle| op(handle),
             )
         }
@@ -868,12 +1008,12 @@ mod win_hid_ffi {
             let mut remaining = byte_len;
             'decode: for &word in detail_buf.get(1..).unwrap_or(&[]) {
                 let bytes = word.to_ne_bytes();
-                for pair in bytes.chunks_exact(2) {
+                for &pair in bytes.as_chunks::<2>().0 {
                     if remaining < 2 {
                         break 'decode;
                     }
                     remaining -= 2;
-                    let code_unit = u16::from_ne_bytes([pair[0], pair[1]]);
+                    let code_unit = u16::from_ne_bytes(pair);
                     if code_unit == 0 {
                         break 'decode;
                     }
@@ -934,11 +1074,13 @@ mod win_hid_ffi {
             }
             let dev_info = DeviceInfoSetGuard::for_hid_class(&hid_guid)?;
 
+            const MAX_HID_DEVICES: u32 = 512;
             let mut records = Vec::new();
+            let mut discovered_ids = std::collections::BTreeMap::new();
             let mut detail_buf: Vec<u32> = Vec::new();
             let mut wide_buf: Vec<u16> = Vec::new();
             let mut index: u32 = 0;
-            loop {
+            while index < MAX_HID_DEVICES {
                 let mut iface_data = SpDeviceInterfaceData {
                     cb_size: size_of::<SpDeviceInterfaceData>() as u32,
                     interface_class_guid: HidGuid::default(),
@@ -966,11 +1108,18 @@ mod win_hid_ffi {
                     &mut wide_buf,
                 ) {
                     if let Some(rec) = Self::query_device_record(&wide_buf) {
+                        discovered_ids.insert(
+                            rec.path.to_ascii_lowercase(),
+                            (rec.vendor_id, rec.product_id),
+                        );
                         records.push(rec);
                     }
                 }
             }
 
+            *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
+            // Re-evict any handle opened concurrently against stale pre-enumeration `known_ids`.
+            self.open_handles.clear();
             Ok(records)
         }
 
@@ -1036,3 +1185,336 @@ mod win_hid_ffi {
 
 #[cfg(windows)]
 pub use win_hid_ffi::LiveWinHidSysApi;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_windows_hid_device_path_rejects_invalid_paths() {
+        for bad in [
+            "",
+            r"C:\Windows\win.ini",
+            r"\\.\PhysicalDrive0",
+            "\\\\?\\hid#vid_048d\0extra",
+            r"\\?\usb#vid_048d&pid_600b",
+            r"\\?\hid",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_hid_device_path(bad),
+                    Err(LightingError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_windows_hid_device_path_accepts_valid_paths_case_insensitively() {
+        for good in [
+            r"\\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}",
+            r"\\?\HID#VID_048D&PID_600B&MI_01#7&1A2B3C4D&0&0000#{4D1E55B2}",
+            r"\\?\HiD#vid_048d&pid_7000&mi_01#7&5e6f7a8b&0&0000#{4d1e55b2}",
+        ] {
+            assert!(
+                validate_windows_hid_device_path(good).is_ok(),
+                "expected Ok for valid HID path {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_windows_hid_attributes_fails_closed_with_retryable_io_not_found() {
+        let path = r"\\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}";
+
+        // (a) Invalid HID handle (`attr_ok == false`) must return retryable Io(NotFound), not InvalidConfig.
+        let err =
+            verify_windows_hid_attributes(path, false, (0x048D, 0x600B), Some((0x048D, 0x600B)))
+                .expect_err("attr_ok == false must fail");
+        assert!(
+            matches!(err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected retryable Io(NotFound) for attr_ok == false, got {err:?}"
+        );
+
+        // (b) Missing `known_ids` entry (`expected_id == None`) must fail closed with retryable Io(NotFound).
+        let err = verify_windows_hid_attributes(path, true, (0x048D, 0x600B), None)
+            .expect_err("unknown path must fail closed");
+        assert!(
+            matches!(err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected retryable Io(NotFound) for unknown path, got {err:?}"
+        );
+
+        // (c) VID or PID mismatch must return retryable Io(NotFound), not InvalidConfig.
+        for mismatched in [(0x1234, 0x600B), (0x048D, 0x9999)] {
+            let err = verify_windows_hid_attributes(path, true, mismatched, Some((0x048D, 0x600B)))
+                .expect_err("VID/PID mismatch must fail");
+            assert!(
+                matches!(err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+                "expected retryable Io(NotFound) for mismatch {mismatched:04X?}, got {err:?}"
+            );
+        }
+
+        // (d) Matching attributes with `attr_ok == true` succeed.
+        assert!(verify_windows_hid_attributes(
+            path,
+            true,
+            (0x048D, 0x600B),
+            Some((0x048D, 0x600B))
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn windows_hid_replug_mismatch_triggers_cache_invalidation_and_retry() {
+        use crate::hid_transport::UniwillHidTransport;
+        use crate::transport::LightingTransport;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const OLD_PATH: &str = r"\\?\hid#vid_048d&pid_600b&mi_01#old#{4d1e55b2}";
+        const NEW_PATH: &str = r"\\?\hid#vid_048d&pid_600b&mi_01#new#{4d1e55b2}";
+
+        struct ReplugSimWinHidSysApi {
+            replugged: AtomicBool,
+            enumerate_calls: AtomicUsize,
+            known_ids: Mutex<BTreeMap<String, (u16, u16)>>,
+            sent_paths: Mutex<Vec<String>>,
+        }
+
+        impl WinHidSysApi for ReplugSimWinHidSysApi {
+            fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+                self.enumerate_calls.fetch_add(1, Ordering::AcqRel);
+                let active_path = if self.replugged.load(Ordering::Acquire) {
+                    NEW_PATH
+                } else {
+                    OLD_PATH
+                };
+                let mut ids = self.known_ids.lock().unwrap_or_else(|e| e.into_inner());
+                ids.clear();
+                ids.insert(active_path.to_ascii_lowercase(), (0x048D, 0x600B));
+                Ok(vec![WinHidDeviceRecord {
+                    path: active_path.to_string(),
+                    vendor_id: 0x048D,
+                    product_id: 0x600B,
+                    version_number: 0x0002,
+                    usage_page: 0xFF03,
+                    usage: 0x0001,
+                    feature_report_byte_length: 9,
+                    output_report_byte_length: 65,
+                }])
+            }
+
+            fn set_feature_report(&self, path: &str, _report: &[u8]) -> Result<(), LightingError> {
+                let key = path.to_ascii_lowercase();
+                let expected_id = self
+                    .known_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .copied();
+                let actual_id = if self.replugged.load(Ordering::Acquire)
+                    && path.eq_ignore_ascii_case(OLD_PATH)
+                {
+                    (0x1234, 0x5678)
+                } else {
+                    (0x048D, 0x600B)
+                };
+                verify_windows_hid_attributes(path, true, actual_id, expected_id)?;
+                self.sent_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(key);
+                Ok(())
+            }
+
+            fn get_feature_report(
+                &self,
+                _path: &str,
+                _buf: &mut [u8],
+            ) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let sys = Arc::new(ReplugSimWinHidSysApi {
+            replugged: AtomicBool::new(false),
+            enumerate_calls: AtomicUsize::new(0),
+            known_ids: Mutex::new(BTreeMap::new()),
+            sent_paths: Mutex::new(Vec::new()),
+        });
+        let transport =
+            UniwillHidTransport::new(Arc::new(WindowsHidTransport::new(Arc::clone(&sys) as _)));
+
+        // First write enumerates and caches OLD_PATH.
+        transport.write_keyboard_brightness(128).unwrap();
+        assert_eq!(sys.enumerate_calls.load(Ordering::Acquire), 1);
+
+        // Simulate USB/HID replug: OLD_PATH now reports a mismatched VID/PID while NEW_PATH is active.
+        sys.replugged.store(true, Ordering::Release);
+        transport.write_keyboard_brightness(200).unwrap();
+
+        assert!(
+            sys.enumerate_calls.load(Ordering::Acquire) >= 2,
+            "mismatch error must trigger cache invalidation and re-enumeration"
+        );
+        let sent = sys.sent_paths.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.last().map(String::as_str), Some(NEW_PATH));
+    }
+
+    #[test]
+    fn open_verified_windows_hid_handle_prechecks_known_ids_before_opening() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = r"\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}";
+        let key = path.to_ascii_lowercase();
+        let known_ids: Mutex<BTreeMap<String, (u16, u16)>> = Mutex::new(BTreeMap::new());
+        let open_calls = AtomicUsize::new(0);
+
+        // Missing path in known_ids must fail immediately with NotFound without calling open_handle.
+        let err = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(42usize)
+            },
+            |_h| (true, (0x048D, 0x600B)),
+        )
+        .expect_err("unenumerated path must fail before opening handle");
+        assert!(
+            matches!(err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected Io(NotFound) for unenumerated path, got {err:?}"
+        );
+        assert_eq!(
+            open_calls.load(Ordering::Acquire),
+            0,
+            "CreateFileW / open_handle must not be invoked when path is absent from known_ids"
+        );
+
+        // Once enumerated in known_ids, open_handle is called and matching attributes succeed.
+        known_ids
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (0x048D, 0x600B));
+        let handle = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(42usize)
+            },
+            |_h| (true, (0x048D, 0x600B)),
+        )
+        .expect("enumerated path with matching VID/PID must succeed");
+        assert_eq!(handle, 42);
+        assert_eq!(open_calls.load(Ordering::Acquire), 1);
+
+        // Mismatched attributes after opening still fail with NotFound.
+        let mismatch_err = open_verified_windows_hid_handle(
+            &known_ids,
+            path,
+            &key,
+            |_p| {
+                open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(43usize)
+            },
+            |_h| (true, (0x1234, 0x5678)),
+        )
+        .expect_err("VID/PID mismatch after open must fail");
+        assert!(
+            matches!(mismatch_err, LightingError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "expected Io(NotFound) for mismatched VID/PID, got {mismatch_err:?}"
+        );
+        assert_eq!(open_calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn w18_01_concurrent_resolve_field_and_enumerate_are_serialized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        struct SerializedEnumSys {
+            active_enums: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            enum_calls: AtomicUsize,
+            device: WinHidDeviceRecord,
+        }
+
+        impl WinHidSysApi for SerializedEnumSys {
+            fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+                let prev = self.active_enums.fetch_add(1, Ordering::AcqRel);
+                let cur = prev + 1;
+                self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+                self.enum_calls.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.active_enums.fetch_sub(1, Ordering::AcqRel);
+                Ok(vec![self.device.clone()])
+            }
+
+            fn set_feature_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+                Ok(())
+            }
+
+            fn set_output_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+                Ok(())
+            }
+
+            fn get_feature_report(
+                &self,
+                _path: &str,
+                _buf: &mut [u8],
+            ) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let sys = Arc::new(SerializedEnumSys {
+            active_enums: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            enum_calls: AtomicUsize::new(0),
+            device: WinHidDeviceRecord {
+                path: r"\\?\hid#vid_048d&pid_600b#1".into(),
+                vendor_id: 0x048D,
+                product_id: 0x600B,
+                version_number: 1,
+                usage_page: 0xFF89,
+                usage: 0x00CC,
+                feature_report_byte_length: 9,
+                output_report_byte_length: 65,
+            },
+        });
+        let transport = Arc::new(WindowsHidTransport::new(Arc::clone(&sys) as _));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let t1 = {
+            let tr = Arc::clone(&transport);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                tr.send_feature_report(
+                    r"\\?\hid#vid_048d&pid_600b#1",
+                    &[0x08, 0x02, 1, 5, 50, 0, 0, 0],
+                )
+            })
+        };
+        let t2 = {
+            let tr = Arc::clone(&transport);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                tr.enumerate_devices()
+            })
+        };
+
+        t1.join().unwrap().unwrap();
+        let devs = t2.join().unwrap().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(
+            sys.max_concurrent.load(Ordering::Acquire),
+            1,
+            "WindowsHidTransport must serialize enumerate_hid_devices across resolve_field and enumerate_devices"
+        );
+    }
+}

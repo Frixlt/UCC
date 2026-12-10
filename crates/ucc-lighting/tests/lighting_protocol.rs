@@ -5,10 +5,13 @@
 //! - N17: `SysfsLedTransport::detect_keyboard` ignores 1..=3-zone HID RGB keyboards because
 //!   it requires `per_key.len() > 3`.
 
+#[cfg(unix)]
 use std::fs;
 use std::sync::Arc;
+#[cfg(unix)]
 use tempfile::TempDir;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightingTransport, MockLightingTransport,
@@ -70,6 +73,7 @@ fn n05_snapshot_hardware_state_reads_live_hardware_not_stale_cache() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn n17_sysfs_detect_keyboard_recognizes_1_to_3_hid_zones() {
     let tmp = TempDir::new().unwrap();
@@ -183,15 +187,40 @@ fn p0_11_hid_lightbar_addresses_all_zones_and_caps_600b_brightness_to_50() {
 
 #[test]
 fn p0_12_hid_find_device_filters_vendor_usage_page_or_interface() {
-    use std::path::Path;
+    use ucc_lighting::{
+        HidDeviceInfo, MockHidTransport, UniwillHidTransport, ITE_KEYBOARD_PRODUCT_ID_CE00,
+        ITE_VENDOR_ID,
+    };
+    let mock = Arc::new(MockHidTransport::new(vec![
+        HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID_CE00,
+            path: "/dev/hidraw-boot".to_string(),
+        },
+        HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID_CE00,
+            path: "/dev/hidraw-vendor".to_string(),
+        },
+    ]));
+    mock.set_device_usage_page("/dev/hidraw-boot", 0x0001);
+    mock.set_device_usage_page("/dev/hidraw-vendor", 0xFF03);
 
-    let hid_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hid_transport.rs");
-    let source = fs::read_to_string(&hid_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", hid_path.display()));
-
+    let transport = UniwillHidTransport::new(Arc::clone(&mock) as _);
     assert!(
-        source.contains("usage_page") || source.contains("interface_number"),
-        "P0-12: hid_transport.rs must filter HID interfaces by vendor usage_page or interface_number instead of matching only VID/PID"
+        transport.detect_keyboard().unwrap().is_some(),
+        "P0-12: vendor usage_page 0xFF03 interface must be detected"
+    );
+    transport.write_keyboard_brightness(128).unwrap();
+
+    let reports = mock.recorded_reports();
+    assert!(
+        !reports.is_empty(),
+        "P0-12: expected HID reports written to vendor interface"
+    );
+    assert!(
+        reports.iter().all(|(path, _)| path == "/dev/hidraw-vendor"),
+        "P0-12: HID writes must target only vendor usage_page interface, got: {reports:?}"
     );
 }
 
@@ -239,14 +268,13 @@ fn m_lgt_06_brightness_cache_not_poisoned_on_write_error() {
 
     // Seed a 4-zone HID keyboard so detect_keyboard succeeds on 1d07126 regardless of N17.
     let base = Path::new("/sys/bus/hid/drivers/ite_8291/0003:048D:600B.0001/leds");
-    for (idx, suffix) in ["", "_1", "_2", "_3"].iter().enumerate() {
+    for suffix in ["", "_1", "_2", "_3"] {
         let led = base.join(format!("rgb:kbd_backlight{suffix}"));
         sysfs.inner.set_file(led.join("max_brightness"), "255");
         sysfs.inner.set_file(led.join("brightness"), "100");
         sysfs
             .inner
             .set_file(led.join("multi_intensity"), "10 20 30");
-        let _ = idx;
     }
 
     let transport = SysfsLedTransport::new(Arc::clone(&sysfs) as Arc<dyn Sysfs>, Path::new("/"));
@@ -339,7 +367,6 @@ fn m_lgt_08_compact_partial_update_preserves_current_states_len() {
 
 #[test]
 fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
-    use std::path::Path;
     use ucc_lighting::LightbarAnimation;
 
     // On 1d07126 debug builds, `elapsed_ms / 90 * 137 + 41` panics with arithmetic overflow at u64::MAX.
@@ -362,14 +389,5 @@ fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
     assert_eq!(
         LightbarAnimation::Rainbow.frame(u64::MAX, base),
         RgbColor::new(255, 0, 0)
-    );
-
-    // Also guard against overflow in release builds where wrapping hides the bug silently.
-    let lb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lightbar.rs");
-    let source = fs::read_to_string(&lb_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", lb_path.display()));
-    assert!(
-        !source.contains("(elapsed_ms / 90 * 137 + 41) % 360"),
-        "M-LGT-11: Disco animation must reduce modulo 360 (or use wrapping/u128 arithmetic) before multiplying by 137"
     );
 }

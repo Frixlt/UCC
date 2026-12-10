@@ -355,6 +355,20 @@ fn test_atomic_write_preserves_target_on_failure() {
     // 2. Make target file read-only to simulate write failure
     if nix::unistd::geteuid().is_root() {
         let _ = fs::remove_dir_all(&temp_dir);
+        let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
+            matches!(
+                std::env::var(k).ok().as_deref().map(str::trim),
+                Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+            )
+        });
+        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
+            panic!(
+                "test_atomic_write_preserves_target_on_failure cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
+            );
+        }
+        eprintln!(
+            "SKIPPED (running as root): test_atomic_write_preserves_target_on_failure requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
+        );
         return;
     }
     fs::set_permissions(&config_file, fs::Permissions::from_mode(0o444)).expect("set readonly");
@@ -669,6 +683,20 @@ fn readonly_target_file_rejected_cross_platform_and_no_temp_left() {
     #[cfg(unix)]
     {
         if nix::unistd::geteuid().is_root() {
+            let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
+                matches!(
+                    std::env::var(k).ok().as_deref().map(str::trim),
+                    Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+                )
+            });
+            if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
+                panic!(
+                    "readonly_target_file_rejected_cross_platform_and_no_temp_left cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
+                );
+            }
+            eprintln!(
+                "SKIPPED (running as root): readonly_target_file_rejected_cross_platform_and_no_temp_left requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
+            );
             return;
         }
     }

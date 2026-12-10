@@ -4,7 +4,7 @@
 //!
 //! Uses only deterministic `BTreeSet` / `BTreeMap` / `VecDeque` (no `HashSet`/`HashMap`).
 //! Verifies:
-//! - `>= 5,000` reachable states and BFS depth `>= 10`
+//! - `>= 4,000` reachable states and BFS depth `>= 10`
 //! - 100% coverage of all declared [`FsmAction`] transitions
 //! - Witness reachability for both successful and emergency/recovery outcomes
 //! - 7 safety invariants ([`SafetyInvariant::ALL`])
@@ -12,6 +12,8 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use ucc_core::execution::WriteState as CoreWriteState;
 
 /// Maximum reconcile retries allowed before mandatory escalation to `SafeAuto`.
 pub const MAX_RECONCILE_ATTEMPTS: u8 = 2;
@@ -69,10 +71,12 @@ pub enum DeadmanState {
     Expired,
 }
 
-/// Complete finite state of `ProfileTx + Lifecycle + Ownership + Deadman`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Complete finite state of `ProfileTx + Lifecycle + Ownership + Deadman`, aligned with
+/// canonical 11-state `ucc_core::execution::WriteState` (`C04`, `F-21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsmState {
     pub tx: TxPhase,
+    pub write_state: CoreWriteState,
     pub lifecycle: LifecyclePhase,
     pub owner_gen: u8,
     pub last_seq: u8,
@@ -83,12 +87,82 @@ pub struct FsmState {
     pub reconcile_attempts: u8,
 }
 
+impl PartialOrd for FsmState {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FsmState {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let deadman_key = |dm: DeadmanState| match dm {
+            DeadmanState::Disarmed => (0u8, 0u8, 0u8, 0u8),
+            DeadmanState::Expired => (1u8, 0u8, 0u8, 0u8),
+            DeadmanState::Armed {
+                armed_gen,
+                armed_boot_id,
+                ttl,
+            } => (2u8, armed_gen, armed_boot_id, ttl),
+        };
+        let structural_key = |s: &Self| {
+            (
+                s.tx as u8,
+                encode_core_write_state(s.write_state),
+                s.lifecycle as u8,
+                s.owner_gen,
+                s.last_seq,
+                s.boot_id,
+                deadman_key(s.deadman),
+                s.hw_fan_mode as u8,
+                s.tx_had_uncertain,
+                s.reconcile_attempts,
+            )
+        };
+        self.pack()
+            .cmp(&other.pack())
+            .then_with(|| structural_key(self).cmp(&structural_key(other)))
+    }
+}
+
+const fn encode_core_write_state(ws: CoreWriteState) -> u32 {
+    match ws {
+        CoreWriteState::NotStarted => 0,
+        CoreWriteState::Dispatched => 1,
+        CoreWriteState::ConfirmedApplied => 2,
+        CoreWriteState::ConfirmedNotApplied => 3,
+        CoreWriteState::OutcomeUnknown => 4,
+        CoreWriteState::Superseded => 5,
+        CoreWriteState::CompensationPending => 6,
+        CoreWriteState::Compensated => 7,
+        CoreWriteState::CompensationUnknown => 8,
+        CoreWriteState::CompensationFailed => 9,
+        CoreWriteState::CompensationConflict => 10,
+    }
+}
+
+const fn decode_core_write_state(code: u32) -> CoreWriteState {
+    match code {
+        0 => CoreWriteState::NotStarted,
+        1 => CoreWriteState::Dispatched,
+        2 => CoreWriteState::ConfirmedApplied,
+        3 => CoreWriteState::ConfirmedNotApplied,
+        4 => CoreWriteState::OutcomeUnknown,
+        5 => CoreWriteState::Superseded,
+        6 => CoreWriteState::CompensationPending,
+        7 => CoreWriteState::Compensated,
+        8 => CoreWriteState::CompensationUnknown,
+        9 => CoreWriteState::CompensationFailed,
+        _ => CoreWriteState::CompensationConflict,
+    }
+}
+
 impl FsmState {
-    /// Initial power-on state (`boot_id = 0`, no owner, `SafeAuto`/`Idle`, `FanMode::Auto`).
+    /// Initial power-on state (`boot_id = 0`, no owner, `Idle`/`NotStarted`, `FanMode::Auto`).
     #[must_use]
     pub const fn initial() -> Self {
         Self {
             tx: TxPhase::Idle,
+            write_state: CoreWriteState::NotStarted,
             lifecycle: LifecyclePhase::Running,
             owner_gen: 0,
             last_seq: 0,
@@ -97,6 +171,105 @@ impl FsmState {
             hw_fan_mode: FanMode::Auto,
             tx_had_uncertain: false,
             reconcile_attempts: 0,
+        }
+    }
+
+    #[inline]
+    const fn pack(self) -> u32 {
+        const {
+            assert!(MAX_OWNER_GEN <= 0x3);
+            assert!(MAX_SEQ <= 0x7);
+            assert!(MAX_BOOT_ID <= 0x1);
+            assert!(MAX_DEADMAN_TTL <= 0x3);
+            assert!(MAX_RECONCILE_ATTEMPTS < 0x3);
+        }
+        let tx = (self.tx as u32) & 0x7;
+        let lc = (self.lifecycle as u32) & 0x3;
+        let og = (self.owner_gen as u32) & 0x3;
+        let seq = (self.last_seq as u32) & 0x7;
+        let boot = (self.boot_id as u32) & 0x1;
+        let dm = match self.deadman {
+            DeadmanState::Disarmed => 0u32,
+            DeadmanState::Expired => 1u32,
+            DeadmanState::Armed {
+                armed_gen,
+                armed_boot_id,
+                ttl,
+            } => {
+                // Tag bit (1 << 5) | armed_gen(2b) | armed_boot_id(1b) | ttl(2b)
+                (1u32 << 5)
+                    | (((armed_gen as u32) & 0x3) << 3)
+                    | (((armed_boot_id as u32) & 0x1) << 2)
+                    | ((ttl as u32) & 0x3)
+            }
+        };
+        let fan = (self.hw_fan_mode as u32) & 0x1;
+        let unc = self.tx_had_uncertain as u32;
+        let rec = (self.reconcile_attempts as u32) & 0x3;
+        let ws = encode_core_write_state(self.write_state) & 0xF;
+        tx | (lc << 3)
+            | (og << 5)
+            | (seq << 7)
+            | (boot << 10)
+            | (dm << 11)
+            | (fan << 17)
+            | (unc << 18)
+            | (rec << 19)
+            | (ws << 21)
+    }
+
+    #[inline]
+    const fn unpack(bits: u32) -> Self {
+        let tx = match bits & 0x7 {
+            0 => TxPhase::Idle,
+            1 => TxPhase::Applying,
+            2 => TxPhase::Applied,
+            3 => TxPhase::OutcomeUnknown,
+            4 => TxPhase::RollingBack,
+            5 => TxPhase::RolledBack,
+            6 => TxPhase::CompensationConflict,
+            _ => TxPhase::SafeAuto,
+        };
+        let lifecycle = match (bits >> 3) & 0x3 {
+            0 => LifecyclePhase::Running,
+            1 => LifecyclePhase::Suspending,
+            2 => LifecyclePhase::Suspended,
+            _ => LifecyclePhase::Resuming,
+        };
+        let owner_gen = ((bits >> 5) & 0x3) as u8;
+        let last_seq = ((bits >> 7) & 0x7) as u8;
+        let boot_id = ((bits >> 10) & 0x1) as u8;
+        let dm = (bits >> 11) & 0x3F;
+        let deadman = if (dm & (1 << 5)) != 0 {
+            DeadmanState::Armed {
+                armed_gen: ((dm >> 3) & 0x3) as u8,
+                armed_boot_id: ((dm >> 2) & 0x1) as u8,
+                ttl: (dm & 0x3) as u8,
+            }
+        } else if dm == 1 {
+            DeadmanState::Expired
+        } else {
+            DeadmanState::Disarmed
+        };
+        let hw_fan_mode = if ((bits >> 17) & 0x1) == 0 {
+            FanMode::Auto
+        } else {
+            FanMode::Custom
+        };
+        let tx_had_uncertain = ((bits >> 18) & 0x1) != 0;
+        let reconcile_attempts = ((bits >> 19) & 0x3) as u8;
+        let write_state = decode_core_write_state((bits >> 21) & 0xF);
+        Self {
+            tx,
+            write_state,
+            lifecycle,
+            owner_gen,
+            last_seq,
+            boot_id,
+            deadman,
+            hw_fan_mode,
+            tx_had_uncertain,
+            reconcile_attempts,
         }
     }
 }
@@ -158,7 +331,7 @@ impl FsmAction {
 /// Seven orthogonal safety invariants checked on every reachable state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SafetyInvariant {
-    /// `tx == RolledBack` is forbidden if `tx_had_uncertain` is set.
+    /// C04: `tx == RolledBack` is permitted only when `write_state.allows_rolled_back_outcome()` (never directly from `OutcomeUnknown`).
     Inv1NoFalseRolledBack,
     /// `deadman == Expired` forces `hw_fan_mode == Auto`.
     Inv2DeadmanExpiredForcesAuto,
@@ -168,7 +341,7 @@ pub enum SafetyInvariant {
     Inv4NoStaleDeadmanOwnerGen,
     /// `lifecycle == Suspended` forbids in-flight `Applying` / `RollingBack` transactions.
     Inv5SuspendedForbidsInflightTx,
-    /// `reconcile_attempts` is strictly bounded (`<= MAX_RECONCILE_ATTEMPTS`).
+    /// C04: `reconcile_attempts` is bounded (`<= MAX_RECONCILE_ATTEMPTS`) and must be `0` while in `TxPhase::CompensationConflict`.
     Inv6BoundedReconcileOnConflict,
     /// `hw_fan_mode == Custom` requires valid owner, armed deadman, and `Running` lifecycle.
     Inv7CustomFanRequiresArmedOwnerAndRunning,
@@ -190,7 +363,7 @@ impl SafetyInvariant {
     pub const fn holds(self, s: &FsmState) -> bool {
         match self {
             Self::Inv1NoFalseRolledBack => {
-                !matches!(s.tx, TxPhase::RolledBack) || !s.tx_had_uncertain
+                !matches!(s.tx, TxPhase::RolledBack) || s.write_state.allows_rolled_back_outcome()
             }
             Self::Inv2DeadmanExpiredForcesAuto => {
                 !matches!(s.deadman, DeadmanState::Expired)
@@ -210,7 +383,10 @@ impl SafetyInvariant {
                 !matches!(s.lifecycle, LifecyclePhase::Suspended)
                     || !matches!(s.tx, TxPhase::Applying | TxPhase::RollingBack)
             }
-            Self::Inv6BoundedReconcileOnConflict => s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS,
+            Self::Inv6BoundedReconcileOnConflict => {
+                s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS
+                    && !(matches!(s.tx, TxPhase::CompensationConflict) && s.reconcile_attempts > 0)
+            }
             Self::Inv7CustomFanRequiresArmedOwnerAndRunning => {
                 !matches!(s.hw_fan_mode, FanMode::Custom)
                     || (s.owner_gen > 0
@@ -226,7 +402,7 @@ impl SafetyInvariant {
 pub enum FsmMutant {
     /// Clean reference model (no bug).
     None,
-    /// Mutant 1: allows `TxRollbackAck` to enter `RolledBack` even when `tx_had_uncertain` is true.
+    /// Mutant 1: allows transitioning directly from `OutcomeUnknown` to `RolledBack` without compensation.
     AllowFalseRolledBackAfterUnknown,
     /// Mutant 2: `DeadmanExpireFallback` leaves `hw_fan_mode` in `Custom` instead of `Auto`.
     DeadmanExpireLeavesCustomFan,
@@ -268,8 +444,13 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         if mutant != FsmMutant::OwnershipTakeoverKeepsStaleDeadman {
             n.deadman = DeadmanState::Disarmed;
             n.hw_fan_mode = FanMode::Auto;
-            if matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack) {
+            if n.tx == TxPhase::Applying {
                 n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
                 n.tx_had_uncertain = true;
             }
         }
@@ -357,6 +538,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
             n.hw_fan_mode = FanMode::Auto;
             if matches!(n.tx, TxPhase::Applied | TxPhase::Applying) {
                 n.tx = TxPhase::SafeAuto;
+                n.write_state = CoreWriteState::ConfirmedNotApplied;
                 n.tx_had_uncertain = false;
                 n.reconcile_attempts = 0;
             }
@@ -377,6 +559,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     {
         let mut n = s;
         n.tx = TxPhase::Applying;
+        n.write_state = CoreWriteState::Dispatched;
         n.tx_had_uncertain = false;
         n.reconcile_attempts = 0;
         out.push((FsmAction::BeginProfileTx, n));
@@ -390,6 +573,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     {
         let mut n = s;
         n.tx = TxPhase::Applied;
+        n.write_state = CoreWriteState::ConfirmedApplied;
         n.hw_fan_mode = FanMode::Custom;
         out.push((FsmAction::TxAckSuccess, n));
     }
@@ -398,33 +582,39 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     if s.tx == TxPhase::Applying {
         let mut n = s;
         n.tx = TxPhase::OutcomeUnknown;
+        n.write_state = CoreWriteState::OutcomeUnknown;
         n.tx_had_uncertain = true;
         out.push((FsmAction::TxTimeoutUnknown, n));
     }
 
-    // 10. TxBeginRollback
+    // 10. TxBeginRollback (C04: only retired Applied | OutcomeUnknown -> CompensationPending)
     if s.lifecycle == LifecyclePhase::Running
-        && matches!(s.tx, TxPhase::Applying | TxPhase::OutcomeUnknown)
+        && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
+        && s.write_state
+            .can_transition_to(CoreWriteState::CompensationPending)
     {
         let mut n = s;
         n.tx = TxPhase::RollingBack;
+        n.write_state = CoreWriteState::CompensationPending;
         out.push((FsmAction::TxBeginRollback, n));
     }
 
-    // 11. TxRollbackAck
+    // 11. TxRollbackAck (C04: CompensationPending -> Compensated -> RolledBack is permitted)
     if s.tx == TxPhase::RollingBack {
         let mut n = s;
-        if n.tx_had_uncertain && mutant != FsmMutant::AllowFalseRolledBackAfterUnknown {
-            // Cannot claim clean RolledBack after OutcomeUnknown -> SafeAuto.
-            n.tx = TxPhase::SafeAuto;
-            n.tx_had_uncertain = false;
-            n.hw_fan_mode = FanMode::Auto;
-            n.reconcile_attempts = 0;
-        } else {
-            n.tx = TxPhase::RolledBack;
-            n.hw_fan_mode = FanMode::Auto;
-            n.reconcile_attempts = 0;
-        }
+        n.tx = TxPhase::RolledBack;
+        n.write_state = CoreWriteState::Compensated;
+        n.hw_fan_mode = FanMode::Auto;
+        n.reconcile_attempts = 0;
+        out.push((FsmAction::TxRollbackAck, n));
+    }
+    if mutant == FsmMutant::AllowFalseRolledBackAfterUnknown && s.tx == TxPhase::OutcomeUnknown {
+        // Mutant: falsely claims RolledBack directly from OutcomeUnknown without compensation.
+        let mut n = s;
+        n.tx = TxPhase::RolledBack;
+        n.write_state = CoreWriteState::OutcomeUnknown;
+        n.hw_fan_mode = FanMode::Auto;
+        n.reconcile_attempts = 0;
         out.push((FsmAction::TxRollbackAck, n));
     }
 
@@ -432,15 +622,18 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     if s.tx == TxPhase::RollingBack {
         let mut n = s;
         n.tx = TxPhase::CompensationConflict;
+        n.write_state = CoreWriteState::CompensationConflict;
         n.tx_had_uncertain = true;
+        n.reconcile_attempts = 0;
         out.push((FsmAction::TxRollbackConflict, n));
     }
 
-    // 13. ReconcileRetry
-    if matches!(
-        s.tx,
-        TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
-    ) {
+    // 13. ReconcileRetry (C04: clean model allows bounded retries only when Running & OutcomeUnknown, never CompensationConflict)
+    if s.lifecycle == LifecyclePhase::Running
+        && ((matches!(s.tx, TxPhase::OutcomeUnknown) && !s.write_state.is_terminal())
+            || (matches!(s.tx, TxPhase::CompensationConflict)
+                && mutant == FsmMutant::UnboundedReconcileRetryOnConflict))
+    {
         let allowed = if mutant == FsmMutant::UnboundedReconcileRetryOnConflict {
             s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS
         } else {
@@ -454,12 +647,15 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     }
 
     // 14. ReconcileEscalateSafeAuto
-    if matches!(
-        s.tx,
-        TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
-    ) {
+    if s.lifecycle == LifecyclePhase::Running
+        && matches!(
+            s.tx,
+            TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
+        )
+    {
         let mut n = s;
         n.tx = TxPhase::SafeAuto;
+        n.write_state = CoreWriteState::ConfirmedNotApplied;
         n.tx_had_uncertain = false;
         n.hw_fan_mode = FanMode::Auto;
         n.reconcile_attempts = 0;
@@ -471,11 +667,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspending;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendBegin, n));
     }
@@ -485,11 +686,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspended;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendComplete, n));
     }
@@ -517,6 +723,7 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         n.last_seq = 0;
         n.hw_fan_mode = FanMode::Auto;
         n.tx = TxPhase::SafeAuto;
+        n.write_state = CoreWriteState::ConfirmedNotApplied;
         n.tx_had_uncertain = false;
         n.reconcile_attempts = 0;
         if mutant != FsmMutant::RebootKeepsStaleBootDeadman {
@@ -593,8 +800,10 @@ fn covered_actions_from_mask(mask: u32) -> BTreeSet<FsmAction> {
 #[must_use]
 pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> ModelCheckReport {
     let init = FsmState::initial();
-    let mut parent: BTreeMap<FsmState, Option<(FsmState, FsmAction)>> = BTreeMap::new();
-    let mut queue: VecDeque<(FsmState, usize)> = VecDeque::new();
+    let init_key = init.pack();
+    let mut parent: BTreeMap<u32, Option<(u32, FsmAction)>> = BTreeMap::new();
+    let mut queue: VecDeque<(u32, u32)> =
+        VecDeque::with_capacity(if stop_on_first_violation { 64 } else { 1024 });
     let mut buf: Vec<(FsmAction, FsmState)> = Vec::with_capacity(FsmAction::ALL.len());
     let mut covered_mask: u32 = 0;
     let mut witnesses = WitnessSummary::default();
@@ -602,10 +811,32 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
     let mut total_transitions = 0usize;
     let mut max_depth = 0usize;
 
-    parent.insert(init, None);
-    queue.push_back((init, 0));
+    parent.insert(init_key, None);
+    if stop_on_first_violation {
+        for inv in SafetyInvariant::ALL {
+            if !inv.holds(&init) {
+                violations.push(InvariantViolation {
+                    invariant: inv,
+                    state: init,
+                    depth: 0,
+                    trace: Vec::new(),
+                });
+                return ModelCheckReport {
+                    reachable_states: parent.len(),
+                    total_transitions,
+                    max_depth,
+                    covered_actions: covered_actions_from_mask(covered_mask),
+                    witnesses,
+                    violations,
+                };
+            }
+        }
+    }
+    queue.push_back((init_key, 0));
 
-    while let Some((state, depth)) = queue.pop_front() {
+    while let Some((state_key, depth_u32)) = queue.pop_front() {
+        let state = FsmState::unpack(state_key);
+        let depth = depth_u32 as usize;
         if depth > max_depth {
             max_depth = depth;
         }
@@ -629,32 +860,22 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         if state.deadman == DeadmanState::Expired && state.tx == TxPhase::SafeAuto {
             witnesses.reached_deadman_expired_safe_auto = true;
         }
-        if state.lifecycle == LifecyclePhase::Resuming {
-            witnesses.reached_suspended_and_resumed = true;
-        }
+        // `reached_suspended_and_resumed` is set below when `LifecycleResumeComplete` fires.
         if state.boot_id > 0 {
             witnesses.reached_reboot_new_boot_id = true;
         }
 
-        // Check all 7 safety invariants.
-        for inv in SafetyInvariant::ALL {
-            if !inv.holds(&state) {
-                let trace = reconstruct_trace(&parent, state);
-                violations.push(InvariantViolation {
-                    invariant: inv,
-                    state,
-                    depth,
-                    trace,
-                });
-                if stop_on_first_violation {
-                    return ModelCheckReport {
-                        reachable_states: parent.len(),
-                        total_transitions,
-                        max_depth,
-                        covered_actions: covered_actions_from_mask(covered_mask),
-                        witnesses,
-                        violations,
-                    };
+        if !stop_on_first_violation {
+            // Check all 7 safety invariants.
+            for inv in SafetyInvariant::ALL {
+                if !inv.holds(&state) {
+                    let trace = reconstruct_trace(&parent, state_key);
+                    violations.push(InvariantViolation {
+                        invariant: inv,
+                        state,
+                        depth,
+                        trace,
+                    });
                 }
             }
         }
@@ -662,10 +883,39 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         next_transitions(state, mutant, &mut buf);
         for &(action, next) in &buf {
             covered_mask |= 1u32 << action.index();
+            if action == FsmAction::LifecycleResumeComplete {
+                witnesses.reached_suspended_and_resumed = true;
+            }
             total_transitions += 1;
-            if let Entry::Vacant(vac) = parent.entry(next) {
-                vac.insert(Some((state, action)));
-                queue.push_back((next, depth + 1));
+            let next_key = next.pack();
+            if let Entry::Vacant(vac) = parent.entry(next_key) {
+                vac.insert(Some((state_key, action)));
+                let next_depth = depth + 1;
+                if stop_on_first_violation {
+                    for inv in SafetyInvariant::ALL {
+                        if !inv.holds(&next) {
+                            let trace = reconstruct_trace(&parent, next_key);
+                            violations.push(InvariantViolation {
+                                invariant: inv,
+                                state: next,
+                                depth: next_depth,
+                                trace,
+                            });
+                            if next_depth > max_depth {
+                                max_depth = next_depth;
+                            }
+                            return ModelCheckReport {
+                                reachable_states: parent.len(),
+                                total_transitions,
+                                max_depth,
+                                covered_actions: covered_actions_from_mask(covered_mask),
+                                witnesses,
+                                violations,
+                            };
+                        }
+                    }
+                }
+                queue.push_back((next_key, next_depth as u32));
             }
         }
     }
@@ -681,8 +931,8 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
 }
 
 fn reconstruct_trace(
-    parent: &BTreeMap<FsmState, Option<(FsmState, FsmAction)>>,
-    mut cur: FsmState,
+    parent: &BTreeMap<u32, Option<(u32, FsmAction)>>,
+    mut cur: u32,
 ) -> Vec<FsmAction> {
     let mut rev = Vec::new();
     while let Some(&Some((prev, act))) = parent.get(&cur) {

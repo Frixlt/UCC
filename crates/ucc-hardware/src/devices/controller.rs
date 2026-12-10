@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::whitelist::{is_valid_path, validate_settings_json};
+use super::whitelist::{is_valid_path, normalize_device_path, validate_settings_json};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use ucc_core::UccProfile;
 
 pub type ProcessRunner = Arc<dyn Fn(&str, &[&str]) -> bool + Send + Sync>;
@@ -56,9 +56,10 @@ fn trusted_program_candidates(program: &str) -> Option<&'static [&'static str]> 
 }
 
 fn resolve_trusted_program(program: &str) -> Option<&'static str> {
-    static NVIDIA_SMI: OnceLock<Option<&'static str>> = OnceLock::new();
-    static SYSTEMCTL: OnceLock<Option<&'static str>> = OnceLock::new();
-    static IW: OnceLock<Option<&'static str>> = OnceLock::new();
+    use std::sync::RwLock;
+    static NVIDIA_SMI: RwLock<Option<&'static str>> = RwLock::new(None);
+    static SYSTEMCTL: RwLock<Option<&'static str>> = RwLock::new(None);
+    static IW: RwLock<Option<&'static str>> = RwLock::new(None);
 
     let candidates = trusted_program_candidates(program)?;
     let cache = match candidates[0] {
@@ -67,7 +68,18 @@ fn resolve_trusted_program(program: &str) -> Option<&'static str> {
         "/usr/bin/iw" => &IW,
         _ => return None,
     };
-    *cache.get_or_init(|| candidates.iter().copied().find(|p| Path::new(p).exists()))
+    if let Ok(guard) = cache.read() {
+        if let Some(cached) = *guard {
+            if Path::new(cached).exists() {
+                return Some(cached);
+            }
+        }
+    }
+    let found = candidates.iter().copied().find(|p| Path::new(p).exists())?;
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some(found);
+    }
+    Some(found)
 }
 
 pub fn default_process_runner() -> ProcessRunner {
@@ -76,6 +88,8 @@ pub fn default_process_runner() -> ProcessRunner {
             return false;
         };
         let mut child = match std::process::Command::new(resolved)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -88,6 +102,7 @@ pub fn default_process_runner() -> ProcessRunner {
         let deadline =
             crate::traits::RealClock::monotonic_now() + std::time::Duration::from_secs(3);
         let mut poll_ms = 1u64;
+        let mut eintr_retries = 0usize;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
@@ -104,7 +119,18 @@ pub fn default_process_runner() -> ProcessRunner {
                         _ => 20,
                     };
                 }
-                Err(_) => return false,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                {
+                    eintr_retries += 1;
+                    continue;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
             }
         }
     })
@@ -367,44 +393,45 @@ impl PowerDeviceController {
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
-            let mut want_wake = false;
-            let mut wake_nvidia = false;
-            let mut manage_nvidia = false;
-            let mut any_nvidia_active = false;
-            let mut nvidia_gpus: HashMap<&str, Option<bool>> = HashMap::new();
+            let mut nvidia_gpus: HashMap<String, Option<bool>> = HashMap::new();
+            let mut nvidia_pm_targets: Vec<(String, bool, bool)> = Vec::new();
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
                     if dev.get("type").and_then(|t| t.as_str()) == Some("pci") {
-                        if let Some(path) = dev.get("path").and_then(|p| p.as_str()) {
-                            let p = Path::new(path);
+                        if let Some(raw_path) = dev.get("path").and_then(|p| p.as_str()) {
+                            let path = normalize_device_path("pci", raw_path);
+                            let p = Path::new(path.as_ref());
                             if let Some(parent) = p.parent().and_then(|p| p.parent()) {
                                 let vendor =
                                     self.read_file(&parent.join("vendor").to_string_lossy());
-                                if vendor == "0x10de"
-                                    && self
-                                        .read_file(&parent.join("class").to_string_lossy())
-                                        .starts_with("0x03")
+                                let class = self.read_file(&parent.join("class").to_string_lossy());
+                                if vendor.trim().eq_ignore_ascii_case("0x10de")
+                                    && class.trim().to_ascii_lowercase().starts_with("0x03")
                                 {
-                                    manage_nvidia = true;
                                     let rt_status = self.read_file(
                                         &parent.join("power/runtime_status").to_string_lossy(),
                                     );
-                                    if matches!(rt_status.as_str(), "active" | "unsupported") {
-                                        any_nvidia_active = true;
-                                    }
+                                    let is_active =
+                                        matches!(rt_status.trim(), "active" | "unsupported");
                                     let mode_val =
                                         dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
                                     let should_wake = keep_awake || mode_val == "on";
-                                    want_wake |= should_wake;
                                     let wake_res = if should_wake {
-                                        let ok = self.write_file(path, "on");
-                                        wake_nvidia |= ok;
+                                        let ok = self.write_file(path.as_ref(), "on");
                                         Some(ok)
                                     } else {
                                         None
                                     };
-                                    nvidia_gpus.insert(path, wake_res);
+                                    let is_awake = is_active || wake_res == Some(true);
+                                    if let Some(bdf) = parent.file_name().and_then(|n| n.to_str()) {
+                                        nvidia_pm_targets.push((
+                                            bdf.to_string(),
+                                            should_wake,
+                                            is_awake,
+                                        ));
+                                    }
+                                    nvidia_gpus.insert(path.into_owned(), wake_res);
                                 }
                             }
                         }
@@ -412,15 +439,25 @@ impl PowerDeviceController {
                 }
             }
 
-            // Never invoke nvidia-smi -pm 0 while NVIDIA dGPU is already suspended in D3cold (`ISSUE-21`).
-            if manage_nvidia
-                && (wake_nvidia || any_nvidia_active)
-                && self.path_exists("/proc/driver/nvidia/version")
-            {
-                result["nvidiaPersistenceEnabled"] = json!(want_wake);
-                let pm_val = if want_wake { "1" } else { "0" };
-                let applied = self.run_command("nvidia-smi", &["-pm", pm_val]);
-                result["nvidiaPersistenceApplied"] = json!(applied);
+            // Never invoke nvidia-smi -pm on an NVIDIA dGPU already suspended in D3cold (`ISSUE-21`).
+            // Scope every invocation with `-i <bdf>` so sibling suspended GPUs stay in D3cold.
+            if !nvidia_pm_targets.is_empty() && self.path_exists("/proc/driver/nvidia/version") {
+                let mut any_invoked = false;
+                let mut any_enabled = false;
+                let mut all_applied = true;
+                for (bdf, should_wake, is_awake) in &nvidia_pm_targets {
+                    if *is_awake {
+                        any_invoked = true;
+                        any_enabled |= *should_wake;
+                        let pm_val = if *should_wake { "1" } else { "0" };
+                        let ok = self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);
+                        all_applied &= ok;
+                    }
+                }
+                if any_invoked {
+                    result["nvidiaPersistenceEnabled"] = json!(any_enabled);
+                    result["nvidiaPersistenceApplied"] = json!(all_applied);
+                }
             }
 
             // 3. Apply individual device policies
@@ -429,18 +466,21 @@ impl PowerDeviceController {
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-                    let path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+                    let raw_path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+                    let path = normalize_device_path(dev_type, raw_path);
+                    let path_str = path.as_ref();
                     let mut value = dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
 
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        self.run_command("iw", &["dev", path, "set", "power_save", value])
+                        self.run_command("iw", &["dev", path_str, "set", "power_save", value])
                     } else if dev_type == "service" {
                         let action = if value == "active" { "start" } else { "stop" };
                         self.run_command("systemctl", &[action, "nvidia-powerd.service"])
-                    } else if let Some(&wake_res) =
-                        (dev_type == "pci").then(|| nvidia_gpus.get(path)).flatten()
+                    } else if let Some(&wake_res) = (dev_type == "pci")
+                        .then(|| nvidia_gpus.get(path_str))
+                        .flatten()
                     {
                         if keep_awake {
                             value = "on";
@@ -449,14 +489,14 @@ impl PowerDeviceController {
                         if let Some(ok) = wake_res {
                             ok
                         } else {
-                            self.write_file(path, value)
+                            self.write_file(path_str, value)
                         }
                     } else {
-                        self.write_file(path, value)
+                        self.write_file(path_str, value)
                     };
 
                     device_results.push(json!({
-                        "path": path,
+                        "path": path_str,
                         "value": value,
                         "ok": ok,
                         "guarded": guarded
@@ -494,7 +534,8 @@ impl PowerDeviceController {
         let mut existing = HashSet::new();
         for dev in &devices {
             if let Some(p) = dev.get("path").and_then(|p| p.as_str()) {
-                existing.insert(p.to_string());
+                let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+                existing.insert(normalize_device_path(dev_type, p).into_owned());
             }
         }
 
@@ -507,11 +548,17 @@ impl PowerDeviceController {
             ac: &str,
             bat: &str,
         ) {
-            if existing.insert(path.to_string()) {
+            let normalized = normalize_device_path(dev_type, path);
+            if existing.insert(normalized.clone().into_owned()) {
+                let mut end = name.len().min(512);
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let truncated_name = &name[..end];
                 devices.push(json!({
                     "type": dev_type,
-                    "path": path,
-                    "name": name,
+                    "path": normalized.as_ref(),
+                    "name": truncated_name,
                     "ac_val": ac,
                     "type_c_val": bat,
                     "bat_val": bat
@@ -533,8 +580,11 @@ impl PowerDeviceController {
                     let id = file_name.to_string_lossy().to_string();
                     let dev_prefix = format!("/sys/bus/{}/devices/{}", bus, id);
                     let sysfs_path = format!("{}/power/control", dev_prefix);
+                    let normalized_path = normalize_device_path(bus, &sysfs_path);
 
-                    if existing.contains(&sysfs_path) || !is_valid_path(bus, &sysfs_path) {
+                    if existing.contains(normalized_path.as_ref())
+                        || !is_valid_path(bus, &sysfs_path)
+                    {
                         continue;
                     }
 
@@ -675,6 +725,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+    #[cfg(unix)]
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -710,6 +761,7 @@ mod tests {
         assert!(resolve_trusted_program("/tmp/evil-nvidia-smi").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_calls_nvidia_smi_pm_0_when_runtime_status_is_unsupported() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -763,7 +815,12 @@ mod tests {
             recorded.as_slice(),
             &[(
                 "nvidia-smi".to_string(),
-                vec!["-pm".to_string(), "0".to_string()]
+                vec![
+                    "-i".to_string(),
+                    "0000:01:00.0".to_string(),
+                    "-pm".to_string(),
+                    "0".to_string()
+                ]
             )]
         );
         assert_eq!(controller.status()["nvidiaPersistenceApplied"], json!(true));
@@ -831,6 +888,125 @@ mod tests {
             max_in_flight.load(Ordering::SeqCst),
             1,
             "PowerDeviceController::apply must serialize concurrent calls"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_and_scan_normalize_uppercase_pci_bdf() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys = tmp.path().join("sys");
+        let proc = tmp.path().join("proc");
+        let bins = tmp.path().join("bin");
+
+        let gpu_dir = sys.join("bus/pci/devices/0000:0a:00.0");
+        fs::create_dir_all(gpu_dir.join("power")).unwrap();
+        fs::write(
+            gpu_dir.join("vendor"),
+            "0x10de
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("device"),
+            "0x28e0
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("class"),
+            "0x030000
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("power/runtime_status"),
+            "active
+",
+        )
+        .unwrap();
+        fs::write(
+            gpu_dir.join("power/control"),
+            "auto
+",
+        )
+        .unwrap();
+
+        fs::create_dir_all(proc.join("driver/nvidia")).unwrap();
+        fs::write(
+            proc.join("driver/nvidia/version"),
+            "550.54.14
+",
+        )
+        .unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        type CmdLog = Vec<(String, Vec<String>)>;
+        let calls: Arc<Mutex<CmdLog>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_clone = Arc::clone(&calls);
+        let runner: ProcessRunner = Arc::new(move |prog: &str, args: &[&str]| {
+            calls_clone.lock().unwrap().push((
+                prog.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            true
+        });
+
+        let controller = PowerDeviceController::new(&sys, &proc, runner, &bins);
+        controller
+            .set_settings(json!({
+                "enabled": true,
+                "keepNvidiaAwake": false,
+                "cpu": {},
+                "devices": [{
+                    "type": "pci",
+                    "path": "/sys/bus/pci/devices/0000:0A:00.0/power/control",
+                    "name": "NVIDIA dGPU",
+                    "ac_val": "on",
+                    "type_c_val": "auto",
+                    "bat_val": "auto"
+                }]
+            }))
+            .expect("uppercase PCI BDF must be accepted");
+
+        controller.apply("ac");
+
+        assert_eq!(
+            fs::read_to_string(gpu_dir.join("power/control"))
+                .unwrap()
+                .trim(),
+            "on",
+            "apply must normalize uppercase PCI BDF to lowercase sysfs path"
+        );
+        assert_eq!(
+            controller.status()["devices"][0]["path"],
+            json!("/sys/bus/pci/devices/0000:0a:00.0/power/control")
+        );
+        assert_eq!(controller.status()["devices"][0]["ok"], json!(true));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                "nvidia-smi".to_string(),
+                vec![
+                    "-i".to_string(),
+                    "0000:0a:00.0".to_string(),
+                    "-pm".to_string(),
+                    "1".to_string()
+                ]
+            )]
+        );
+
+        let scanned = controller.scan();
+        let pci_devices: Vec<&Value> = scanned["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d.get("type").and_then(|t| t.as_str()) == Some("pci"))
+            .collect();
+        assert_eq!(
+            pci_devices.len(),
+            1,
+            "scan must not duplicate a PCI device already saved with uppercase BDF"
         );
     }
 }

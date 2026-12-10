@@ -1,0 +1,17 @@
+[package]
+name = "ucc-sim-cal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Pure-Rust offline-first ThermalPlantParams calibration, identifiability, and independent holdout verification (STAND.CAL)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+ucc-sim-runtime = { workspace = true }

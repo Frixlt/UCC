@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Allowed operational power modes for device policies.
@@ -93,6 +94,27 @@ pub fn is_valid_aspm(aspm: &str) -> bool {
     VALID_ASPM.contains(&aspm)
 }
 
+/// Normalizes a device path to its canonical form.
+///
+/// For `"pci"` paths matching `/sys/bus/pci/devices/<bdf>/power/control`, lowercases the
+/// hexadecimal BDF segment so deduplication and sysfs lookups are case-insensitive. All other
+/// device types are returned unchanged.
+pub fn normalize_device_path<'a>(device_type: &str, path: &'a str) -> Cow<'a, str> {
+    if device_type == "pci" {
+        const PREFIX: &str = "/sys/bus/pci/devices/";
+        const SUFFIX: &str = "/power/control";
+        if let Some(bdf) = path
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_suffix(SUFFIX))
+        {
+            if bdf.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Cow::Owned(format!("{PREFIX}{}{SUFFIX}", bdf.to_ascii_lowercase()));
+            }
+        }
+    }
+    Cow::Borrowed(path)
+}
+
 /// Validates whether a device path is sanctioned.
 pub fn is_valid_path(device_type: &str, path: &str) -> bool {
     if path.contains("..") {
@@ -101,7 +123,8 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
 
     match device_type {
         "pci" => {
-            // Must match /sys/bus/pci/devices/[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/power/control
+            // Must match /sys/bus/pci/devices/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/power/control
+            // (4 hex digits for standard PCI domains, 5..=8 hex digits for Intel VMD domains like 10000:e0:06.0)
             let prefix = "/sys/bus/pci/devices/";
             let suffix = "/power/control";
             let Some(rest) = path.strip_prefix(prefix) else {
@@ -110,17 +133,19 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
             let Some(bdf) = rest.strip_suffix(suffix) else {
                 return false;
             };
-            if bdf.len() != 12 {
+            let Some((domain, bus_dev_fn)) = bdf.split_once(':') else {
+                return false;
+            };
+            if !(4..=8).contains(&domain.len()) || !domain.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return false;
             }
-            let bytes = bdf.as_bytes();
-            bytes[0..4].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[4] == b':'
-                && bytes[5..7].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[7] == b':'
-                && bytes[8..10].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[10] == b'.'
-                && (b'0'..=b'7').contains(&bytes[11])
+            let bytes = bus_dev_fn.as_bytes();
+            bytes.len() == 7
+                && bytes[0..2].iter().all(|b| b.is_ascii_hexdigit())
+                && bytes[2] == b':'
+                && bytes[3..5].iter().all(|b| b.is_ascii_hexdigit())
+                && bytes[5] == b'.'
+                && (b'0'..=b'7').contains(&bytes[6])
         }
         "usb" => {
             // Must match /sys/bus/usb/devices/[A-Za-z0-9_.:-]+/power/control
@@ -143,7 +168,6 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
             // Interface name: 1..=32 chars in [A-Za-z0-9_.:-], must start with ASCII alphanumeric
             !path.is_empty()
                 && path.len() <= 32
-                && path != "."
                 && path
                     .chars()
                     .next()
@@ -284,7 +308,7 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
         }
 
         const MODE_VAL_KEYS: [&str; 3] = ["ac_val", "type_c_val", "bat_val"];
-        let mut paths: HashSet<&str> = HashSet::with_capacity(devices.len());
+        let mut paths: HashSet<Cow<'_, str>> = HashSet::with_capacity(devices.len());
 
         for dev in devices {
             let dev_obj = dev.as_object().ok_or("Invalid device entry")?;
@@ -300,9 +324,9 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
             let dedup_key = if dev_type == "service"
                 && (path == "nvidia-powerd" || path == "nvidia-powerd.service")
             {
-                "nvidia-powerd.service"
+                Cow::Borrowed("nvidia-powerd.service")
             } else {
-                path
+                normalize_device_path(dev_type, path)
             };
             if !is_valid_path(dev_type, path) || !paths.insert(dedup_key) {
                 return Err(format!("Invalid or duplicate device: {}", path));
@@ -329,4 +353,55 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_device_path_lowercases_pci_bdf_only() {
+        assert_eq!(
+            normalize_device_path("pci", "/sys/bus/pci/devices/0000:0A:1F.0/power/control"),
+            "/sys/bus/pci/devices/0000:0a:1f.0/power/control"
+        );
+        assert_eq!(
+            normalize_device_path("pci", "/sys/bus/pci/devices/10000:E0:06.0/power/control"),
+            "/sys/bus/pci/devices/10000:e0:06.0/power/control"
+        );
+        assert_eq!(
+            normalize_device_path("usb", "/sys/bus/usb/devices/1-2.A/power/control"),
+            "/sys/bus/usb/devices/1-2.A/power/control"
+        );
+        assert_eq!(normalize_device_path("wifi", "Wlan0"), "Wlan0");
+    }
+
+    #[test]
+    fn validate_settings_json_rejects_case_variant_pci_duplicates() {
+        let settings = json!({
+            "enabled": true,
+            "devices": [
+                {
+                    "type": "pci",
+                    "path": "/sys/bus/pci/devices/0000:0A:00.0/power/control",
+                    "name": "GPU upper",
+                    "ac_val": "on",
+                    "type_c_val": "auto",
+                    "bat_val": "auto"
+                },
+                {
+                    "type": "pci",
+                    "path": "/sys/bus/pci/devices/0000:0a:00.0/power/control",
+                    "name": "GPU lower",
+                    "ac_val": "on",
+                    "type_c_val": "auto",
+                    "bat_val": "auto"
+                }
+            ]
+        });
+        let err = validate_settings_json(&settings)
+            .expect_err("case-variant PCI BDF duplicates must be rejected");
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+    }
 }

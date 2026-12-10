@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -30,18 +32,21 @@ impl MockSysfsHarness {
         full
     }
 
+    #[cfg(unix)]
     fn set_readonly(&self, rel_path: &str) {
         let full = self.root.resolve(rel_path).expect("resolve path");
         fs::set_permissions(&full, fs::Permissions::from_mode(0o444))
             .expect("set read-only permissions");
     }
 
+    #[cfg(unix)]
     fn set_no_permissions(&self, rel_path: &str) {
         let full = self.root.resolve(rel_path).expect("resolve path");
         fs::set_permissions(&full, fs::Permissions::from_mode(0o000))
             .expect("set zero permissions");
     }
 
+    #[cfg(unix)]
     fn restore_permissions(&self, rel_path: &str) {
         let full = self.root.resolve(rel_path).expect("resolve path");
         let _ = fs::set_permissions(&full, fs::Permissions::from_mode(0o644));
@@ -113,9 +118,11 @@ fn test_matrix_missing_nodes() {
 // 2. Read-Only Nodes Matrix Test (Write Resilience)
 // --------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn test_matrix_readonly_nodes() {
     let harness = MockSysfsHarness::new();
+    let is_root = unsafe { libc::geteuid() } == 0;
 
     let test_matrix = [
         ("sys/devices/system/cpu/cpu1/online", "1", 0),
@@ -139,26 +146,40 @@ fn test_matrix_readonly_nodes() {
     ];
 
     for (rel_path, initial_val, _new_val) in test_matrix {
-        harness.create_file(rel_path, initial_val);
-        harness.set_readonly(rel_path);
+        let full = harness.create_file(rel_path, initial_val);
+        if !is_root {
+            harness.set_readonly(rel_path);
+        }
 
         let node_str = SysfsNode::<String>::new(&harness.root, rel_path);
         assert!(node_str.is_available());
 
-        // Read must succeed even if read-only
+        // Read must succeed on regular file before write failure check
         let read_val = node_str
             .read()
             .expect("read from read-only node must succeed");
         assert_eq!(read_val, initial_val);
 
-        // Write must fail gracefully with PermissionDenied
+        if is_root {
+            // Under root (CAP_DAC_OVERRIDE ignores 0o444), replace node with directory to force EISDIR.
+            fs::remove_file(&full).expect("remove file for root EISDIR check");
+            fs::create_dir(&full).expect("create dir for root EISDIR check");
+        }
+
+        // Write must fail gracefully
         let write_res = node_str.write(&"modified".to_string());
-        match write_res {
-            Err(SysfsError::PermissionDenied(_)) => (),
-            other => panic!(
+        if is_root {
+            assert!(
+                matches!(write_res, Err(SysfsError::Io { .. })),
+                "Expected Io error on dir {rel_path}, got {:?}",
+                write_res
+            );
+        } else {
+            assert!(
+                matches!(write_res, Err(SysfsError::PermissionDenied(_))),
                 "Expected PermissionDenied on read-only {rel_path}, got {:?}",
-                other
-            ),
+                write_res
+            );
         }
 
         // Verify write journal recorded the failed attempt
@@ -167,11 +188,13 @@ fn test_matrix_readonly_nodes() {
         assert!(!last.success, "Journal must mark read-only write as failed");
         assert_eq!(last.payload, "modified");
 
-        // Verify file content on disk remained intact
-        let verify_val = node_str.read().expect("verify intact");
-        assert_eq!(verify_val, initial_val);
-
-        harness.restore_permissions(rel_path);
+        if is_root {
+            fs::remove_dir(&full).expect("cleanup dir");
+        } else {
+            let verify_val = node_str.read().expect("verify intact");
+            assert_eq!(verify_val, initial_val);
+            harness.restore_permissions(rel_path);
+        }
     }
 }
 
@@ -179,9 +202,23 @@ fn test_matrix_readonly_nodes() {
 // 3. Permission Denied Matrix Test (No Read / No Write)
 // --------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn test_matrix_permission_denied() {
     let harness = MockSysfsHarness::new();
+    if unsafe { libc::geteuid() } == 0 {
+        // Under root (CAP_DAC_OVERRIDE ignores 0o000), verify fail-closed read/write error via EISDIR.
+        let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+        let dir_path = harness.root.resolve(rel_path).expect("resolve path");
+        fs::create_dir_all(&dir_path).expect("create dir node");
+        let node = SysfsNode::<String>::new(&harness.root, rel_path);
+        assert!(matches!(node.read(), Err(SysfsError::Io { .. })));
+        assert!(matches!(
+            node.write(&"powersave".to_string()),
+            Err(SysfsError::Io { .. })
+        ));
+        return;
+    }
 
     let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
     harness.create_file(rel_path, "performance");

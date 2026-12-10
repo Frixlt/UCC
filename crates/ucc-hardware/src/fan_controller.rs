@@ -2,9 +2,10 @@
 //! Fan control orchestrator operating strictly against [`PlatformBackend`].
 
 use crate::platform::{PlatformBackend, PlatformError};
+use crate::RealClock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use ucc_core::{FanControlLogic, FanLogicType, FanProfile, TemporaryFanCurves};
 
@@ -41,6 +42,8 @@ pub struct FanController {
     consecutive_write_failures: u32,
     write_failsafe_active: bool,
     write_failsafe_retry_after_ms: Option<i64>,
+    thermal_cycle_seq: u64,
+    last_deadman_owner_gen: Option<u64>,
     write_failsafe_backoff_level: u32,
 }
 
@@ -54,10 +57,10 @@ impl FanController {
         let mut probed_valid = [false; 2];
         if fan_count == 0 && backend.is_available() {
             if let Ok(temp) = backend.read_fan_temp(0) {
-                if (0..=150).contains(&temp) {
+                if (1..=150).contains(&temp) {
                     probed_valid[0] = true;
                     fan_count = match backend.read_fan_temp(1) {
-                        Ok(t1) if (0..=150).contains(&t1) => {
+                        Ok(t1) if (1..=150).contains(&t1) => {
                             probed_valid[1] = true;
                             2
                         }
@@ -96,6 +99,8 @@ impl FanController {
             consecutive_write_failures: 0,
             write_failsafe_active: false,
             write_failsafe_retry_after_ms: None,
+            thermal_cycle_seq: 0,
+            last_deadman_owner_gen: None,
             write_failsafe_backoff_level: 0,
         }
     }
@@ -241,7 +246,7 @@ impl FanController {
                 };
             }
             match backend.read_fan_temp(i) {
-                Ok(temp) if (0..=150).contains(&temp) => {
+                Ok(temp) if (1..=150).contains(&temp) => {
                     temps_c.push(Some(temp));
                     self.seen_valid_sensor[i] = true;
                     *slot = self.fan_logics[i].report_temperature_checked(temp);
@@ -404,6 +409,25 @@ impl FanController {
             }
         } else {
             self.reset_write_failsafe();
+            if !is_cancelled() {
+                if let Some(owner_gen) = backend.deadman_owner_generation() {
+                    if self.last_deadman_owner_gen != Some(owner_gen) {
+                        self.thermal_cycle_seq = 0;
+                        self.last_deadman_owner_gen = Some(owner_gen);
+                    }
+                    let base_seq = self
+                        .thermal_cycle_seq
+                        .max(backend.deadman_last_proof_cycle_seq());
+                    if let Some(next_seq) = base_seq.checked_add(1) {
+                        self.thermal_cycle_seq = next_seq;
+                        if let Some(proof) =
+                            crate::platform::ThermalCycleProof::issue(owner_gen, next_seq)
+                        {
+                            let _ = backend.heartbeat_deadman_with_proof(proof);
+                        }
+                    }
+                }
+            }
         }
 
         FanTickSnapshot {
@@ -518,17 +542,43 @@ impl Drop for FanWorkerHandle {
             cvar.notify_all();
         }
         if !self.shutdown_completed {
-            let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.backend.set_fans_auto();
+            // Avoid blocking a Tokio async worker thread if the handle is dropped without
+            // awaiting `shutdown()` while the blocking worker still holds `io_lock`.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let io_lock = Arc::clone(&self.io_lock);
+                let backend = Arc::clone(&self.backend);
+                // Always offload blocking hardware I/O off the Tokio async worker thread.
+                let io_lock_fb = Arc::clone(&io_lock);
+                let backend_fb = Arc::clone(&backend);
+                let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle.spawn_blocking(move || {
+                        let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = backend.set_fans_auto();
+                    });
+                }));
+                if spawned.is_err() {
+                    let _ = std::thread::Builder::new()
+                        .name("ucc-fan-drop-auto".to_string())
+                        .spawn(move || {
+                            let _io_guard = io_lock_fb.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = backend_fb.set_fans_auto();
+                        });
+                }
+            } else {
+                let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.backend.set_fans_auto();
+            }
         }
     }
 }
 
 fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    static MONOTONIC_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let base = *MONOTONIC_BASE.get_or_init(RealClock::monotonic_now);
+    RealClock::monotonic_now()
+        .saturating_duration_since(base)
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 /// Spawns a periodic fan worker on Tokio's blocking thread pool (off async worker threads) that

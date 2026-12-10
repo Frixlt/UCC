@@ -68,42 +68,154 @@ impl TelemetrySnapshot {
     }
 }
 
+#[inline]
+fn finite_or_sentinel(v: Option<f64>) -> f64 {
+    v.filter(|x| x.is_finite()).unwrap_or(-1.0)
+}
+
+#[derive(serde::Serialize)]
+struct DGpuLegacyDto<'a> {
+    vendor: &'static str,
+    #[serde(rename = "isSleeping")]
+    is_sleeping: bool,
+    #[serde(rename = "d0MetricsUsage")]
+    d0_metrics_usage: bool,
+    temp: f64,
+    #[serde(rename = "coreFrequency")]
+    core_frequency: f64,
+    #[serde(rename = "maxCoreFrequency")]
+    max_core_frequency: f64,
+    #[serde(rename = "vramFrequency")]
+    vram_frequency: f64,
+    #[serde(rename = "powerDraw")]
+    power_draw: f64,
+    #[serde(rename = "maxPowerLimit")]
+    max_power_limit: f64,
+    #[serde(rename = "enforcedPowerLimit")]
+    enforced_power_limit: f64,
+    #[serde(rename = "computeUtilPct")]
+    compute_util_pct: i64,
+    #[serde(rename = "memoryUtilPct")]
+    memory_util_pct: i64,
+    #[serde(rename = "vramUsedMiB")]
+    vram_used_mib: i64,
+    #[serde(rename = "vramTotalMiB")]
+    vram_total_mib: i64,
+    #[serde(rename = "perfLimitReason")]
+    perf_limit_reason: &'a str,
+    #[serde(rename = "encoderUtilPct")]
+    encoder_util_pct: i64,
+    #[serde(rename = "decoderUtilPct")]
+    decoder_util_pct: i64,
+    #[serde(rename = "currentPstate")]
+    current_pstate: i64,
+    #[serde(rename = "grClockOffsetMHz")]
+    gr_clock_offset_mhz: i64,
+    #[serde(rename = "memClockOffsetMHz")]
+    mem_clock_offset_mhz: i64,
+    #[serde(rename = "coreVoltageMv")]
+    core_voltage_mv: i64,
+    #[serde(rename = "ctgpW", skip_serializing_if = "Option::is_none")]
+    ctgp_w: Option<i32>,
+    #[serde(rename = "dynamicBoostW", skip_serializing_if = "Option::is_none")]
+    dynamic_boost_w: Option<i32>,
+}
+
+impl<'a> DGpuLegacyDto<'a> {
+    fn from_snapshot(
+        sample: &'a DGpuSnapshot,
+        ctgp_w: Option<i32>,
+        dynamic_boost_w: Option<i32>,
+    ) -> Self {
+        Self {
+            vendor: sample.vendor.as_str(),
+            is_sleeping: sample.is_sleeping,
+            d0_metrics_usage: sample.d0_metrics_usage,
+            temp: finite_or_sentinel(sample.temp_c),
+            core_frequency: finite_or_sentinel(sample.core_freq_mhz),
+            max_core_frequency: finite_or_sentinel(sample.max_core_freq_mhz),
+            vram_frequency: finite_or_sentinel(sample.vram_freq_mhz),
+            power_draw: finite_or_sentinel(sample.power_w),
+            max_power_limit: finite_or_sentinel(sample.max_power_limit_w),
+            enforced_power_limit: finite_or_sentinel(sample.enforced_power_limit_w),
+            compute_util_pct: sample.compute_util_pct.map(i64::from).unwrap_or(-1),
+            memory_util_pct: sample.memory_util_pct.map(i64::from).unwrap_or(-1),
+            vram_used_mib: sample
+                .vram_used_mib
+                .and_then(|v| i64::try_from(v).ok())
+                .unwrap_or(-1),
+            vram_total_mib: sample
+                .vram_total_mib
+                .and_then(|v| i64::try_from(v).ok())
+                .unwrap_or(-1),
+            perf_limit_reason: sample.perf_limit_reason.as_deref().unwrap_or(""),
+            encoder_util_pct: sample.encoder_util_pct.map(i64::from).unwrap_or(-1),
+            decoder_util_pct: sample.decoder_util_pct.map(i64::from).unwrap_or(-1),
+            current_pstate: sample.current_pstate.map(i64::from).unwrap_or(-1),
+            gr_clock_offset_mhz: sample.gr_clock_offset_mhz.map(i64::from).unwrap_or(-999),
+            mem_clock_offset_mhz: sample.mem_clock_offset_mhz.map(i64::from).unwrap_or(-999),
+            core_voltage_mv: sample.core_voltage_mv.map(i64::from).unwrap_or(-1),
+            ctgp_w,
+            dynamic_boost_w,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct IGpuLegacyDto {
+    vendor: &'static str,
+    temp: f64,
+    #[serde(rename = "coreFrequency")]
+    core_frequency: f64,
+    #[serde(rename = "maxCoreFrequency")]
+    max_core_frequency: f64,
+    #[serde(rename = "powerDraw")]
+    power_draw: f64,
+}
+
+impl IGpuLegacyDto {
+    fn from_snapshot(sample: &IGpuSnapshot) -> Self {
+        Self {
+            vendor: sample.vendor.as_str(),
+            temp: finite_or_sentinel(sample.temp_c),
+            core_frequency: finite_or_sentinel(sample.core_freq_mhz),
+            max_core_frequency: finite_or_sentinel(sample.max_core_freq_mhz),
+            power_draw: finite_or_sentinel(sample.power_w),
+        }
+    }
+}
+
 /// Converts [`DGpuSnapshot`] to legacy D-Bus JSON with exact C++ sentinel keys (`M7.4`, `M7-A07`).
 pub fn dgpu_to_legacy_json(sample: &DGpuSnapshot) -> Value {
-    json!({
-        "vendor": sample.vendor.as_str(),
-        "isSleeping": sample.is_sleeping,
-        "d0MetricsUsage": sample.d0_metrics_usage,
-        "temp": sample.temp_c.unwrap_or(-1.0),
-        "coreFrequency": sample.core_freq_mhz.unwrap_or(-1.0),
-        "maxCoreFrequency": sample.max_core_freq_mhz.unwrap_or(-1.0),
-        "vramFrequency": sample.vram_freq_mhz.unwrap_or(-1.0),
-        "powerDraw": sample.power_w.unwrap_or(-1.0),
-        "maxPowerLimit": sample.max_power_limit_w.unwrap_or(-1.0),
-        "enforcedPowerLimit": sample.enforced_power_limit_w.unwrap_or(-1.0),
-        "computeUtilPct": sample.compute_util_pct.map(i64::from).unwrap_or(-1),
-        "memoryUtilPct": sample.memory_util_pct.map(i64::from).unwrap_or(-1),
-        "vramUsedMiB": sample.vram_used_mib.map(|v| v as i64).unwrap_or(-1),
-        "vramTotalMiB": sample.vram_total_mib.map(|v| v as i64).unwrap_or(-1),
-        "perfLimitReason": sample.perf_limit_reason.as_deref().unwrap_or(""),
-        "encoderUtilPct": sample.encoder_util_pct.map(i64::from).unwrap_or(-1),
-        "decoderUtilPct": sample.decoder_util_pct.map(i64::from).unwrap_or(-1),
-        "currentPstate": sample.current_pstate.map(i64::from).unwrap_or(-1),
-        "grClockOffsetMHz": sample.gr_clock_offset_mhz.map(i64::from).unwrap_or(-999),
-        "memClockOffsetMHz": sample.mem_clock_offset_mhz.map(i64::from).unwrap_or(-999),
-        "coreVoltageMv": sample.core_voltage_mv.map(i64::from).unwrap_or(-1),
-    })
+    serde_json::to_value(DGpuLegacyDto::from_snapshot(sample, None, None))
+        .unwrap_or_else(|_| json!({}))
+}
+
+/// Serializes [`DGpuSnapshot`] directly to a legacy D-Bus JSON string without building an
+/// intermediate `serde_json::Value` DOM, optionally attaching `ctgpW` and `dynamicBoostW`.
+pub fn dgpu_to_legacy_json_string(
+    sample: &DGpuSnapshot,
+    ctgp_w: Option<i32>,
+    dynamic_boost_w: Option<i32>,
+) -> String {
+    serde_json::to_string(&DGpuLegacyDto::from_snapshot(
+        sample,
+        ctgp_w,
+        dynamic_boost_w,
+    ))
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Converts [`IGpuSnapshot`] to legacy D-Bus JSON with `-1` sentinels strictly at the IPC boundary.
 pub fn igpu_to_legacy_json(sample: &IGpuSnapshot) -> Value {
-    json!({
-        "vendor": sample.vendor.as_str(),
-        "temp": sample.temp_c.unwrap_or(-1.0),
-        "coreFrequency": sample.core_freq_mhz.unwrap_or(-1.0),
-        "maxCoreFrequency": sample.max_core_freq_mhz.unwrap_or(-1.0),
-        "powerDraw": sample.power_w.unwrap_or(-1.0),
-    })
+    serde_json::to_value(IGpuLegacyDto::from_snapshot(sample)).unwrap_or_else(|_| json!({}))
+}
+
+/// Serializes [`IGpuSnapshot`] directly to a legacy D-Bus JSON string without building an
+/// intermediate `serde_json::Value` DOM.
+pub fn igpu_to_legacy_json_string(sample: &IGpuSnapshot) -> String {
+    serde_json::to_string(&IGpuLegacyDto::from_snapshot(sample))
+        .unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Configuration for [`TelemetryCollector`].
@@ -474,13 +586,18 @@ impl TelemetryCollector {
         cpu_fan_pct: Option<u8>,
         gpu_fan_pct: Option<u8>,
     ) {
+        let mut batch = [(MetricId::CpuFanDuty, 0i64, 0.0f64); 2];
+        let mut len = 0usize;
         if let Some(cpu) = cpu_fan_pct {
-            self.history
-                .push(MetricId::CpuFanDuty, timestamp_ms, f64::from(cpu));
+            batch[len] = (MetricId::CpuFanDuty, timestamp_ms, f64::from(cpu));
+            len += 1;
         }
         if let Some(gpu) = gpu_fan_pct {
-            self.history
-                .push(MetricId::GpuFanDuty, timestamp_ms, f64::from(gpu));
+            batch[len] = (MetricId::GpuFanDuty, timestamp_ms, f64::from(gpu));
+            len += 1;
+        }
+        if len > 0 {
+            self.history.push_batch(&batch[..len]);
         }
     }
 
@@ -551,18 +668,39 @@ impl TelemetryCollector {
                 .map(|(c, _)| c.vendor_ok)
                 .unwrap_or(true);
             if vendor_ok {
-                let cpulist_key = self
-                    .sysfs
-                    .read(&card_path.join("device/local_cpulist"))
-                    .ok()
-                    .map(|s| s.trim().to_string());
-                let cache_matches = self.intel_igpu_rapl_cache.get(card_path).is_some_and(
-                    |(cached_cpulist, _, refreshed_at)| {
-                        *cached_cpulist == cpulist_key
-                            && self.cycle_counter.wrapping_sub(*refreshed_at)
-                                < DISCOVERY_REFRESH_CYCLES
-                    },
-                );
+                let cached_entry = self.intel_igpu_rapl_cache.get(card_path);
+                let within_cadence = cached_entry.is_some_and(|(_, _, refreshed_at)| {
+                    self.cycle_counter.wrapping_sub(*refreshed_at) < DISCOVERY_REFRESH_CYCLES
+                });
+                let mut cache_matches = false;
+                let mut fresh_cpulist: Option<String> = None;
+                let mut read_ok = false;
+                let cpulist_path_cow: std::borrow::Cow<'_, Path> = self
+                    .intel_card_cache
+                    .as_ref()
+                    .map(|(c, _)| std::borrow::Cow::Borrowed(c.local_cpulist_path.as_path()))
+                    .unwrap_or_else(|| {
+                        std::borrow::Cow::Owned(card_path.join("device/local_cpulist"))
+                    });
+                let _ = self.sysfs.read_with_str(&cpulist_path_cow, &mut |raw| {
+                    read_ok = true;
+                    let trimmed = raw.trim();
+                    if within_cadence
+                        && cached_entry.is_some_and(|(cached_cpulist, _, _)| {
+                            cached_cpulist.as_deref() == Some(trimmed)
+                        })
+                    {
+                        cache_matches = true;
+                    } else {
+                        fresh_cpulist = Some(trimmed.to_string());
+                    }
+                });
+                if !read_ok
+                    && within_cadence
+                    && cached_entry.is_some_and(|(cached_cpulist, _, _)| cached_cpulist.is_none())
+                {
+                    cache_matches = true;
+                }
                 if !cache_matches {
                     let domain = find_intel_gpu_rapl_path_for_card(
                         self.sysfs.as_ref(),
@@ -571,7 +709,7 @@ impl TelemetryCollector {
                     );
                     self.intel_igpu_rapl_cache.insert(
                         card_path.to_path_buf(),
-                        (cpulist_key, domain, self.cycle_counter),
+                        (fresh_cpulist, domain, self.cycle_counter),
                     );
                 }
                 let resolved: Option<&PathBuf> = self
@@ -637,10 +775,21 @@ impl TelemetryCollector {
                             let monotonic_dt = now.saturating_duration_since(prev_t);
                             if !suspend_gap_detected(prev_bt, curr_boottime, monotonic_dt) {
                                 let dt = monotonic_dt.as_secs_f64();
-                                if dt > 0.0 && curr_uj >= prev_uj {
-                                    let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
-                                    if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
-                                        snap.power_w = Some(watts);
+                                if dt > 0.0 {
+                                    let delta_uj = if curr_uj >= prev_uj {
+                                        Some(curr_uj - prev_uj)
+                                    } else if prev_uj <= u64::from(u32::MAX)
+                                        && curr_uj <= u64::from(u32::MAX)
+                                    {
+                                        Some(u64::from(u32::MAX) - prev_uj + 1 + curr_uj)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(duj) = delta_uj {
+                                        let watts = duj as f64 / 1_000_000.0 / dt;
+                                        if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
+                                            snap.power_w = Some(watts);
+                                        }
                                     }
                                 }
                             }

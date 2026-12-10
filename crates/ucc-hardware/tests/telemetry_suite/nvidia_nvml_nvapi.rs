@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#![allow(unused_imports)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use ucc_hardware::{
-    decode_history_binary, dgpu_to_legacy_json, find_intel_gpu_rapl_path, igpu_to_legacy_json,
-    nvidia_telemetry_due, read_amd_gpu_hwmon, read_intel_igpu_sysfs, CpuTelemetryReader, GpuVendor,
-    HistoryCodecError, MetricId, MetricsHistoryStore, MockSysfs, NvidiaPowerGuard, NvmlWrapper,
-    RaplEnergyCounter, TelemetryCollector, TelemetryConfig, MAX_POINTS_PER_SERIES,
+    dgpu_to_legacy_json, igpu_to_legacy_json, nvidia_telemetry_due, CpuTelemetryReader,
+    MetricsHistoryStore, MockSysfs, NvidiaPowerGuard, NvmlWrapper, TelemetryCollector,
+    TelemetryConfig,
 };
 
-#[allow(unused_imports)]
 use super::common::*;
 
 fn write_cached_so(dst: &Path, bytes: &[u8]) {

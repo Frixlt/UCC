@@ -3,12 +3,13 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
 let
   cfg = config.services.uccd;
-  extraArgsString = lib.concatStringsSep " " (map lib.escapeShellArg cfg.extraArgs);
+  extraArgsString = utils.escapeSystemdExecArgs cfg.extraArgs;
   videoDrivers = config.services.xserver.videoDrivers or [ ];
   nvidiaPackage = lib.attrByPath [ "hardware" "nvidia" "package" ] null config;
   hasNvidia = lib.elem "nvidia" videoDrivers && nvidiaPackage != null;
@@ -88,6 +89,10 @@ in
         "dbus.service"
         "systemd-modules-load.service"
         "systemd-udev-trigger.service"
+        "systemd-suspend.service"
+        "systemd-hibernate.service"
+        "systemd-hybrid-sleep.service"
+        "systemd-suspend-then-hibernate.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -125,7 +130,10 @@ in
         RuntimeDirectoryPreserve = "yes";
         ConfigurationDirectory = "ucc";
         ConfigurationDirectoryMode = "0755";
+        StateDirectory = "ucc";
+        StateDirectoryMode = "0700";
         User = "root";
+        UMask = "0077";
         StandardOutput = "journal";
         StandardError = "journal";
         SyslogIdentifier = "uccd";
@@ -137,12 +145,14 @@ in
         ReadWritePaths = [
           "/etc/ucc"
           "/run/ucc"
+          "/var/lib/ucc"
           "/sys/devices"
           "-/proc/sys/kernel/nmi_watchdog"
           "-/proc/sys/vm/dirty_writeback_centisecs"
           "-/sys/module/snd_hda_intel/parameters/power_save"
           "-/sys/module/pcie_aspm/parameters/policy"
           "-/sys/firmware/acpi/platform_profile"
+          "-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593"
         ];
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;
@@ -150,6 +160,7 @@ in
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/usr/lib/modules"
         ];
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
@@ -166,6 +177,7 @@ in
           "CAP_SYS_RAWIO"
           "CAP_NET_ADMIN"
           "CAP_SYS_ADMIN"
+          "CAP_LINUX_IMMUTABLE"
         ];
         RestrictAddressFamilies = [
           "AF_UNIX"
@@ -220,6 +232,7 @@ in
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/usr/lib/modules"
         ];
         ReadWritePaths = [
           "/run/ucc"

@@ -5,7 +5,7 @@
 //! - R15: `debian/control` must not require removed binary package `policykit-1` without `polkitd`
 //! - R16: `crates/xtask/src/maintenance.rs` must use `ucc-rusted` and invoke `install-runtime`
 //! - R17: `.github/workflows/release.yml` must verify git tag matches manifest version
-//! - R23: `crates/xtask/tests/build_verification.rs` must check all 10 workspace members including `ucc-session-agent`
+//! - R23: `crates/xtask/tests/build_verification.rs` must check all 12 workspace members including `ucc-session-agent`
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,43 @@ fn workspace_root() -> PathBuf {
         .parent()
         .unwrap()
         .to_path_buf()
+}
+
+fn filter_hash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn filter_slash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no: usize) {
+    let mut rest = line;
+    while let Some(start) = rest.find("${{") {
+        let after_open = &rest[start + 3..];
+        let (expr, next) = match after_open.find("}}") {
+            Some(end) => (&after_open[..end], &after_open[end + 2..]),
+            None => (after_open, ""),
+        };
+        let compact: String = expr
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        assert!(
+            !compact.contains("secrets.")
+                && !compact.contains("secrets[")
+                && !compact.contains("tojson(secrets)"),
+            "{workflow_name}:{line_no} must pass secrets via env:, not inside run: expression '${{{{ {expr} }}}}'"
+        );
+        rest = next;
+    }
 }
 
 fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
@@ -137,8 +174,10 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
     );
 
     let maint_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/maintenance.rs");
-    let source = fs::read_to_string(&maint_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display()));
+    let source = filter_slash_comment_lines(
+        &fs::read_to_string(&maint_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display())),
+    );
     assert!(
         source.contains("install-runtime") || source.contains("install_runtime"),
         "R16: maintenance.rs deployment staging must invoke install-runtime for Rust binaries"
@@ -150,8 +189,10 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
 #[test]
 fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let workflow_path = workspace_root().join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
 
     let verify_pos = workflow
         .find("\n  verify:\n")
@@ -159,36 +200,84 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let dist_pos = workflow
         .find("\n  dist:\n")
         .expect("R17: release.yml must define a dist job");
+    let publish_pos = workflow
+        .find(
+            "
+  publish:
+",
+        )
+        .expect("R17: release.yml must define a publish job");
     let verify_block = &workflow[verify_pos..dist_pos];
+    let dist_only = &workflow[dist_pos..publish_pos];
     let dist_block = &workflow[dist_pos..];
 
-    let checks_tag = |block: &str| {
-        block.contains("GITHUB_REF_NAME")
-            || block.contains("github.ref_name")
-            || block.contains("--tag")
-            || block.contains("EXPECTED_VERSION")
-    };
+    let tag_step_header = "\n      - name: Verify release tag matches manifest version\n";
+    let tag_step_start = verify_block.find(tag_step_header).expect(
+        "R17: release.yml verify job must define step 'Verify release tag matches manifest version'",
+    );
+    let after_header = &verify_block[tag_step_start + tag_step_header.len()..];
+    let tag_step_end = after_header
+        .find("\n      - ")
+        .unwrap_or(after_header.len());
+    let tag_step = &after_header[..tag_step_end];
+
     assert!(
-        checks_tag(verify_block),
-        "R17: release.yml verify job must validate the git tag against Cargo.toml manifest version"
+        tag_step.contains("if: github.ref_type == 'tag'"),
+        "R17: 'Verify release tag matches manifest version' step must guard on if: github.ref_type == 'tag'"
     );
     assert!(
-        dist_block.contains("needs: [verify]")
-            || dist_block.contains("needs: verify")
-            || checks_tag(dist_block),
-        "R17: release.yml dist job must depend on verify or validate the git tag itself"
+        tag_step.contains("GITHUB_REF_NAME"),
+        "R17: 'Verify release tag matches manifest version' step must read GITHUB_REF_NAME"
     );
     assert!(
-        dist_block.contains("needs: [verify]") || dist_block.contains("needs: verify"),
+        tag_step.contains("Cargo.toml")
+            && (tag_step.contains("workspace\\.package")
+                || tag_step.contains("[workspace.package]")),
+        "R17: 'Verify release tag matches manifest version' step must read [workspace.package] from Cargo.toml"
+    );
+    assert!(
+        (tag_step.contains("!=") || tag_step.contains("does not match"))
+            && tag_step.contains("exit 1"),
+        "R17: 'Verify release tag matches manifest version' step must compare tag vs manifest version and exit 1 on mismatch"
+    );
+    assert!(
+        dist_only.contains("needs: [verify]") || dist_only.contains("needs: verify"),
         "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
     );
     assert!(
-        !workflow.contains("fetch-depth: 0"),
-        "release.yml should use default shallow checkout instead of full-history fetch-depth: 0"
+        verify_block.contains("fetch-depth: 0"),
+        "release.yml verify job must fetch full git history (fetch-depth: 0) for release-gate commit ancestry verification"
     );
-    let win_check =
-        fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
-            .expect("read windows-check.yml");
+    assert!(
+        dist_only.contains("fetch-depth: 0"),
+        "release.yml dist job must fetch full git history (fetch-depth: 0) for candidate-manifest GA git-ancestry verification"
+    );
+    let publish_marker = "
+  publish:
+";
+    let arch_marker = "
+  arch-packages:
+";
+    let publish_start = dist_block
+        .find(publish_marker)
+        .expect("release.yml must define publish job");
+    let arch_start = dist_block
+        .find(arch_marker)
+        .expect("release.yml must define arch-packages job");
+    let publish_only = &dist_block[publish_start..arch_start];
+    let arch_block = &dist_block[arch_start..];
+    assert!(
+        publish_only.contains("fetch-depth: 0"),
+        "release.yml publish job must fetch full git history (fetch-depth: 0) for pre-publish GA git-ancestry verification"
+    );
+    assert!(
+        !arch_block.contains("fetch-depth: 0"),
+        "release.yml arch-packages/publish-arch-pages jobs should stay shallow"
+    );
+    let win_check = filter_hash_comment_lines(
+        &fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
+            .expect("read windows-check.yml"),
+    );
     assert!(
         !win_check.contains("gcc-mingw-w64"),
         "windows-check.yml should not install unused gcc-mingw-w64 for cargo check"
@@ -196,50 +285,137 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
 }
 
 /// R23: `crates/xtask/tests/build_verification.rs` must verify `rust-version.workspace = true`
-/// across all 10 workspace members declared in root `Cargo.toml`, including `ucc-session-agent`.
+/// across all 12 workspace members declared in root `Cargo.toml`, including `ucc-session-agent`.
 #[test]
 fn r23_build_verification_checks_all_workspace_members_including_session_agent() {
     let root = workspace_root();
     let root_cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
 
-    // Extract workspace members from `[workspace] members = [...]`.
-    let members_start = root_cargo
-        .find("members = [")
-        .expect("root Cargo.toml must define workspace members");
-    let after = &root_cargo[members_start + "members = [".len()..];
-    let members_end = after.find(']').expect("closing bracket for members");
-    let members_block = &after[..members_end];
+    // Extract workspace members from `[workspace] members = [...]`, stripping TOML `#` comments.
+    let mut in_workspace = false;
+    let mut in_members = false;
+    let mut members_closed = false;
+    let mut members_buf = String::new();
+    for raw_line in root_cargo.lines() {
+        let code = xtask::strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if in_members {
+            if let Some(close_idx) = code.find(']') {
+                members_buf.push_str(&code[..close_idx]);
+                members_closed = true;
+                break;
+            }
+            members_buf.push_str(code);
+            members_buf.push('\n');
+            continue;
+        }
+        if code.starts_with('[') {
+            in_workspace = code == "[workspace]";
+            continue;
+        }
+        if in_workspace {
+            if let Some((key, val)) = code.split_once('=') {
+                if key.trim() == "members" {
+                    if let Some(after_bracket) = val.trim_start().strip_prefix('[') {
+                        in_members = true;
+                        if let Some(close_idx) = after_bracket.find(']') {
+                            members_buf.push_str(&after_bracket[..close_idx]);
+                            members_closed = true;
+                            break;
+                        }
+                        members_buf.push_str(after_bracket);
+                        members_buf.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        members_closed,
+        "root Cargo.toml must define [workspace] members = [...]"
+    );
 
-    let workspace_members: Vec<String> = members_block
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim().trim_end_matches(',').trim();
-            let unquoted = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let workspace_members: Vec<String> = members_buf
+        .split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })?;
             Some(unquoted.trim_start_matches("crates/").to_string())
         })
         .collect();
 
     assert_eq!(
         workspace_members.len(),
-        10,
-        "expected 10 workspace members in root Cargo.toml, got {workspace_members:?}"
+        12,
+        "expected 12 workspace members in root Cargo.toml, got {workspace_members:?}"
     );
 
     let bv_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_verification.rs");
-    let bv_src = fs::read_to_string(&bv_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display()));
+    let bv_src = filter_slash_comment_lines(
+        &fs::read_to_string(&bv_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display())),
+    );
+    assert!(
+        bv_src.contains("verify_workspace_msrv_and_members"),
+        "R23: build_verification.rs must invoke the shared verify_workspace_msrv_and_members helper"
+    );
 
-    // Either dynamically parses `members = [` from root Cargo.toml, or lists every member explicitly.
-    let dynamically_reads_members = bv_src.contains("members = [") || bv_src.contains("metadata");
-    if !dynamically_reads_members {
-        for member in &workspace_members {
-            let quoted = format!("\"{member}\"");
-            assert!(
-                bv_src.contains(&quoted),
-                "R23: crates/xtask/tests/build_verification.rs omits workspace member {quoted}"
-            );
-        }
-    }
+    // Exercise the real discovery helper against the live workspace and confirm all 12 members
+    // (including `ucc-session-agent`) are discovered and verified.
+    let (_msrv, discovered) = xtask::verify_workspace_msrv_and_members(&root, "Root")
+        .expect("R23: live workspace MSRV and member verification must pass");
+    let discovered_names: Vec<String> = discovered
+        .iter()
+        .map(|m| m.trim_start_matches("crates/").to_string())
+        .collect();
+    assert_eq!(
+        discovered_names, workspace_members,
+        "R23: helper must discover every member declared in root Cargo.toml"
+    );
+    assert!(
+        discovered_names.iter().any(|m| m == "ucc-session-agent"),
+        "R23: discovered workspace members must include ucc-session-agent"
+    );
+
+    // Negative fixture: omitting `rust-version.workspace = true` in `ucc-session-agent` must fail.
+    let neg_tmp = tempfile::tempdir().expect("create negative fixture tempdir");
+    fs::write(
+        neg_tmp.path().join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = [\n",
+            "    \"crates/ucc-session-agent\",\n",
+            "]\n\n",
+            "[workspace.package]\n",
+            "rust-version = \"1.89\"\n",
+        ),
+    )
+    .expect("write negative workspace Cargo.toml");
+    let neg_member_dir = neg_tmp.path().join("crates/ucc-session-agent");
+    fs::create_dir_all(&neg_member_dir).expect("mkdir negative member");
+    fs::write(
+        neg_member_dir.join("Cargo.toml"),
+        "[package]\nname = \"ucc-session-agent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write negative member Cargo.toml");
+    let neg_err = xtask::verify_workspace_msrv_and_members(neg_tmp.path(), "Negative")
+        .expect_err("R23: helper must reject member missing rust-version.workspace = true");
+    assert!(
+        neg_err.contains("ucc-session-agent") && neg_err.contains("rust-version.workspace = true"),
+        "R23: unexpected error for missing rust-version.workspace: {neg_err}"
+    );
 }
 
 /// CI MSRV job must override `rust-toolchain.toml` via `RUSTUP_TOOLCHAIN`,
@@ -247,8 +423,10 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
 #[test]
 fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
     let workflows_dir = workspace_root().join(".github/workflows");
-    let build_yml = fs::read_to_string(workflows_dir.join("build.yml"))
-        .expect("read .github/workflows/build.yml");
+    let build_yml = filter_hash_comment_lines(
+        &fs::read_to_string(workflows_dir.join("build.yml"))
+            .expect("read .github/workflows/build.yml"),
+    );
     assert!(
         build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
         ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
@@ -264,20 +442,37 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
 
     for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
         let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
             continue;
         }
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("uses:")
-                .or_else(|| trimmed.strip_prefix("- uses:"))
-            else {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let without_dash = trimmed
+                .strip_prefix('-')
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            let Some(rest) = without_dash.strip_prefix("uses:") else {
                 continue;
             };
-            let spec = rest.split_whitespace().next().unwrap_or("");
+            let rest_no_comment = xtask::strip_toml_comment(rest).trim();
+            let raw_spec = rest_no_comment.split_whitespace().next().unwrap_or("");
+            let spec = raw_spec
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    raw_spec
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(raw_spec);
             let Some((_, rev)) = spec.split_once('@') else {
                 panic!(
                     "{}:{} uses entry missing '@<sha>': {trimmed}",
@@ -298,8 +493,10 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
 #[test]
 fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
     let workflow_path = workspace_root().join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
 
     let header_end = workflow
         .find("\njobs:\n")
@@ -318,10 +515,13 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
     let publish_pos = workflow
         .find("\n  publish:\n")
         .expect("release.yml must define publish job");
+    let arch_pos = workflow
+        .find("\n  arch-packages:\n")
+        .expect("release.yml must define arch-packages job");
 
     let verify_block = &workflow[verify_pos..dist_pos];
     let dist_block = &workflow[dist_pos..publish_pos];
-    let publish_block = &workflow[publish_pos..];
+    let publish_block = &workflow[publish_pos..arch_pos];
 
     assert!(
         verify_block.contains("cargo test --workspace --release --locked"),
@@ -333,9 +533,9 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
         "release.yml dist job must stamp PKGBUILD with the tarball sha256 and upload dist/PKGBUILD"
     );
     assert!(
-        publish_block.contains("needs: [dist]")
+        (publish_block.contains("needs: [dist]") || publish_block.contains("needs: [dist,"))
             && publish_block.contains("if: github.ref_type == 'tag'"),
-        "release.yml publish job must require needs: [dist] and trigger only on tags"
+        "release.yml publish job must require dist in needs and trigger only on tags"
     );
     assert!(
         publish_block.contains("contents: write") && publish_block.contains("pull-requests: write"),
@@ -353,8 +553,10 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
 fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     let root = workspace_root();
     let script_path = root.join("scripts/build_arch_repo.sh");
-    let script = fs::read_to_string(&script_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display()));
+    let script = filter_hash_comment_lines(
+        &fs::read_to_string(&script_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display())),
+    );
     assert!(
         script.contains("repo-add")
             && script.contains("ucc-rusted.db")
@@ -369,8 +571,9 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     );
 
     let workflow_path = root.join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
+    let raw_workflow = fs::read_to_string(&workflow_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(&raw_workflow);
 
     let verify_pos = workflow
         .find("\n  verify:\n")
@@ -446,29 +649,240 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         "release.yml publish-arch-repo must upload release assets before the freshness check and Pages deployment"
     );
 
-    let mut in_run = false;
-    for (idx, line) in workflow.lines().enumerate() {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if trimmed.starts_with("run:") || trimmed.starts_with("- run:") {
-            in_run = true;
-            assert!(
-                !line.contains("${{ secrets."),
-                "release.yml:{} must pass secrets via env:, not run:",
-                idx + 1
-            );
-            continue;
-        }
-        if in_run {
-            if !trimmed.is_empty() && indent <= 8 {
-                in_run = false;
-            } else {
-                assert!(
-                    !line.contains("${{ secrets."),
-                    "release.yml:{} must pass secrets via env:, not inside run: script",
-                    idx + 1
-                );
+    let workflows_dir = workspace_root().join(".github/workflows");
+    let mut workflow_files: Vec<PathBuf> = fs::read_dir(&workflows_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflows_dir.display()))
+        .map(|entry| entry.expect("workflow dir entry").path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+                })
+        })
+        .collect();
+    workflow_files.sort();
+    assert!(
+        !workflow_files.is_empty(),
+        "expected at least one workflow file under {}",
+        workflows_dir.display()
+    );
+
+    for wf_path in workflow_files {
+        let wf_name = wf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workflow.yml");
+        let wf_raw = fs::read_to_string(&wf_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_path.display()));
+        let mut run_indent: Option<usize> = None;
+        for (idx, line) in wf_raw.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if let Some(ri) = run_indent {
+                if !trimmed.is_empty() && indent <= ri {
+                    run_indent = None;
+                } else {
+                    assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+                    continue;
+                }
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let without_dash = trimmed
+                .strip_prefix('-')
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            if without_dash.starts_with("run:") {
+                let run_col = line.len() - without_dash.len();
+                run_indent = Some(run_col);
+                assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
             }
         }
     }
+}
+
+/// Issue #53: `release.yml` must route `verify` via `--mode auto --release-version` so v1.2 RC
+/// staging runs K-1 design verification while final GA tags remain gated by release-gate, and
+/// prerelease tags must stay isolated from production Pages and `main` PKGBUILD sync.
+#[test]
+fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels() {
+    let workflow_path = workspace_root().join(".github/workflows/release.yml");
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
+
+    let verify_pos = workflow
+        .find(
+            "
+  verify:
+",
+        )
+        .expect("release.yml must define verify job");
+    let dist_pos = workflow
+        .find(
+            "
+  dist:
+",
+        )
+        .expect("release.yml must define dist job");
+    let publish_pos = workflow
+        .find(
+            "
+  publish:
+",
+        )
+        .expect("release.yml must define publish job");
+    let arch_pos = workflow
+        .find(
+            "
+  arch-packages:
+",
+        )
+        .expect("release.yml must define arch-packages job");
+    let pages_pos = workflow
+        .find(
+            "
+  publish-arch-repo:
+",
+        )
+        .expect("release.yml must define publish-arch-repo job");
+
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let publish_block = &workflow[publish_pos..arch_pos];
+    let pages_block = &workflow[pages_pos..];
+
+    assert!(
+        verify_block.contains(
+            r#"scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION""#,
+        ),
+        "verify job must route release-gate vs prerelease staging via check_arch_docs.py --mode auto --release-version"
+    );
+    assert!(
+        publish_block.contains("extra+=(--prerelease)"),
+        "publish job must mark prerelease tags with --prerelease on GitHub Releases"
+    );
+    assert!(
+        publish_block.contains(
+            "if [[ \"$VERSION\" == *-* ]]; then\n            echo \"Skipping main PKGBUILD sync for prerelease ${VERSION}\"\n            exit 0\n          fi"
+        ),
+        "publish job must skip syncing main PKGBUILD on prerelease tags with exit 0"
+    );
+    assert!(
+        pages_block.contains(
+            "if [[ \"$VERSION\" == *-* ]]; then\n            echo \"::notice::Skipping Pages deploy for prerelease ${VERSION} (GitHub Release assets remain updated)\"\n            echo \"deploy_pages=false\" >> \"$GITHUB_OUTPUT\"\n            exit 0\n          fi"
+        ) && pages_block.matches("if: steps.freshness.outputs.deploy_pages == 'true'").count() >= 3,
+        "publish-arch-repo job must prevent prerelease tags from deploying to production Pages"
+    );
+}
+
+/// A4-RC-004: CI must build and stage `ucc-session-agent` on the exact same SHA alongside
+/// `interop_daemon` and `ucc-import-check`, pass `-DUCC_SESSION_AGENT_BIN=` to CMake, and
+/// `tests/CMakeLists.txt` must normalize, validate, and stage it via an OUTPUT/DEPENDS custom
+/// target (`stage_ucc_session_agent`) or fail with FATAL_ERROR under `UCC_STRICT_TEST_DEPS`
+/// when missing.
+#[test]
+fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
+    let root = workspace_root();
+
+    let build_yml = filter_hash_comment_lines(
+        &fs::read_to_string(root.join(".github/workflows/build.yml"))
+            .expect("read .github/workflows/build.yml"),
+    );
+
+    let fixtures_pos = build_yml
+        .find("\n  rust-interop-fixtures:\n")
+        .expect("build.yml must define rust-interop-fixtures job");
+    let msrv_pos = build_yml
+        .find("\n  rust-msrv:\n")
+        .expect("build.yml must define rust-msrv job");
+    let build_pos = build_yml
+        .find("\n  build:\n")
+        .expect("build.yml must define build job");
+    let badges_pos = build_yml
+        .find("\n  publish-badges:\n")
+        .expect("build.yml must define publish-badges job");
+
+    let fixtures_block = &build_yml[fixtures_pos..msrv_pos];
+    let build_block = &build_yml[build_pos..badges_pos];
+
+    assert!(
+        fixtures_block.contains("-p ucc-session-agent --bin ucc-session-agent"),
+        "rust-interop-fixtures must build `-p ucc-session-agent --bin ucc-session-agent` on the same SHA"
+    );
+    assert!(
+        fixtures_block.contains("cp target/debug/ucc-session-agent ci-interop/ucc-session-agent"),
+        "rust-interop-fixtures must stage target/debug/ucc-session-agent into ci-interop/ucc-session-agent"
+    );
+    assert!(
+        fixtures_block.contains("test -x ci-interop/ucc-session-agent"),
+        "rust-interop-fixtures must verify ci-interop/ucc-session-agent is executable via test -x"
+    );
+
+    assert!(
+        build_block.contains(
+            "chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check ci-interop/ucc-session-agent"
+        ),
+        "build job must chmod +x all three CI interop prerequisites including ucc-session-agent"
+    );
+    assert!(
+        build_block.contains(r#"test -x "ci-interop/$bin""#),
+        "build job must fail fast with test -x if any CI prerequisite binary is missing or non-executable"
+    );
+    assert!(
+        build_block
+            .matches(r#"-DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent""#)
+            .count()
+            >= 3,
+        r#"build job must pass -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" to all CMake test configure steps"#
+    );
+    assert!(
+        build_block
+            .contains(r#"UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent""#)
+            && build_block.contains("UCC_REQUIRE_SESSION_AGENT_TEST=1"),
+        "build job CTest step must export UCC_SESSION_AGENT_BIN and UCC_REQUIRE_SESSION_AGENT_TEST=1"
+    );
+
+    let tests_cmake = filter_hash_comment_lines(
+        &fs::read_to_string(root.join("tests/CMakeLists.txt")).expect("read tests/CMakeLists.txt"),
+    );
+
+    assert!(
+        tests_cmake.contains("set(UCC_SESSION_AGENT_BIN"),
+        "tests/CMakeLists.txt must define UCC_SESSION_AGENT_BIN cache variable"
+    );
+    assert!(
+        tests_cmake.contains(
+            r#"cmake_path(ABSOLUTE_PATH UCC_SESSION_AGENT_BIN BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_session_agent_bin)"#
+        ) && tests_cmake.contains(r#"NOT EXISTS "${_ucc_session_agent_bin}""#)
+            && tests_cmake.contains(r#"COMMAND test -x "${_ucc_session_agent_bin}""#),
+        "tests/CMakeLists.txt must normalize UCC_SESSION_AGENT_BIN with cmake_path(ABSOLUTE_PATH ...) and validate ${{_ucc_session_agent_bin}}"
+    );
+    assert!(
+        tests_cmake.contains(r#"if(NOT _ucc_agent_exec_rc STREQUAL "0")"#)
+            && !tests_cmake.contains("if(NOT _ucc_agent_exec_rc EQUAL 0)"),
+        "tests/CMakeLists.txt must compare _ucc_agent_exec_rc with STREQUAL \"0\" so spawn errors do not coerce to 0"
+    );
+    assert!(
+        !tests_cmake.contains("add_custom_command(TARGET test_gui_audit POST_BUILD")
+            && tests_cmake.contains(
+                r#"set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")"#
+            )
+            && tests_cmake.contains(r#"OUTPUT "${_ucc_staged_session_agent}""#)
+            && tests_cmake.contains(r#"DEPENDS "${_ucc_session_agent_bin}""#)
+            && tests_cmake.contains(
+                r#"add_custom_target(stage_ucc_session_agent DEPENDS "${_ucc_staged_session_agent}")"#
+            )
+            && tests_cmake.contains("add_dependencies(test_gui_audit stage_ucc_session_agent)"),
+        "tests/CMakeLists.txt must stage ${{_ucc_session_agent_bin}} via an OUTPUT/DEPENDS custom command attached through stage_ucc_session_agent"
+    );
+    assert!(
+        tests_cmake.contains("elseif(UCC_STRICT_TEST_DEPS)")
+            && tests_cmake.contains(
+                r#"message(FATAL_ERROR "UCC_STRICT_TEST_DEPS=ON requires -DUCC_SESSION_AGENT_BIN=<path>"#
+            ),
+        "tests/CMakeLists.txt must fail with FATAL_ERROR under UCC_STRICT_TEST_DEPS when UCC_SESSION_AGENT_BIN is missing"
+    );
 }

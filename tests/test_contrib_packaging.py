@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import yaml
 
 
 def resolve_repo_root() -> Path:
@@ -23,10 +24,29 @@ def resolve_repo_root() -> Path:
 SOURCE = resolve_repo_root()
 
 
+def _tempdir_supports_exec() -> bool:
+    with tempfile.TemporaryDirectory(prefix='ucc-exec-probe-') as probe_dir:
+        probe = Path(probe_dir) / 'probe.sh'
+        probe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        try:
+            res = subprocess.run([str(probe)], capture_output=True, timeout=10)
+            return res.returncode == 0
+        except OSError:
+            return False
+
+
+def _exec_temp_dir(prefix: str = 'ucc-exec-') -> tempfile.TemporaryDirectory:
+    if _tempdir_supports_exec():
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    fallback_prefix = prefix if prefix.startswith('.') else f'.tmp_exec_test_{prefix}'
+    return tempfile.TemporaryDirectory(dir=SOURCE, prefix=fallback_prefix)
+
+
 class Repro1d07126ContribTest(unittest.TestCase):
     def test_r19_run_rust_interop_preserves_orig_home_and_toolchain(self):
         script = SOURCE / 'tests/run_rust_interop_test.sh'
-        with tempfile.TemporaryDirectory() as tmp:
+        with _exec_temp_dir(prefix='ucc-r19-') as tmp:
             base = Path(tmp)
             orig_home = base / 'orig_home'
             cargo_bin_dir = orig_home / '.cargo/bin'
@@ -63,6 +83,7 @@ class Repro1d07126ContribTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(
                 proc.returncode,
@@ -78,19 +99,152 @@ class Repro1d07126ContribTest(unittest.TestCase):
                 'R19: run_rust_interop_test.sh forced RUSTUP_TOOLCHAIN=stable instead of respecting rust-toolchain.toml',
             )
 
+    @staticmethod
+    def _mask_rust_comments_and_literals(source: str) -> str:
+        out = []
+        n = len(source)
+        i = 0
+        while i < n:
+            ch = source[i]
+            nxt = source[i + 1] if i + 1 < n else ''
+            # Line comment
+            if ch == '/' and nxt == '/':
+                while i < n and source[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            # Nested block comment
+            if ch == '/' and nxt == '*':
+                depth = 1
+                out.extend((' ', ' '))
+                i += 2
+                while i < n and depth > 0:
+                    if source[i] == '/' and i + 1 < n and source[i + 1] == '*':
+                        depth += 1
+                        out.extend((' ', ' '))
+                        i += 2
+                    elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
+                        depth -= 1
+                        out.extend((' ', ' '))
+                        i += 2
+                    else:
+                        out.append('\n' if source[i] == '\n' else ' ')
+                        i += 1
+                continue
+            # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            prev = source[i - 1] if i > 0 else ''
+            is_ident_boundary = not (prev.isalnum() or prev == '_')
+            if is_ident_boundary and (
+                ch == 'r' or (ch in ('b', 'c') and nxt == 'r')
+            ):
+                j = i + (2 if ch in ('b', 'c') else 1)
+                hashes = 0
+                while j < n and source[j] == '#':
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    j += 1
+                    closing = '"' + ('#' * hashes)
+                    end = source.find(closing, j)
+                    end_idx = n if end == -1 else end + len(closing)
+                    for k in range(i, end_idx):
+                        out.append('\n' if source[k] == '\n' else ' ')
+                    i = end_idx
+                    continue
+            # Regular or byte/c string literal
+            if ch == '"' or (is_ident_boundary and ch in ('b', 'c') and nxt == '"'):
+                start = i
+                if ch != '"':
+                    i += 1
+                i += 1
+                while i < n:
+                    if source[i] == '\\' and i + 1 < n:
+                        i += 2
+                        continue
+                    if source[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                for k in range(start, i):
+                    out.append('\n' if source[k] == '\n' else ' ')
+                continue
+            # Char or byte char literal (avoid confusing lifetimes like 'a or 'static)
+            if ch == "'" or (is_ident_boundary and ch == 'b' and nxt == "'"):
+                q = i + 1 if ch == 'b' else i
+                if q + 1 < n and source[q + 1] == '\\':
+                    j = q + 2
+                    while j < n:
+                        if source[j] == '\\' and j + 1 < n:
+                            j += 2
+                            continue
+                        if source[j] == "'":
+                            j += 1
+                            break
+                        j += 1
+                    for k in range(i, j):
+                        out.append('\n' if source[k] == '\n' else ' ')
+                    i = j
+                    continue
+                if q + 2 < n and source[q + 1] != '\n' and source[q + 2] == "'":
+                    for k in range(i, q + 3):
+                        out.append(' ')
+                    i = q + 3
+                    continue
+            out.append(ch)
+            i += 1
+        return ''.join(out)
+
+    @classmethod
+    def _extract_balanced_rust_block(cls, source: str, header_pattern: str) -> tuple[str, str]:
+        masked = cls._mask_rust_comments_and_literals(source)
+        match = re.search(header_pattern, masked)
+        if match is None:
+            raise AssertionError(f'Pattern not found in Rust source: {header_pattern}')
+        open_brace = match.end() - 1
+        if masked[open_brace] != '{':
+            raise AssertionError(f'Expected opening brace for pattern: {header_pattern}')
+        depth = 0
+        close_brace = None
+        for idx in range(open_brace, len(masked)):
+            if masked[idx] == '{':
+                depth += 1
+            elif masked[idx] == '}':
+                depth -= 1
+                if depth == 0:
+                    close_brace = idx
+                    break
+        if close_brace is None:
+            raise AssertionError(f'Unbalanced braces for pattern: {header_pattern}')
+        return (
+            source[open_brace + 1 : close_brace],
+            masked[open_brace + 1 : close_brace],
+        )
+
     def test_r18_sysfs_path_containment_does_not_silently_skip(self):
         rs_path = SOURCE / 'crates/ucc-hardware/tests/sysfs_path_containment.rs'
         content = rs_path.read_text(encoding='utf-8')
-        # A silent `if !shim_active { ... return; }` makes `cargo test` report `ok`
-        # without ever exercising the symlink-swap race assertion.
-        silent_skip = re.search(
-            r'if\s+!shim_active\s*\{[^}]*\breturn\s*;',
+        raw_block, code_block = self._extract_balanced_rust_block(
             content,
-            flags=re.DOTALL,
+            r'\bif\s+!shim_active\s*\{',
         )
+        ld_preload = re.search(r'"LD_PRELOAD"', raw_block)
+        self.assertIsNotNone(
+            ld_preload,
+            'R18: if !shim_active block must re-exec with LD_PRELOAD instead of silently skipping',
+        )
+        status_assert = re.search(
+            r'\bassert!\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.status\.success\s*\(\s*\)',
+            code_block[ld_preload.end() :],
+        )
+        self.assertIsNotNone(
+            status_assert,
+            'R18: if !shim_active block must assert re-exec child status.success()',
+        )
+        reexec_assert_end = ld_preload.end() + status_assert.end()
+        early_return = re.search(r'\breturn\b', code_block[:reexec_assert_end])
         self.assertIsNone(
-            silent_skip,
-            'R18: sysfs_path_containment.rs silently returns ok when LD_PRELOAD shim is inactive',
+            early_return,
+            'R18: sysfs_path_containment.rs returns early before completing LD_PRELOAD re-exec and status assertion',
         )
 
 
@@ -171,22 +325,53 @@ class Repro1d07126ContribTest(unittest.TestCase):
         )
         self.assertTrue(workflow_files, 'M-PKG-06: expected workflow files under .github/workflows/')
 
+        def is_pinned_uses(ref: str) -> bool:
+            if ref.startswith('./'):
+                return True
+            if ref.startswith('docker://'):
+                return bool(re.search(r'@sha256:[0-9a-f]{64}\Z', ref))
+            if '@' not in ref:
+                return False
+            pin = ref.rsplit('@', 1)[1]
+            return bool(re.fullmatch(r'[0-9a-f]{40}', pin))
+
         missing_permissions = []
         unpinned_actions = []
         for wf in workflow_files:
-            content = wf.read_text(encoding='utf-8')
-            if not re.search(r'(?m)^\s*permissions\s*:', content):
+            parsed = yaml.safe_load(wf.read_text(encoding='utf-8'))
+            self.assertIsInstance(parsed, dict, f'M-PKG-06: {wf.name} must parse to a YAML mapping')
+            jobs = parsed.get('jobs')
+            self.assertIsInstance(jobs, dict, f'M-PKG-06: {wf.name} must define a jobs mapping')
+            self.assertTrue(jobs, f'M-PKG-06: {wf.name} must define at least one job')
+
+            has_top_permissions = 'permissions' in parsed and parsed['permissions'] is not None
+            all_jobs_have_permissions = all(
+                isinstance(job_cfg, dict) and 'permissions' in job_cfg and job_cfg['permissions'] is not None
+                for job_cfg in jobs.values()
+            )
+            if not (has_top_permissions or all_jobs_have_permissions):
                 missing_permissions.append(wf.name)
-            for ref in re.findall(r'(?m)^\s*-?\s*uses:\s*([^\s#]+@(?:master|main))\b', content):
-                unpinned_actions.append(f'{wf.name}: {ref}')
+
+            for job_id, job_cfg in jobs.items():
+                if not isinstance(job_cfg, dict):
+                    continue
+                job_uses = job_cfg.get('uses')
+                if isinstance(job_uses, str) and not is_pinned_uses(job_uses.strip()):
+                    unpinned_actions.append(f'{wf.name} ({job_id}): {job_uses}')
+                for idx, step in enumerate(job_cfg.get('steps') or []):
+                    if not isinstance(step, dict):
+                        continue
+                    step_uses = step.get('uses')
+                    if isinstance(step_uses, str) and not is_pinned_uses(step_uses.strip()):
+                        unpinned_actions.append(f'{wf.name} ({job_id} step {idx}): {step_uses}')
 
         self.assertFalse(
             missing_permissions,
-            f'M-PKG-06: CI workflows missing explicit permissions block: {missing_permissions}',
+            f'M-PKG-06: CI workflows missing explicit top-level or per-job permissions block: {missing_permissions}',
         )
         self.assertFalse(
             unpinned_actions,
-            f'M-PKG-06: CI workflows use unpinned @master/@main actions: {unpinned_actions}',
+            f'M-PKG-06: CI workflows use unpinned actions (must be 40-hex SHA or @sha256:<64-hex> for docker://): {unpinned_actions}',
         )
 
 
@@ -214,6 +399,7 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
 
     def test_m12_7_check_gui_ldd_script_properties_and_arg_handling(self):
@@ -245,7 +431,7 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
         self.assertEqual(ok_env.returncode, 0, ok_env.stderr)
         self.assertIn('OK:', ok_env.stdout)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with _exec_temp_dir(prefix='ucc-ldd-') as tmp:
             mock_file = Path(tmp) / 'ldd.txt'
             mock_file.write_text(self.CLEAN_LDD_OUTPUT, encoding='utf-8')
             ok_file = self._run_ldd_check(['ucc-gui'], env_extra={'UCC_LDD_OUTPUT_FILE': str(mock_file)})
@@ -293,6 +479,35 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
                     f'check_gui_ldd.sh unexpectedly passed with forbidden {label}: {bad_line}',
                 )
                 self.assertIn(f'FAIL [{label}]', proc.stderr)
+
+        standalone_forbidden_cases = [
+            ('statically linked', '\tstatically linked\n'),
+            ('not a dynamic executable', '\tnot a dynamic executable\n'),
+        ]
+        for label, ldd_output in standalone_forbidden_cases:
+            with self.subTest(forbidden=label, line=ldd_output.strip()):
+                proc = self._run_ldd_check(
+                    ['ucc-gui'],
+                    env_extra={'UCC_LDD_OUTPUT': ldd_output},
+                )
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f'check_gui_ldd.sh unexpectedly passed with {label}: {ldd_output!r}',
+                )
+                self.assertIn(f'FAIL [{label}]', proc.stderr)
+
+        with self.subTest(forbidden='zero-resolved-libraries'):
+            proc = self._run_ldd_check(
+                ['ucc-gui'],
+                env_extra={'UCC_LDD_OUTPUT': '\tlinux-vdso.so.1 (0x00007fff12340000)\n'},
+            )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                'check_gui_ldd.sh unexpectedly passed with zero resolved libraries',
+            )
+            self.assertIn('no resolved dynamic library entries', proc.stderr)
 
     def test_m12_7_cmake_and_ci_wire_gui_ldd_invariants_without_kf6_leak(self):
         top_cmake_raw = (SOURCE / 'CMakeLists.txt').read_text(encoding='utf-8')
@@ -379,6 +594,202 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             flake_nix,
             'flake.nix devShell must not require retired KDE extra-cmake-modules',
         )
+
+
+
+class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
+    def _load_workflow(self, name: str) -> tuple[str, dict]:
+        wf_path = SOURCE / '.github/workflows' / name
+        self.assertTrue(wf_path.is_file(), f'Expected workflow file to exist: {wf_path}')
+        raw = wf_path.read_text(encoding='utf-8')
+        parsed = yaml.safe_load(raw)
+        self.assertIsInstance(parsed, dict, f'{name} must parse to a YAML mapping')
+        return raw, parsed
+
+    def test_all_ci_workflows_parse_as_valid_yaml_including_formal_and_assurance(self):
+        workflows_dir = SOURCE / '.github/workflows'
+        workflow_files = sorted(
+            list(workflows_dir.glob('*.yml')) + list(workflows_dir.glob('*.yaml'))
+        )
+        names = {wf.name for wf in workflow_files}
+        for required in ('release.yml', 'build.yml', 'formal-and-assurance.yml'):
+            self.assertIn(required, names, f'Missing expected workflow {required}')
+
+        for wf in workflow_files:
+            with self.subTest(workflow=wf.name):
+                parsed = yaml.safe_load(wf.read_text(encoding='utf-8'))
+                self.assertIsInstance(parsed, dict, f'{wf.name} must parse to a YAML mapping')
+                self.assertIn('jobs', parsed, f'{wf.name} must define top-level jobs')
+                self.assertIsInstance(parsed['jobs'], dict, f'{wf.name} jobs must be a mapping')
+                self.assertTrue(parsed['jobs'], f'{wf.name} must define at least one job')
+
+    def test_release_workflow_enforces_expected_revision_gates_and_manifest_contracts(self):
+        raw, parsed = self._load_workflow('release.yml')
+        jobs = parsed['jobs']
+
+        for required_job in (
+            'verify',
+            'dist',
+            'gui-and-ctest',
+            'rust-msrv',
+            'windows-msvc-check',
+            'publish',
+            'arch-packages',
+            'publish-arch-repo',
+        ):
+            self.assertIn(required_job, jobs, f'release.yml must define job {required_job!r}')
+
+        publish_needs = jobs['publish'].get('needs', [])
+        if isinstance(publish_needs, str):
+            publish_needs = [publish_needs]
+        for dep in ('dist', 'gui-and-ctest', 'rust-msrv', 'windows-msvc-check'):
+            self.assertIn(
+                dep,
+                publish_needs,
+                f'release.yml publish job must depend on {dep!r}, got needs={publish_needs!r}',
+            )
+
+        self.assertNotIn(
+            '--skip-makepkg-check',
+            raw,
+            'release.yml must not pass --skip-makepkg-check in arch-packages (F-26)',
+        )
+
+        # Verify all 3 check_arch_docs.py invocations pass --expected-revision.
+        arch_doc_calls = [
+            line.strip()
+            for line in raw.splitlines()
+            if 'scripts/check_arch_docs.py' in line and not line.lstrip().startswith('#')
+        ]
+        self.assertGreaterEqual(
+            len(arch_doc_calls),
+            3,
+            f'Expected at least 3 scripts/check_arch_docs.py invocations in release.yml, got {len(arch_doc_calls)}',
+        )
+        for call in arch_doc_calls:
+            self.assertIn(
+                '--expected-revision',
+                call,
+                f'release.yml check_arch_docs.py invocation missing --expected-revision (F-23): {call}',
+            )
+
+        verify_text = yaml.safe_dump(jobs['verify'], width=4096)
+        self.assertIn(
+            'semantic-check',
+            verify_text,
+            'release.yml verify job must invoke xtask semantic-check',
+        )
+
+        gui_text = yaml.safe_dump(jobs['gui-and-ctest'], width=4096)
+        self.assertIn('scripts/check_gui_ldd.sh', gui_text, 'release.yml gui-and-ctest must invoke check_gui_ldd.sh')
+        self.assertIn('ctest', gui_text, 'release.yml gui-and-ctest must invoke ctest')
+        self.assertIn('UCC_READ_ONLY_PREVIEW=ON', gui_text, 'release.yml gui-and-ctest must build preview mode')
+        self.assertIn('UCC_STRICT_TEST_DEPS=ON', gui_text, 'release.yml gui-and-ctest must enable UCC_STRICT_TEST_DEPS')
+
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'], width=4096)
+        self.assertIn('1.89.0', msrv_text, 'release.yml rust-msrv must target MSRV 1.89.0')
+        self.assertIn('cargo clippy', msrv_text, 'release.yml rust-msrv must run cargo clippy')
+
+        win_text = yaml.safe_dump(jobs['windows-msvc-check'], width=4096)
+        self.assertIn('windows-2022', win_text, 'release.yml windows-msvc-check must run on windows-2022')
+        self.assertIn('x86_64-pc-windows-msvc', win_text, 'release.yml windows-msvc-check must verify Windows MSVC host')
+
+        dist_text = yaml.safe_dump(jobs['dist'], width=4096)
+        self.assertIn('verify-suite-counts.json', dist_text, 'release.yml dist must produce verify-suite-counts.json (F-50)')
+        self.assertIn('suite_report_path', dist_text, 'release.yml dist must set suite_report_path in candidate-manifest.json (F-50)')
+        self.assertIn('tested_source_tree_sha', dist_text, 'release.yml dist must filter evidence by tested_source_tree_sha/release_revision')
+        self.assertIn('ucc-binaries-', dist_text, 'release.yml dist must archive staged release binaries (F-24)')
+
+        self.assertIn(
+            'merge-base',
+            dist_text,
+            'release.yml dist must support ancestor evidence check via git merge-base --is-ancestor',
+        )
+        self.assertIn(
+            'docs/architecture/REQUIREMENTS_TRACEABILITY.toml',
+            dist_text,
+            'release.yml dist must enforce zero-diff outside evidence/ and REQUIREMENTS_TRACEABILITY.toml',
+        )
+
+        arch_text = yaml.safe_dump(jobs['arch-packages'], width=4096)
+        self.assertIn('arch-packages-manifest.sha256', arch_text, 'release.yml arch-packages must generate arch-packages-manifest.sha256')
+
+        pub_arch_needs = jobs['publish-arch-repo'].get('needs', [])
+        if isinstance(pub_arch_needs, str):
+            pub_arch_needs = [pub_arch_needs]
+        pub_arch_if = str(jobs['publish-arch-repo'].get('if', ''))
+        for dep in ('gui-and-ctest', 'rust-msrv', 'windows-msvc-check'):
+            self.assertIn(
+                dep,
+                pub_arch_needs,
+                f'release.yml publish-arch-repo must depend on {dep!r}, got needs={pub_arch_needs!r}',
+            )
+            self.assertIn(
+                f"needs.{dep}.result == 'success'",
+                pub_arch_if,
+                f'release.yml publish-arch-repo if: must require needs.{dep}.result == success',
+            )
+
+    def test_build_workflow_msrv_runs_clippy_and_rust_primary_forbids_e6_skip(self):
+        _, parsed = self._load_workflow('build.yml')
+        jobs = parsed['jobs']
+
+        msrv_text = yaml.safe_dump(jobs['rust-msrv'], width=4096)
+        self.assertIn(
+            'cargo clippy',
+            msrv_text,
+            'build.yml rust-msrv job installs clippy and must invoke cargo clippy (F-53)',
+        )
+
+        primary_text = yaml.safe_dump(jobs['rust-primary'], width=4096)
+        self.assertNotIn(
+            'UCC_ALLOW_SKIP_E6_VERIFY',
+            primary_text,
+            'build.yml rust-primary job must never set UCC_ALLOW_SKIP_E6_VERIFY=1 (F-58)',
+        )
+
+    def test_formal_and_assurance_workflow_defines_required_jobs_and_triggers(self):
+        raw, parsed = self._load_workflow('formal-and-assurance.yml')
+        # PyYAML 1.1 loads bare `on:` key as boolean True.
+        triggers = parsed.get('on') if 'on' in parsed else parsed.get(True)
+        self.assertIsInstance(triggers, dict, 'formal-and-assurance.yml must define mapping under on:')
+        self.assertIn('schedule', triggers, 'formal-and-assurance.yml must have nightly schedule trigger')
+        self.assertIn('workflow_dispatch', triggers, 'formal-and-assurance.yml must have workflow_dispatch trigger')
+
+        jobs = parsed['jobs']
+        for required_job in (
+            'tla-model-check',
+            'cargo-mutants',
+            'sanitizers',
+            'perf-benchmarks',
+            'driver-in-vm-check',
+        ):
+            self.assertIn(required_job, jobs, f'formal-and-assurance.yml must define job {required_job!r}')
+
+        self.assertNotIn(
+            '-deadlock',
+            raw,
+            'formal-and-assurance.yml must not pass -deadlock to TLC (disables deadlock checking)',
+        )
+
+        tla_text = yaml.safe_dump(jobs['tla-model-check'], width=4096)
+        self.assertIn(
+            'sha256sum -c',
+            tla_text,
+            'formal-and-assurance.yml tla-model-check must verify tla2tools.jar with sha256sum -c',
+        )
+
+        mutants_steps = jobs['cargo-mutants'].get('steps') or []
+        install_mutants_tools = [
+            str((step.get('with') or {}).get('tool', ''))
+            for step in mutants_steps
+            if isinstance(step, dict) and str(step.get('uses', '')).startswith('taiki-e/install-action@')
+        ]
+        self.assertTrue(
+            any(re.search(r'cargo-mutants@[0-9]+\.[0-9]+\.[0-9]+', t) for t in install_mutants_tools),
+            f'formal-and-assurance.yml cargo-mutants must pin version (cargo-mutants@X.Y.Z), got {install_mutants_tools!r}',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

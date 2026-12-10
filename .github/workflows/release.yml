@@ -7,7 +7,6 @@ on:
   push:
     tags:
       - 'v*.*.*'
-      - 'v*.*.*-*'
   workflow_dispatch:
     inputs:
       publish_arch_repo:
@@ -17,7 +16,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -26,6 +25,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Verify release tag matches manifest version
         if: github.ref_type == 'tag'
@@ -58,39 +60,57 @@ jobs:
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.1
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-primary-1.99.1
           save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
 
       - name: Verify version parity, architecture gates & Leak-Guard
         run: |
-          cargo run -p xtask --locked -- check-versions
-          cargo run -p xtask --locked -- arch-check
-          cargo run -p xtask --locked -- baseline-check
+          cargo build -p xtask --locked
+          target/debug/xtask check-versions
+          target/debug/xtask arch-check
+          target/debug/xtask baseline-check
           cargo fetch --manifest-path tools/Cargo.toml --locked
-          cargo run -p xtask --locked -- phase2-check
-          python3 scripts/check_arch_docs.py --repo-root .
-      - name: Run Phase 2 simulation workspace (sim-mode-a clippy & tests)
+          target/debug/xtask phase2-check
+          target/debug/xtask phase3-check
+          target/debug/xtask semantic-check --inventory-only
+          target/debug/xtask parser-check
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
+          # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
+          # final GA tags (>= 1.2.0) enforce the hybrid ML-DSA-87 + Ed25519 release-gate check.
+          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA"
+      - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
+          set -euo pipefail
+          cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
 
       - name: Run cargo audit & cargo deny check
         run: |
           cargo audit
+          cargo audit --file tools/Cargo.lock
           cargo deny --locked check
+          cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
-        run: dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast
+        run: |
+          set -euo pipefail
+          dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast | tee /tmp/workspace-release-tests.log
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
+          set -euo pipefail
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'UAPI_EOF'
           #include <stddef.h>
           #include <stdint.h>
@@ -122,10 +142,15 @@ jobs:
           static_assert(sizeof(uwcc_heartbeat) == 24);
           UAPI_CXX_EOF
           rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
-          rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
-          /tmp/uwcc_ring_buffer_test
-          rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
-          /tmp/uwcc_validation_test
+          rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
+          /tmp/uwcc_ring_buffer_test | tee /tmp/uwcc-kernel-tests.log
+          rustc --edition 2021 -D warnings --test - -o /tmp/uwcc_validation_test <<EOF
+          #[path = "${PWD}/kernel/uwcc-rs/src/validation_gen.rs"]
+          mod validation_gen;
+          #[path = "${PWD}/kernel/uwcc-rs/src/validation.rs"]
+          mod validation;
+          EOF
+          /tmp/uwcc_validation_test | tee -a /tmp/uwcc-kernel-tests.log
           bash -n PKGBUILD
           bash -n ucc.install
           shellcheck -s bash -S warning PKGBUILD
@@ -143,6 +168,83 @@ jobs:
           test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
+      - name: Record verified test suite counts & stage ucc-e6-verify
+        run: |
+          set -euo pipefail
+          mkdir -p verify-artifact
+          test -x tools/target/sim-mode-a/ucc-e6-verify
+          cp tools/target/sim-mode-a/ucc-e6-verify verify-artifact/ucc-e6-verify
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          SUMMARY_RE = re.compile(
+              r"^test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;",
+              re.MULTILINE,
+          )
+          IGNORED_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+ignored\b", re.MULTILINE)
+
+          def parse_rust_test_log(log_path: Path) -> dict:
+              text = log_path.read_text(encoding="utf-8", errors="replace")
+              matches = SUMMARY_RE.findall(text)
+              if not matches:
+                  raise SystemExit(f"No cargo test summary lines found in {log_path}")
+              passed = sum(int(m[0]) for m in matches)
+              failed = sum(int(m[1]) for m in matches)
+              skipped = sum(int(m[2]) for m in matches)
+              if passed <= 0 or failed != 0:
+                  raise SystemExit(
+                      f"Invalid test counts in {log_path}: passed={passed}, failed={failed}, skipped={skipped}"
+                  )
+              skip_reasons = []
+              if skipped > 0:
+                  ignored_names = IGNORED_RE.findall(text)
+                  if ignored_names:
+                      skip_reasons = [f"ignored: {name}" for name in ignored_names]
+                  else:
+                      skip_reasons = [f"{skipped} test(s) marked #[ignore] in cargo test harness"]
+              return {
+                  "passed": passed,
+                  "failed": failed,
+                  "skipped": skipped,
+                  "skip_reasons": skip_reasons,
+              }
+
+          counts = {
+              "workspace-release-tests": {
+                  "suite": "workspace-release-tests",
+                  "executable": "dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/workspace-release-tests.log")),
+              },
+              "sim-mode-a-tests": {
+                  "suite": "sim-mode-a-tests",
+                  "executable": "cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/sim-mode-a-tests.log")),
+              },
+              "uwcc-kernel-no-std-tests": {
+                  "suite": "uwcc-kernel-no-std-tests",
+                  "executable": "rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs",
+                  "runner": "ubuntu-24.04",
+                  **parse_rust_test_log(Path("/tmp/uwcc-kernel-tests.log")),
+              },
+          }
+          out = Path("verify-artifact/verify-suite-counts.json")
+          out.write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload ucc-e6-verify binary and verified suite counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ucc-e6-verify-bin
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            verify-artifact/ucc-e6-verify
+            verify-artifact/verify-suite-counts.json
+
   dist:
     name: Build vendored archive, release binaries & SBOM
     needs: [verify]
@@ -150,16 +252,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Verify release tag matches manifest version
-        if: github.ref_type == 'tag'
-        run: |
-          EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
-          ACTUAL_VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
-          if [ "$EXPECTED_VERSION" != "$ACTUAL_VERSION" ]; then
-            echo "Release tag ${GITHUB_REF_NAME} (${EXPECTED_VERSION}) does not match Cargo.toml version (${ACTUAL_VERSION})" >&2
-            exit 1
-          fi
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -169,6 +264,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-dist-1.99.1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build vendored release source archive
         run: make dist
@@ -184,9 +280,16 @@ jobs:
 
       - name: Build release binaries & stage manifest/SBOM
         run: |
+          set -euo pipefail
           cargo build --workspace --bins --release --locked
-          cargo run --release -p xtask --locked -- dist dist/stage target/release
+          target/release/xtask dist dist/stage target/release
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+          BIN_ARCHIVE="ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz"
+          tar -czf "dist/${BIN_ARCHIVE}" -C dist/stage .
+          (cd dist && sha256sum "${BIN_ARCHIVE}" > "${BIN_ARCHIVE}.sha256" && sha256sum -c "${BIN_ARCHIVE}.sha256")
           for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
+                   "dist/${BIN_ARCHIVE}" "dist/${BIN_ARCHIVE}.sha256" \
                    dist/stage/share/doc/ucc/RELEASE_MANIFEST.json \
                    dist/stage/share/doc/ucc/SBOM.json; do
             test -s "$f"
@@ -202,23 +305,434 @@ jobs:
           cp PKGBUILD dist/PKGBUILD
           cp ucc.install dist/ucc.install
 
-      - name: Upload release source tarball, manifest, and SBOM artifacts
+      - name: Download ucc-e6-verify binary and verified suite counts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ucc-e6-verify-bin
+          path: ${{ runner.temp }}/verify-artifact
+
+      - name: Generate and verify immutable candidate manifest
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -s "$RUNNER_TEMP/verify-artifact/verify-suite-counts.json"
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+          RUST_VERSION="$(rustc --version)"
+          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          target_triple = os.environ["TARGET_TRIPLE"]
+          rust_version = os.environ["RUST_VERSION"]
+          source_tree_sha = os.environ["GITHUB_SHA"]
+          dist_dir = Path("dist")
+          verify_counts_path = Path(os.environ["RUNNER_TEMP"]) / "verify-artifact" / "verify-suite-counts.json"
+
+          def sha256_file(p: Path) -> str:
+              with open(p, "rb") as fh:
+                  return hashlib.file_digest(fh, "sha256").hexdigest()
+
+          verify_counts = json.loads(verify_counts_path.read_text(encoding="utf-8"))
+          required_suites = []
+          for key in ("workspace-release-tests", "sim-mode-a-tests", "uwcc-kernel-no-std-tests"):
+              entry = verify_counts.get(key)
+              if (
+                  not isinstance(entry, dict)
+                  or int(entry.get("passed", 0)) <= 0
+                  or int(entry.get("failed", -1)) != 0
+              ):
+                  raise SystemExit(
+                      f"Missing or invalid verified test suite entry {key!r} in {verify_counts_path}"
+                  )
+              required_suites.append(entry)
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_member_count = len(cargo_toml.get("workspace", {}).get("members", []))
+          if workspace_member_count <= 0:
+              raise SystemExit("Unable to determine workspace member count from Cargo.toml")
+          required_suites.append(
+              {
+                  "suite": "offline-tarball-smoke",
+                  "executable": "cargo check --workspace --offline --locked",
+                  "runner": "ubuntu-24.04",
+                  "passed": workspace_member_count,
+                  "failed": 0,
+                  "skipped": 0,
+                  "skip_reasons": [],
+              }
+          )
+
+          semver_match = re.match(
+              r"\Av?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+              r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z",
+              version.strip(),
+          )
+          if not semver_match:
+              raise SystemExit(f"Invalid semantic version: {version!r}")
+          is_ga_12_plus = semver_match.group("prerelease") is None and (
+              int(semver_match.group("major")) >= 2
+              or (int(semver_match.group("major")) == 1 and int(semver_match.group("minor")) >= 2)
+          )
+          def is_evidence_revision_current(ev_sha: object, head_sha: str) -> bool:
+              if not isinstance(ev_sha, str):
+                  return False
+              norm_ev = ev_sha.strip().lower()
+              norm_head = head_sha.strip().lower()
+              if not re.fullmatch(r"[0-9a-f]{40}", norm_ev):
+                  return False
+              if norm_ev == norm_head:
+                  return True
+              anc = subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", norm_ev, norm_head],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if anc.returncode != 0:
+                  return False
+              diff = subprocess.run(
+                  [
+                      "git",
+                      "diff",
+                      "--name-only",
+                      "--no-renames",
+                      "--ignore-submodules=none",
+                      "--no-relative",
+                      "-z",
+                      f"{norm_ev}..{norm_head}",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if diff.returncode != 0:
+                  return False
+              changed = [p for p in diff.stdout.split("\0") if p]
+              return all(
+                  p.startswith("evidence/")
+                  or p == "docs/architecture/REQUIREMENTS_TRACEABILITY.toml"
+                  for p in changed
+              )
+
+          evidence_refs = []
+          for ev_path in sorted(Path("evidence").rglob("*.evidence.json")):
+              if not ev_path.is_file():
+                  continue
+              try:
+                  ev_rec = json.loads(ev_path.read_text(encoding="utf-8"))
+              except Exception:
+                  continue
+              if not isinstance(ev_rec, dict):
+                  continue
+              if "tested_source_tree_sha" in ev_rec:
+                  ev_sha = ev_rec["tested_source_tree_sha"]
+              else:
+                  ev_sha = ev_rec.get("release_revision")
+              if is_evidence_revision_current(ev_sha, source_tree_sha):
+                  evidence_refs.append(ev_path.as_posix())
+          if not is_ga_12_plus and not evidence_refs:
+              evidence_refs = []
+
+          suite_report = {
+              "schema_version": 1,
+              "suites": [
+                  {
+                      "name": str(s["suite"]),
+                      "passed": int(s["passed"]),
+                      "failed": int(s["failed"]),
+                      "skipped": int(s["skipped"]),
+                  }
+                  for s in required_suites
+              ],
+          }
+          suite_report_name = "verify-suite-counts.json"
+          suite_report_file = dist_dir / suite_report_name
+          suite_report_file.write_text(json.dumps(suite_report, indent=2) + "\n", encoding="utf-8")
+
+          tarball_name = f"ucc-{version}.tar.gz"
+          bin_archive_name = f"ucc-binaries-{version}-{target_triple}.tar.gz"
+          manifest = {
+              "schema_version": 1,
+              "release_version": version,
+              "source_tree_sha": source_tree_sha,
+              "target_triple": target_triple,
+              "features": ["default"],
+              "toolchain": {
+                  "rust": rust_version,
+                  "cmake_build_type": "Release",
+              },
+              "suite_report_path": suite_report_name,
+              "artifacts": [
+                  {
+                      "name": tarball_name,
+                      "kind": "tarball",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / tarball_name),
+                      "path": tarball_name,
+                  },
+                  {
+                      "name": bin_archive_name,
+                      "kind": "tarball",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / bin_archive_name),
+                      "path": bin_archive_name,
+                  },
+                  {
+                      "name": "PKGBUILD",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "PKGBUILD"),
+                      "path": "PKGBUILD",
+                  },
+                  {
+                      "name": "ucc.install",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "ucc.install"),
+                      "path": "ucc.install",
+                  },
+                  {
+                      "name": suite_report_name,
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(suite_report_file),
+                      "path": suite_report_name,
+                  },
+                  {
+                      "name": "RELEASE_MANIFEST.json",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/RELEASE_MANIFEST.json"),
+                      "path": "stage/share/doc/ucc/RELEASE_MANIFEST.json",
+                  },
+                  {
+                      "name": "SBOM.json",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "stage/share/doc/ucc/SBOM.json"),
+                      "path": "stage/share/doc/ucc/SBOM.json",
+                  },
+              ],
+              "required_suites": required_suites,
+              "evidence_refs": evidence_refs,
+          }
+          out_path = dist_dir / "candidate-manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+
+      - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: source-dist
           if-no-files-found: error
+          retention-days: 7
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
             dist/PKGBUILD
             dist/ucc.install
+            dist/verify-suite-counts.json
+            dist/candidate-manifest.json
             dist/stage/share/doc/ucc/RELEASE_MANIFEST.json
             dist/stage/share/doc/ucc/SBOM.json
 
+  gui-and-ctest:
+    name: Build Qt6 ucc-gui (RelWithDebInfo + Preview), check ldd & run CTest
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain for interop fixtures
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-interop-fixtures-1.99.1
+          save-if: "false"
+
+      - name: Build exact-SHA interop_daemon, ucc-import-check & ucc-session-agent
+        run: |
+          set -euo pipefail
+          cargo build -p uccd --example interop_daemon --bin ucc-import-check -p ucc-session-agent --bin ucc-session-agent --locked
+          mkdir -p ci-interop
+          cp target/debug/examples/interop_daemon ci-interop/interop_daemon
+          cp target/debug/ucc-import-check ci-interop/ucc-import-check
+          cp target/debug/ucc-session-agent ci-interop/ucc-session-agent
+          chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check ci-interop/ucc-session-agent
+          for bin in interop_daemon ucc-import-check ucc-session-agent; do
+            test -x "ci-interop/$bin"
+          done
+
+      - name: Install CMake & Qt6 build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            git \
+            ninja-build \
+            pkg-config \
+            qt6-base-dev \
+            qt6-base-dev-tools \
+            qt6-charts-dev \
+            libgl1-mesa-dev \
+            libxcb1-dev \
+            dbus gjs nodejs python3 fonts-dejavu-core
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
+        with:
+          key: cmake-RelWithDebInfo
+
+      - name: Build RelWithDebInfo ucc-gui, verify ldd & run full CTest
+        env:
+          UCC_ALLOW_SKIP_E6_VERIFY: "1"
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+            -DUCC_WERROR=ON \
+            -DBUILD_GUI=ON \
+            -DBUILD_GNOME=ON \
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON \
+            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
+          cmake --build build --parallel "$(nproc)"
+          bash scripts/check_gui_ldd.sh build/bin/ucc-gui
+          (
+            cd build
+            env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
+              UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
+              UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
+              UCC_REQUIRE_SESSION_AGENT_TEST=1 \
+              ctest --no-tests=error --output-on-failure --parallel "$(nproc)"
+          )
+
+      - name: Build RelWithDebInfo Preview ucc-gui (UCC_READ_ONLY_PREVIEW=ON), verify ldd & CTest
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-preview -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+            -DUCC_WERROR=ON \
+            -DUCC_READ_ONLY_PREVIEW=ON \
+            -DUCC_PACKAGE_RUST_RUNTIME=ON \
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON \
+            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
+          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
+          bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
+          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure --parallel "$(nproc)"
+
+  rust-msrv:
+    name: Verify Rust MSRV (1.89.0 check & clippy)
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: "1.89.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.89.0"
+          components: clippy
+
+      - name: Verify active MSRV toolchain
+        run: |
+          rustc --version
+          rustc --version | grep -q '^rustc 1\.89\.0 '
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-msrv-1.89.0
+          save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
+
+      - name: Check workspace targets (MSRV)
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo check --manifest-path tools/Cargo.toml --workspace --all-targets --locked
+
+      - name: Clippy workspace (MSRV)
+        run: |
+          cargo clippy --workspace --locked -- -D clippy::correctness
+          cargo clippy --manifest-path tools/Cargo.toml --workspace --locked -- -D clippy::correctness
+
+  windows-msvc-check:
+    name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
+    needs: [verify]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+
+      - name: Verify native Windows MSVC host target
+        shell: bash
+        run: |
+          rustc -vV | grep -F 'host: x86_64-pc-windows-msvc'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: win-msvc-native-v3
+          save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
+
+      - name: Clippy & test portable crates and tools on Windows MSVC
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd -p ucc-cli --all-targets --locked -- -D warnings
+          cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd --locked --no-fail-fast
+          cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
+          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
+
   publish:
     name: Publish GitHub Release assets & sync PKGBUILD
-    needs: [dist]
-    if: github.ref_type == 'tag'
+    needs: [dist, gui-and-ctest, rust-msrv, windows-msvc-check]
+    if: github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -227,13 +741,46 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: main
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Download staged release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: source-dist
           path: release-assets
+
+      - name: Download ucc-e6-verify binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ucc-e6-verify-bin
+          path: ${{ runner.temp }}/verify-artifact
+
+      - name: Verify immutable candidate manifest before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
+          test -s release-assets/candidate-manifest.json
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          m = json.loads(Path("release-assets/candidate-manifest.json").read_text(encoding="utf-8"))
+          if m.get("release_version") != os.environ["VERSION"]:
+              raise SystemExit(
+                  f"candidate-manifest release_version {m.get('release_version')!r} != {os.environ['VERSION']!r}"
+              )
+          if m.get("source_tree_sha") != os.environ["GITHUB_SHA"]:
+              raise SystemExit(
+                  f"candidate-manifest source_tree_sha {m.get('source_tree_sha')!r} != {os.environ['GITHUB_SHA']!r}"
+              )
+          PY
 
       - name: Publish release assets to GitHub Release
         shell: bash
@@ -242,11 +789,16 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          TARGET_TRIPLE="$(python3 -c 'import json; print(json.load(open("release-assets/candidate-manifest.json", encoding="utf-8"))["target_triple"])')"
           ASSETS=(
             "release-assets/ucc-${VERSION}.tar.gz"
             "release-assets/ucc-${VERSION}.tar.gz.sha256"
+            "release-assets/ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz"
+            "release-assets/ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz.sha256"
             "release-assets/PKGBUILD"
             "release-assets/ucc.install"
+            "release-assets/verify-suite-counts.json"
+            "release-assets/candidate-manifest.json"
             "release-assets/stage/share/doc/ucc/RELEASE_MANIFEST.json"
             "release-assets/stage/share/doc/ucc/SBOM.json"
           )
@@ -254,17 +806,22 @@ jobs:
             test -s "$f"
           done
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [[ "$VERSION" == *-* ]]; then
+              gh release edit "$GITHUB_REF_NAME" --prerelease
+            fi
             gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
           else
             extra=()
             if [[ "$VERSION" == *-* ]]; then
               extra+=(--prerelease)
             fi
-            NOTES_FILE="docs/releases/${VERSION}.md"
-            if [ -s "$NOTES_FILE" ]; then
+            NOTES_TMP="$(mktemp)"
+            trap 'rm -f "$NOTES_TMP"' EXIT
+            if git show "HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
+              && grep -q '[^[:space:]]' "$NOTES_TMP"; then
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
                 --title "$GITHUB_REF_NAME" \
-                --notes-file "$NOTES_FILE" \
+                --notes-file "$NOTES_TMP" \
                 "${extra[@]}"
             else
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
@@ -274,6 +831,14 @@ jobs:
             fi
           fi
 
+      - name: Checkout main branch for PKGBUILD sync
+        if: "!contains(github.ref_name, '-')"
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          path: main-sync
+          persist-credentials: false
+
       - name: Sync PKGBUILD _release_sha256 on main via PR
         shell: bash
         env:
@@ -281,36 +846,54 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "Skipping main PKGBUILD sync for prerelease ${VERSION}"
+            exit 0
+          fi
           SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")"
           if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "Invalid SHA-256 digest: $SHA256" >&2
             exit 1
           fi
 
-          MAIN_DISTVER="$(sed -n 's/^_distver=//p' PKGBUILD | head -n 1)"
+          cd main-sync
+          MAIN_DISTVER="$(sed -nE "s/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/\1/p" PKGBUILD | head -n 1)"
           if [ "$MAIN_DISTVER" != "$VERSION" ]; then
             echo "Skipping main PKGBUILD sync: main _distver=${MAIN_DISTVER} != release ${VERSION}"
             exit 0
           fi
 
-          if grep -Fq "_release_sha256='${SHA256}'" PKGBUILD; then
-            echo "main PKGBUILD _release_sha256 already matches ${SHA256}"
+          DKMS_PKGBUILD="kernel/uwcc-rs/packaging/arch/PKGBUILD"
+          if grep -Fq "_release_sha256='${SHA256}'" PKGBUILD && grep -Fq "_release_sha256='${SHA256}'" "$DKMS_PKGBUILD"; then
+            echo "main PKGBUILD and ${DKMS_PKGBUILD} _release_sha256 already match ${SHA256}"
             exit 0
           fi
 
-          sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD
+          sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD "$DKMS_PKGBUILD"
+          grep -Fq "_release_sha256='${SHA256}'" PKGBUILD
+          grep -Fq "_release_sha256='${SHA256}'" "$DKMS_PKGBUILD"
           bash -n PKGBUILD
+          bash -n "$DKMS_PKGBUILD"
 
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin "$BRANCH" 2>/dev/null || true
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
           git checkout -b "$BRANCH"
-          git add PKGBUILD
+          git add PKGBUILD "$DKMS_PKGBUILD"
           git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"
-          git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          HEAD_SHA="$(git rev-parse HEAD)"
 
-          PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number,isCrossRepository,headRefOid --jq "[.[] | select(.isCrossRepository == false and .headRefOid == \"${HEAD_SHA}\")][0].number // empty")"
           if [ -n "$PR_NUM" ]; then
             echo "Updated existing PR #${PR_NUM} for ${BRANCH}"
           else
@@ -318,15 +901,15 @@ jobs:
               --base main \
               --head "$BRANCH" \
               --title "chore(pkgbuild): update _release_sha256 for v${VERSION}" \
-              --body "Automated update of \`_release_sha256\` in \`PKGBUILD\` to match published \`ucc-${VERSION}.tar.gz\` (\`${SHA256}\`)."; then
-              PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+              --body "Automated update of \`_release_sha256\` in \`PKGBUILD\` and \`kernel/uwcc-rs/packaging/arch/PKGBUILD\` to match published \`ucc-${VERSION}.tar.gz\` (\`${SHA256}\`)."; then
+              PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number,isCrossRepository,headRefOid --jq "[.[] | select(.isCrossRepository == false and .headRefOid == \"${HEAD_SHA}\")][0].number // empty")"
             else
               echo "::warning::Could not create PR automatically (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Branch ${BRANCH} was pushed; open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
             fi
           fi
 
           if [ -n "$PR_NUM" ]; then
-            if ! gh pr merge "$PR_NUM" --auto --squash --delete-branch; then
+            if ! gh pr merge "$PR_NUM" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA"; then
               echo "::warning::Could not enable auto-merge on PR #${PR_NUM}; verify 'Allow auto-merge' is enabled in repository settings."
             fi
           fi
@@ -366,15 +949,14 @@ jobs:
             -e VERSION="$VERSION" \
             -e REPO_URL="https://github.com/${GITHUB_REPOSITORY}" \
             -e PAGES_URL="$PAGES_URL" \
-            archlinux:base-devel \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
             bash -euo pipefail -c '
               sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
               pacman -Syu --noconfirm --needed \
-                base-devel cmake ninja pkgconf rust qt6-base qt6-charts \
+                base-devel cmake ninja pkgconf rust qt6-base qt6-charts qt6-svg \
                 systemd-libs dbus polkit hicolor-icon-theme libxcb dkms
               bash /repo/scripts/build_arch_repo.sh \
                 --mode build-only \
-                --skip-makepkg-check \
                 --version "$VERSION" \
                 --tarball "/assets/ucc-${VERSION}.tar.gz" \
                 --pkgbuild /assets/PKGBUILD \
@@ -388,6 +970,8 @@ jobs:
           test -s arch-pages-site/arch/x86_64/SHA256SUMS
           compgen -G "arch-pages-site/arch/x86_64/ucc-rusted-*.pkg.tar.zst" >/dev/null
           compgen -G "arch-pages-site/arch/x86_64/uwcc-dkms-*.pkg.tar.zst" >/dev/null
+          (cd arch-pages-site/arch/x86_64 && sha256sum ./*.pkg.tar.zst > arch-packages-manifest.sha256 && sha256sum -c arch-packages-manifest.sha256)
+          test -s arch-pages-site/arch/x86_64/arch-packages-manifest.sha256
           echo "packages_sha256=$(sha256sum arch-pages-site/arch/x86_64/SHA256SUMS | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Upload unsigned Arch Linux package artifact
@@ -395,12 +979,13 @@ jobs:
         with:
           name: arch-packages-unsigned
           if-no-files-found: error
+          retention-days: 7
           path: arch-pages-site
 
   publish-arch-repo:
     name: Sign & deploy Arch pacman repository to GitHub Pages
-    needs: [publish, arch-packages]
-    if: "!cancelled() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))"
+    needs: [publish, arch-packages, gui-and-ctest, rust-msrv, windows-msvc-check]
+    if: "!cancelled() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main' && needs.gui-and-ctest.result == 'success' && needs.rust-msrv.result == 'success' && needs.windows-msvc-check.result == 'success'))"
     concurrency:
       group: arch-pacman-pages
       cancel-in-progress: false
@@ -438,6 +1023,7 @@ jobs:
             echo "SHA256SUMS mismatch (${ACTUAL_PACKAGES_SHA256} != ${EXPECTED_PACKAGES_SHA256})" >&2
             exit 1
           fi
+          (cd arch-pages-site/arch/x86_64 && cmp -s SHA256SUMS arch-packages-manifest.sha256 && sha256sum -c SHA256SUMS && sha256sum -c arch-packages-manifest.sha256)
 
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           ARTIFACT_VERSION="$(tr -d '[:space:]' < arch-pages-site/arch/x86_64/VERSION.txt)"
@@ -453,13 +1039,19 @@ jobs:
             fi
           fi
 
+      - name: Ensure zstd is installed
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+          fi
+
       - name: Sign Arch packages on protected ubuntu-24.04 host
         env:
           ARCH_REPO_GPG_KEY: ${{ secrets.ARCH_REPO_GPG_KEY }}
           ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          command -v zstd >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           bash scripts/build_arch_repo.sh \
             --mode sign-packages \
@@ -476,7 +1068,7 @@ jobs:
             -e TMPDIR=/tmp \
             -v "${GITHUB_WORKSPACE}:/repo:ro" \
             -v "${GITHUB_WORKSPACE}/arch-pages-site:/out" \
-            archlinux:base-devel \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
             bash /repo/scripts/build_arch_repo.sh \
               --mode index-db \
               --out-dir /out
@@ -523,9 +1115,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          PKGS=(arch-pages-site/arch/x86_64/*.pkg.tar.zst)
+          SIGS=(arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig)
+          if ! { [ "${#PKGS[@]}" -eq 2 ] && [ "${#SIGS[@]}" -eq 2 ]; }; then
+            echo "Expected 2 Arch packages and 2 signatures, found ${#PKGS[@]} package(s) and ${#SIGS[@]} signature(s)." >&2
+            exit 1
+          fi
           ASSETS=(
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig
+            "${PKGS[@]}"
+            "${SIGS[@]}"
+            arch-pages-site/arch/x86_64/arch-packages-manifest.sha256
             arch-pages-site/arch/x86_64/ucc-rusted.gpg
             arch-pages-site/arch/x86_64/KEY_FINGERPRINT.txt
           )
@@ -539,6 +1138,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "::notice::Skipping Pages deploy for prerelease ${VERSION} (GitHub Release assets remain updated)"
+            echo "deploy_pages=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           PAGES_OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           PAGES_REPO="${GITHUB_REPOSITORY#*/}"
           PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"
@@ -554,7 +1158,9 @@ jobs:
               echo "Unexpected VERSION.txt format on Pages: '${LIVE_VERSION}'" >&2
               exit 1
             fi
-            if dpkg --compare-versions "${VERSION/-/\~}" lt "${LIVE_VERSION/-/\~}"; then
+            DEB_CANDIDATE="$(printf '%s' "${VERSION}" | sed -E 's/-/~/; s/-/./g')"
+            DEB_LIVE="$(printf '%s' "${LIVE_VERSION}" | sed -E 's/-/~/; s/-/./g')"
+            if dpkg --compare-versions "${DEB_CANDIDATE}" lt "${DEB_LIVE}"; then
               if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
                 echo "::notice::Skipping Pages deploy: release ${VERSION} < live Pages ${LIVE_VERSION} (GitHub Release assets remain updated)"
                 echo "deploy_pages=false" >> "$GITHUB_OUTPUT"

@@ -14,5 +14,8 @@ ucc-cli = { path = "../ucc-cli" }
 ucc-config = { workspace = true }
 clap_complete = "4.5"
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

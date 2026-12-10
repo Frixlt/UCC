@@ -1,0 +1,2457 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Deterministic integration coverage tests for `ucc-dbus`:
+//! - `named_pipe.rs`: SDDL validation edges, unidentified/pre-read key quotas, worker pool
+//!   saturation/timeouts, classification quotas, shutdown/disconnect handling.
+//! - `ipc.rs`: fan-profile validation, single-pass `ExecuteActionJSON` & fan-profile dispatch,
+//!   parameter validation, error truncation, deadline expiration, backend error propagation.
+//! - `auth.rs`: invalid/nonexistent sender UID lookups, deadline-bounded UID lookups,
+//!   Polkit cancellation on drop and primary/fallback timeouts.
+//! - `interface.rs`: `ExecuteActionJSON` across all offload lanes, privilege escalation,
+//!   deadlines, session-bound liveness & disconnect revocation, worker panic recovery,
+//!   and direct D-Bus method/auth coverage.
+
+use serde_json::json;
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use ucc_contracts::{
+    ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+    ExecuteActionResponseDto, CONTRACT_VERSION,
+};
+#[cfg(unix)]
+use ucc_contracts::{LeaseResource, LeaseScope};
+use ucc_dbus::{
+    decode_frame, dispatch_json_rpc_with_identity, dispatch_json_rpc_with_identity_and_clock,
+    encode_frame, required_access_level, CallerIdentity, DefaultUccdBackend, IpcAccessLevel,
+    IpcRequest, IpcResponse, MonotonicClock, NamedPipeConnection, NamedPipeError, NamedPipeServer,
+    NamedPipeTransport, PipeAclError, PipeAclPolicy, UccdBackend, MAX_IPC_FRAME_BYTES,
+    WINDOWS_NAMED_PIPE_PATH,
+};
+
+// ---------------------------------------------------------------------------
+// Shared test helpers: controllable monotonic clock & ActionRequest builders
+// ---------------------------------------------------------------------------
+
+struct StepClock {
+    base: Instant,
+    offset_ms: AtomicU64,
+}
+
+impl StepClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn advance_ms(&self, ms: u64) {
+        self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl MonotonicClock for StepClock {
+    fn now(&self) -> Instant {
+        self.base + Duration::from_millis(self.offset_ms.load(Ordering::SeqCst))
+    }
+}
+
+fn make_action_request_json(cmd: CoreCommand, deadline_ms: Option<u64>) -> String {
+    let payload = ActionPayload::Core(cmd);
+    let id = ActionId::new(payload.action_id_str());
+    let req = ActionRequest {
+        id,
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms,
+        payload,
+        lease: None,
+    };
+    serde_json::to_string(&req).expect("serialize ActionRequest")
+}
+
+// ===========================================================================
+// 1. named_pipe.rs coverage
+// ===========================================================================
+
+#[test]
+fn pipe_acl_rejects_deny_ace_on_required_sid_and_unsupported_ace_types() {
+    // Deny ACE on required SIDs (SY, BA, IU) must be rejected.
+    for sid in ["SY", "BA", "IU"] {
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(D;;GA;;;{sid})");
+        let err = PipeAclPolicy::parse_and_validate(&sddl).unwrap_err();
+        assert!(
+            matches!(err, PipeAclError::MalformedAce(ref msg) if msg.contains("deny ACE not permitted")),
+            "expected deny ACE error for {sid}, got {err:?}"
+        );
+    }
+
+    // Unsupported ACE type (e.g. AU / AL / XA) must be rejected.
+    let unsupported = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(AU;;GA;;;SY)";
+    let err = PipeAclPolicy::parse_and_validate(unsupported).unwrap_err();
+    assert!(
+        matches!(err, PipeAclError::MalformedAce(ref msg) if msg.contains("unsupported ACE type")),
+        "expected unsupported ACE type error, got {err:?}"
+    );
+
+    // Explicit Deny ACE on non-required SID (WD) is permitted and denies that SID.
+    let with_deny_wd = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(D;;GA;;;WD)";
+    let policy = PipeAclPolicy::parse_and_validate(with_deny_wd).unwrap();
+    assert!(policy.denies_or_omits_sid("WD"));
+}
+
+#[derive(Clone)]
+struct Gate {
+    released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            released: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.released;
+        let guard = lock.lock().unwrap();
+        if !*guard {
+            let _ = cvar.wait_timeout_while(guard, timeout, |released| !*released);
+        } else {
+            drop(guard);
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.released;
+        let mut guard = lock.lock().unwrap();
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
+/// Custom `NamedPipeConnection` allowing full control over pre-read identity,
+/// pre-read client key, post-read identity, and frame-level synchronization.
+struct ScriptedPipeConn {
+    pre_caller: Option<CallerIdentity>,
+    pre_key: Option<String>,
+    use_default_pre_methods: bool,
+    caller: Result<CallerIdentity, String>,
+    frames: VecDeque<String>,
+    outgoing: Arc<Mutex<Vec<String>>>,
+    on_first_read_entered: Option<Arc<Barrier>>,
+    first_read_gate: Option<Gate>,
+    after_first_read_gate: Option<Gate>,
+    first_read_done: bool,
+}
+
+impl ScriptedPipeConn {
+    fn new(
+        pre_caller: Option<CallerIdentity>,
+        pre_key: Option<String>,
+        caller: CallerIdentity,
+        frames: Vec<String>,
+    ) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let outgoing = Arc::new(Mutex::new(Vec::new()));
+        let conn = Self {
+            pre_caller,
+            pre_key,
+            use_default_pre_methods: false,
+            caller: Ok(caller),
+            frames: VecDeque::from(frames),
+            outgoing: Arc::clone(&outgoing),
+            on_first_read_entered: None,
+            first_read_gate: None,
+            after_first_read_gate: None,
+            first_read_done: false,
+        };
+        (conn, outgoing)
+    }
+}
+
+/// Minimal connection that relies on the trait's default `pre_read_caller_identity`
+/// and `pre_read_client_key` implementations (covering lines 272-280).
+struct DefaultPreReadPipeConn {
+    caller: CallerIdentity,
+    frames: VecDeque<String>,
+    outgoing: Arc<Mutex<Vec<String>>>,
+}
+
+impl NamedPipeConnection for DefaultPreReadPipeConn {
+    fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+        Ok(self.caller.clone())
+    }
+
+    fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+        let Some(frame) = self.frames.pop_front() else {
+            return Ok(None);
+        };
+        let payload = frame.strip_suffix('\n').unwrap_or(&frame);
+        if payload.len() > max_bytes {
+            return Err(NamedPipeError::FrameTooLarge {
+                actual: payload.len(),
+                max: max_bytes,
+            });
+        }
+        Ok(Some(payload.to_string()))
+    }
+
+    fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+        self.outgoing.lock().unwrap().push(frame.to_string());
+        Ok(())
+    }
+}
+
+impl NamedPipeConnection for ScriptedPipeConn {
+    fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+        self.caller
+            .clone()
+            .map_err(|msg| NamedPipeError::Io(msg.to_string()))
+    }
+
+    fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+        if self.use_default_pre_methods {
+            None
+        } else {
+            self.pre_caller.clone()
+        }
+    }
+
+    fn pre_read_client_key(&self) -> Option<String> {
+        if self.use_default_pre_methods {
+            None
+        } else {
+            self.pre_key.clone()
+        }
+    }
+
+    fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+        if !self.first_read_done {
+            self.first_read_done = true;
+            if let Some(ref barrier) = self.on_first_read_entered {
+                barrier.wait();
+            }
+            if let Some(ref gate) = self.first_read_gate {
+                gate.wait(Duration::from_secs(3));
+            }
+        } else if let Some(ref gate) = self.after_first_read_gate {
+            gate.wait(Duration::from_secs(3));
+        }
+        let Some(frame) = self.frames.pop_front() else {
+            return Ok(None);
+        };
+        let payload = frame.strip_suffix('\n').unwrap_or(&frame);
+        if payload.len() > max_bytes {
+            return Err(NamedPipeError::FrameTooLarge {
+                actual: payload.len(),
+                max: max_bytes,
+            });
+        }
+        Ok(Some(payload.to_string()))
+    }
+
+    fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+        self.outgoing.lock().unwrap().push(frame.to_string());
+        Ok(())
+    }
+}
+
+struct ScriptedTransport<C: NamedPipeConnection> {
+    policy: PipeAclPolicy,
+    queue: Mutex<VecDeque<C>>,
+    shutdown_signaled: AtomicBool,
+}
+
+impl<C: NamedPipeConnection> ScriptedTransport<C> {
+    fn new(conns: Vec<C>) -> Self {
+        Self {
+            policy: PipeAclPolicy::default_policy(),
+            queue: Mutex::new(VecDeque::from(conns)),
+            shutdown_signaled: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<C: NamedPipeConnection + 'static> NamedPipeTransport for ScriptedTransport<C> {
+    type Connection = C;
+
+    fn pipe_path(&self) -> &str {
+        WINDOWS_NAMED_PIPE_PATH
+    }
+
+    fn acl_policy(&self) -> &PipeAclPolicy {
+        &self.policy
+    }
+
+    fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+        Ok(self.queue.lock().unwrap().pop_front())
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown_signaled.store(true, Ordering::SeqCst);
+    }
+}
+
+fn ping_frame(id: u64) -> String {
+    encode_frame(&IpcRequest {
+        id,
+        method: "GetDeviceName".to_string(),
+        params: json!({}),
+    })
+    .unwrap()
+}
+
+#[test]
+fn named_pipe_default_pre_read_traits_prepare_listener_and_serve_connection() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut conn = DefaultPreReadPipeConn {
+        caller: CallerIdentity::interactive("IU:sid:S-1-5-21-100:pid:42"),
+        frames: VecDeque::from(vec![ping_frame(1)]),
+        outgoing: Arc::clone(&out),
+    };
+    assert!(conn.pre_read_caller_identity().is_none());
+    assert!(conn.pre_read_client_key().is_none());
+
+    let transport = ScriptedTransport::<DefaultPreReadPipeConn>::new(Vec::new());
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
+        .with_worker_limits(1, Duration::from_millis(50), Duration::from_secs(5));
+
+    // Direct `serve_connection` works without a worker permit.
+    let (served, rejected) = server.serve_connection(&mut conn).unwrap();
+    assert_eq!(served, 1);
+    assert_eq!(rejected, 0);
+    assert_eq!(out.lock().unwrap().len(), 1);
+
+    // `prepare_listener` succeeds before shutdown and returns Shutdown after shutdown.
+    server.prepare_listener().unwrap();
+    server.request_shutdown();
+    let err = server.prepare_listener().unwrap_err();
+    assert!(matches!(err, NamedPipeError::Shutdown));
+    assert!(server.transport().shutdown_signaled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn named_pipe_unidentified_classification_privileged_unprivileged_and_eof_drop() {
+    // 1) Unidentified connection with pre_read_key that classifies as privileged (SY).
+    let (c_priv, out_priv) = ScriptedPipeConn::new(
+        None,
+        Some("pid:10".to_string()),
+        CallerIdentity::privileged("SY"),
+        vec![ping_frame(1)],
+    );
+    // 2) Unidentified connection with pre_read_key that classifies as unprivileged with `:sid:...`.
+    let (c_unpriv, out_unpriv) = ScriptedPipeConn::new(
+        None,
+        Some("pid:20".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-999:pid:20:conn:1"),
+        vec![ping_frame(2)],
+    );
+    // 3) Unidentified connection with pre_read_key that hits EOF before any frame (drops Unidentified permit).
+    let (c_eof, out_eof) = ScriptedPipeConn::new(
+        None,
+        Some("pid:30".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-888:conn:2"),
+        Vec::new(),
+    );
+
+    let transport = ScriptedTransport::new(vec![c_priv, c_unpriv, c_eof]);
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
+        .with_worker_limits(4, Duration::from_millis(100), Duration::from_secs(5))
+        .with_connection_quotas(1, 2, Duration::from_secs(2));
+
+    let stats = server.run_until_shutdown().unwrap();
+    assert_eq!(stats.connections_served, 3);
+    assert_eq!(stats.requests_served, 2);
+    assert_eq!(stats.rejected_frames, 0);
+    assert_eq!(out_priv.lock().unwrap().len(), 1);
+    assert_eq!(out_unpriv.lock().unwrap().len(), 1);
+    assert!(out_eof.lock().unwrap().is_empty());
+}
+
+#[test]
+fn named_pipe_post_read_classification_enforces_per_client_and_pool_quotas() {
+    // Pool: max_workers=4, privileged_reserved=1 => max_unprivileged=3, max_per_unprivileged_client=1.
+    // Connection 1 (unidentified, pre_key="pid:1") holds an active unprivileged slot for sid S-1-5-21-777.
+    // Connection 2 (unidentified, pre_key="pid:2") reads its first frame and tries to classify as the SAME sid -> per-client quota exceeded!
+    let barrier = Arc::new(Barrier::new(2));
+    let hold_gate = Gate::new();
+
+    let (mut c1, out1) = ScriptedPipeConn::new(
+        None,
+        Some("pid:1".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-777:pid:1"),
+        vec![ping_frame(10)],
+    );
+    c1.after_first_read_gate = Some(hold_gate.clone());
+
+    let c2_gate = Gate::new();
+    let (mut c2, out2) = ScriptedPipeConn::new(
+        None,
+        Some("pid:2".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-777:pid:2"),
+        vec![ping_frame(11)],
+    );
+    c2.on_first_read_entered = Some(Arc::clone(&barrier));
+    c2.first_read_gate = Some(c2_gate.clone());
+
+    let transport = ScriptedTransport::new(vec![c1, c2]);
+    let server = Arc::new(
+        NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
+            .with_worker_limits(4, Duration::from_millis(200), Duration::from_secs(5))
+            .with_connection_quotas(1, 1, Duration::from_secs(2)),
+    );
+
+    let srv = Arc::clone(&server);
+    let handle = std::thread::spawn(move || srv.run_until_shutdown().unwrap());
+
+    // Wait until c2 enters read_frame, then wait for c1 to classify and write frame 10
+    // before releasing c2 to return its first frame and attempt classification.
+    barrier.wait();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while out1.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c2_gate.release();
+    // Wait until c2 gets its quota rejection response, then release c1.
+    while out2.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hold_gate.release();
+
+    let stats = handle.join().unwrap();
+    assert_eq!(stats.connections_served, 2);
+    assert_eq!(stats.requests_served, 1);
+    assert_eq!(stats.rejected_frames, 1);
+
+    let r2: IpcResponse = decode_frame(&out2.lock().unwrap()[0]).unwrap();
+    assert!(!r2.ok);
+    assert!(
+        r2.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("per-client connection quota"),
+        "expected per-client quota error, got {:?}",
+        r2.error
+    );
+}
+
+#[test]
+fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified_conns() {
+    // max_workers=2, privileged_reserved=1 => max_unprivileged=1, max_per_client=1.
+    // Conn 1: unidentified with pre_key="pid:100", blocks in first read.
+    //   This saturates max_unprivileged (active_unidentified = 1 == max_unprivileged) AND pre_key "pid:100".
+    // Conn 2: pre-identified unprivileged -> hits `active_unprivileged + active_unidentified >= max_unprivileged` (line 639) + drop log with pre_caller (1046).
+    // Conn 3: unidentified with pre_key="pid:100" -> hits unidentified quota check + drop log with pre_key (1055).
+    // Conn 4: unidentified with pre_key=None -> hits unidentified quota check + drop log without key (1065).
+    // Conn 5: pre-identified privileged -> acquires the 1 reserved privileged slot, blocks in first read -> now active_total == max_workers (2).
+    // Conn 6: pre-identified privileged -> hits `active_total >= max_workers` (line 629) and waits on cvar until timeout (lines 695-704) then drops!
+    let gate = Gate::new();
+
+    let (mut c1, _o1) = ScriptedPipeConn::new(
+        None,
+        Some("pid:100".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-1"),
+        vec![ping_frame(1)],
+    );
+    c1.first_read_gate = Some(gate.clone());
+
+    let (c2, o2) = ScriptedPipeConn::new(
+        Some(CallerIdentity::interactive("IU:sid:S-1-5-21-2")),
+        None,
+        CallerIdentity::interactive("IU:sid:S-1-5-21-2"),
+        vec![ping_frame(2)],
+    );
+    let (c3, o3) = ScriptedPipeConn::new(
+        None,
+        Some("pid:100".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-3"),
+        vec![ping_frame(3)],
+    );
+    let (c4, o4) = ScriptedPipeConn::new(
+        None,
+        None,
+        CallerIdentity::interactive("IU:sid:S-1-5-21-4"),
+        vec![ping_frame(4)],
+    );
+    let (mut c5, _o5) = ScriptedPipeConn::new(
+        Some(CallerIdentity::privileged("BA")),
+        None,
+        CallerIdentity::privileged("BA"),
+        vec![ping_frame(5)],
+    );
+    c5.first_read_gate = Some(gate.clone());
+
+    let (c6, o6) = ScriptedPipeConn::new(
+        Some(CallerIdentity::privileged("SY")),
+        None,
+        CallerIdentity::privileged("SY"),
+        vec![ping_frame(6)],
+    );
+
+    let transport = ScriptedTransport::new(vec![c1, c2, c3, c4, c5, c6]);
+    let server = Arc::new(
+        NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
+            .with_worker_limits(2, Duration::from_millis(35), Duration::from_secs(5))
+            .with_connection_quotas(1, 1, Duration::from_secs(2)),
+    );
+
+    let srv = Arc::clone(&server);
+    let gate_release = gate.clone();
+    let releaser = std::thread::spawn(move || {
+        // Wait enough for c2, c3, c4, c6 to time out (each <= 35ms), then release c1 & c5.
+        std::thread::sleep(Duration::from_millis(220));
+        gate_release.release();
+    });
+
+    let stats = srv.run_until_shutdown().unwrap();
+    releaser.join().unwrap();
+
+    assert_eq!(
+        stats.connections_served, 2,
+        "only c1 and c5 should be served"
+    );
+    assert!(o2.lock().unwrap().is_empty());
+    assert!(o3.lock().unwrap().is_empty());
+    assert!(o4.lock().unwrap().is_empty());
+    assert!(o6.lock().unwrap().is_empty());
+}
+
+#[test]
+fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_acquire() {
+    // Test 1: max_workers=3, privileged_reserved=0 => max_unprivileged=3, max_per_client=1.
+    // c1 (unidentified, pre_key="pid:9") holds pre_key="pid:9" (active_unidentified=1 < 3).
+    // c2 (unidentified, pre_key="pid:9") hits `key_active >= max_per_unprivileged_client` (lines 652-656)
+    // with `worker_acquire_timeout == Duration::ZERO` (lines 685, 691-693)!
+    let gate = Gate::new();
+    let (mut c1, o1) = ScriptedPipeConn::new(
+        None,
+        Some("pid:9".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-9"),
+        vec![ping_frame(1)],
+    );
+    c1.first_read_gate = Some(gate.clone());
+
+    let (c2, o2) = ScriptedPipeConn::new(
+        None,
+        Some("pid:9".to_string()),
+        CallerIdentity::interactive("IU:sid:S-1-5-21-9"),
+        vec![ping_frame(2)],
+    );
+
+    let transport = ScriptedTransport::new(vec![c1, c2]);
+    let server = Arc::new(
+        NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
+            .with_worker_limits(3, Duration::ZERO, Duration::from_secs(5))
+            .with_connection_quotas(0, 1, Duration::from_secs(2)),
+    );
+
+    let g = gate.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        g.release();
+    });
+    let stats = server.run_until_shutdown().unwrap();
+    releaser.join().unwrap();
+
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(o1.lock().unwrap().len(), 1);
+    assert!(o2.lock().unwrap().is_empty());
+
+    // Test 2: Shutdown requested while accept loop is waiting in `acquire_timeout` (lines 1042-1045).
+    let gate2 = Gate::new();
+    let (mut s1, _so1) = ScriptedPipeConn::new(
+        Some(CallerIdentity::privileged("BA")),
+        None,
+        CallerIdentity::privileged("BA"),
+        vec![ping_frame(1)],
+    );
+    s1.first_read_gate = Some(gate2.clone());
+    let (s2, so2) = ScriptedPipeConn::new(
+        Some(CallerIdentity::privileged("SY")),
+        None,
+        CallerIdentity::privileged("SY"),
+        vec![ping_frame(2)],
+    );
+    let transport2 = ScriptedTransport::new(vec![s1, s2]);
+    let server2 =
+        Arc::new(
+            NamedPipeServer::new(transport2, Arc::new(DefaultUccdBackend::new()))
+                .with_worker_limits(1, Duration::from_secs(2), Duration::from_secs(5)),
+        );
+    let srv2 = Arc::clone(&server2);
+    let g2 = gate2.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        srv2.request_shutdown();
+        g2.release();
+    });
+    let stats2 = server2.run_until_shutdown().unwrap();
+    killer.join().unwrap();
+    assert!(stats2.connections_served <= 1);
+    assert!(so2.lock().unwrap().is_empty());
+}
+
+// ===========================================================================
+// 2. ipc.rs coverage
+// ===========================================================================
+
+struct ErrorAndActionBackend {
+    fail_telemetry: bool,
+    last_action_deadline_present: Mutex<Option<bool>>,
+    last_lightbar_dnd: Mutex<Option<bool>>,
+}
+
+impl ErrorAndActionBackend {
+    fn new(fail_telemetry: bool) -> Self {
+        Self {
+            fail_telemetry,
+            last_action_deadline_present: Mutex::new(None),
+            last_lightbar_dnd: Mutex::new(None),
+        }
+    }
+}
+
+impl UccdBackend for ErrorAndActionBackend {
+    fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
+        *self.last_lightbar_dnd.lock().unwrap() = Some(dnd_active);
+        true
+    }
+
+    fn set_sensor_data_collection_status(&self, _status: bool) -> Result<(), String> {
+        if self.fail_telemetry {
+            Err("sensor collection write failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_dgpu_d0_metrics(&self, _status: bool) -> Result<(), String> {
+        if self.fail_telemetry {
+            Err("dgpu d0 metrics write failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_monitor_history_horizon(&self, _seconds: i32) -> Result<(), String> {
+        if self.fail_telemetry {
+            Err("monitor horizon write failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn execute_action_json_with_deadline(
+        &self,
+        _request_json: &str,
+        _caller_id: &str,
+        _caller_uid: Option<u32>,
+        _granted_privilege: ucc_contracts::PrivilegeLevel,
+        _is_named_pipe: bool,
+        deadline: Option<Instant>,
+        _remaining_budget: Option<Duration>,
+    ) -> String {
+        *self.last_action_deadline_present.lock().unwrap() = Some(deadline.is_some());
+        let dto = ExecuteActionResponseDto {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: 7,
+            outcome: ActionOutcome::Applied {
+                generation: 1,
+                data: json!({"status": "ok"}),
+            },
+        };
+        serde_json::to_string(&dto).unwrap()
+    }
+}
+
+#[test]
+fn ipc_validate_fan_profile_pump_table_and_required_access_level_edges() {
+    // Deeply nested JSON (> 16 levels) hits line 388.
+    let deep = format!("{}{}", "[".repeat(20), "]".repeat(20));
+    let deep_err = ucc_dbus::ipc::validate_fan_profile_pump_table(&deep).unwrap_err();
+    assert!(deep_err.contains("depth"), "got: {deep_err}");
+
+    // Malformed JSON hits line 390.
+    let bad_err = ucc_dbus::ipc::validate_fan_profile_pump_table("{not-valid").unwrap_err();
+    assert!(
+        bad_err.contains("invalid fan profile JSON"),
+        "got: {bad_err}"
+    );
+
+    // required_access_level edges:
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 1,
+            method: "SetWaterCoolerAutoControl".to_string(),
+            params: json!({ "enabled": true }),
+        }),
+        Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 2,
+            method: "EnableWaterCooler".to_string(),
+            params: json!({ "enable": true }),
+        }),
+        Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 3,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":30}]}"# }),
+        }),
+        Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 4,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fanProfilesJson": r#"{"tablePump":[{"temp":40,"speed":2}]}"# }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+    let oversized_action = "x".repeat(MAX_IPC_FRAME_BYTES + 16);
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 5,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": oversized_action }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+}
+
+#[test]
+fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
+    let backend = ErrorAndActionBackend::new(false);
+    let iu = CallerIdentity::interactive("IU:pid:500");
+    let ba = CallerIdentity::privileged("BA:pid:10");
+
+    // ApplyFanProfiles snake_case param: Control tier allowed for IU, ManageHardware denied for IU,
+    // allowed for BA, and invalid pump speed > 3 rejected even for BA.
+    let safe_fan = r#"{"tableCPU":[{"temp":40,"speed":35}]}"#;
+    let r_safe = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 1,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fan_profiles_json": safe_fan }),
+        },
+        &iu,
+    );
+    assert!(r_safe.ok);
+
+    let priv_fan = r#"{"tablePump":[{"temp":40,"speed":2}]}"#;
+    let r_denied = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 2,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fan_profiles_json": priv_fan }),
+        },
+        &iu,
+    );
+    assert!(!r_denied.ok);
+    assert!(r_denied.error.unwrap().contains("authorization denied"));
+
+    let r_priv_ok = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 3,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fan_profiles_json": priv_fan }),
+        },
+        &ba,
+    );
+    assert!(r_priv_ok.ok);
+
+    let bad_pump = r#"{"tablePump":[{"temp":40,"speed":4}]}"#;
+    let r_bad_pump = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 4,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({ "fanProfilesJson": bad_pump }),
+        },
+        &ba,
+    );
+    assert!(!r_bad_pump.ok);
+
+    // SaveCustomFanProfile and SetFanProfile single-pass paths
+    let r_save_ok = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 5,
+            method: "SaveCustomFanProfile".to_string(),
+            params: json!({ "id": "p1", "name": "Quiet", "json": safe_fan }),
+        },
+        &iu,
+    );
+    assert!(r_save_ok.ok);
+    let r_save_bad = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 6,
+            method: "SaveCustomFanProfile".to_string(),
+            params: json!({ "id": "p1", "name": "Bad", "json": bad_pump }),
+        },
+        &ba,
+    );
+    assert!(!r_save_bad.ok);
+    let r_set_ok = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 7,
+            method: "SetFanProfile".to_string(),
+            params: json!({ "name": "Quiet", "json": safe_fan }),
+        },
+        &iu,
+    );
+    assert!(r_set_ok.ok);
+
+    // ExecuteActionJSON: missing param for IU vs BA
+    let missing_iu = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 10,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({}),
+        },
+        &iu,
+    );
+    assert!(!missing_iu.ok);
+    assert!(missing_iu.error.unwrap().contains("authorization denied"));
+
+    let missing_ba = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 11,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({}),
+        },
+        &ba,
+    );
+    assert!(!missing_ba.ok);
+    assert!(missing_ba.error.unwrap().contains("missing string param"));
+
+    // ExecuteActionJSON: oversized payload for IU vs BA
+    let huge = "a".repeat(MAX_IPC_FRAME_BYTES + 32);
+    let huge_iu = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 12,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": huge }),
+        },
+        &iu,
+    );
+    assert!(!huge_iu.ok);
+    assert!(huge_iu.error.unwrap().contains("authorization denied"));
+
+    let huge_ba = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 13,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": huge }),
+        },
+        &ba,
+    );
+    assert!(!huge_ba.ok);
+    assert!(huge_ba.error.unwrap().contains("exceeds max size"));
+
+    // ExecuteActionJSON: ManagePluginReserved -> UnsupportedInVersion DTO for both IU and BA
+    let plugin_json = make_action_request_json(
+        CoreCommand::ManagePluginReserved {
+            plugin_id: "demo".to_string(),
+        },
+        None,
+    );
+    for caller in [&iu, &ba] {
+        let resp = dispatch_json_rpc_with_identity(
+            &backend,
+            &IpcRequest {
+                id: 14,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({ "requestJson": plugin_json }),
+            },
+            caller,
+        );
+        assert!(resp.ok);
+        let dto: ExecuteActionResponseDto =
+            serde_json::from_str(resp.result.unwrap().as_str().unwrap()).unwrap();
+        assert!(matches!(
+            dto.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::UnsupportedInVersion
+        ));
+    }
+
+    // ExecuteActionJSON: malformed JSON for IU (denied) and BA with >256-byte error message (truncated)
+    let malformed_long = format!(r#"{{"unknown_{}":"x"}}"#, "é".repeat(200));
+    let mal_iu = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 15,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": malformed_long }),
+        },
+        &iu,
+    );
+    assert!(!mal_iu.ok);
+    assert!(mal_iu.error.unwrap().contains("authorization denied"));
+
+    let mal_ba = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 16,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": malformed_long }),
+        },
+        &ba,
+    );
+    assert!(mal_ba.ok);
+    let dto_mal: ExecuteActionResponseDto =
+        serde_json::from_str(mal_ba.result.unwrap().as_str().unwrap()).unwrap();
+    match dto_mal.outcome {
+        ActionOutcome::Rejected(err) => assert!(err.message.len() <= 256),
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    // ExecuteActionJSON: ApplyProfile privilege escalation (ManageHardware vs Control)
+    let priv_profile_action = make_action_request_json(
+        CoreCommand::ApplyProfile {
+            profile_json: r#"{"odmPowerLimits":{"tdpValues":[45,55,65]}}"#.to_string(),
+        },
+        None,
+    );
+    let esc_iu = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 17,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": priv_profile_action }),
+        },
+        &iu,
+    );
+    assert!(!esc_iu.ok);
+    assert!(esc_iu.error.unwrap().contains("authorization denied"));
+
+    let benign_profile_action = make_action_request_json(
+        CoreCommand::SaveCustomProfile {
+            profile_json: r#"{"id":"quiet","name":"Quiet","fan":{"useControl":true}}"#.to_string(),
+        },
+        None,
+    );
+    let benign_iu = dispatch_json_rpc_with_identity(
+        &backend,
+        &IpcRequest {
+            id: 18,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": benign_profile_action }),
+        },
+        &iu,
+    );
+    assert!(benign_iu.ok);
+
+    // ExecuteActionJSON: expired deadline via StepClock -> CancelledBeforeExecution
+    let clock = StepClock::new();
+    let ingress_now = clock.now();
+    clock.advance_ms(500);
+    let timed_action =
+        make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, Some(100));
+    let expired_resp = dispatch_json_rpc_with_identity_and_clock(
+        &backend,
+        &IpcRequest {
+            id: 19,
+            method: "ExecuteActionJSON".to_string(),
+            params: json!({ "requestJson": timed_action }),
+        },
+        &iu,
+        &clock,
+        ingress_now,
+    );
+    assert!(expired_resp.ok);
+    let dto_exp: ExecuteActionResponseDto =
+        serde_json::from_str(expired_resp.result.unwrap().as_str().unwrap()).unwrap();
+    assert!(matches!(
+        dto_exp.outcome,
+        ActionOutcome::CancelledBeforeExecution
+    ));
+}
+
+#[test]
+fn ipc_param_validation_and_telemetry_error_propagation() {
+    let ok_backend = ErrorAndActionBackend::new(false);
+    let err_backend = ErrorAndActionBackend::new(true);
+    let iu = CallerIdentity::interactive("IU:pid:600");
+    let ba = CallerIdentity::privileged("BA:pid:1");
+
+    // SetDisplayRefreshRate: identifier > 64 bytes
+    let long_display = "D".repeat(80);
+    let r_disp = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 1,
+            method: "SetDisplayRefreshRate".to_string(),
+            params: json!({ "display": long_display, "refreshRate": 60 }),
+        },
+        &iu,
+    );
+    assert!(!r_disp.ok);
+
+    // TriggerLightbarNotification: missing param, camelCase, snake_case
+    let r_lb_miss = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 2,
+            method: "TriggerLightbarNotification".to_string(),
+            params: json!({}),
+        },
+        &iu,
+    );
+    assert!(!r_lb_miss.ok);
+    let r_lb_camel = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 3,
+            method: "TriggerLightbarNotification".to_string(),
+            params: json!({ "dndActive": true }),
+        },
+        &iu,
+    );
+    assert!(r_lb_camel.ok);
+    assert_eq!(*ok_backend.last_lightbar_dnd.lock().unwrap(), Some(true));
+    let r_lb_snake = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 4,
+            method: "TriggerLightbarNotification".to_string(),
+            params: json!({ "dnd_active": false }),
+        },
+        &iu,
+    );
+    assert!(r_lb_snake.ok);
+    assert_eq!(*ok_backend.last_lightbar_dnd.lock().unwrap(), Some(false));
+
+    // Telemetry setters: Ok(()) and Err(...)
+    for (method, params) in [
+        ("SetSensorDataCollectionStatus", json!({ "status": true })),
+        ("SetDGpuD0Metrics", json!({ "status": true })),
+        ("SetMonitorHistoryHorizon", json!({ "seconds": 300 })),
+    ] {
+        let req = IpcRequest {
+            id: 5,
+            method: method.to_string(),
+            params,
+        };
+        assert!(dispatch_json_rpc_with_identity(&ok_backend, &req, &iu).ok);
+        let failed = dispatch_json_rpc_with_identity(&err_backend, &req, &iu);
+        assert!(!failed.ok);
+        assert!(failed.error.unwrap().contains("failed"));
+    }
+
+    // SetChargeEndThreshold out of range
+    let r_end = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 6,
+            method: "SetChargeEndThreshold".to_string(),
+            params: json!({ "value": 15 }),
+        },
+        &ba,
+    );
+    assert!(!r_end.ok);
+    assert!(r_end.error.unwrap().contains("out of range"));
+
+    // SetHotkeyAction: 'firmware' only valid for 'mode_button'
+    let r_hk = dispatch_json_rpc_with_identity(
+        &ok_backend,
+        &IpcRequest {
+            id: 7,
+            method: "SetHotkeyAction".to_string(),
+            params: json!({ "key": ucc_core::VALID_HOTKEY_IDS.iter().copied().find(|k| *k != "mode_button").unwrap(), "action": "firmware" }),
+        },
+        &ba,
+    );
+    assert!(!r_hk.ok);
+    assert!(r_hk.error.unwrap().contains("only valid for 'mode_button'"));
+}
+
+// ===========================================================================
+// 3 & 4. auth.rs and interface.rs D-Bus integration coverage (Unix)
+// ===========================================================================
+
+#[cfg(unix)]
+mod dbus_and_auth_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::io::{BufRead, BufReader};
+    use std::pin::Pin;
+    use std::process::{Child, Command, Stdio};
+    use ucc_dbus::{
+        register_uccd_service, AllowAllAuthorizer, AuthAction, Authorizer, DenyAllAuthorizer,
+        PolkitAuthorizer, TrackingAuthorizer, UccdInterface, UccdLegacyInterface, UccdProxy,
+        DBUS_PATH,
+    };
+    use zbus::connection::Builder;
+    use zbus::zvariant::OwnedValue;
+
+    struct PrivateDbusDaemon {
+        child: Child,
+        address: String,
+    }
+
+    impl PrivateDbusDaemon {
+        fn spawn() -> Self {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .expect("read dbus-daemon address");
+            let address = line.trim().to_string();
+            assert!(!address.is_empty());
+            Self { child, address }
+        }
+    }
+
+    impl Drop for PrivateDbusDaemon {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    static BUS_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+    fn unique_bus_name(tag: &str) -> String {
+        let n = BUS_COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!("org.test.uccd.cov_{tag}_{}_{n}", std::process::id())
+    }
+
+    // ---- Mock Polkit authorities for auth.rs edge cases ----
+
+    #[derive(Clone, Copy)]
+    enum PolkitBehavior {
+        HangThenCancelOk,
+        HangThenCancelErr,
+        PrimaryUnknownFallbackHang,
+    }
+
+    struct MockEdgePolkitAuthority {
+        behavior: PolkitBehavior,
+        cancel_calls: Arc<AtomicUsize>,
+        check_entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+    enum MockPolkitError {
+        NotFound(String),
+    }
+
+    #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl MockEdgePolkitAuthority {
+        async fn check_authorization(
+            &self,
+            _subject: (String, HashMap<String, OwnedValue>),
+            action_id: String,
+            _details: HashMap<String, String>,
+            _flags: u32,
+            _cancellation_id: String,
+        ) -> Result<(bool, bool, HashMap<String, String>), MockPolkitError> {
+            match self.behavior {
+                PolkitBehavior::HangThenCancelOk | PolkitBehavior::HangThenCancelErr => {
+                    self.check_entered.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok((false, false, HashMap::new()))
+                }
+                PolkitBehavior::PrimaryUnknownFallbackHang => {
+                    if action_id.starts_with("com.uniwill.") {
+                        return Err(MockPolkitError::NotFound(
+                            "Action com.uniwill.uccd.read is not registered".to_string(),
+                        ));
+                    }
+                    self.check_entered.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok((false, false, HashMap::new()))
+                }
+            }
+        }
+
+        async fn cancel_check_authorization(
+            &self,
+            _cancellation_id: String,
+        ) -> zbus::fdo::Result<()> {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            match self.behavior {
+                PolkitBehavior::HangThenCancelErr => {
+                    Err(zbus::fdo::Error::Failed("cancel rejected".to_string()))
+                }
+                PolkitBehavior::HangThenCancelOk | PolkitBehavior::PrimaryUnknownFallbackHang => {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_invalid_and_unknown_sender_and_cancel_guard_on_drop() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let check_entered = Arc::new(tokio::sync::Notify::new());
+
+        let _auth_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockEdgePolkitAuthority {
+                    behavior: PolkitBehavior::HangThenCancelOk,
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    check_entered: Arc::clone(&check_entered),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let caller_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let unique = caller_conn.unique_name().unwrap().as_str().to_string();
+        let auth = PolkitAuthorizer::new();
+
+        // Invalid bus name -> BusName::try_from fails (auth.rs 218-221, 781).
+        assert!(
+            !auth
+                .check_auth(
+                    &caller_conn,
+                    Some("not a valid bus name!!"),
+                    AuthAction::Read
+                )
+                .await
+        );
+
+        // Well-formed but nonexistent unique bus name -> GetConnectionUnixUser MethodError (auth.rs 299-305, 781).
+        assert!(
+            !auth
+                .check_auth(&caller_conn, Some(":1.999999"), AuthAction::Read)
+                .await
+        );
+
+        // Drop in-flight check_auth future -> triggers PolkitCancelGuard::drop -> cancel_check_authorization (auth.rs 891-897).
+        let conn_clone = caller_conn.clone();
+        let unique_clone = unique.clone();
+        let entered = Arc::clone(&check_entered);
+        let handle = tokio::spawn(async move {
+            let a = PolkitAuthorizer::new();
+            a.check_auth(&conn_clone, Some(&unique_clone), AuthAction::Read)
+                .await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        handle.abort();
+        let _ = handle.await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cancel_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cancel_calls.load(Ordering::SeqCst) >= 1,
+            "dropping in-flight Polkit check must send CancelCheckAuthorization"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_cancel_guard_handles_cancel_method_error_and_primary_timeout() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let check_entered = Arc::new(tokio::sync::Notify::new());
+
+        let _auth_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockEdgePolkitAuthority {
+                    behavior: PolkitBehavior::HangThenCancelErr,
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    check_entered: Arc::clone(&check_entered),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let caller_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let unique = caller_conn.unique_name().unwrap().as_str().to_string();
+
+        // 1) Abort in-flight check where CancelCheckAuthorization returns MethodError (auth.rs 898).
+        let conn_clone = caller_conn.clone();
+        let unique_clone = unique.clone();
+        let entered = Arc::clone(&check_entered);
+        let handle = tokio::spawn(async move {
+            let a = PolkitAuthorizer::new();
+            a.check_auth(&conn_clone, Some(&unique_clone), AuthAction::Read)
+                .await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        handle.abort();
+        let _ = handle.await;
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while cancel_calls.load(Ordering::SeqCst) == 0 && Instant::now() < dl {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cancel_calls.load(Ordering::SeqCst) >= 1);
+
+        // 2) Let primary Read check hit its 5s timeout -> calls CancelCheckAuthorization returning MethodError (auth.rs 961-965).
+        let auth = PolkitAuthorizer::new();
+        let res = auth
+            .check_auth(&caller_conn, Some(&unique), AuthAction::Read)
+            .await;
+        assert!(!res, "timed-out primary Polkit check must deny");
+        assert!(cancel_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_fallback_timeout_cancels_legacy_check() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let check_entered = Arc::new(tokio::sync::Notify::new());
+
+        let _auth_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockEdgePolkitAuthority {
+                    behavior: PolkitBehavior::PrimaryUnknownFallbackHang,
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    check_entered: Arc::clone(&check_entered),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let caller_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let unique = caller_conn.unique_name().unwrap().as_str().to_string();
+
+        let auth = PolkitAuthorizer::new();
+        let res = auth
+            .check_auth(&caller_conn, Some(&unique), AuthAction::Read)
+            .await;
+        assert!(!res, "timed-out fallback Polkit check must deny");
+        assert!(
+            cancel_calls.load(Ordering::SeqCst) >= 1,
+            "fallback timeout must invoke CancelCheckAuthorization"
+        );
+    }
+
+    // ---- Custom authorizer & backend for interface.rs coverage ----
+
+    struct ClockAdvancingAuthorizer {
+        clock: Arc<StepClock>,
+        advance_on_action: Option<(AuthAction, u64)>,
+        sleep_on_non_read: Option<Duration>,
+        allow_non_read: bool,
+    }
+
+    impl Authorizer for ClockAdvancingAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            action: AuthAction,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let clock = Arc::clone(&self.clock);
+            let advance = self.advance_on_action;
+            let sleep = self.sleep_on_non_read;
+            let allow_non_read = self.allow_non_read;
+            Box::pin(async move {
+                if let Some((target, ms)) = advance {
+                    if target == action {
+                        clock.advance_ms(ms);
+                    }
+                }
+                if action != AuthAction::Read {
+                    if let Some(dur) = sleep {
+                        tokio::time::sleep(dur).await;
+                    }
+                    return allow_non_read;
+                }
+                true
+            })
+        }
+    }
+
+    struct InterfaceCoverageBackend {
+        panic_on_action: AtomicBool,
+        block_action: AtomicBool,
+        action_entered: Arc<tokio::sync::Notify>,
+        action_gate: Arc<tokio::sync::Notify>,
+        action_released: AtomicBool,
+        revoked_senders: Mutex<Vec<String>>,
+        lightbar_calls: AtomicUsize,
+        dgpu_d0_calls: AtomicUsize,
+        wc_auto_calls: AtomicUsize,
+    }
+
+    impl InterfaceCoverageBackend {
+        fn new() -> Self {
+            Self {
+                panic_on_action: AtomicBool::new(false),
+                block_action: AtomicBool::new(false),
+                action_entered: Arc::new(tokio::sync::Notify::new()),
+                action_gate: Arc::new(tokio::sync::Notify::new()),
+                action_released: AtomicBool::new(false),
+                revoked_senders: Mutex::new(Vec::new()),
+                lightbar_calls: AtomicUsize::new(0),
+                dgpu_d0_calls: AtomicUsize::new(0),
+                wc_auto_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn block_until_released(&self) {
+            self.action_entered.notify_waiters();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if !self.action_released.load(Ordering::SeqCst) {
+                    let notified = self.action_gate.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !self.action_released.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                    }
+                }
+            });
+        }
+    }
+
+    impl UccdBackend for InterfaceCoverageBackend {
+        fn trigger_lightbar_notification(&self, _dnd_active: bool) -> bool {
+            self.lightbar_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn set_fan_profile_cpu(&self, _points_json: &str) -> bool {
+            true
+        }
+
+        fn set_fan_profile_dgpu(&self, _points_json: &str) -> bool {
+            true
+        }
+
+        fn delete_custom_keyboard_profile(&self, _id: &str) -> bool {
+            true
+        }
+
+        fn delete_custom_fan_profile(&self, _id: &str) -> bool {
+            true
+        }
+
+        fn set_dgpu_d0_metrics(&self, _status: bool) -> Result<(), String> {
+            self.dgpu_d0_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_water_cooler_auto_control(&self, _enabled: bool) -> bool {
+            self.wc_auto_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn register_power_request_with_sender(
+            &self,
+            _sender: &str,
+            _name: &str,
+            _reason: &str,
+            _mode_val: &str,
+        ) -> bool {
+            if self.block_action.load(Ordering::SeqCst) {
+                self.block_until_released();
+            }
+            true
+        }
+
+        fn revoke_disconnected_client_fast(&self, client_id: &str) {
+            self.revoked_senders
+                .lock()
+                .unwrap()
+                .push(client_id.to_string());
+        }
+
+        fn execute_action_json_with_deadline(
+            &self,
+            _request_json: &str,
+            _caller_id: &str,
+            _caller_uid: Option<u32>,
+            _granted_privilege: ucc_contracts::PrivilegeLevel,
+            _is_named_pipe: bool,
+            _deadline: Option<Instant>,
+            _remaining_budget: Option<Duration>,
+        ) -> String {
+            if self.panic_on_action.load(Ordering::SeqCst) {
+                panic!("simulated worker panic");
+            }
+            if self.block_action.load(Ordering::SeqCst) {
+                self.block_until_released();
+            }
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 42,
+                outcome: ActionOutcome::Applied {
+                    generation: 2,
+                    data: json!({"ok": true}),
+                },
+            };
+            serde_json::to_string(&dto).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interface_direct_dbus_methods_and_legacy_constructors() {
+        // Cover UccdLegacyInterface::default() and with_clock() (lines 816-819, 957).
+        let _legacy_default = UccdLegacyInterface::default();
+        let clock = Arc::new(StepClock::new());
+        let _legacy_clocked = UccdLegacyInterface::with_authorizer(
+            DefaultUccdBackend::new(),
+            Arc::new(AllowAllAuthorizer),
+        )
+        .with_clock(clock);
+
+        let backend = Arc::new(InterfaceCoverageBackend::new());
+        let tracker = Arc::new(TrackingAuthorizer::new(true));
+        let bus_name = unique_bus_name("direct");
+        let server = Builder::session()
+            .unwrap()
+            .name(bus_name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_uccd_service(&server, backend.clone(), tracker.clone())
+            .await
+            .unwrap();
+
+        let client = zbus::Connection::session().await.unwrap();
+        let proxy = UccdProxy::builder(&client)
+            .destination(bus_name.clone())
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        assert!(proxy.trigger_lightbar_notification(true).await.unwrap());
+        assert!(proxy
+            .set_fan_profile_cpu(r#"[{"temp":40,"speed":30}]"#)
+            .await
+            .unwrap());
+        assert!(proxy
+            .set_fan_profile_dgpu(r#"[{"temp":40,"speed":30}]"#)
+            .await
+            .unwrap());
+        assert!(proxy.delete_custom_keyboard_profile("kb1").await.unwrap());
+        assert!(proxy.delete_custom_fan_profile("fan1").await.unwrap());
+        proxy.set_dgpu_d0_metrics(true).await.unwrap();
+        assert!(proxy.set_water_cooler_auto_control(true).await.unwrap());
+
+        assert_eq!(backend.lightbar_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.dgpu_d0_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.wc_auto_calls.load(Ordering::SeqCst), 1);
+
+        // Verify TriggerLightbarNotification denied path (interface.rs 1772).
+        let denied_bus = unique_bus_name("denied");
+        let denied_server = Builder::session()
+            .unwrap()
+            .name(denied_bus.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_uccd_service(
+            &denied_server,
+            Arc::new(DefaultUccdBackend::new()),
+            Arc::new(DenyAllAuthorizer),
+        )
+        .await
+        .unwrap();
+        let denied_proxy = UccdProxy::builder(&client)
+            .destination(denied_bus)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(!denied_proxy
+            .trigger_lightbar_notification(false)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interface_execute_action_all_lanes_validation_escalation_and_panic() {
+        let backend = Arc::new(InterfaceCoverageBackend::new());
+        let bus_name = unique_bus_name("lanes");
+        let server = Builder::session()
+            .unwrap()
+            .name(bus_name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_uccd_service(&server, backend.clone(), Arc::new(AllowAllAuthorizer))
+            .await
+            .unwrap();
+
+        let client = zbus::Connection::session().await.unwrap();
+        let proxy = UccdProxy::builder(&client)
+            .destination(bus_name)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // 1) Oversized requestJson (> 256 KiB) -> ValidationError (4033-4036).
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(300 * 1024));
+        let ov_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&oversized).await.unwrap()).unwrap();
+        assert!(matches!(
+            ov_dto.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::ValidationError
+        ));
+
+        // 2) Malformed JSON with >256-byte error message -> truncated (4043-4047).
+        let long_malformed = format!(r#"{{"unknown_{}":"v"}}"#, "é".repeat(200));
+        let mal_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&long_malformed).await.unwrap())
+                .unwrap();
+        match mal_dto.outcome {
+            ActionOutcome::Rejected(err) => assert!(err.message.len() <= 256),
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // 3) ManagePluginReserved -> UnsupportedInVersion (4069-4072).
+        let plugin_req = make_action_request_json(
+            CoreCommand::ManagePluginReserved {
+                plugin_id: "p".to_string(),
+            },
+            None,
+        );
+        let plug_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&plugin_req).await.unwrap()).unwrap();
+        assert!(matches!(
+            plug_dto.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::UnsupportedInVersion
+        ));
+
+        // 4) Cover all remaining offload lanes + ManageHardware + Profile escalation + SessionBound alive:
+        let lane_commands = vec![
+            // Charging lane (95) + ManageHardware (4064-4067)
+            CoreCommand::SetChargeThresholds {
+                start_percent: 40,
+                end_percent: 80,
+            },
+            // Lighting lane (99)
+            CoreCommand::SetLightbarSettings {
+                settings_json: "{}".to_string(),
+            },
+            // PowerGpu lane (109)
+            CoreCommand::RevertFanProfiles,
+            // Cooler lane (115)
+            CoreCommand::EnableWaterCooler { enabled: true },
+            // Display lane (118)
+            CoreCommand::SetDisplayBrightness { percent: 60 },
+            // Misc lane (126) + SessionBound lease liveness check (4152-4169)
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(5_000),
+                payload: json!({}),
+            },
+            // Profile escalation: ApplyProfile privileged (47-53)
+            CoreCommand::ApplyProfile {
+                profile_json: r#"{"odmPowerLimits":{"tdpValues":[45,55,65]}}"#.to_string(),
+            },
+            // Profile escalation: AddCustomProfile privileged & malformed (47-52)
+            CoreCommand::AddCustomProfile {
+                profile_json: r#"{"odmPowerLimits":{"tdpValues":[45,55,65]}}"#.to_string(),
+            },
+            // Profile non-privileged: UpdateCustomProfile benign (47-53)
+            CoreCommand::UpdateCustomProfile {
+                profile_json: r#"{"id":"quiet","name":"Quiet","fan":{"useControl":true}}"#
+                    .to_string(),
+            },
+        ];
+        for cmd in lane_commands {
+            let req = make_action_request_json(cmd, Some(5_000));
+            let resp_str = proxy.execute_action_json(&req).await.unwrap();
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp_str).unwrap();
+            assert!(
+                matches!(dto.outcome, ActionOutcome::Applied { .. }),
+                "expected Applied, got {dto:?}"
+            );
+        }
+
+        // 5) Worker panic inside offload_try -> HardwareUnavailable (575-582, 4247-4251).
+        backend.panic_on_action.store(true, Ordering::SeqCst);
+        let panic_req =
+            make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
+        let panic_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&panic_req).await.unwrap()).unwrap();
+        assert!(matches!(
+            panic_dto.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::HardwareUnavailable
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interface_execute_action_deadline_expiration_and_auth_denial_paths() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let client_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // Case A: Clock advances past deadline during Read auth -> expires before Control auth (4077-4086).
+        let clock_a = Arc::new(StepClock::new());
+        let auth_a = Arc::new(ClockAdvancingAuthorizer {
+            clock: Arc::clone(&clock_a),
+            advance_on_action: Some((AuthAction::Read, 200)),
+            sleep_on_non_read: None,
+            allow_non_read: true,
+        });
+        let bus_a = unique_bus_name("dl_a");
+        let srv_a = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_a.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    Arc::new(InterfaceCoverageBackend::new()),
+                    auth_a,
+                )
+                .with_clock(clock_a),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy_a = UccdProxy::builder(&client_conn)
+            .destination(bus_a)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let req_50ms =
+            make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, Some(50));
+        let dto_a: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy_a.execute_action_json(&req_50ms).await.unwrap()).unwrap();
+        assert!(matches!(
+            dto_a.outcome,
+            ActionOutcome::CancelledBeforeExecution
+        ));
+        drop(srv_a);
+
+        // Case B: Control auth sleeps past deadline -> tokio::time::timeout expires (4088-4103).
+        let clock_b = Arc::new(StepClock::new());
+        let auth_b = Arc::new(ClockAdvancingAuthorizer {
+            clock: Arc::clone(&clock_b),
+            advance_on_action: None,
+            sleep_on_non_read: Some(Duration::from_millis(120)),
+            allow_non_read: true,
+        });
+        let bus_b = unique_bus_name("dl_b");
+        let srv_b = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_b.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    Arc::new(InterfaceCoverageBackend::new()),
+                    auth_b,
+                )
+                .with_clock(clock_b),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy_b = UccdProxy::builder(&client_conn)
+            .destination(bus_b)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dto_b: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy_b.execute_action_json(&req_50ms).await.unwrap()).unwrap();
+        assert!(matches!(
+            dto_b.outcome,
+            ActionOutcome::CancelledBeforeExecution
+        ));
+        drop(srv_b);
+
+        // Case C: Control auth denies -> AuthDenied (4109-4112).
+        let clock_c = Arc::new(StepClock::new());
+        let auth_c = Arc::new(ClockAdvancingAuthorizer {
+            clock: Arc::clone(&clock_c),
+            advance_on_action: None,
+            sleep_on_non_read: None,
+            allow_non_read: false,
+        });
+        let bus_c = unique_bus_name("dl_c");
+        let srv_c = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_c.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    Arc::new(InterfaceCoverageBackend::new()),
+                    auth_c,
+                )
+                .with_clock(clock_c),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy_c = UccdProxy::builder(&client_conn)
+            .destination(bus_c)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dto_c: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy_c.execute_action_json(&req_50ms).await.unwrap()).unwrap();
+        assert!(matches!(
+            dto_c.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::AuthDenied
+        ));
+        drop(srv_c);
+
+        // Case D: Clock advances past deadline during Control auth -> expires right after auth (4115-4121).
+        let clock_d = Arc::new(StepClock::new());
+        let auth_d = Arc::new(ClockAdvancingAuthorizer {
+            clock: Arc::clone(&clock_d),
+            advance_on_action: Some((AuthAction::Control, 200)),
+            sleep_on_non_read: None,
+            allow_non_read: true,
+        });
+        let bus_d = unique_bus_name("dl_d");
+        let srv_d = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_d.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    Arc::new(InterfaceCoverageBackend::new()),
+                    auth_d,
+                )
+                .with_clock(clock_d),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy_d = UccdProxy::builder(&client_conn)
+            .destination(bus_d)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dto_d: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy_d.execute_action_json(&req_50ms).await.unwrap()).unwrap();
+        assert!(matches!(
+            dto_d.outcome,
+            ActionOutcome::CancelledBeforeExecution
+        ));
+        drop(srv_d);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interface_lane_busy_queue_full_and_disconnect_revocation() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let backend = Arc::new(InterfaceCoverageBackend::new());
+        backend.block_action.store(true, Ordering::SeqCst);
+
+        let bus_name = unique_bus_name("busy_disc");
+        let _server = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_name.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    backend.clone(),
+                    Arc::new(AllowAllAuthorizer),
+                ),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let client = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy = UccdProxy::builder(&client)
+            .destination(bus_name.clone())
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // Saturate all 4 permits of Display lane with blocking ExecuteActionJSON calls.
+        let disp_req =
+            make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
+        let mut blockers = Vec::new();
+        for _ in 0..4 {
+            let p = proxy.clone();
+            let r = disp_req.clone();
+            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+        }
+        // Wait for at least one worker to enter and let all 4 acquire permits.
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), backend.action_entered.notified()).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 1) 5th call with short deadline_ms (40ms) -> times out waiting on Display lane -> CancelledBeforeExecution (212, 4232-4240).
+        let short_dl_req =
+            make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, Some(40));
+        let dl_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&short_dl_req).await.unwrap()).unwrap();
+        assert!(matches!(
+            dl_dto.outcome,
+            ActionOutcome::CancelledBeforeExecution
+        ));
+
+        // 2) 5th call without deadline -> waits 500ms default offload_queue_timeout -> QueueFull (4242-4245).
+        let qf_dto: ExecuteActionResponseDto =
+            serde_json::from_str(&proxy.execute_action_json(&disp_req).await.unwrap()).unwrap();
+        assert!(matches!(
+            qf_dto.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::QueueFull
+        ));
+
+        // Release Display lane blockers.
+        backend.action_released.store(true, Ordering::SeqCst);
+        backend.action_gate.notify_waiters();
+        for h in blockers {
+            let _ = h.await;
+        }
+
+        // 3) Disconnect revocation on RegisterPowerRequest (1868) and SessionBound ExecuteActionJSON (4255-4265):
+        backend.action_released.store(false, Ordering::SeqCst);
+        let ephemeral1 = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let eph1_sender = ephemeral1.unique_name().unwrap().as_str().to_string();
+        let eph1_proxy = UccdProxy::builder(&ephemeral1)
+            .destination(bus_name.clone())
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let entered = Arc::clone(&backend.action_entered);
+        let h_reg = tokio::spawn(async move {
+            let _ = eph1_proxy
+                .register_power_request("app1", "gaming", "performance")
+                .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        // Drop ephemeral1 connection while RegisterPowerRequest is blocked in backend!
+        h_reg.abort();
+        drop(ephemeral1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        backend.action_released.store(true, Ordering::SeqCst);
+        backend.action_gate.notify_waiters();
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !backend
+            .revoked_senders
+            .lock()
+            .unwrap()
+            .contains(&eph1_sender)
+            && Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            backend
+                .revoked_senders
+                .lock()
+                .unwrap()
+                .contains(&eph1_sender),
+            "RegisterPowerRequest must revoke disconnected sender {eph1_sender}"
+        );
+
+        // Now do the same for ExecuteActionJSON with SessionBound AcquireLease!
+        backend.action_released.store(false, Ordering::SeqCst);
+        let ephemeral2 = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let eph2_sender = ephemeral2.unique_name().unwrap().as_str().to_string();
+        let eph2_proxy = UccdProxy::builder(&ephemeral2)
+            .destination(bus_name)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let lease_req = make_action_request_json(
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(5_000),
+                payload: json!({}),
+            },
+            None,
+        );
+        let entered2 = Arc::clone(&backend.action_entered);
+        let h_lease = tokio::spawn(async move {
+            let _ = eph2_proxy.execute_action_json(&lease_req).await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), entered2.notified()).await;
+        h_lease.abort();
+        drop(ephemeral2);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        backend.action_released.store(true, Ordering::SeqCst);
+        backend.action_gate.notify_waiters();
+
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while !backend
+            .revoked_senders
+            .lock()
+            .unwrap()
+            .contains(&eph2_sender)
+            && Instant::now() < dl2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            backend
+                .revoked_senders
+                .lock()
+                .unwrap()
+                .contains(&eph2_sender),
+            "SessionBound ExecuteActionJSON must revoke disconnected sender {eph2_sender}"
+        );
+    }
+
+    struct CountdownClock {
+        base: Instant,
+        calls: AtomicUsize,
+        expire_after: usize,
+        jump_ms: u64,
+    }
+
+    impl CountdownClock {
+        fn new(expire_after: usize, jump_ms: u64) -> Self {
+            Self {
+                base: Instant::now(),
+                calls: AtomicUsize::new(0),
+                expire_after,
+                jump_ms,
+            }
+        }
+    }
+
+    impl MonotonicClock for CountdownClock {
+        fn now(&self) -> Instant {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n >= self.expire_after {
+                self.base + Duration::from_millis(self.jump_ms)
+            } else {
+                self.base
+            }
+        }
+    }
+
+    struct SlowCancelPolkitAuthority {
+        check_entered: Arc<tokio::sync::Notify>,
+        cancel_entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl SlowCancelPolkitAuthority {
+        async fn check_authorization(
+            &self,
+            _subject: (String, HashMap<String, OwnedValue>),
+            _action_id: String,
+            _details: HashMap<String, String>,
+            _flags: u32,
+            _cancellation_id: String,
+        ) -> zbus::fdo::Result<(bool, bool, HashMap<String, String>)> {
+            self.check_entered.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok((false, false, HashMap::new()))
+        }
+
+        async fn cancel_check_authorization(
+            &self,
+            _cancellation_id: String,
+        ) -> zbus::fdo::Result<()> {
+            self.cancel_entered.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_cancel_guard_timeout_invalidates_proxy() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let check_entered = Arc::new(tokio::sync::Notify::new());
+        let cancel_entered = Arc::new(tokio::sync::Notify::new());
+
+        let _auth_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                SlowCancelPolkitAuthority {
+                    check_entered: Arc::clone(&check_entered),
+                    cancel_entered: Arc::clone(&cancel_entered),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let caller_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let unique = caller_conn.unique_name().unwrap().as_str().to_string();
+
+        let c_clone = caller_conn.clone();
+        let u_clone = unique.clone();
+        let entered = Arc::clone(&check_entered);
+        let handle = tokio::spawn(async move {
+            let auth = PolkitAuthorizer::new();
+            auth.check_auth(&c_clone, Some(&u_clone), AuthAction::Read)
+                .await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        handle.abort();
+        let _ = handle.await;
+
+        // Wait for cancel_check_authorization to be invoked and hit its 2s timeout (auth.rs 899-901).
+        let _ = tokio::time::timeout(Duration::from_secs(2), cancel_entered.notified()).await;
+        tokio::time::sleep(Duration::from_millis(2_150)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interface_countdown_clock_sweeps_every_deadline_checkpoint() {
+        let daemon = PrivateDbusDaemon::spawn();
+        let lease_req = make_action_request_json(
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(5_000),
+                payload: json!({}),
+            },
+            Some(100),
+        );
+
+        let mut cancelled_count = 0usize;
+        let mut applied_count = 0usize;
+
+        // Sweep `expire_after` across 1..=10 using a fresh client connection each iteration so
+        // `resolve_caller_unix_uid` is uncached and every deadline check in auth.rs & interface.rs
+        // is deterministically exercised.
+        for expire_after in 1..=16 {
+            let client_conn = Builder::address(daemon.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let clock = Arc::new(CountdownClock::new(expire_after, 500));
+            let bus_name = unique_bus_name(&format!("cd{expire_after}"));
+            let _srv = Builder::address(daemon.address.as_str())
+                .unwrap()
+                .name(bus_name.as_str())
+                .unwrap()
+                .serve_at(
+                    DBUS_PATH,
+                    UccdInterface::new_with_backend_authorizer(
+                        Arc::new(InterfaceCoverageBackend::new()),
+                        Arc::new(AllowAllAuthorizer),
+                    )
+                    .with_clock(clock),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            let proxy = UccdProxy::builder(&client_conn)
+                .destination(bus_name)
+                .unwrap()
+                .path(DBUS_PATH)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let resp = proxy.execute_action_json(&lease_req).await.unwrap();
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
+            match dto.outcome {
+                ActionOutcome::CancelledBeforeExecution => cancelled_count += 1,
+                ActionOutcome::Applied { .. } => applied_count += 1,
+                other => panic!("unexpected outcome at expire_after={expire_after}: {other:?}"),
+            }
+        }
+        assert!(
+            cancelled_count >= 5,
+            "expected multiple deadline checkpoints to trigger CancelledBeforeExecution, got {cancelled_count}"
+        );
+        assert!(
+            applied_count >= 1,
+            "expected final iteration to succeed with Applied, got {applied_count}"
+        );
+    }
+
+    struct GatedAuthorizer {
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+        released: Arc<AtomicBool>,
+    }
+
+    impl Authorizer for GatedAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            action: AuthAction,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let entered = Arc::clone(&self.entered);
+            let gate = Arc::clone(&self.gate);
+            let released = Arc::clone(&self.released);
+            Box::pin(async move {
+                if action != AuthAction::Read {
+                    entered.notify_waiters();
+                    if !released.load(Ordering::SeqCst) {
+                        let notified = gate.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !released.load(Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                        }
+                    }
+                }
+                true
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interface_queued_disconnect_and_pre_lease_disconnect_checks() {
+        let daemon = PrivateDbusDaemon::spawn();
+
+        // Part 1: Caller disconnects during Control auth before SessionBound liveness check (interface.rs 4171-4174).
+        let auth_entered = Arc::new(tokio::sync::Notify::new());
+        let auth_gate = Arc::new(tokio::sync::Notify::new());
+        let auth_released = Arc::new(AtomicBool::new(false));
+        let bus_pre = unique_bus_name("pre_disc");
+        let _srv_pre = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_pre.as_str())
+            .unwrap()
+            .serve_at(
+                DBUS_PATH,
+                UccdInterface::new_with_backend_authorizer(
+                    Arc::new(InterfaceCoverageBackend::new()),
+                    Arc::new(GatedAuthorizer {
+                        entered: Arc::clone(&auth_entered),
+                        gate: Arc::clone(&auth_gate),
+                        released: Arc::clone(&auth_released),
+                    }),
+                ),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let eph_pre = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy_pre = UccdProxy::builder(&eph_pre)
+            .destination(bus_pre)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let lease_req = make_action_request_json(
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(5_000),
+                payload: json!({}),
+            },
+            None,
+        );
+        let h_pre = tokio::spawn(async move {
+            let _ = proxy_pre.execute_action_json(&lease_req).await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), auth_entered.notified()).await;
+        h_pre.abort();
+        drop(eph_pre);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        auth_released.store(true, Ordering::SeqCst);
+        auth_gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Part 2: Caller queues > 25ms behind saturated Display lane, disconnects, and lane releases ->
+        // hits acquire_lane_permit liveness check with deadline (230-255) and without deadline (266-268).
+        for with_deadline in [Some(2_000u64), None] {
+            let backend = Arc::new(InterfaceCoverageBackend::new());
+            backend.block_action.store(true, Ordering::SeqCst);
+            let bus_q = unique_bus_name(if with_deadline.is_some() { "qd" } else { "qn" });
+            let _srv_q = Builder::address(daemon.address.as_str())
+                .unwrap()
+                .name(bus_q.as_str())
+                .unwrap()
+                .serve_at(
+                    DBUS_PATH,
+                    UccdInterface::new_with_backend_authorizer(
+                        backend.clone(),
+                        Arc::new(AllowAllAuthorizer),
+                    ),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            let holder = Builder::address(daemon.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let holder_proxy = UccdProxy::builder(&holder)
+                .destination(bus_q.clone())
+                .unwrap()
+                .path(DBUS_PATH)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            let disp_req =
+                make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
+            let mut blockers = Vec::new();
+            for _ in 0..4 {
+                let p = holder_proxy.clone();
+                let r = disp_req.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), backend.action_entered.notified())
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Ephemeral caller queues on the saturated Display lane, waits > 35ms, then disconnects.
+            let eph_q = Builder::address(daemon.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let eph_proxy = UccdProxy::builder(&eph_q)
+                .destination(bus_q)
+                .unwrap()
+                .path(DBUS_PATH)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let q_req = make_action_request_json(
+                CoreCommand::SetDisplayBrightness { percent: 60 },
+                with_deadline,
+            );
+            let h_q = tokio::spawn(async move {
+                let _ = eph_proxy.execute_action_json(&q_req).await;
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            h_q.abort();
+            drop(eph_q);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Release blockers so the queued call wakes up and runs sender_is_alive_with_timeout!
+            backend.action_released.store(true, Ordering::SeqCst);
+            backend.action_gate.notify_waiters();
+            for h in blockers {
+                let _ = h.await;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+}

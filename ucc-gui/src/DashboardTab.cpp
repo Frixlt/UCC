@@ -112,13 +112,17 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
     const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
     if ( daemonAvailable )
     {
-      const quint64 gen = ++m_waterCoolerEnableGen;
+      const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, "IsWaterCoolerEnabled", {}, [this, gen]( std::optional<QVariant> value ) {
-        if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
-          setWaterCoolerEnabled( value->toBool() );
+        {
+          const bool wcEnabled = value->toBool();
+          setWaterCoolerEnabled( wcEnabled );
+          emit waterCoolerEnableSynced( wcEnabled );
+        }
         else
           updateWaterCoolerStatus();
       } );
@@ -128,7 +132,7 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
 
 void DashboardTab::setWaterCoolerSupported( bool supported )
 {
-  ++m_waterCoolerEnableGen;
+  m_waterCoolerEnableOp.reset();
   m_waterCoolerSupported = supported;
   if ( m_waterCoolerHeader )
     m_waterCoolerHeader->setVisible( supported );
@@ -144,13 +148,17 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
     const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
     if ( daemonAvailable )
     {
-      const quint64 gen = ++m_waterCoolerEnableGen;
+      const quint64 gen = m_waterCoolerEnableOp.beginRead();
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-        if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+        if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
              ( m_uccdClient && !m_uccdClient->isConnected() ) )
           return;
         if ( value )
-          setWaterCoolerEnabled( value->toBool() );
+        {
+          const bool wcEnabled = value->toBool();
+          setWaterCoolerEnabled( wcEnabled );
+          emit waterCoolerEnableSynced( wcEnabled );
+        }
         else
           updateWaterCoolerStatus();
       } );
@@ -187,17 +195,32 @@ void DashboardTab::refreshDriverHealth()
     setDriverHealth(unavailableDriverHealth());
     return;
   }
-  if(m_driverHealthPending || !isVisible() || (window() && window()->isMinimized())) return;
-  m_driverHealthPending=true;
-  const quint64 gen=m_driverHealthReadGen;
+  if(m_driverHealthOp.busy || !isVisible() || (window() && window()->isMinimized())) return;
+  const quint64 gen=m_driverHealthOp.begin();
   readUccdAsync(this,"GetDriverHealthJSON",{},[this,gen](std::optional<QVariant> value){
-    if(gen!=m_driverHealthReadGen) return;
-    m_driverHealthPending=false;
+    if(!m_driverHealthOp.isCurrent(gen)) return;
+    m_driverHealthOp.finish(gen);
     if(m_uccdClient && !m_uccdClient->isConnected()) return;
     const auto status=value ? QJsonDocument::fromJson(value->toString().toUtf8()).object() : QJsonObject{};
     setDriverHealth(status.contains("healthy") ? status : unavailableDriverHealth());
   });
 }
+void DashboardTab::setSystemInfo( const QString &cpuModel, const QString &dGpuModel, const QString &iGpuModel )
+{
+  m_cpuModel = cpuModel;
+  m_dGpuModel = dGpuModel;
+  m_iGpuModel = iGpuModel;
+  if ( m_cpuModelLabel )
+    m_cpuModelLabel->setText( m_cpuModel.isEmpty() ? QStringLiteral( "Processor" ) : m_cpuModel );
+  if ( m_gpuHeaderLabel )
+  {
+    if ( m_showingIGpu )
+      m_gpuHeaderLabel->setText( m_iGpuModel.isEmpty() ? QStringLiteral( "Integrated GPU" ) : m_iGpuModel );
+    else
+      m_gpuHeaderLabel->setText( !m_dGpuModel.isEmpty() ? m_dGpuModel : ( m_iGpuModel.isEmpty() ? QStringLiteral( "Graphics processor" ) : m_iGpuModel ) );
+  }
+}
+
 void DashboardTab::setDriverHealth(const QJsonObject &status)
 {
   const bool healthy = status.value(QStringLiteral("healthy")).toBool();
@@ -253,7 +276,8 @@ void DashboardTab::setupUI()
   };
   auto *profile=FluentTheme::createCard();auto *profileLayout=new QHBoxLayout(profile);profileLayout->setContentsMargins(24,18,24,18);
   auto *profileText=new QVBoxLayout;profileText->setSpacing(6);profileText->addWidget(muted("Active profile"));
-  m_activeProfileLabel=new QLabel(m_profileManager->activeProfileName());m_activeProfileLabel->setObjectName("sectionTitle");
+  m_activeProfileLabel=new QLabel(QStringLiteral("—"));m_activeProfileLabel->setObjectName("sectionTitle");
+  updateActiveProfileLabel();
   profileText->addWidget(m_activeProfileLabel);profileText->addWidget(muted("Power, cooling and lighting"));profileLayout->addLayout(profileText,1);
   auto *manage=new QPushButton("Manage profiles");profileLayout->addWidget(manage);
   connect(manage,&QPushButton::clicked,this,[this]{if(auto *pages=window()->findChild<QTabWidget*>("pages")) pages->setCurrentIndex(1);});
@@ -288,7 +312,7 @@ void DashboardTab::setupUI()
   };
   auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);
   auto *cpuHead=title("CPU");cpuHead->setMinimumHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
-  auto *cpuModel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);cpuModel->setMinimumHeight(28);cpuModel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(cpuModel);
+  m_cpuModelLabel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);m_cpuModelLabel->setMinimumHeight(28);m_cpuModelLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(m_cpuModelLabel);
   addMetrics(cpuLayout,m_cpuTempLabel,m_fanSpeedLabel,m_cpuFrequencyLabel,m_cpuPowerLabel,&m_fanRpmLabel,"cpuFanRpmLabel");
   m_cpuLimitsSpacer=new QWidget;m_cpuLimitsSpacer->setFixedHeight(12);m_cpuLimitsSpacer->hide();
   m_cpuLimitsRow=new QWidget;m_cpuLimitsRow->setObjectName("cpuLimitsRow");m_cpuLimitsRow->setAttribute(Qt::WA_StyledBackground);
@@ -365,14 +389,15 @@ void DashboardTab::setupUI()
     if(readOnlyPreview){m_previewFanEdited=true;return;}
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int speed=m_waterCoolerFanSelector->itemData(index).toInt();
-    m_wcFanWriteBusy=true;
-    const quint64 gen=++m_wcFanWriteGen;
+    m_waterCoolerReadOp.reset();
+    const quint64 gen=m_wcFanWriteOp.begin();
     m_waterCoolerFanSelector->setEnabled(false);
     auto onDone=[this,speed,gen](bool applied,const QString &){
-      if(gen!=m_wcFanWriteGen) return;
-      m_wcFanWriteBusy=false;
+      if(!m_wcFanWriteOp.isCurrent(gen)) return;
+      m_wcFanWriteOp.finish(gen);
       m_waterCoolerFanSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
+        m_waterCoolerReadOp.reset();
         m_waterCoolerAutoControl=speed<0;
         emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
       } else {
@@ -389,14 +414,15 @@ void DashboardTab::setupUI()
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
     const QString label=m_waterCoolerPumpSelector->itemText(index);
-    m_wcPumpWriteBusy=true;
-    const quint64 gen=++m_wcPumpWriteGen;
+    m_waterCoolerReadOp.reset();
+    const quint64 gen=m_wcPumpWriteOp.begin();
     m_waterCoolerPumpSelector->setEnabled(false);
     m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){
-      if(gen!=m_wcPumpWriteGen) return;
-      m_wcPumpWriteBusy=false;
+      if(!m_wcPumpWriteOp.isCurrent(gen)) return;
+      m_wcPumpWriteOp.finish(gen);
       m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
+        m_waterCoolerReadOp.reset();
         m_waterCoolerAutoControl=false;
         emit waterCoolerManualChanged(false,"Water cooler pump set to "+label);
       } else {
@@ -410,69 +436,78 @@ void DashboardTab::setupUI()
   connect(waterControls,&QPushButton::clicked,this,[this]{if(auto *navigation=window()->findChild<QListWidget *>("navigation")) navigation->setCurrentRow(3);});
   m_waterCoolerCard = water;
   m_waterCoolerCard->setVisible(m_waterCoolerSupported);layout->addWidget(m_waterCoolerCard);
-  layout->addWidget(new HardwareTab(m_systemMonitor,body));
+  if (m_systemMonitor)
+    layout->addWidget(new HardwareTab(m_systemMonitor,body,m_uccdClient));
   layout->addStretch();
 }
 
 void DashboardTab::connectSignals()
 {
-  connect( m_systemMonitor, &SystemMonitor::cpuTempChanged,
-           this, &DashboardTab::onCpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuFrequencyChanged,
-           this, &DashboardTab::onCpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuPowerChanged,
-           this, &DashboardTab::onCpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuTempChanged,
-           this, &DashboardTab::onGpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFrequencyChanged,
-           this, &DashboardTab::onGpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuPowerChanged,
-           this, &DashboardTab::onGpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuFrequencyChanged,
-           this, &DashboardTab::onIGpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuPowerChanged,
-           this, &DashboardTab::onIGpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuTempChanged,
-           this, &DashboardTab::onIGpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::fanSpeedChanged,
-           this, &DashboardTab::onFanSpeedChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFanSpeedChanged,
-           this, &DashboardTab::onGpuFanSpeedChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuFanRpmChanged,
-           this, &DashboardTab::onCpuFanRpmChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFanRpmChanged,
-           this, &DashboardTab::onGpuFanRpmChanged );
-  onCpuFanRpmChanged();
-  onGpuFanRpmChanged();
-  connect( m_systemMonitor, &SystemMonitor::dGpuComputeUtilChanged,
-           this, &DashboardTab::onDGpuComputeUtilChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuMemoryUtilChanged,
-           this, &DashboardTab::onDGpuMemoryUtilChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuPstateChanged,
-           this, &DashboardTab::onDGpuPstateChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuGrClockOffsetChanged,
-           this, &DashboardTab::onDGpuClockOffsetsChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuMemClockOffsetChanged,
-           this, &DashboardTab::onDGpuClockOffsetsChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuLimitsChanged,
-           this, &DashboardTab::onCpuLimitsChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuLimitsChanged,
-           this, &DashboardTab::onDGpuLimitsChanged );
-  onCpuLimitsChanged();
-  onDGpuLimitsChanged();
+  if ( m_systemMonitor )
+  {
+    connect( m_systemMonitor, &SystemMonitor::cpuTempChanged,
+             this, &DashboardTab::onCpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuFrequencyChanged,
+             this, &DashboardTab::onCpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuPowerChanged,
+             this, &DashboardTab::onCpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuTempChanged,
+             this, &DashboardTab::onGpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFrequencyChanged,
+             this, &DashboardTab::onGpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuPowerChanged,
+             this, &DashboardTab::onGpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuFrequencyChanged,
+             this, &DashboardTab::onIGpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuPowerChanged,
+             this, &DashboardTab::onIGpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuTempChanged,
+             this, &DashboardTab::onIGpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::fanSpeedChanged,
+             this, &DashboardTab::onFanSpeedChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFanSpeedChanged,
+             this, &DashboardTab::onGpuFanSpeedChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuFanRpmChanged,
+             this, &DashboardTab::onCpuFanRpmChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFanRpmChanged,
+             this, &DashboardTab::onGpuFanRpmChanged );
+    onCpuFanRpmChanged();
+    onGpuFanRpmChanged();
+    connect( m_systemMonitor, &SystemMonitor::dGpuComputeUtilChanged,
+             this, &DashboardTab::onDGpuComputeUtilChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuMemoryUtilChanged,
+             this, &DashboardTab::onDGpuMemoryUtilChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuPstateChanged,
+             this, &DashboardTab::onDGpuPstateChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuGrClockOffsetChanged,
+             this, &DashboardTab::onDGpuClockOffsetsChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuMemClockOffsetChanged,
+             this, &DashboardTab::onDGpuClockOffsetsChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuLimitsChanged,
+             this, &DashboardTab::onCpuLimitsChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuLimitsChanged,
+             this, &DashboardTab::onDGpuLimitsChanged );
+    onCpuLimitsChanged();
+    onDGpuLimitsChanged();
+  }
 
-  // Connect to profile manager for active profile changes
-  connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
-           this, [this]() {
-             m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
-           } );
+  // Connect to profile manager for active profile changes and renames
+  if ( m_profileManager )
+  {
+    connect( m_profileManager, &ProfileManager::activeProfileChanged,
+             this, &DashboardTab::updateActiveProfileLabel );
+    connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
+             this, &DashboardTab::updateActiveProfileLabel );
+    connect( m_profileManager, &ProfileManager::allProfilesChanged,
+             this, &DashboardTab::updateActiveProfileLabel );
+  }
 
 
   // Water cooler enable switch -> emit signal for cross-tab sync and update status
   connect( m_waterCoolerEnableCheckBox, &QCheckBox::toggled,
            this, [this]() {
              if ( readOnlyPreview ) return;
-             ++m_waterCoolerEnableGen;
+             m_waterCoolerEnableOp.reset();
              emit waterCoolerEnableChanged( m_waterCoolerEnableCheckBox->isChecked() );
            } );
 
@@ -545,24 +580,29 @@ void DashboardTab::updateWaterCoolerStatus()
   const bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
   if ( !wcEnabled )
   {
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
+    m_waterCoolerReadOp.reset();
     m_waterCoolerConnected = false;
     if ( m_waterCoolerFanSelector )
-      m_waterCoolerFanSelector->setEnabled( readOnlyPreview && !m_wcFanWriteBusy );
+      m_waterCoolerFanSelector->setEnabled( readOnlyPreview && !m_wcFanWriteOp.busy );
     if ( m_waterCoolerPumpSelector )
-      m_waterCoolerPumpSelector->setEnabled( readOnlyPreview && !m_wcPumpWriteBusy );
+      m_waterCoolerPumpSelector->setEnabled( readOnlyPreview && !m_wcPumpWriteOp.busy );
     emitStatus( QStringLiteral("Disabled") );
     setWCStatus( false );
     return;
   }
 
-  if ( m_waterCoolerReadPending ) return;
-  m_waterCoolerReadPending = true;
-  const quint64 gen = m_waterCoolerReadGen;
-  readUccdBatch(this, {"GetWaterCoolerAvailable", "GetWaterCoolerConnected", "IsWaterCoolerAutoControlEnabled", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel"}, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
-    if (gen != m_waterCoolerReadGen) return;
-    m_waterCoolerReadPending = false;
+  if ( m_waterCoolerReadOp.busy || m_wcFanWriteOp.busy || m_wcPumpWriteOp.busy ) return;
+  const quint64 gen = m_waterCoolerReadOp.begin();
+  static const QStringList kWcMethods = {
+    QStringLiteral("GetWaterCoolerAvailable"),
+    QStringLiteral("GetWaterCoolerConnected"),
+    QStringLiteral("IsWaterCoolerAutoControlEnabled"),
+    QStringLiteral("GetWaterCoolerFanSpeed"),
+    QStringLiteral("GetWaterCoolerPumpLevel")
+  };
+  readUccdBatch(this, kWcMethods, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
+    if (!m_waterCoolerReadOp.isCurrent(gen)) return;
+    m_waterCoolerReadOp.finish(gen);
     if (!isVisible() || (window() && window()->isMinimized()) || !m_waterCoolerSupported ||
         (m_uccdClient && !m_uccdClient->isConnected()) ||
         !values.contains("GetWaterCoolerAvailable") || !values.contains("GetWaterCoolerConnected")) return;
@@ -575,21 +615,37 @@ void DashboardTab::updateWaterCoolerStatus()
     const QString comboTip = readOnlyPreview
       ? QStringLiteral("Preview: selection is not applied to hardware")
       : QStringLiteral("Selection applies immediately; manual values turn off automatic fan and pump control");
-    m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteBusy);
-    m_waterCoolerFanSelector->setToolTip(comboTip);
-    m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteBusy);
-    m_waterCoolerPumpSelector->setToolTip(comboTip);
-    if(!m_wcFanWriteBusy && !m_previewFanEdited && values.contains("GetWaterCoolerFanSpeed")) {
-      const int speed=values.value("GetWaterCoolerFanSpeed").toInt();
-      const int index=m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
-      m_waterCoolerFanSelector->setCurrentIndex(index);
-      if(index<0) m_waterCoolerFanSelector->setEditText(speed>=0 ? QString::number(speed)+"%" : QStringLiteral("—"));
-      if(m_waterCoolerAutoControl) m_waterCoolerFanSelector->setToolTip(speed>=0 ? "Auto · current fan speed: "+QString::number(speed)+"%" : QStringLiteral("Auto · current fan speed: —"));
+    m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteOp.busy);
+    QString fanTip = comboTip;
+    m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteOp.busy);
+    if (m_waterCoolerPumpSelector->toolTip() != comboTip)
+      m_waterCoolerPumpSelector->setToolTip(comboTip);
+    if (const auto fanIt = values.constFind(QStringLiteral("GetWaterCoolerFanSpeed"));
+        !m_wcFanWriteOp.busy && !m_previewFanEdited && fanIt != values.cend()) {
+      const int speed = fanIt.value().toInt();
+      const int index = m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
+      if (m_waterCoolerFanSelector->currentIndex() != index)
+        m_waterCoolerFanSelector->setCurrentIndex(index);
+      if (index < 0) {
+        const QString txt = speed >= 0 ? QString::number(speed) + QLatin1Char('%') : QStringLiteral("—");
+        if (m_waterCoolerFanSelector->currentText() != txt)
+          m_waterCoolerFanSelector->setEditText(txt);
+      }
+      if (m_waterCoolerAutoControl) {
+        fanTip = speed >= 0
+          ? QStringLiteral("Auto · current fan speed: ") + QString::number(speed) + QLatin1Char('%')
+          : QStringLiteral("Auto · current fan speed: —");
+      }
     }
-    if(!m_wcPumpWriteBusy && !m_previewPumpEdited && values.contains("GetWaterCoolerPumpLevel")) {
-      const int index=m_waterCoolerPumpSelector->findData(values.value("GetWaterCoolerPumpLevel").toInt());
-      m_waterCoolerPumpSelector->setCurrentIndex(index);
-      if(index<0) m_waterCoolerPumpSelector->setEditText(QStringLiteral("—"));
+    if (m_waterCoolerFanSelector->toolTip() != fanTip)
+      m_waterCoolerFanSelector->setToolTip(fanTip);
+    if (const auto pumpIt = values.constFind(QStringLiteral("GetWaterCoolerPumpLevel"));
+        !m_wcPumpWriteOp.busy && !m_previewPumpEdited && pumpIt != values.cend()) {
+      const int index = m_waterCoolerPumpSelector->findData(pumpIt.value().toInt());
+      if (m_waterCoolerPumpSelector->currentIndex() != index)
+        m_waterCoolerPumpSelector->setCurrentIndex(index);
+      if (index < 0 && m_waterCoolerPumpSelector->currentText() != QStringLiteral("—"))
+        m_waterCoolerPumpSelector->setEditText(QStringLiteral("—"));
     }
 
     // Check if water cooler is enabled
@@ -983,7 +1039,7 @@ void DashboardTab::onDGpuClockOffsetsChanged()
 
 void DashboardTab::setWaterCoolerEnabled( bool enabled )
 {
-  ++m_waterCoolerEnableGen;
+  m_waterCoolerEnableOp.reset();
   if ( !m_waterCoolerEnableCheckBox )
     return;
   {
@@ -997,26 +1053,37 @@ void DashboardTab::setWaterCoolerEnabled( bool enabled )
 void DashboardTab::setWaterCoolerEnableBusy( bool busy )
 {
   m_wcEnableBusy = busy;
+  if ( busy )
+    m_waterCoolerEnableOp.invalidateReads();
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled(
       !readOnlyPreview && ( !m_uccdClient || m_uccdClient->isConnected() ) && !m_wcEnableBusy );
 }
 
+void DashboardTab::updateActiveProfileLabel()
+{
+  if ( !m_activeProfileLabel )
+    return;
+  QString name;
+  if ( m_profileManager && ( !m_uccdClient || m_uccdClient->isConnected() ) )
+    name = m_profileManager->activeProfileName();
+  m_activeProfileLabel->setText( name.isEmpty() ? QStringLiteral( "—" ) : name );
+}
+
 void DashboardTab::onConnectionStatusChanged( bool connected )
 {
+  m_wcFanWriteOp.reset();
+  m_wcPumpWriteOp.reset();
+  m_wcEnableBusy = false;
+  m_waterCoolerEnableOp.reset();
+  m_waterCoolerReadOp.reset();
+  m_driverHealthOp.reset();
+
   if ( !connected )
   {
-    ++m_wcFanWriteGen;
-    m_wcFanWriteBusy = false;
-    ++m_wcPumpWriteGen;
-    m_wcPumpWriteBusy = false;
-    m_wcEnableBusy = false;
-    ++m_waterCoolerEnableGen;
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
+    if ( m_activeProfileLabel )
+      m_activeProfileLabel->setText( QStringLiteral( "—" ) );
     updateWaterCoolerPolling();
-    ++m_driverHealthReadGen;
-    m_driverHealthPending = false;
     if ( m_driverHealthTimer )
       m_driverHealthTimer->stop();
     setDriverHealth( unavailableDriverHealth() );
@@ -1046,6 +1113,8 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
     return;
   }
 
+  updateActiveProfileLabel();
+
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview && !m_wcEnableBusy );
   if ( readOnlyPreview )
@@ -1056,23 +1125,23 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
       m_waterCoolerPumpSelector->setEnabled( true );
   }
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
-  ++m_waterCoolerReadGen;
-  m_waterCoolerReadPending = false;
-  ++m_driverHealthReadGen;
-  m_driverHealthPending = false;
   if ( daemonAvailable && isVisible() && m_driverHealthTimer && !m_driverHealthTimer->isActive() )
     m_driverHealthTimer->start( 5000 );
   refreshDriverHealth();
   if ( daemonAvailable && m_waterCoolerSupported )
   {
     updateWaterCoolerPolling();
-    const quint64 gen = ++m_waterCoolerEnableGen;
+    const quint64 gen = m_waterCoolerEnableOp.beginRead();
     readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this, gen]( std::optional< QVariant > value ) {
-      if ( gen != m_waterCoolerEnableGen || !m_waterCoolerSupported ||
+      if ( !m_waterCoolerEnableOp.isCurrentRead( gen ) || m_wcEnableBusy || !m_waterCoolerSupported ||
            ( m_uccdClient && !m_uccdClient->isConnected() ) )
         return;
       if ( value )
-        setWaterCoolerEnabled( value->toBool() );
+      {
+        const bool wcEnabled = value->toBool();
+        setWaterCoolerEnabled( wcEnabled );
+        emit waterCoolerEnableSynced( wcEnabled );
+      }
       else
         updateWaterCoolerStatus();
     } );

@@ -11,10 +11,34 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
+/// Sentinel stored in `UccTray::active_profile` when no known profile is active
+/// (e.g., `"unapplied"` / hardware baseline, empty profile list, or unknown ID).
+/// Because `RadioGroup::selected` only checks an item when `selected < options.len()`,
+/// `usize::MAX` leaves every radio option unchecked.
+pub const NO_ACTIVE_PROFILE: usize = usize::MAX;
+
+fn normalize_active_idx(profiles_len: usize, active_idx: Option<usize>) -> usize {
+    match active_idx {
+        Some(idx) if idx < profiles_len => idx,
+        _ => NO_ACTIVE_PROFILE,
+    }
+}
+
+fn normalize_label(label: Option<String>) -> Option<String> {
+    label.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     OpenGui(Option<String>),
-    SelectProfile(usize),
+    SelectProfile(String),
     ToggleFanAuto,
     ToggleWaterCooler,
     Quit,
@@ -50,7 +74,9 @@ impl ActionSender {
 #[derive(Clone)]
 pub struct UccTray {
     profiles: Vec<String>,
+    profile_ids: Vec<String>,
     active_profile: Arc<AtomicUsize>,
+    active_profile_label: Option<String>,
     fan_auto: Arc<AtomicBool>,
     water_cooler_supported: Arc<AtomicBool>,
     water_cooler_enabled: Arc<AtomicBool>,
@@ -64,6 +90,7 @@ pub struct UccTray {
 impl UccTray {
     pub const TRAY_ID: &'static str = "ucc-rusted";
     pub const TRAY_PREVIEW_ID: &'static str = "ucc-rusted-preview";
+    pub const NO_ACTIVE_PROFILE: usize = crate::tray::NO_ACTIVE_PROFILE;
 
     pub fn new(
         profiles: Vec<String>,
@@ -72,7 +99,8 @@ impl UccTray {
     ) -> Self {
         Self::with_sender(
             profiles,
-            active_profile_idx,
+            Some(active_profile_idx),
+            None,
             true,
             ActionSender::Unbounded(action_tx),
             None,
@@ -86,7 +114,8 @@ impl UccTray {
     ) -> Self {
         Self::with_sender(
             profiles,
-            active_profile_idx,
+            Some(active_profile_idx),
+            None,
             true,
             ActionSender::Bounded(action_tx),
             None,
@@ -95,7 +124,7 @@ impl UccTray {
 
     pub fn new_bounded_with_quit(
         profiles: Vec<String>,
-        active_profile_idx: usize,
+        active_profile_idx: Option<usize>,
         daemon_connected: bool,
         action_tx: mpsc::Sender<TrayAction>,
         quit_tx: watch::Sender<bool>,
@@ -103,6 +132,7 @@ impl UccTray {
         Self::with_sender(
             profiles,
             active_profile_idx,
+            None,
             daemon_connected,
             ActionSender::Bounded(action_tx),
             Some(quit_tx),
@@ -111,19 +141,19 @@ impl UccTray {
 
     fn with_sender(
         profiles: Vec<String>,
-        active_profile_idx: usize,
+        active_profile_idx: Option<usize>,
+        active_profile_label: Option<String>,
         daemon_connected: bool,
         action_tx: ActionSender,
         quit_tx: Option<watch::Sender<bool>>,
     ) -> Self {
-        let valid_idx = if !profiles.is_empty() && active_profile_idx < profiles.len() {
-            active_profile_idx
-        } else {
-            0
-        };
+        let valid_idx = normalize_active_idx(profiles.len(), active_profile_idx);
+        let profile_ids = profiles.clone();
         Self {
             profiles,
+            profile_ids,
             active_profile: Arc::new(AtomicUsize::new(valid_idx)),
+            active_profile_label: normalize_label(active_profile_label),
             fan_auto: Arc::new(AtomicBool::new(true)),
             water_cooler_supported: Arc::new(AtomicBool::new(true)),
             water_cooler_enabled: Arc::new(AtomicBool::new(false)),
@@ -133,6 +163,16 @@ impl UccTray {
             action_tx,
             quit_tx,
         }
+    }
+
+    pub fn with_profile_ids(mut self, profile_ids: Vec<String>) -> Self {
+        self.profile_ids = profile_ids;
+        self
+    }
+
+    pub fn with_active_profile_label(mut self, label: Option<String>) -> Self {
+        self.active_profile_label = normalize_label(label);
+        self
     }
 
     pub fn with_preview(mut self, preview: bool) -> Self {
@@ -163,20 +203,34 @@ impl UccTray {
         self.daemon_connected.load(Ordering::SeqCst)
     }
 
-    pub fn set_active_profile(&self, index: usize) {
-        if index < self.profiles.len() {
-            self.active_profile.store(index, Ordering::SeqCst);
-        }
+    pub fn set_active_profile(&mut self, index: Option<usize>, label: Option<String>) {
+        let valid_idx = normalize_active_idx(self.profiles.len(), index);
+        self.active_profile.store(valid_idx, Ordering::SeqCst);
+        self.active_profile_label = normalize_label(label);
     }
 
-    pub fn set_profiles(&mut self, profiles: Vec<String>, active_idx: usize) {
+    pub fn set_profiles(
+        &mut self,
+        profiles: Vec<String>,
+        active_idx: Option<usize>,
+        active_label: Option<String>,
+    ) {
+        let profile_ids = profiles.clone();
+        self.set_profiles_with_ids(profile_ids, profiles, active_idx, active_label);
+    }
+
+    pub fn set_profiles_with_ids(
+        &mut self,
+        profile_ids: Vec<String>,
+        profiles: Vec<String>,
+        active_idx: Option<usize>,
+        active_label: Option<String>,
+    ) {
+        self.profile_ids = profile_ids;
         self.profiles = profiles;
-        let valid_idx = if !self.profiles.is_empty() && active_idx < self.profiles.len() {
-            active_idx
-        } else {
-            0
-        };
+        let valid_idx = normalize_active_idx(self.profiles.len(), active_idx);
         self.active_profile.store(valid_idx, Ordering::SeqCst);
+        self.active_profile_label = normalize_label(active_label);
     }
 
     pub fn set_fan_auto(&self, fan_auto: bool) {
@@ -235,6 +289,11 @@ impl Tray for UccTray {
                 .profiles
                 .get(active_idx)
                 .map(String::as_str)
+                .or_else(|| {
+                    self.active_profile_label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("Unknown");
             let fan = if self.fan_auto.load(Ordering::SeqCst) {
                 "Auto"
@@ -320,11 +379,10 @@ impl Tray for UccTray {
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
                 select: Box::new(|this: &mut Self, idx: usize| {
-                    if !this.preview
-                        && this.daemon_connected.load(Ordering::SeqCst)
-                        && idx < this.profiles.len()
-                    {
-                        this.action_tx.send_action(TrayAction::SelectProfile(idx));
+                    if !this.preview && this.daemon_connected.load(Ordering::SeqCst) {
+                        if let Some(id) = this.profile_ids.get(idx).cloned() {
+                            this.action_tx.send_action(TrayAction::SelectProfile(id));
+                        }
                     }
                 }),
                 options: profile_options,
@@ -388,8 +446,10 @@ pub async fn spawn_tray_bounded(
 /// backpressure-immune quit channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_tray_bounded_with_quit(
+    profile_ids: Vec<String>,
     profiles: Vec<String>,
-    active_profile_idx: usize,
+    active_profile_idx: Option<usize>,
+    active_profile_label: Option<String>,
     daemon_connected: bool,
     wc_supported: bool,
     wc_enabled: bool,
@@ -405,6 +465,8 @@ pub async fn spawn_tray_bounded_with_quit(
         action_tx,
         quit_tx,
     )
+    .with_profile_ids(profile_ids)
+    .with_active_profile_label(active_profile_label)
     .with_preview(preview)
     .with_water_cooler_supported(wc_supported)
     .with_water_cooler_state(wc_enabled, wc_connected);
@@ -426,7 +488,7 @@ pub async fn update_daemon_connected(handle: &ksni::Handle<UccTray>, connected: 
 pub async fn update_active_profile(handle: &ksni::Handle<UccTray>, index: usize) {
     if handle
         .update(move |tray| {
-            tray.set_active_profile(index);
+            tray.set_active_profile(Some(index), None);
         })
         .await
         .is_none()

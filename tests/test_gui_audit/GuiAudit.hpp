@@ -132,6 +132,7 @@ private slots:
   void asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler();
   void rejectedProfileSelectionKeepsPreviousActiveProfile();
   void slowSetActiveProfileDoesNotBlockEventLoop();
+  void issue71ProfileStartupAndSaveDoNotBlockUiEventLoop();
   void prepareForSleepResumeSetsSidebarStatus();
   void readUccdBatchBoundsConcurrencyAndCompletesAllMethods();
   void monitorTabPreservesLateCrossProducerPointsWithoutDuplicates();

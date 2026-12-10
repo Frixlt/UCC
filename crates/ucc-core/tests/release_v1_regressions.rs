@@ -58,17 +58,17 @@ fn regression_temperature_filter_rejects_nan_inf_and_invalid_alpha() {
 
 #[test]
 fn regression_nvidia_ctgp_offset_validation_range() {
-    for valid in [0, 15, 500, 1000] {
+    for valid in [-50, -10, 0, 15, 100] {
         let mut p = UccProfile::new("ctgp-ok", "cTGP OK");
         p.nvidia_ctgp_offset = Some(valid);
         assert!(p.validate().is_ok(), "offset {valid} should be valid");
     }
-    for invalid in [-100, -1, 1001, i32::MAX, i32::MIN] {
+    for invalid in [-100, -51, 101, 500, 1000, i32::MAX, i32::MIN] {
         let mut p = UccProfile::new("ctgp-bad", "cTGP Bad");
         p.nvidia_ctgp_offset = Some(invalid);
         assert!(
             p.validate().is_err(),
-            "offset {invalid} outside 0..=1000 must fail validate()"
+            "offset {invalid} outside -50..=100 must fail validate()"
         );
     }
 }
@@ -470,17 +470,25 @@ fn regression_experimental_hotkey_actions_serde_and_validation() {
     assert_eq!(roundtripped, raw);
     assert!(roundtripped.get("hotkey_actions").is_none());
 
-    // 3. Validation accepts every VALID_HOTKEY_IDS x VALID_HOTKEY_ACTIONS combination.
+    // 3. Validation accepts every VALID_HOTKEY_IDS x VALID_HOTKEY_ACTIONS combination
+    //    except `action == "firmware"` on non-`mode_button` keys (enforced since f6f4616b).
     for &key in VALID_HOTKEY_IDS {
         for &action in VALID_HOTKEY_ACTIONS {
             let mut settings = ExperimentalSettings::default();
             settings
                 .hotkey_actions
                 .insert(key.to_string(), action.to_string());
-            assert!(
-                settings.validate().is_ok(),
-                "valid hotkey mapping ({key} -> {action}) must pass validate()"
-            );
+            if action == "firmware" && key != "mode_button" {
+                assert!(
+                    settings.validate().is_err(),
+                    "hotkey mapping ({key} -> firmware) must be rejected for non-mode_button keys"
+                );
+            } else {
+                assert!(
+                    settings.validate().is_ok(),
+                    "valid hotkey mapping ({key} -> {action}) must pass validate()"
+                );
+            }
         }
     }
 
@@ -572,7 +580,7 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
             assert_eq!(logic.speed_percent(), 100);
         }
 
-        // Critical (>= 85C, < 90C) enforces high (>= 80%) fan in report_temperature() while checked returns None.
+        // Critical (>= 80C, < 90C) enforces high (>= 80%) fan in report_temperature() while checked returns None.
         for temp in [FanControlLogic::CRITICAL_TEMPERATURE_C, 89] {
             let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
             assert_eq!(logic.report_temperature_checked(temp), None);
@@ -581,7 +589,7 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
             assert_eq!(logic.speed_percent(), 80);
         }
 
-        // Below critical (< 85C) returns 0% on empty curve while checked still returns None.
+        // Below critical (< 80C) returns 0% on empty curve while checked still returns None.
         for temp in [60, FanControlLogic::CRITICAL_TEMPERATURE_C - 1] {
             let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
             assert_eq!(logic.report_temperature_checked(temp), None);
@@ -772,4 +780,42 @@ fn regression_extra_maps_reject_shadowing_known_keys_and_legacy_settings_dto_pre
     assert_eq!(rt["waterCoolerEnabled"], true);
     assert_eq!(rt["fnLockEnabled"], true);
     assert_eq!(rt["futureV11Flag"], "keep-me");
+}
+
+#[test]
+fn ha11_table_pump_accepts_finite_fractional_temperatures_and_rejects_non_numeric() {
+    let raw_profile = r#"{
+        "id": "p-float-pump",
+        "name": "Float Pump",
+        "fan": {
+            "tablePump": [
+                {"temp": 20, "speed": 1},
+                {"temp": 65.01210653753026, "speed": 2},
+                {"temp": 79.93088739546089, "speed": 3}
+            ]
+        }
+    }"#;
+    let prof: UccProfile = serde_json::from_str(raw_profile).expect("fractional tablePump temp");
+    assert_eq!(
+        prof.fan.table_pump,
+        vec![
+            PumpPoint::new(20, 1),
+            PumpPoint::new(65, 2),
+            PumpPoint::new(80, 3),
+        ]
+    );
+    assert!(prof.validate().is_ok());
+
+    let legacy: ucc_core::LegacyProfileDto =
+        serde_json::from_str(raw_profile).expect("legacy DTO fractional tablePump temp");
+    let converted = legacy.into_profile().expect("legacy DTO conversion");
+    assert_eq!(converted.fan.table_pump, prof.fan.table_pump);
+
+    // Non-numeric temp must still fail closed.
+    let bad = r#"{"temp": "not-a-number", "speed": 1}"#;
+    assert!(serde_json::from_str::<PumpPoint>(bad).is_err());
+
+    // V12 speed=4 remains forbidden even with fractional temp.
+    let bad_v12 = r#"{"id":"p","name":"P","fan":{"tablePump":[{"temp":65.4,"speed":4}]}}"#;
+    assert!(serde_json::from_str::<UccProfile>(bad_v12).is_err());
 }

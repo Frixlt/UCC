@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Phase 0a-Clock & Phase 1 Property-Based Tests (`>= 512` cases per property)
 //! with deterministic shrinking and regression replay.
 
@@ -6,14 +7,17 @@ use std::collections::BTreeSet;
 
 use ucc_sim_verify::ec_regs::{
     limits, mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, rmw_dynamic_boost_0743,
-    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_db_0743,
-    validate_ctgp_only_0743, validate_oem_byte5_07c5, validate_pwbt_eighth_watts,
-    validate_pwdb_eighth_watts, validate_pwup, ChargeMode07A6, EcValidationError,
+    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_only_0743,
+    validate_oem_byte5_07c5, validate_pwbt_eighth_watts, validate_pwdb_eighth_watts, validate_pwup,
+    ChargeMode07A6, EcValidationError,
 };
 use ucc_sim_verify::prng::{
     parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
 };
-use ucc_sim_verify::write_state::{gen_op_sequence, WriteOp, WriteState, WriteStateMachine};
+use ucc_sim_verify::write_state::{
+    gen_op_sequence, write_state_index, ReconcileOutcome, TxOutcome, WriteOp, WriteState,
+    WriteStateMachine,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct PairU8(u8, u8);
@@ -154,27 +158,22 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
         |&PairU8(raw_reg, flags)| {
             let enable = (flags & 1) != 0;
             let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
-            // Must never set reserved bits outside 0x07.
-            validate_ctgp_db_0743(ctgp_next)
-                .map_err(|e| format!("ctgp_next 0x{ctgp_next:02X} invalid: {e:?}"))?;
-            // When enabling cTGP-only, BIT(2) must be set and BIT(0) must be 0 (never 0x05).
-            if enable {
-                if (ctgp_next & mask::CTGP_LATCH_BIT2) == 0 {
-                    return Err(format!("cTGP enable did not set BIT(2): 0x{ctgp_next:02X}"));
-                }
-                if (ctgp_next & mask::DB_APPLY_BIT0) != 0 {
-                    return Err(format!(
-                        "cTGP-only must not set BIT(0) DB trigger: 0x{ctgp_next:02X}"
-                    ));
-                }
+            // cTGP-only must set/clear BIT(2) according to `enable` and preserve BITS(7:3), BIT(1), BIT(0).
+            if ((ctgp_next & mask::CTGP_LATCH_BIT2) != 0) != enable {
+                return Err(format!(
+                    "cTGP BIT(2) mismatch for enable={enable}: 0x{ctgp_next:02X}"
+                ));
             }
-            validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
+            validate_ctgp_only_0743(raw_reg, ctgp_next)
                 .map_err(|e| format!("ctgp-only validator failed: {e:?}"))?;
 
-            // Dynamic Boost RMW must set BIT(0) apply trigger and toggle BIT(1).
+            // Dynamic Boost RMW must set BIT(0) apply trigger, toggle BIT(1), and preserve BITS(7:2).
             let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-            validate_ctgp_db_0743(db_next)
-                .map_err(|e| format!("db_next 0x{db_next:02X} invalid: {e:?}"))?;
+            if ((db_next ^ raw_reg) & !(mask::DB_APPLY_BIT0 | mask::DB_ENABLE_BIT1)) != 0 {
+                return Err(format!(
+                    "DB update clobbered BITS(7:2): old=0x{raw_reg:02X} new=0x{db_next:02X}"
+                ));
+            }
             if (db_next & mask::DB_APPLY_BIT0) == 0 {
                 return Err(format!("DB update missing BIT(0) trigger: 0x{db_next:02X}"));
             }
@@ -226,42 +225,28 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     assert_eq!(WriteState::ALL.len(), 11);
 
     let cfg = PropConfig::new(0x57A7_E006_0000_0006, DEFAULT_PROP_CASES);
-    let mut visited_states = BTreeSet::new();
+    let mut visited_states: BTreeSet<usize> = BTreeSet::new();
 
     let ran = run_property(
         cfg,
         gen_op_sequence,
         |ops| {
-            if ops.is_empty() { return Ok(()); }
+            if ops.is_empty() {
+                return Ok(());
+            }
             let mut sm = WriteStateMachine::new();
-            visited_states.insert(sm.state);
+            visited_states.insert(write_state_index(sm.state));
 
-            let mut tainted_in_epoch = false;
             for &op in ops {
                 let prev = sm.state;
                 let next = sm.apply(op);
-                visited_states.insert(next);
+                visited_states.insert(write_state_index(next));
                 sm.check_invariants()?;
 
-                if next.is_uncertain_or_failed_compensation() {
-                    tainted_in_epoch = true;
-                }
-                if next == WriteState::RolledBack && tainted_in_epoch {
+                if sm.tx_outcome == TxOutcome::RolledBack && !next.allows_rolled_back_outcome() {
                     return Err(format!(
-                        "RolledBack reached after uncertain/failed compensation (prev={prev:?}, op={op:?})"
+                        "TxOutcome::RolledBack reported for disallowed canonical WriteState::{next:?} (prev={prev:?}, op={op:?})"
                     ));
-                }
-                // Clean reset or new transaction clears epoch taint.
-                if matches!(op, WriteOp::ResetSafeAuto | WriteOp::ThermalOverride)
-                    || (matches!(
-                        prev,
-                        WriteState::Idle | WriteState::Applied | WriteState::RolledBack | WriteState::SafeAuto
-                    ) && op == WriteOp::Dispatch
-                        && !sm.suspended)
-                    || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
-                    || (next == WriteState::Applied || next == WriteState::SafeAuto)
-                {
-                    tainted_in_epoch = sm.epoch_uncertain_taint;
                 }
             }
             Ok(())
@@ -270,12 +255,30 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
     .expect("WriteState stateful property must hold across >= 512 sequences of 10..=50 ops");
 
     assert!(ran >= 512);
-    // Confirm all 11 states are actually reached during randomized stateful execution.
+    // Confirm all 11 canonical ucc_core::execution::WriteState variants are exercised.
     assert_eq!(
         visited_states.len(),
         WriteState::ALL.len(),
-        "expected all 11 WriteState variants to be exercised, visited: {visited_states:?}"
+        "expected all 11 canonical WriteState variants to be exercised, visited indices: {visited_states:?}"
     );
+
+    // Explicitly verify C04 witness: OutcomeUnknown -> CompensationPending -> Compensated -> TxOutcome::RolledBack.
+    let mut c04 = WriteStateMachine::new();
+    assert_eq!(c04.apply(WriteOp::Dispatch), WriteState::Dispatched);
+    assert_eq!(c04.apply(WriteOp::Timeout), WriteState::OutcomeUnknown);
+    assert_ne!(c04.tx_outcome, TxOutcome::RolledBack);
+    assert_eq!(
+        c04.apply(WriteOp::StartCompensation),
+        WriteState::CompensationPending
+    );
+    assert_ne!(c04.tx_outcome, TxOutcome::RolledBack);
+    assert_eq!(
+        c04.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedCompensated)),
+        WriteState::Compensated
+    );
+    assert_eq!(c04.tx_outcome, TxOutcome::RolledBack);
+    c04.check_invariants()
+        .expect("C04 path must satisfy invariants");
 }
 
 #[test]
@@ -319,6 +322,21 @@ fn prop_regression_file_replays_all_recorded_seeds() {
     )
     .is_err());
 
+    // Pin hardware-spec constants against literal spec values so SUT drift cannot mask property tests.
+    assert_eq!(limits::CHARGE_END_MIN_NONZERO, 20);
+    assert_eq!(limits::CHARGE_END_MAX, 100);
+    assert_eq!(mask::CHARGE_MODE_07A6, 0x30);
+    assert_eq!(mask::TOUCHPAD_LED_07A6, 0x08);
+    assert_eq!(mask::DB_APPLY_BIT0, 0x01);
+    assert_eq!(mask::DB_ENABLE_BIT1, 0x02);
+    assert_eq!(mask::CTGP_LATCH_BIT2, 0x04);
+    assert_eq!(mask::CTGP_DB_VALID_BITS, 0x07);
+    assert_eq!(mask::CHARGE_CTRL_REACHED_BIT7, 0x80);
+    assert_eq!(mask::THERMAL_DISABLE_07C5_BIT4, 0x10);
+    assert_eq!(limits::PWBT_MAX_EIGHTH_WATTS, 2400);
+    assert_eq!(limits::PWDB_MAX_EIGHTH_WATTS, 800);
+    assert_eq!(limits::PWUP_MAX_INDEX, 7);
+
     for (name, seed) in seeds {
         let cfg = PropConfig::new(seed, DEFAULT_PROP_CASES);
         let ran = match name.as_str() {
@@ -329,8 +347,15 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                     let mode = ChargeMode07A6::from_index(mode_idx);
                     let next = rmw_charge_mode_07a6(initial, mode);
                     validate_charge_mode_07a6_transition(initial, next)
-                        .map(|_| ())
-                        .map_err(|e| format!("{e:?}"))
+                        .map_err(|e| format!("{e:?}"))?;
+                    if (next & 0x30) != mode.bits() {
+                        return Err(format!("0x07A6 mode bits mismatch: 0x{next:02X}"));
+                    }
+                    let bad_next = next ^ mask::TOUCHPAD_LED_07A6;
+                    if validate_charge_mode_07a6_transition(initial, bad_next).is_ok() {
+                        return Err("0x07A6 validator failed to reject touchpad LED flip".to_owned());
+                    }
+                    Ok(())
                 },
             )
             .map_err(|e| format!("{e:?}")),
@@ -367,13 +392,19 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                 |&PairU8(raw_reg, flags)| {
                     let enable = (flags & 1) != 0;
                     let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
-                    validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
-                        .map(|_| ())
+                    validate_ctgp_only_0743(raw_reg, ctgp_next)
                         .map_err(|e| format!("{e:?}"))?;
+                    if ((ctgp_next & 0x04) != 0) != enable {
+                        return Err(format!("0x0743 BIT(2) mismatch: 0x{ctgp_next:02X}"));
+                    }
                     let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
-                    validate_ctgp_db_0743(db_next)
-                        .map(|_| ())
-                        .map_err(|e| format!("{e:?}"))
+                    if ((db_next ^ raw_reg) & !0x03) != 0 {
+                        return Err(format!("0x0743 DB clobbered BITS(7:2): 0x{db_next:02X}"));
+                    }
+                    if (db_next & 0x01) == 0 || ((db_next & 0x02) != 0) != enable {
+                        return Err(format!("0x0743 DB bits mismatch: 0x{db_next:02X}"));
+                    }
+                    Ok(())
                 },
             )
             .map_err(|e| format!("{e:?}")),
@@ -407,8 +438,16 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                 run_property(cfg, gen_op_sequence, |ops| {
                     let mut sm = WriteStateMachine::new();
                     for &op in ops {
-                        sm.apply(op);
+                        let prev = sm.state;
+                        let next = sm.apply(op);
                         sm.check_invariants()?;
+                        if sm.tx_outcome == TxOutcome::RolledBack
+                            && !next.allows_rolled_back_outcome()
+                        {
+                            return Err(format!(
+                                "regression replay reported RolledBack for disallowed state {next:?} (prev={prev:?}, op={op:?})"
+                            ));
+                        }
                     }
                     Ok(())
                 })
@@ -418,5 +457,105 @@ fn prop_regression_file_replays_all_recorded_seeds() {
         }
         .unwrap_or_else(|err| panic!("regression seed {name} (0x{seed:X}) failed: {err:?}"));
         assert_eq!(ran, DEFAULT_PROP_CASES);
+    }
+}
+
+#[test]
+fn prop_core_write_state_c04_contract_matches_closed_transitions() {
+    use ucc_core::execution::WriteState as CoreWriteState;
+
+    assert_eq!(CoreWriteState::ALL.len(), 11);
+    assert!(CoreWriteState::CompensationConflict.is_terminal());
+    assert!(!CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome());
+    assert!(!CoreWriteState::CompensationConflict.allows_rolled_back_outcome());
+    // C04: OutcomeUnknown -> CompensationPending -> Compensated -> RolledBack is allowed after retire.
+    assert!(CoreWriteState::OutcomeUnknown.can_transition_to(CoreWriteState::CompensationPending));
+    assert!(CoreWriteState::CompensationPending.can_transition_to(CoreWriteState::Compensated));
+    assert!(CoreWriteState::Compensated.allows_rolled_back_outcome());
+    for target in CoreWriteState::ALL {
+        assert!(
+            !CoreWriteState::CompensationConflict.can_transition_to(target),
+            "C04 terminal CompensationConflict must reject transition to {target:?}"
+        );
+    }
+}
+
+#[test]
+fn prop_production_config_and_hardware_validators_agree_on_bounds() {
+    use ucc_config::{ConfigManager, UccSettings};
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    use ucc_core::charging::ChargingPolicy;
+    use ucc_hardware::{RamFanCurve, RamFanPoint};
+
+    let cfg = PropConfig::new(0xC0AF_1607_0000_0007, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| PairU8(rng.next_u8(), rng.next_u8()),
+        |&PairU8(start, end)| {
+            let policy = ChargingPolicy {
+                start_threshold: Some(start),
+                end_threshold: Some(end),
+                ..ChargingPolicy::default()
+            };
+            let expected_policy_ok =
+                (20..=95).contains(&start) && (20..=100).contains(&end) && start < end;
+            if policy.validate().is_ok() != expected_policy_ok {
+                return Err(format!(
+                    "ChargingPolicy::validate mismatch for ({start}, {end})"
+                ));
+            }
+
+            let settings = UccSettings {
+                charge_start_threshold: Some(start),
+                charge_end_threshold: Some(end),
+                ..UccSettings::default()
+            };
+            let settings_ok = ConfigManager::validate_settings(&settings).is_ok();
+            if settings_ok != expected_policy_ok {
+                return Err(format!(
+                    "ucc_config::validate_settings mismatch for ({start}, {end}): got {settings_ok}, expected {expected_policy_ok}"
+                ));
+            }
+
+            let expected_cmd_ok =
+                (20..=95).contains(&start) && (20..=100).contains(&end) && start < end;
+            let cmd_ok = ActionPayload::Core(CoreCommand::SetChargeThresholds {
+                start_percent: start,
+                end_percent: end,
+            })
+            .validate_pre_auth()
+            .is_ok();
+            if cmd_ok != expected_cmd_ok {
+                return Err(format!(
+                    "ActionPayload SetChargeThresholds mismatch for ({start}, {end})"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("production config/contract/core charging property must hold across >= 512 cases");
+    assert!(ran >= 512);
+
+    // Production ucc_hardware::RamFanCurve rejects all-zero curves and accepts valid monotonic curves.
+    let zero_pts = [RamFanPoint::new(40, 0), RamFanPoint::new(95, 0)];
+    assert!(RamFanCurve::from_points(&zero_pts, &zero_pts).is_err());
+    let valid_pts = [RamFanPoint::new(40, 20), RamFanPoint::new(95, 100)];
+    assert!(RamFanCurve::from_points(&valid_pts, &valid_pts).is_ok());
+}
+
+#[test]
+fn prop_ec_07d0_charge_start_0_or_20_to_95() {
+    use ucc_sim_verify::ec_regs::{validate_charge_start_07d0, EcValidationError};
+    for raw in 0u8..=255 {
+        let expected_ok = raw == 0 || (20..=95).contains(&raw);
+        let res = validate_charge_start_07d0(raw);
+        assert_eq!(
+            res.is_ok(),
+            expected_ok,
+            "0x07D0 validation mismatch for raw={raw}: {res:?}"
+        );
+        if !expected_ok {
+            assert_eq!(res, Err(EcValidationError::InvalidChargeStart07D0(raw)));
+        }
     }
 }

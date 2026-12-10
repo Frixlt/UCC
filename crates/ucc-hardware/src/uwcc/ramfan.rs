@@ -35,13 +35,13 @@ pub mod reg {
     pub const CPU_UP_BASE: u16 = 0x0F00;
     /// 16-byte CPU step-down hysteresis table (`0x0F10..=0x0F1F`, °C; slot `[0]` never written).
     pub const CPU_DOWN_BASE: u16 = 0x0F10;
-    /// 16-byte CPU fan duty table (`0x0F20..=0x0F2F`, `0..=200` raw; `[0]` = `0x00` marker).
+    /// 16-byte CPU fan duty table (`0x0F20..=0x0F2F`, `0..=200` raw; `[0]` encodes `points[0].duty_percent`).
     pub const CPU_DUTY_BASE: u16 = 0x0F20;
     /// 16-byte GPU step-up temperature table (`0x0F30..=0x0F3F`, °C; unused = `0xFF`).
     pub const GPU_UP_BASE: u16 = 0x0F30;
     /// 16-byte GPU step-down hysteresis table (`0x0F40..=0x0F4F`, °C; slot `[0]` never written).
     pub const GPU_DOWN_BASE: u16 = 0x0F40;
-    /// 16-byte GPU fan duty table (`0x0F50..=0x0F5F`, `0..=200` raw; `[0]` = `0x00` marker).
+    /// 16-byte GPU fan duty table (`0x0F50..=0x0F5F`, `0..=200` raw; `[0]` encodes `points[0].duty_percent`).
     pub const GPU_DUTY_BASE: u16 = 0x0F50;
 
     /// Manual fan control / mode register (`0x0751`, `BIT(6)` = `FAN_MODE_BOOST`).
@@ -80,15 +80,32 @@ impl RamFanPoint {
     }
 }
 
+/// Explicit table-splitting mode for `RamFan 1.5` (`0x07C5 BIT(7)`, [`flags::SPLIT_TABLES`]).
+///
+/// Controls whether EC firmware evaluates the CPU (`0x0F00..=0x0F2F`) and GPU
+/// (`0x0F30..=0x0F5F`) fan tables independently (`Split`) or binds both fans to the
+/// unified CPU table (`Unified`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RamFanTableMode {
+    /// Unified CPU/GPU table (`0x07C5 BIT(7) = 0`).
+    Unified,
+    /// Independent CPU and GPU tables (`0x07C5 BIT(7) = 1`, [`flags::SPLIT_TABLES`]).
+    #[default]
+    Split,
+}
+
 /// Dual 16-point CPU and GPU curve payload for `RamFan 1.5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RamFanCurve {
     pub cpu: [RamFanPoint; RAMFAN_POINTS],
     pub gpu: [RamFanPoint; RAMFAN_POINTS],
+    /// Explicit `0x07C5 BIT(7)` ([`flags::SPLIT_TABLES`]) table mode.
+    pub table_mode: RamFanTableMode,
 }
 
 impl RamFanCurve {
-    /// Builds a conservative balanced 16-point default curve for both CPU and GPU.
+    /// Builds a conservative balanced 16-point default curve for both CPU and GPU
+    /// with explicit [`RamFanTableMode::Split`] (`0x07C5 BIT(7) = 1`).
     pub fn balanced_default() -> Self {
         let mut cpu = [RamFanPoint::default(); RAMFAN_POINTS];
         let mut gpu = [RamFanPoint::default(); RAMFAN_POINTS];
@@ -98,11 +115,18 @@ impl RamFanCurve {
             cpu[i] = RamFanPoint::new(temp, duty);
             gpu[i] = RamFanPoint::new(temp, duty);
         }
-        Self { cpu, gpu }
+        Self {
+            cpu,
+            gpu,
+            table_mode: RamFanTableMode::Split,
+        }
     }
 
     /// Constructs a 16-slot [`RamFanCurve`] from `1..=16` active CPU and GPU breakpoints,
     /// repeating each fan's final breakpoint to fill any trailing slots.
+    ///
+    /// Defaults to [`RamFanTableMode::Split`] (`0x07C5 BIT(7) = 1`); call
+    /// [`Self::with_table_mode`] to select [`RamFanTableMode::Unified`] explicitly.
     pub fn from_points(
         cpu_points: &[RamFanPoint],
         gpu_points: &[RamFanPoint],
@@ -120,9 +144,20 @@ impl RamFanCurve {
         cpu[..cpu_points.len()].copy_from_slice(cpu_points);
         let mut gpu = [gpu_points[gpu_points.len() - 1]; RAMFAN_POINTS];
         gpu[..gpu_points.len()].copy_from_slice(gpu_points);
-        let curve = Self { cpu, gpu };
+        let curve = Self {
+            cpu,
+            gpu,
+            table_mode: RamFanTableMode::Split,
+        };
         curve.validate()?;
         Ok(curve)
+    }
+
+    /// Explicitly selects whether `0x07C5 BIT(7)` ([`flags::SPLIT_TABLES`]) is set or cleared
+    /// when uploading this curve.
+    pub const fn with_table_mode(mut self, table_mode: RamFanTableMode) -> Self {
+        self.table_mode = table_mode;
+        self
     }
 
     /// Validates that both 16-point curves are monotonic and within safe hardware bounds.
@@ -161,12 +196,12 @@ fn encode_active_duty(percent: u8) -> u8 {
 }
 
 /// Encodes a validated 16-point fan curve into the hardware `RamFan 1.5` layout:
-/// - `duty[0] = 0` mandatory EC zero-level marker;
 /// - `up[0..active]` populated (`up[15]` always `0xFF`), unused `up` padded with `0xFF`;
 /// - deterministic 4 °C hysteresis in `down[1..=active]` (`down[0]` is never written to EC),
 ///   unused `down` padded with `0xFF`;
-/// - active `duty[1..active]` `0x00` or rounded even (`>= 2`), unused `duty[active..16]` padded with
-///   the last active duty.
+/// - active `duty[0..active]` preserves every slot including slot `0` (`points[0].duty_percent`),
+///   encoding `0%` as `0x00` and non-zero percentages as rounded even raw duty (`2..=200`);
+/// - unused `duty[active..16]` padded with the last active duty (`points[active - 1].duty_percent`).
 pub fn encode_fan_table(points: &[RamFanPoint; RAMFAN_POINTS]) -> EncodedRamFanTable {
     let mut active = RAMFAN_POINTS;
     while active > 1 && points[active - 1] == points[active - 2] {
@@ -188,10 +223,8 @@ pub fn encode_fan_table(points: &[RamFanPoint; RAMFAN_POINTS]) -> EncodedRamFanT
     }
 
     let mut duty = [0u8; RAMFAN_POINTS];
-    // Mandatory EC marker at level 0.
-    duty[0] = 0x00;
-    for i in 1..active {
-        duty[i] = encode_active_duty(points[i].duty_percent);
+    for (slot, point) in duty.iter_mut().zip(points.iter()).take(active) {
+        *slot = encode_active_duty(point.duty_percent);
     }
     let last_duty = encode_active_duty(points[active - 1].duty_percent);
     for slot in duty.iter_mut().skip(active) {
@@ -232,6 +265,11 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
             }
         }
     }
+    if points[0].temp_c == 0 && points[1].temp_c == 0 {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve cannot have both points[0].temp_c and points[1].temp_c equal to 0",
+        ));
+    }
     if points.iter().all(|p| p.duty_percent == 0) {
         return Err(PlatformError::InvalidArgument(
             "RamFan 1.5 curve must include at least one non-zero duty point",
@@ -245,6 +283,7 @@ pub(crate) struct RamFanState {
     custom_active: bool,
     fan_boost: bool,
     applied_tables: Option<(EncodedRamFanTable, EncodedRamFanTable)>,
+    applied_table_mode: Option<RamFanTableMode>,
 }
 
 impl RamFanState {
@@ -255,11 +294,16 @@ impl RamFanState {
     pub(crate) fn clear_cached_state(&mut self, clear_custom: bool, clear_boost: bool) {
         if clear_custom {
             self.applied_tables = None;
+            self.applied_table_mode = None;
             self.custom_active = false;
         }
         if clear_boost {
             self.fan_boost = false;
         }
+    }
+
+    pub(crate) fn set_fan_boost_cached(&mut self, enabled: bool) {
+        self.fan_boost = enabled;
     }
 }
 
@@ -347,6 +391,7 @@ impl RamFanController {
         extra_fan_mode_clear: u8,
     ) -> Result<(), PlatformError> {
         state.applied_tables = None;
+        state.applied_table_mode = None;
         if !self.transport.is_available() {
             state.custom_active = false;
             state.fan_boost = false;
@@ -354,8 +399,14 @@ impl RamFanController {
         }
         // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 (BIT(6) | extra_fan_mode_clear) = 0;
         // NEVER touch 0x0F00 or 0x0F5C.
-        let latch_res =
-            self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
+        // Clear BIT(2) (RamFan latch) and BIT(1..0) (whisper bits) so kernel dead-man gate
+        // always permits firmware-auto restoration (`(val & 0x07) == 0`) even when unclaimed/tripped.
+        let latch_res = self.rmw_ec_bits_locked(
+            ec_guard,
+            reg::AP_OEM_6,
+            0,
+            flags::ENABLE_UNIVERSAL_FAN_CTRL | 0x03,
+        );
         let boost_res = self.rmw_ec_bits_locked(
             ec_guard,
             reg::FAN_MANUAL_MODE,
@@ -380,24 +431,20 @@ impl RamFanController {
         self.restore_firmware_auto_with_ec_lock(state, &ec_guard, extra_fan_mode_clear)
     }
 
-    /// Invalidates the cached EC curve state (e.g. after suspend/resume or EC reset).
+    /// Invalidates the cached EC curve tables (e.g. after suspend/resume or EC reset)
+    /// so the next `apply_curve` performs a full 94-byte upload while preserving
+    /// `custom_active` for drop-safe `0x07C6 BIT(2)` disarming if the EC retained it.
     pub fn invalidate_cache(&self) {
         let mut state = self.lock_state();
         state.applied_tables = None;
-        state.custom_active = false;
+        state.applied_table_mode = None;
     }
 
     /// Clears cached custom-curve and/or fan-boost flags after an external restore-to-auto
     /// (such as [`crate::uwcc::UwccBackend::drop`]) so `Drop` avoids duplicate EC RMWs.
     pub(crate) fn clear_cached_state(&self, clear_custom: bool, clear_boost: bool) {
         let mut state = self.lock_state();
-        if clear_custom {
-            state.applied_tables = None;
-            state.custom_active = false;
-        }
-        if clear_boost {
-            state.fan_boost = false;
-        }
+        state.clear_cached_state(clear_custom, clear_boost);
     }
 
     fn write_fan_table(
@@ -460,17 +507,20 @@ impl RamFanController {
             Ok(val) => val,
             Err(err) => {
                 state.applied_tables = None;
-                state.custom_active = false;
                 return Err(err);
             }
         };
         let live_custom_active = (oem6 & flags::ENABLE_UNIVERSAL_FAN_CTRL) != 0;
         if (state.custom_active || state.applied_tables.is_some()) && !live_custom_active {
             state.applied_tables = None;
+            state.applied_table_mode = None;
             state.custom_active = false;
         }
 
-        if state.custom_active && state.applied_tables == Some(next_tables) {
+        if state.custom_active
+            && state.applied_tables == Some(next_tables)
+            && state.applied_table_mode == Some(curve.table_mode)
+        {
             return Ok(());
         }
 
@@ -486,8 +536,25 @@ impl RamFanController {
 
         let write_result = (|| -> Result<(), PlatformError> {
             disarm_result?;
-            // 2. Enable independent CPU/GPU curves.
-            self.rmw_ec_bits_locked(ec_guard, reg::UNIVERSAL_FAN_CTRL, flags::SPLIT_TABLES, 0)?;
+            // 2. Explicitly configure 0x07C5 BIT(7) (`flags::SPLIT_TABLES`) according to `curve.table_mode`.
+            match curve.table_mode {
+                RamFanTableMode::Split => {
+                    self.rmw_ec_bits_locked(
+                        ec_guard,
+                        reg::UNIVERSAL_FAN_CTRL,
+                        flags::SPLIT_TABLES,
+                        0,
+                    )?;
+                }
+                RamFanTableMode::Unified => {
+                    self.rmw_ec_bits_locked(
+                        ec_guard,
+                        reg::UNIVERSAL_FAN_CTRL,
+                        0,
+                        flags::SPLIT_TABLES,
+                    )?;
+                }
+            }
             // 3. Write CPU & GPU RamFan 1.5 tables (0x0F00..=0x0F5F, skipping DownT[0]).
             self.write_fan_table(
                 reg::CPU_UP_BASE,
@@ -525,12 +592,14 @@ impl RamFanController {
 
         if let Err(err) = write_result {
             state.applied_tables = None;
+            state.applied_table_mode = None;
             let _ = self.restore_firmware_auto_with_ec_lock(state, ec_guard, 0);
             return Err(err);
         }
 
         state.custom_active = true;
         state.applied_tables = Some(next_tables);
+        state.applied_table_mode = Some(curve.table_mode);
         Ok(())
     }
 
@@ -574,7 +643,7 @@ impl Drop for RamFanController {
             return;
         }
         if state.custom_active {
-            let _ = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
+            let _ = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL | 0x03);
             state.custom_active = false;
         }
         if state.fan_boost {

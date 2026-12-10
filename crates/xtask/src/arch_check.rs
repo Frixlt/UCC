@@ -6,11 +6,13 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Production source targets scanned by `CLOCK_HYGIENE`.
 pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
     "crates/ucc-core/src",
+    "crates/ucc-contracts/src",
+    "crates/ucc-daemon-core/src",
     "crates/ucc-hardware/src",
     "crates/uccd/src",
     "crates/ucc-dbus/src",
@@ -20,8 +22,11 @@ pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
 /// Inline/preceding-line marker that explicitly permits a `RealClock` adapter call.
 pub const CLOCK_HYGIENE_ALLOW_MARKER: &str = "// CLOCK_HYGIENE: RealClock adapter";
 
+/// Explicit clock boundary adapter module containing `RealClock`.
+pub const CLOCK_BOUNDARY_ADAPTER_REL: &str = "crates/ucc-hardware/src/traits.rs";
+
 /// Relative path of the `RealClock` trait implementation module.
-const REAL_CLOCK_TRAITS_REL_PATH: &str = "crates/ucc-hardware/src/traits.rs";
+const REAL_CLOCK_TRAITS_REL_PATH: &str = CLOCK_BOUNDARY_ADAPTER_REL;
 
 /// Simulation-only crates forbidden from appearing in the root production `Cargo.lock`.
 pub const FORBIDDEN_SIM_CRATES: &[&str] = &[
@@ -30,11 +35,19 @@ pub const FORBIDDEN_SIM_CRATES: &[&str] = &[
     "loom",
     "libm",
     "ratatui",
+    "crossterm",
+    "egui",
+    "eframe",
+    "slint",
     "ucc-sim-runtime",
     "ucc-sim-verify",
+    "ucc-sim-cal",
+    "ucc-sim-periph",
     "ucc-cleanroom-sim",
     "ucc-spec-gen",
     "ucc-safety-contract",
+    "ucc-stand-ui",
+    "ucc-e6-registry",
 ];
 
 /// Relative path of the v1.0 performance baseline specification.
@@ -42,6 +55,20 @@ pub const PERF_BASELINE_SPEC_REL_PATH: &str = "specs/perf-baseline-v1.0.json";
 
 /// Minimum required workspace crate count invariant.
 pub const MIN_WORKSPACE_CRATES: usize = 10;
+
+/// Canonical versioned manifest paths tracked by `xtask check-versions` and `baseline-check`.
+pub const VERSIONED_MANIFEST_REL_PATHS: &[&str] = &[
+    "Cargo.toml",
+    "tools/Cargo.toml",
+    "CMakeLists.txt",
+    "libucc-dbus/CMakeLists.txt",
+    "PKGBUILD",
+    "ucc.spec",
+    "package.nix",
+    "debian/changelog",
+    "kernel/uwcc-rs/dkms.conf",
+    "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClockViolation {
@@ -77,10 +104,21 @@ pub struct SimDepsLockReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoHardcodedONofollowReport {
+    pub rule: &'static str,
+    pub passed: bool,
+    pub files_scanned: usize,
+    pub violations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArchCheckReport {
     pub passed: bool,
     pub clock_hygiene: ClockHygieneReport,
     pub no_sim_deps_in_prod_lock: SimDepsLockReport,
+    pub no_hardcoded_o_nofollow_octal: NoHardcodedONofollowReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,21 +126,762 @@ pub struct BaselineCheckReport {
     pub passed: bool,
     pub spec_path: String,
     pub workspace_crates: usize,
+    pub versioned_manifests: usize,
     pub kernel_uwcc_rs_present: bool,
     pub spec_valid: bool,
     pub errors: Vec<String>,
 }
 
+/// Cargo target metadata discovered via `cargo metadata --no-deps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TargetInventory {
+    pub name: String,
+    pub kinds: Vec<String>,
+    pub src_path: PathBuf,
+}
+
+/// Cargo workspace package metadata discovered via `cargo metadata --no-deps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageInventory {
+    pub name: String,
+    pub manifest_path: PathBuf,
+    pub crate_root: PathBuf,
+    pub features: Vec<String>,
+    pub targets: Vec<TargetInventory>,
+}
+
+/// Single source-of-truth workspace inventory loaded from `cargo metadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceInventory {
+    pub workspace_root: PathBuf,
+    pub packages: Vec<PackageInventory>,
+}
+
+fn parse_workspace_inventory_json(root: &Value) -> Result<WorkspaceInventory, String> {
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "cargo metadata root JSON must be an object".to_string())?;
+
+    let workspace_root_str = root_obj
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "cargo metadata missing non-empty string `workspace_root`".to_string())?;
+    let workspace_root = PathBuf::from(workspace_root_str);
+
+    let member_filter: Option<std::collections::BTreeSet<&str>> =
+        match root_obj.get("workspace_members") {
+            Some(val) => {
+                let arr = val.as_array().ok_or_else(|| {
+                    "cargo metadata `workspace_members` must be an array".to_string()
+                })?;
+                let mut set = std::collections::BTreeSet::new();
+                for item in arr {
+                    let id = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        "cargo metadata `workspace_members` entries must be non-empty strings"
+                            .to_string()
+                    })?;
+                    set.insert(id);
+                }
+                Some(set)
+            }
+            None => None,
+        };
+
+    let raw_packages = root_obj
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata missing array `packages`".to_string())?;
+
+    let mut packages = Vec::new();
+    for raw_pkg in raw_packages {
+        let pkg_obj = raw_pkg
+            .as_object()
+            .ok_or_else(|| "cargo metadata package entry must be an object".to_string())?;
+
+        if let Some(ref members) = member_filter {
+            let pkg_id = pkg_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "cargo metadata package entry missing non-empty string `id`".to_string()
+                })?;
+            if !members.contains(pkg_id) {
+                continue;
+            }
+        }
+
+        let name = pkg_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "cargo metadata package entry missing non-empty string `name`".to_string()
+            })?
+            .to_string();
+
+        let manifest_path_str = pkg_obj
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("cargo metadata package `{name}` missing non-empty `manifest_path`")
+            })?;
+        let manifest_path = PathBuf::from(manifest_path_str);
+        let crate_root = manifest_path
+            .parent()
+            .ok_or_else(|| {
+                format!(
+                    "cargo metadata package `{name}` manifest_path has no parent directory: {}",
+                    manifest_path.display()
+                )
+            })?
+            .to_path_buf();
+
+        let features_obj = pkg_obj
+            .get("features")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("cargo metadata package `{name}` missing object `features`"))?;
+        let mut features: Vec<String> = features_obj.keys().cloned().collect();
+        features.sort();
+
+        let raw_targets = pkg_obj
+            .get("targets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("cargo metadata package `{name}` missing array `targets`"))?;
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for raw_target in raw_targets {
+            let target_obj = raw_target.as_object().ok_or_else(|| {
+                format!("cargo metadata package `{name}` target entry must be an object")
+            })?;
+            let target_name = target_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("cargo metadata package `{name}` target missing non-empty `name`")
+                })?
+                .to_string();
+            let raw_kinds = target_obj
+                .get("kind")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!("cargo metadata package `{name}` target `{target_name}` missing array `kind`")
+                })?;
+            let mut kinds = Vec::with_capacity(raw_kinds.len());
+            for raw_kind in raw_kinds {
+                let kind = raw_kind
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "cargo metadata package `{name}` target `{target_name}` has invalid `kind` entry"
+                        )
+                    })?
+                    .to_string();
+                kinds.push(kind);
+            }
+            if kinds.is_empty() {
+                return Err(format!(
+                    "cargo metadata package `{name}` target `{target_name}` has empty `kind` array"
+                ));
+            }
+            let src_path_str = target_obj
+                .get("src_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "cargo metadata package `{name}` target `{target_name}` missing non-empty `src_path`"
+                    )
+                })?;
+            targets.push(TargetInventory {
+                name: target_name,
+                kinds,
+                src_path: PathBuf::from(src_path_str),
+            });
+        }
+
+        packages.push(PackageInventory {
+            name,
+            manifest_path,
+            crate_root,
+            features,
+            targets,
+        });
+    }
+
+    if packages.is_empty() {
+        return Err("cargo metadata returned zero workspace member packages".to_string());
+    }
+
+    packages.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.manifest_path.cmp(&b.manifest_path))
+    });
+
+    Ok(WorkspaceInventory {
+        workspace_root,
+        packages,
+    })
+}
+
+/// Loads the canonical targets and features inventory for a Cargo workspace or package
+/// using `cargo metadata --format-version 1 --no-deps --manifest-path <manifest_path>`.
+///
+/// Fails closed if `cargo metadata` exits non-zero or emits malformed JSON.
+pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInventory, String> {
+    check_existing_ancestors_no_symlinks(manifest_path, "manifest_path")?;
+    if !check_file_not_symlink(manifest_path)? {
+        return Err(format!(
+            "manifest path does not exist or is not a file: {}",
+            manifest_path.display()
+        ));
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    let output = std::process::Command::new(&cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(manifest_path)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute `cargo metadata` for {}: {err}",
+                manifest_path.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "`cargo metadata` failed for {} ({}):
+stdout: {}
+stderr: {}",
+            manifest_path.display(),
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        format!(
+            "`cargo metadata` emitted non-UTF-8 output for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let json: Value = serde_json::from_str(&stdout).map_err(|err| {
+        format!(
+            "`cargo metadata` emitted malformed JSON for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+
+    let inventory = parse_workspace_inventory_json(&json)?;
+    validate_workspace_inventory(&inventory)?;
+
+    Ok(inventory)
+}
+
+pub(crate) fn validate_workspace_inventory(inventory: &WorkspaceInventory) -> Result<(), String> {
+    check_existing_ancestors_no_symlinks(&inventory.workspace_root, "workspace_root")?;
+    if !check_dir_not_symlink(&inventory.workspace_root)? {
+        return Err(format!(
+            "workspace root does not exist or is not a directory: {}",
+            inventory.workspace_root.display()
+        ));
+    }
+    for pkg in &inventory.packages {
+        validate_workspace_member_path(
+            &inventory.workspace_root,
+            &pkg.manifest_path,
+            &format!("package `{}` manifest_path", pkg.name),
+        )?;
+        if !check_file_not_symlink(&pkg.manifest_path)? {
+            return Err(format!(
+                "package `{}` manifest_path does not exist or is not a file: {}",
+                pkg.name,
+                pkg.manifest_path.display()
+            ));
+        }
+        validate_workspace_member_path(
+            &inventory.workspace_root,
+            &pkg.crate_root,
+            &format!("package `{}` crate_root", pkg.name),
+        )?;
+        if !check_dir_not_symlink(&pkg.crate_root)? {
+            return Err(format!(
+                "package `{}` crate_root does not exist or is not a directory: {}",
+                pkg.name,
+                pkg.crate_root.display()
+            ));
+        }
+        for target in &pkg.targets {
+            validate_workspace_member_path(
+                &inventory.workspace_root,
+                &target.src_path,
+                &format!("package `{}` target `{}` src_path", pkg.name, target.name),
+            )?;
+            if !check_file_not_symlink(&target.src_path)? {
+                return Err(format!(
+                    "package `{}` target `{}` src_path does not exist or is not a file: {}",
+                    pkg.name,
+                    target.name,
+                    target.src_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_workspace_member_path(
+    workspace_root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let rel = path.strip_prefix(workspace_root).map_err(|_| {
+        format!(
+            "{label} is outside workspace root {}: {}",
+            workspace_root.display(),
+            path.display()
+        )
+    })?;
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "{label} contains disallowed path traversal relative to workspace root {}: {}",
+            workspace_root.display(),
+            path.display()
+        ));
+    }
+    let rel_str = rel
+        .to_str()
+        .ok_or_else(|| format!("{label} is not valid UTF-8: {}", path.display()))?;
+    if !rel_str.is_empty() {
+        let _ = check_path_no_symlinks(workspace_root, rel_str)?;
+    }
+    Ok(())
+}
+
+fn check_existing_ancestors_no_symlinks(path: &Path, label: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let mut saw_non_parent = false;
+    let mut saw_not_found = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                saw_non_parent = true;
+                cur.push(comp);
+                continue;
+            }
+            Component::CurDir => {
+                cur.push(comp);
+                continue;
+            }
+            Component::ParentDir => {
+                if saw_not_found || saw_non_parent {
+                    return Err(format!(
+                        "{label} contains disallowed parent-dir traversal (`..`): {}",
+                        path.display()
+                    ));
+                }
+                cur.push(comp);
+            }
+            Component::Normal(_) => {
+                saw_non_parent = true;
+                cur.push(comp);
+            }
+        }
+        if saw_not_found {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{label} symlink is forbidden: {}", cur.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                saw_not_found = true;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "symlink_metadata failed for {label} {}: {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs compiler/Clippy semantic lint enforcement (`clippy::disallowed_types` and
+/// `clippy::disallowed_methods`) against `manifest_path` using `clippy_conf_dir`
+/// (`CLIPPY_CONF_DIR`) and an isolated `CARGO_TARGET_DIR`.
+pub fn run_semantic_clippy_check(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    run_semantic_clippy_check_impl(manifest_path, clippy_conf_dir, extra_args, target_dir, None)
+}
+
+pub(crate) fn run_semantic_clippy_check_with_preloaded_inventory(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    inventory: &WorkspaceInventory,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    run_semantic_clippy_check_impl(
+        manifest_path,
+        clippy_conf_dir,
+        extra_args,
+        target_dir,
+        Some(inventory),
+    )
+}
+
+fn run_semantic_clippy_check_impl(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+    preloaded_inventory: Option<&WorkspaceInventory>,
+) -> Result<(), String> {
+    check_existing_ancestors_no_symlinks(manifest_path, "manifest_path")?;
+    if !check_file_not_symlink(manifest_path)? {
+        return Err(format!(
+            "manifest path does not exist or is not a file: {}",
+            manifest_path.display()
+        ));
+    }
+    check_existing_ancestors_no_symlinks(clippy_conf_dir, "clippy_conf_dir")?;
+    if !check_dir_not_symlink(clippy_conf_dir)? {
+        return Err(format!(
+            "clippy config directory does not exist or is not a directory: {}",
+            clippy_conf_dir.display()
+        ));
+    }
+    let has_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join("clippy.toml"))?;
+    let has_dot_clippy_toml = check_file_not_symlink(&clippy_conf_dir.join(".clippy.toml"))?;
+    if !(has_clippy_toml || has_dot_clippy_toml) {
+        return Err(format!(
+            "clippy config directory must contain a non-symlink `clippy.toml` or `.clippy.toml`: {}",
+            clippy_conf_dir.display()
+        ));
+    }
+    let abs_clippy_conf_dir = fs::canonicalize(clippy_conf_dir).map_err(|err| {
+        format!(
+            "failed to canonicalize clippy_conf_dir {}: {err}",
+            clippy_conf_dir.display()
+        )
+    })?;
+    check_existing_ancestors_no_symlinks(target_dir, "target_dir")?;
+    match fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "target_dir symlink is forbidden: {}",
+                    target_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "target_dir exists but is not a directory: {}",
+                    target_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "symlink_metadata failed for target_dir {}: {err}",
+                target_dir.display()
+            ));
+        }
+    }
+    if let Some(inventory) = preloaded_inventory {
+        validate_workspace_inventory(inventory)?;
+        if inventory.packages.is_empty() {
+            return Err(format!(
+                "preloaded workspace inventory for {} has no packages",
+                manifest_path.display()
+            ));
+        }
+        let manifest_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let expected_root = fs::canonicalize(manifest_dir).map_err(|err| {
+            format!(
+                "failed to canonicalize manifest directory {}: {err}",
+                manifest_dir.display()
+            )
+        })?;
+        let actual_root = fs::canonicalize(&inventory.workspace_root).map_err(|err| {
+            format!(
+                "failed to canonicalize preloaded workspace_root {}: {err}",
+                inventory.workspace_root.display()
+            )
+        })?;
+        if actual_root != expected_root {
+            return Err(format!(
+                "preloaded workspace inventory root {} does not match manifest directory {}",
+                actual_root.display(),
+                expected_root.display()
+            ));
+        }
+    } else {
+        let _inventory = load_workspace_inventory(manifest_path)?;
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    let mut cmd = std::process::Command::new(&cargo);
+    cmd.arg("clippy")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("--offline")
+        .args(extra_args)
+        .args([
+            "--",
+            "-D",
+            "clippy::disallowed_types",
+            "-D",
+            "clippy::disallowed_methods",
+        ])
+        .env("CLIPPY_CONF_DIR", &abs_clippy_conf_dir)
+        .env("CARGO_TARGET_DIR", target_dir);
+    if std::env::var_os("CARGO_INCREMENTAL").is_none() {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    if std::env::var_os("RUSTFLAGS").is_none() {
+        cmd.env("RUSTFLAGS", "-C debuginfo=0");
+    }
+
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "failed to execute `cargo clippy` for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "`cargo clippy` semantic check failed for {} ({}):
+stdout:
+{}
+stderr:
+{}",
+            manifest_path.display(),
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Runs all `arch-check` rules against `repo_root`.
 pub fn run_arch_check(repo_root: &Path) -> ArchCheckReport {
-    let clock_hygiene = check_clock_hygiene(repo_root);
-    let no_sim_deps_in_prod_lock = check_no_sim_deps_in_prod_lock(repo_root);
-    let passed = clock_hygiene.passed && no_sim_deps_in_prod_lock.passed;
+    let (clock_hygiene, no_sim_deps_in_prod_lock, no_hardcoded_o_nofollow_octal) =
+        std::thread::scope(|s| {
+            let clock_handle = s.spawn(|| check_clock_hygiene(repo_root));
+            let octal_handle = s.spawn(|| check_no_hardcoded_o_nofollow_octal(repo_root));
+            let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
+            let clock_report = match clock_handle.join() {
+                Ok(report) => report,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            let octal_report = match octal_handle.join() {
+                Ok(report) => report,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (clock_report, lock_report, octal_report)
+        });
+    let passed = clock_hygiene.passed
+        && no_sim_deps_in_prod_lock.passed
+        && no_hardcoded_o_nofollow_octal.passed;
     ArchCheckReport {
         passed,
         clock_hygiene,
         no_sim_deps_in_prod_lock,
+        no_hardcoded_o_nofollow_octal,
     }
+}
+
+/// Scans production Rust sources under `crates/*/src` for hardcoded x86_64 octal
+/// `O_NOFOLLOW` literals (`0o400000`, `0o400_000`, etc.) instead of `libc::O_NOFOLLOW`
+/// or `nix::fcntl::OFlag::O_NOFOLLOW` (Hard Invariant #8 / F-52).
+pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofollowReport {
+    const RULE: &str = "NO_HARDCODED_O_NOFOLLOW_OCTAL";
+    let crates_dir = repo_root.join("crates");
+    let mut rs_files = Vec::new();
+    let mut violations = Vec::new();
+
+    match check_path_no_symlinks(repo_root, "crates") {
+        Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
+            Ok(entries) => {
+                let mut dirs = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => match entry.file_name().into_string() {
+                            Ok(name) => dirs.push(name),
+                            Err(raw) => violations.push(format!(
+                                "crates: non-UTF-8 directory entry is forbidden: {}",
+                                raw.to_string_lossy()
+                            )),
+                        },
+                        Err(err) => violations.push(format!("crates: dir entry error: {err}")),
+                    }
+                }
+                dirs.sort();
+                for name in dirs {
+                    let rel_src = format!("crates/{name}/src");
+                    let abs_src = repo_root.join(&rel_src);
+                    match check_path_no_symlinks(repo_root, &rel_src) {
+                        Ok(Some(m)) if m.is_dir() => {
+                            if let Err(err) = collect_prod_rs_files(&abs_src, &mut rs_files) {
+                                violations.push(format!("{rel_src}: {err}"));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => violations.push(format!("{rel_src}: {err}")),
+                    }
+                }
+            }
+            Err(err) => {
+                return NoHardcodedONofollowReport {
+                    rule: RULE,
+                    passed: false,
+                    files_scanned: 0,
+                    violations,
+                    error: Some(format!("crates: read_dir failed: {err}")),
+                };
+            }
+        },
+        Ok(_) => {
+            return NoHardcodedONofollowReport {
+                rule: RULE,
+                passed: false,
+                files_scanned: 0,
+                violations,
+                error: Some("crates: directory missing".to_string()),
+            };
+        }
+        Err(err) => {
+            return NoHardcodedONofollowReport {
+                rule: RULE,
+                passed: false,
+                files_scanned: 0,
+                violations,
+                error: Some(format!("crates: {err}")),
+            };
+        }
+    }
+
+    rs_files.sort();
+    for file in &rs_files {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match crate::read_regular_to_string_nofollow(file) {
+            Ok(content) => {
+                if !content.contains("0o") && !content.contains("0O") {
+                    continue;
+                }
+                let cleaned = preprocess_rust_source(&content, true, true);
+                for (idx, line) in cleaned.lines().enumerate() {
+                    if line_contains_hardcoded_o_nofollow_octal(line) {
+                        violations.push(format!(
+                            "{rel}:{}: hardcoded x86_64 octal `0o400000` is forbidden in `crates/`; use `libc::O_NOFOLLOW` or `nix::fcntl::OFlag::O_NOFOLLOW`",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+            Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
+        }
+    }
+
+    if rs_files.is_empty() {
+        return NoHardcodedONofollowReport {
+            rule: RULE,
+            passed: false,
+            files_scanned: 0,
+            violations,
+            error: Some(
+                "NO_HARDCODED_O_NOFOLLOW_OCTAL scanned 0 Rust files under crates/*/src".to_string(),
+            ),
+        };
+    }
+
+    NoHardcodedONofollowReport {
+        rule: RULE,
+        passed: violations.is_empty(),
+        files_scanned: rs_files.len(),
+        violations,
+        error: None,
+    }
+}
+
+fn line_contains_hardcoded_o_nofollow_octal(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if bytes[i] == b'0' && matches!(bytes[i + 1], b'o' | b'O') {
+            let left_ok = i == 0 || !is_ident_continue(bytes[i - 1]);
+            if left_ok {
+                let mut j = i + 2;
+                let mut digits = String::new();
+                while j < len && (matches!(bytes[j], b'0'..=b'7' | b'_')) {
+                    if bytes[j] != b'_' {
+                        digits.push(bytes[j] as char);
+                    }
+                    j += 1;
+                }
+                let mut end = j;
+                if end < len && matches!(bytes[end], b'i' | b'u') {
+                    while end < len && is_ident_continue(bytes[end]) {
+                        end += 1;
+                    }
+                }
+                let right_ok = end == len || !is_ident_continue(bytes[end]);
+                if right_ok && !digits.is_empty() {
+                    if let Ok(val) = u64::from_str_radix(&digits, 8) {
+                        if val == 0x20000 {
+                            return true;
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Scans production code in [`CLOCK_HYGIENE_TARGETS`] for direct `Instant::now`
@@ -112,31 +891,110 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut rs_files = Vec::new();
     let mut io_errors = Vec::new();
     for rel in CLOCK_HYGIENE_TARGETS {
-        let target = repo_root.join(rel);
-        if target.is_file() {
-            if target.extension().and_then(|e| e.to_str()) == Some("rs") {
-                rs_files.push(target);
+        let mut cur = repo_root.to_path_buf();
+        let mut seg_err: Option<String> = None;
+        let components: Vec<_> = Path::new(rel).components().collect();
+        for comp in components.iter().take(components.len().saturating_sub(1)) {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    seg_err = Some(format!("{rel}: symlink is forbidden: {}", cur.display()));
+                    break;
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    seg_err = Some(format!("{rel}: target path missing"));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    seg_err = Some(format!("{rel}: target path missing"));
+                    break;
+                }
+                Err(err) => {
+                    seg_err = Some(format!("{rel}: symlink_metadata failed: {err}"));
+                    break;
+                }
             }
-        } else if target.is_dir() {
-            if let Err(err) = collect_prod_rs_files(&target, &mut rs_files) {
-                io_errors.push(format!("{rel}: {err}"));
+        }
+        if let Some(err) = seg_err {
+            io_errors.push(err);
+            continue;
+        }
+        let target = repo_root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                io_errors.push(format!("{rel}: symlink is forbidden: {}", target.display()));
+            }
+            Ok(meta) if meta.is_file() => {
+                if target.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    rs_files.push(target);
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                if let Err(err) = collect_prod_rs_files(&target, &mut rs_files) {
+                    io_errors.push(format!("{rel}: {err}"));
+                }
+            }
+            Ok(_) => {
+                io_errors.push(format!("{rel}: target path missing"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                io_errors.push(format!("{rel}: target path missing"));
+            }
+            Err(err) => {
+                io_errors.push(format!("{rel}: symlink_metadata failed: {err}"));
             }
         }
     }
     rs_files.sort();
     rs_files.dedup();
 
-    let mut violations = Vec::new();
+    // First pass: load files and collect all `Instant` aliases across all production files.
+    let mut loaded_files: Vec<(String, String, Option<String>)> =
+        Vec::with_capacity(rs_files.len());
+    let mut alias_pairs: Vec<(String, String)> = Vec::new();
+    let mut transparent_generics: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<usize, Option<String>>,
+    > = std::collections::BTreeMap::new();
+    let mut generic_apps: Vec<GenericAliasApp> = Vec::new();
     for path in &rs_files {
         let rel_str = path
             .strip_prefix(repo_root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(path) {
-            Ok(content) => scan_rust_source_for_instant_now(&rel_str, &content, &mut violations),
+        match crate::read_regular_to_string_nofollow(path) {
+            Ok(content) => {
+                let preprocessed = if content.contains("type") || content.contains("use") {
+                    let p = preprocess_rust_source(&content, true, true);
+                    collect_instant_alias_info(
+                        &p,
+                        &mut alias_pairs,
+                        &mut transparent_generics,
+                        &mut generic_apps,
+                    );
+                    Some(p)
+                } else {
+                    None
+                };
+                loaded_files.push((rel_str, content, preprocessed));
+            }
             Err(err) => io_errors.push(format!("{rel_str}: {err}")),
         }
+    }
+    finalize_generic_alias_apps(&mut alias_pairs, &mut transparent_generics, &generic_apps);
+    let global_instant_aliases = resolve_instant_aliases(&alias_pairs);
+
+    let mut violations = Vec::new();
+    for (rel_str, content, preprocessed) in &loaded_files {
+        scan_rust_source_for_instant_now(
+            rel_str,
+            content,
+            preprocessed.as_deref(),
+            &global_instant_aliases,
+            &mut violations,
+        );
     }
 
     let error = if !io_errors.is_empty() {
@@ -156,7 +1014,27 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     }
 }
 
+const MAX_DIR_DEPTH: usize = 64;
+const MAX_CFG_DEPTH: usize = 64;
+
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_prod_rs_files_inner(dir, 0, out)
+}
+
+fn collect_prod_rs_files_inner(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -165,12 +1043,15 @@ fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
     }
     paths.sort();
     for path in paths {
-        if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
-                continue;
-            }
-            collect_prod_rs_files(&path, out)?;
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!("symlink is forbidden: {}", path.display()));
+        }
+        if ft.is_dir() {
+            collect_prod_rs_files_inner(&path, depth + 1, out)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
     }
@@ -185,22 +1066,46 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn has_clock_hygiene_marker(lines: &[&str], line_num: usize) -> bool {
-    if line_num == 0 || line_num > lines.len() {
+fn line_has_clock_hygiene_marker_in_comment(raw_line: &str, stripped_line: &str) -> bool {
+    if !raw_line.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
         return false;
     }
-    if lines[line_num - 1].contains(CLOCK_HYGIENE_ALLOW_MARKER) {
-        return true;
+    let raw_count = raw_line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    let stripped_count = stripped_line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    raw_count > stripped_count
+}
+
+fn has_clock_hygiene_marker(
+    raw_lines: &[&str],
+    stripped_lines: &[&str],
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    if start_line == 0 || start_line > raw_lines.len() {
+        return false;
+    }
+    let last_line = end_line.clamp(start_line, raw_lines.len());
+    for (idx, raw_line) in raw_lines
+        .iter()
+        .enumerate()
+        .take(last_line)
+        .skip(start_line - 1)
+    {
+        let stripped_line = stripped_lines.get(idx).copied().unwrap_or("");
+        if line_has_clock_hygiene_marker_in_comment(raw_line, stripped_line) {
+            return true;
+        }
     }
     // Also allow the marker on the immediately preceding non-empty line.
-    let mut idx = line_num - 1;
+    let mut idx = start_line - 1;
     while idx > 0 {
         idx -= 1;
-        let trimmed = lines[idx].trim();
-        if trimmed.is_empty() {
+        if raw_lines[idx].trim().is_empty() {
             continue;
         }
-        return trimmed.contains(CLOCK_HYGIENE_ALLOW_MARKER);
+        let raw_line = raw_lines[idx];
+        let stripped_line = stripped_lines.get(idx).copied().unwrap_or("");
+        return line_has_clock_hygiene_marker_in_comment(raw_line, stripped_line);
     }
     false
 }
@@ -240,23 +1145,34 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 }
 
 fn is_cfg_pred_test_only(pred: &str) -> bool {
+    is_cfg_pred_test_only_inner(pred, 0)
+}
+
+fn is_cfg_pred_test_only_inner(pred: &str, depth: usize) -> bool {
+    if depth > MAX_CFG_DEPTH {
+        // Fail closed: deeply nested cfg predicates are never treated as test-only.
+        return false;
+    }
     if pred == "test" {
         return true;
     }
     if let Some(inner) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
         return split_top_level_args(inner)
             .into_iter()
-            .any(is_cfg_pred_test_only);
+            .any(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     if let Some(inner) = pred.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
         let args = split_top_level_args(inner);
-        return !args.is_empty() && args.into_iter().all(is_cfg_pred_test_only);
+        return !args.is_empty()
+            && args
+                .into_iter()
+                .all(|arg| is_cfg_pred_test_only_inner(arg, depth + 1));
     }
     // Never treat `not(...)` or unknown predicates as test-only.
     false
 }
 
-fn is_cfg_test_attribute(attr_body: &str) -> bool {
+pub(crate) fn is_cfg_test_attribute(attr_body: &str) -> bool {
     let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
     compact
         .strip_prefix("cfg(")
@@ -264,35 +1180,828 @@ fn is_cfg_test_attribute(attr_body: &str) -> bool {
         .is_some_and(is_cfg_pred_test_only)
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    let len = bytes.len();
-    while i < len {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < len && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let s = if start + 2 < bytes.len()
+        && bytes[start] == b'r'
+        && bytes[start + 1] == b'#'
+        && is_ident_start(bytes[start + 2])
+    {
+        start + 2
+    } else {
+        start
+    };
+    read_ident(bytes, s)
+}
+
+enum TypeRhsTarget<'a> {
+    Simple(&'a str),
+    Applied(&'a str, Vec<&'a str>),
+}
+
+fn strip_grouping_parens(mut s: &str) -> &str {
+    s = s.trim();
+    while let Some(inner) = s
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+    {
+        let mut depth = 0usize;
+        let mut wraps_whole = true;
+        let mut has_comma = false;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_whole = false;
+                        break;
+                    }
                     depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
                 }
+                b',' if depth == 0 => has_comma = true,
+                _ => {}
             }
+        }
+        if wraps_whole && depth == 0 && !has_comma {
+            s = inner.trim();
         } else {
             break;
         }
     }
-    i
+    s
+}
+
+fn split_top_level_generic_args(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < len {
+        if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    args.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
+    let trimmed = header.trim();
+    let Some(open) = trimmed.find('<') else {
+        return Vec::new();
+    };
+    let bytes = trimmed.as_bytes();
+    let mut i = open + 1;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut close = None;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(close_idx) = close else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    for raw_param in split_top_level_generic_args(&trimmed[open + 1..close_idx]) {
+        let p = raw_param.trim();
+        if p.starts_with('\'') {
+            continue;
+        }
+        if let Some((first, first_end)) = read_rust_ident(p.as_bytes(), 0) {
+            if first == "const" {
+                params.push((String::new(), None));
+            } else {
+                let pbytes = p.as_bytes();
+                let mut k = first_end;
+                let mut p_angle = 0usize;
+                let mut p_paren = 0usize;
+                let mut p_bracket = 0usize;
+                let mut p_brace = 0usize;
+                let mut default_ty = None;
+                while k < pbytes.len() {
+                    if pbytes[k] == b'-' && k + 1 < pbytes.len() && pbytes[k + 1] == b'>' {
+                        k += 2;
+                        continue;
+                    }
+                    match pbytes[k] {
+                        b'<' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => p_angle += 1,
+                        b'>' if p_brace == 0 && p_bracket == 0 && p_paren == 0 => {
+                            p_angle = p_angle.saturating_sub(1)
+                        }
+                        b'(' => p_paren += 1,
+                        b')' => p_paren = p_paren.saturating_sub(1),
+                        b'[' => p_bracket += 1,
+                        b']' => p_bracket = p_bracket.saturating_sub(1),
+                        b'{' => p_brace += 1,
+                        b'}' => p_brace = p_brace.saturating_sub(1),
+                        b'=' if p_angle == 0 && p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
+                            let def = p[k + 1..].trim();
+                            if !def.is_empty() {
+                                default_ty = Some(def.to_string());
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                params.push((first.to_string(), default_ty));
+            }
+        }
+    }
+    params
+}
+
+fn find_matching_angle(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = open_pos + 1;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while j < len {
+        if bytes[j] == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+            j += 2;
+            continue;
+        }
+        match bytes[j] {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    return Some(j);
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
+    let rhs = strip_grouping_parens(raw_rhs);
+    if rhs.is_empty() {
+        return None;
+    }
+    let bytes = rhs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Tuple `(A, B)` / `()`, slice/array `[T]`, reference `&T`, raw pointer `*const T`, never `!`.
+    if matches!(bytes[0], b'(' | b'[' | b'&' | b'*' | b'!') {
+        return None;
+    }
+
+    if bytes[0] == b'<' {
+        let close = find_matching_angle(bytes, 0)?;
+        i = skip_ws(bytes, close + 1);
+        if i + 1 >= len || bytes[i] != b':' || bytes[i + 1] != b':' {
+            return None;
+        }
+        i = skip_ws(bytes, i + 2);
+    } else if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+        i = skip_ws(bytes, i + 2);
+    }
+
+    let mut last_seg: Option<&str>;
+    let mut last_args: Vec<&str> = Vec::new();
+    let mut seg_count = 0usize;
+
+    loop {
+        if i >= len || !is_ident_start(bytes[i]) {
+            return None;
+        }
+        let is_raw =
+            i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]);
+        let (seg, seg_end) = read_rust_ident(bytes, i)?;
+        if seg_count == 0
+            && !is_raw
+            && matches!(seg, "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for")
+        {
+            return None;
+        }
+        seg_count += 1;
+        last_seg = Some(seg);
+        last_args.clear();
+        i = skip_ws(bytes, seg_end);
+
+        if i < len && bytes[i] == b'<' {
+            let close = find_matching_angle(bytes, i)?;
+            let inner = &rhs[i + 1..close];
+            last_args = split_top_level_generic_args(inner)
+                .into_iter()
+                .filter(|arg| !arg.trim_start().starts_with('\''))
+                .collect();
+            i = skip_ws(bytes, close + 1);
+        } else if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+            let after_colons = skip_ws(bytes, i + 2);
+            if after_colons < len && bytes[after_colons] == b'<' {
+                let close = find_matching_angle(bytes, after_colons)?;
+                let inner = &rhs[after_colons + 1..close];
+                last_args = split_top_level_generic_args(inner)
+                    .into_iter()
+                    .filter(|arg| !arg.trim_start().starts_with('\''))
+                    .collect();
+                i = skip_ws(bytes, close + 1);
+            }
+        }
+
+        if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+            i = skip_ws(bytes, i + 2);
+            continue;
+        }
+        break;
+    }
+
+    if i < len {
+        let trailing_is_where = matches!(read_ident(bytes, i), Some(("where", _)));
+        if !trailing_is_where {
+            return None;
+        }
+    }
+
+    let root = last_seg?;
+    if last_args.is_empty() {
+        Some(TypeRhsTarget::Simple(root))
+    } else {
+        Some(TypeRhsTarget::Applied(root, last_args))
+    }
+}
+
+struct GenericAliasApp {
+    alias_name: String,
+    type_params: Vec<(String, Option<String>)>,
+    ctor: String,
+    args: Vec<String>,
+}
+
+fn record_type_alias_rhs(
+    alias_name: &str,
+    type_params: &[(String, Option<String>)],
+    rhs: &str,
+    active_impl_target: Option<&str>,
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<usize, Option<String>>,
+    >,
+    generic_apps: &mut Vec<GenericAliasApp>,
+) {
+    let Some(target) = extract_type_rhs_target(rhs) else {
+        return;
+    };
+    match target {
+        TypeRhsTarget::Simple(tok) => {
+            if tok == "Self" {
+                if let Some(impl_target) = active_impl_target {
+                    record_type_alias_rhs(
+                        alias_name,
+                        &[],
+                        impl_target,
+                        None,
+                        pairs,
+                        transparent_generics,
+                        generic_apps,
+                    );
+                }
+            } else if let Some(param_idx) = type_params
+                .iter()
+                .position(|(p, _)| !p.is_empty() && p == tok)
+            {
+                let default_ty = type_params[param_idx].1.clone();
+                let entry = transparent_generics
+                    .entry(alias_name.to_string())
+                    .or_default();
+                match entry.get_mut(&param_idx) {
+                    None => {
+                        entry.insert(param_idx, default_ty.clone());
+                    }
+                    Some(existing @ None) if default_ty.is_some() => {
+                        *existing = default_ty.clone();
+                    }
+                    _ => {}
+                }
+                if let Some(def_ty) = default_ty {
+                    record_type_alias_rhs(
+                        alias_name,
+                        &[],
+                        &def_ty,
+                        active_impl_target,
+                        pairs,
+                        transparent_generics,
+                        generic_apps,
+                    );
+                }
+            } else if !tok.is_empty() && tok != alias_name {
+                pairs.push((alias_name.to_string(), tok.to_string()));
+            }
+        }
+        TypeRhsTarget::Applied(ctor, args) => {
+            let resolved_args: Vec<String> = args
+                .into_iter()
+                .map(|arg| {
+                    if strip_grouping_parens(arg) == "Self" {
+                        active_impl_target.unwrap_or(arg).to_string()
+                    } else {
+                        arg.to_string()
+                    }
+                })
+                .collect();
+            generic_apps.push(GenericAliasApp {
+                alias_name: alias_name.to_string(),
+                type_params: type_params.to_vec(),
+                ctor: ctor.to_string(),
+                args: resolved_args,
+            });
+        }
+    }
+}
+
+fn finalize_generic_alias_apps(
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<usize, Option<String>>,
+    >,
+    generic_apps: &[GenericAliasApp],
+) {
+    // Fixed-point loop propagating transparent generic aliases through direct alias `pairs`
+    // (e.g. `use m::Id as IdAlias`) and multi-step `generic_apps` (e.g. `type Wrap<T> = Id<T>`)
+    // before resolving concrete applications.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (alias, target) in pairs.iter() {
+            if let Some(indices) = transparent_generics.get(target).cloned() {
+                let entry = transparent_generics.entry(alias.clone()).or_default();
+                for (idx, def_ty) in indices {
+                    match entry.get_mut(&idx) {
+                        None => {
+                            entry.insert(idx, def_ty);
+                            changed = true;
+                        }
+                        Some(existing @ None) if def_ty.is_some() => {
+                            *existing = def_ty;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for app in generic_apps {
+            if app.type_params.is_empty() {
+                continue;
+            }
+            let mut worklist: Vec<(String, Vec<String>, usize)> =
+                vec![(app.ctor.clone(), app.args.clone(), 0)];
+            while let Some((cur_ctor, cur_args, depth)) = worklist.pop() {
+                if depth >= 16 {
+                    continue;
+                }
+                let Some(indices) = transparent_generics.get(&cur_ctor).cloned() else {
+                    continue;
+                };
+                for (param_idx, default_ty) in indices {
+                    let Some(arg_str) = cur_args.get(param_idx).or(default_ty.as_ref()) else {
+                        continue;
+                    };
+                    let Some(parsed) = extract_type_rhs_target(arg_str) else {
+                        continue;
+                    };
+                    match parsed {
+                        TypeRhsTarget::Simple(tok) => {
+                            if let Some(outer_idx) = app
+                                .type_params
+                                .iter()
+                                .position(|(p, _)| !p.is_empty() && p == tok)
+                            {
+                                let outer_def = app.type_params[outer_idx].1.clone();
+                                let entry = transparent_generics
+                                    .entry(app.alias_name.clone())
+                                    .or_default();
+                                match entry.get_mut(&outer_idx) {
+                                    None => {
+                                        entry.insert(outer_idx, outer_def);
+                                        changed = true;
+                                    }
+                                    Some(existing @ None) if outer_def.is_some() => {
+                                        *existing = outer_def;
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        TypeRhsTarget::Applied(next_ctor, next_args) => {
+                            worklist.push((
+                                next_ctor.to_string(),
+                                next_args.into_iter().map(String::from).collect(),
+                                depth + 1,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate any default type arguments of transparent generic aliases as fallback targets.
+    for (alias_name, indices) in transparent_generics.iter() {
+        for default_ty in indices.values().flatten() {
+            let mut worklist: Vec<(String, usize)> = vec![(default_ty.clone(), 0)];
+            while let Some((ty_str, depth)) = worklist.pop() {
+                if depth >= 16 {
+                    continue;
+                }
+                let Some(parsed) = extract_type_rhs_target(&ty_str) else {
+                    continue;
+                };
+                match parsed {
+                    TypeRhsTarget::Simple(tok) => {
+                        if !tok.is_empty() && tok != alias_name {
+                            pairs.push((alias_name.clone(), tok.to_string()));
+                        }
+                    }
+                    TypeRhsTarget::Applied(next_ctor, next_args) => {
+                        if !next_ctor.is_empty() && next_ctor != alias_name {
+                            pairs.push((alias_name.clone(), next_ctor.to_string()));
+                        }
+                        if let Some(inner_indices) = transparent_generics.get(next_ctor) {
+                            for (&p_idx, inner_def) in inner_indices {
+                                if let Some(arg) =
+                                    next_args.get(p_idx).copied().or(inner_def.as_deref())
+                                {
+                                    worklist.push((arg.to_string(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for app in generic_apps {
+        if !app.ctor.is_empty()
+            && app.ctor != app.alias_name
+            && !app.type_params.iter().any(|(p, _)| p == &app.ctor)
+        {
+            pairs.push((app.alias_name.clone(), app.ctor.clone()));
+        }
+        let mut worklist: Vec<(String, Vec<String>, usize)> =
+            vec![(app.ctor.clone(), app.args.clone(), 0)];
+        while let Some((cur_ctor, cur_args, depth)) = worklist.pop() {
+            if depth >= 16 {
+                continue;
+            }
+            let Some(indices) = transparent_generics.get(&cur_ctor) else {
+                continue;
+            };
+            for (&param_idx, default_ty) in indices {
+                let Some(arg_str) = cur_args.get(param_idx).or(default_ty.as_ref()) else {
+                    continue;
+                };
+                let Some(parsed) = extract_type_rhs_target(arg_str) else {
+                    continue;
+                };
+                match parsed {
+                    TypeRhsTarget::Simple(tok) => {
+                        if !tok.is_empty()
+                            && tok != app.alias_name
+                            && !app.type_params.iter().any(|(p, _)| p == tok)
+                        {
+                            pairs.push((app.alias_name.clone(), tok.to_string()));
+                        }
+                    }
+                    TypeRhsTarget::Applied(next_ctor, next_args) => {
+                        if !next_ctor.is_empty()
+                            && next_ctor != app.alias_name
+                            && !app.type_params.iter().any(|(p, _)| p == next_ctor)
+                        {
+                            pairs.push((app.alias_name.clone(), next_ctor.to_string()));
+                        }
+                        worklist.push((
+                            next_ctor.to_string(),
+                            next_args.into_iter().map(String::from).collect(),
+                            depth + 1,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, String)>) {
+    let mut transparent_generics = std::collections::BTreeMap::new();
+    let mut generic_apps = Vec::new();
+    collect_instant_alias_info(
+        preprocessed,
+        pairs,
+        &mut transparent_generics,
+        &mut generic_apps,
+    );
+    finalize_generic_alias_apps(pairs, &mut transparent_generics, &generic_apps);
+}
+
+fn collect_instant_alias_info(
+    preprocessed: &str,
+    pairs: &mut Vec<(String, String)>,
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<usize, Option<String>>,
+    >,
+    generic_apps: &mut Vec<GenericAliasApp>,
+) {
+    let bytes = preprocessed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let has_type = preprocessed.contains("type");
+    let mut brace_depth = 0usize;
+    let mut pending_impl_target: Option<(usize, &str)> = None;
+    let mut active_impl_targets: Vec<(usize, &str)> = Vec::new();
+
+    while i < len {
+        if bytes[i] == b'{' {
+            if let Some((brace_idx, target)) = pending_impl_target.take() {
+                if brace_idx == i {
+                    active_impl_targets.push((brace_depth, target));
+                } else {
+                    pending_impl_target = Some((brace_idx, target));
+                }
+            }
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            if active_impl_targets
+                .last()
+                .is_some_and(|(d, _)| *d == brace_depth)
+            {
+                active_impl_targets.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            let Some((ident, end)) = read_ident(bytes, start) else {
+                i += 1;
+                continue;
+            };
+            let prev_is_ident = start > 0 && is_ident_continue(bytes[start - 1]);
+            i = end;
+            if prev_is_ident {
+                continue;
+            }
+            if has_type && ident == "impl" && pending_impl_target.is_none() {
+                if let Some((target, brace_idx)) = extract_impl_header_target(bytes, end) {
+                    pending_impl_target = Some((brace_idx, target));
+                }
+                continue;
+            }
+            if ident == "type" {
+                let p_name = skip_ws(bytes, end);
+                let Some((alias_name, after_name)) = read_rust_ident(bytes, p_name) else {
+                    continue;
+                };
+                let mut j = after_name;
+                let mut angle = 0usize;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut brace = 0usize;
+                let mut eq_pos = None;
+                while j < len {
+                    let b = bytes[j];
+                    if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+                        j += 2;
+                        continue;
+                    }
+                    match b {
+                        b'<' if brace == 0 && bracket == 0 && paren == 0 => angle += 1,
+                        b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                            angle = angle.saturating_sub(1)
+                        }
+                        b'(' => paren += 1,
+                        b')' => paren = paren.saturating_sub(1),
+                        b'[' => bracket += 1,
+                        b']' => bracket = bracket.saturating_sub(1),
+                        b'{' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
+                        b'{' => brace += 1,
+                        b'}' => brace = brace.saturating_sub(1),
+                        b'=' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                            eq_pos = Some(j);
+                            break;
+                        }
+                        b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let Some(eq_idx) = eq_pos else {
+                    continue;
+                };
+                let type_params = extract_type_param_names(&preprocessed[after_name..eq_idx]);
+                let rhs_start = eq_idx + 1;
+                let mut k = rhs_start;
+                let mut r_angle = 0usize;
+                let mut r_paren = 0usize;
+                let mut r_bracket = 0usize;
+                let mut r_brace = 0usize;
+                let mut semi_pos = None;
+                while k < len {
+                    let b = bytes[k];
+                    if b == b'-' && k + 1 < len && bytes[k + 1] == b'>' {
+                        k += 2;
+                        continue;
+                    }
+                    match b {
+                        b'<' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => r_angle += 1,
+                        b'>' if r_brace == 0 && r_bracket == 0 && r_paren == 0 => {
+                            r_angle = r_angle.saturating_sub(1)
+                        }
+                        b'(' => r_paren += 1,
+                        b')' => r_paren = r_paren.saturating_sub(1),
+                        b'[' => r_bracket += 1,
+                        b']' => r_bracket = r_bracket.saturating_sub(1),
+                        b'{' => r_brace += 1,
+                        b'}' => r_brace = r_brace.saturating_sub(1),
+                        b';' if r_angle == 0 && r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
+                            semi_pos = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(semi) = semi_pos {
+                    if alias_name != "_" {
+                        let rhs = preprocessed[rhs_start..semi].trim();
+                        let active_impl_target = active_impl_targets.last().map(|(_, t)| *t);
+                        record_type_alias_rhs(
+                            alias_name,
+                            &type_params,
+                            rhs,
+                            active_impl_target,
+                            pairs,
+                            transparent_generics,
+                            generic_apps,
+                        );
+                    }
+                    i = semi + 1;
+                }
+            } else if ident == "use" {
+                let p_tree = skip_ws(bytes, end);
+                if p_tree >= len || bytes[p_tree] == b'<' {
+                    continue;
+                }
+                let mut j = p_tree;
+                let mut brace = 0usize;
+                let mut semi_pos = None;
+                while j < len {
+                    match bytes[j] {
+                        b'{' => brace += 1,
+                        b'}' => {
+                            if brace == 0 {
+                                break;
+                            }
+                            brace -= 1;
+                        }
+                        b';' if brace == 0 => {
+                            semi_pos = Some(j);
+                            break;
+                        }
+                        b'(' | b'=' if brace == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(semi) = semi_pos {
+                    let tree = &bytes[p_tree..semi];
+                    let mut ti = 0usize;
+                    let mut prev_ident: Option<&str> = None;
+                    while ti < tree.len() {
+                        if is_ident_start(tree[ti]) {
+                            let is_raw = ti + 2 < tree.len()
+                                && tree[ti] == b'r'
+                                && tree[ti + 1] == b'#'
+                                && is_ident_start(tree[ti + 2]);
+                            if let Some((tok, tend)) = read_rust_ident(tree, ti) {
+                                if !is_raw && tok == "as" {
+                                    let p_alias = skip_ws(tree, tend);
+                                    if let Some((alias, after_alias)) =
+                                        read_rust_ident(tree, p_alias)
+                                    {
+                                        if let Some(orig) = prev_ident {
+                                            if orig != "self" && alias != "_" {
+                                                pairs.push((alias.to_string(), orig.to_string()));
+                                            }
+                                        }
+                                        prev_ident = None;
+                                        ti = after_alias;
+                                        continue;
+                                    }
+                                } else {
+                                    prev_ident = Some(tok);
+                                }
+                                ti = tend;
+                                continue;
+                            }
+                        } else if matches!(tree[ti], b',' | b'{' | b'}' | b'*') {
+                            prev_ident = None;
+                        }
+                        ti += 1;
+                    }
+                    i = semi + 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn resolve_instant_aliases(pairs: &[(String, String)]) -> std::collections::BTreeSet<String> {
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (alias, target) in pairs {
+            if (target == "Instant" || aliases.contains(target)) && aliases.insert(alias.clone()) {
+                changed = true;
+            }
+        }
+    }
+    aliases
 }
 
 fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
@@ -308,26 +2017,274 @@ fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         .map(|s| (s, end))
 }
 
+fn extract_impl_header_target(bytes: &[u8], after_impl: usize) -> Option<(&str, usize)> {
+    let len = bytes.len();
+    let mut j = after_impl;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut for_end: Option<usize> = None;
+    let mut target_end: Option<usize> = None;
+    let mut body_brace: Option<usize> = None;
+
+    while j < len {
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            j += 2;
+            let mut cdepth = 1usize;
+            while j < len && cdepth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    cdepth += 1;
+                    j += 2;
+                } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    cdepth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[j] == b'\'' && j + 2 < len {
+            if bytes[j + 1] == b'\\' {
+                let mut k = j + 2;
+                let limit = (j + 16).min(len);
+                let mut closed = false;
+                while k < limit && bytes[k] != b'\n' {
+                    if bytes[k] == b'\'' {
+                        j = k + 1;
+                        closed = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if closed {
+                    continue;
+                }
+            } else if bytes[j + 1] != b'\'' && bytes[j + 1] != b'\n' {
+                if bytes[j + 1] < 0x80 && bytes[j + 2] == b'\'' {
+                    j += 3;
+                    continue;
+                } else if let Some(ch) = std::str::from_utf8(&bytes[j + 1..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
+                    let ch_end = j + 1 + ch.len_utf8();
+                    if ch_end < len && bytes[ch_end] == b'\'' {
+                        j = ch_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if j + 1 < len
+            && ((bytes[j] == b'-' && bytes[j + 1] == b'>')
+                || (bytes[j] == b'=' && bytes[j + 1] == b'>'))
+        {
+            j += 2;
+            continue;
+        }
+        match bytes[j] {
+            b'<' if brace == 0 && bracket == 0 && paren == 0 => {
+                if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                    j += 2;
+                } else {
+                    angle += 1;
+                    j += 1;
+                }
+            }
+            b'>' if brace == 0 && bracket == 0 && paren == 0 => {
+                if angle > 0 {
+                    angle -= 1;
+                    j += 1;
+                } else if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'>') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            b'(' => {
+                paren += 1;
+                j += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                j += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                j += 1;
+            }
+            b'{' => {
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                    if target_end.is_none() {
+                        target_end = Some(j);
+                    }
+                    body_brace = Some(j);
+                    break;
+                }
+                brace += 1;
+                j += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                j += 1;
+            }
+            b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                return None;
+            }
+            b if is_ident_start(b) => {
+                let is_raw = j + 2 < len
+                    && bytes[j] == b'r'
+                    && bytes[j + 1] == b'#'
+                    && is_ident_start(bytes[j + 2]);
+                if let Some((tok, end)) = read_rust_ident(bytes, j) {
+                    if angle == 0
+                        && paren == 0
+                        && bracket == 0
+                        && brace == 0
+                        && !is_raw
+                        && target_end.is_none()
+                    {
+                        if tok == "for" {
+                            let after_ws = skip_ws(bytes, end);
+                            let is_hrtb = after_ws < len && bytes[after_ws] == b'<' && {
+                                let inner = skip_ws(bytes, after_ws + 1);
+                                inner < len && bytes[inner] == b'\''
+                            };
+                            if !is_hrtb {
+                                for_end = Some(end);
+                            }
+                        } else if tok == "where" {
+                            target_end = Some(j);
+                        }
+                    }
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
+            _ => {
+                j += 1;
+            }
+        }
+    }
+
+    let (Some(start), Some(end), Some(brace_idx)) = (for_end, target_end, body_brace) else {
+        return None;
+    };
+    let Ok(raw_target) = std::str::from_utf8(&bytes[start..end]) else {
+        return None;
+    };
+    Some((strip_grouping_parens(raw_target), brace_idx))
+}
+
+fn impl_header_targets_instant(
+    bytes: &[u8],
+    after_impl: usize,
+    instant_aliases: &std::collections::BTreeSet<String>,
+) -> Option<usize> {
+    let (target, brace_idx) = extract_impl_header_target(bytes, after_impl)?;
+    let target_bytes = target.as_bytes();
+    let mut ti = 0usize;
+    while ti < target_bytes.len() {
+        if is_ident_start(target_bytes[ti]) {
+            let is_raw = ti + 2 < target_bytes.len()
+                && target_bytes[ti] == b'r'
+                && target_bytes[ti + 1] == b'#'
+                && is_ident_start(target_bytes[ti + 2]);
+            if let Some((ident, tend)) = read_rust_ident(target_bytes, ti) {
+                let is_kw = !is_raw
+                    && matches!(
+                        ident,
+                        "as" | "dyn"
+                            | "impl"
+                            | "for"
+                            | "where"
+                            | "mut"
+                            | "const"
+                            | "fn"
+                            | "unsafe"
+                            | "extern"
+                            | "pub"
+                            | "crate"
+                            | "super"
+                            | "self"
+                            | "Self"
+                    );
+                if !is_kw && (ident == "Instant" || instant_aliases.contains(ident)) {
+                    return Some(brace_idx);
+                }
+                ti = tend;
+                continue;
+            }
+        }
+        ti += 1;
+    }
+    None
+}
+
 /// Scans a single Rust source file for forbidden `Instant::now` calls.
 fn scan_rust_source_for_instant_now(
     rel_path: &str,
     content: &str,
+    preprocessed_opt: Option<&str>,
+    instant_aliases: &std::collections::BTreeSet<String>,
     violations: &mut Vec<ClockViolation>,
 ) {
-    let lines: Vec<&str> = content.lines().collect();
-    let bytes = content.as_bytes();
+    let has_any_alias = instant_aliases
+        .iter()
+        .any(|alias| content.contains(alias.as_str()));
+    if !content.contains("Instant") && !content.contains("elapsed") && !has_any_alias {
+        return;
+    }
+    let mut lines: Option<Vec<&str>> = None;
+    let comment_stripped = content
+        .contains(CLOCK_HYGIENE_ALLOW_MARKER)
+        .then(|| preprocess_rust_source(content, false, false));
+    let mut comment_stripped_lines: Option<Vec<&str>> = None;
+    let preprocessed_owned;
+    let preprocessed = match preprocessed_opt {
+        Some(p) => p,
+        None => {
+            preprocessed_owned = preprocess_rust_source(content, true, true);
+            &preprocessed_owned
+        }
+    };
+    let bytes = preprocessed.as_bytes();
     let len = bytes.len();
     let is_traits_rs = rel_path == REAL_CLOCK_TRAITS_REL_PATH;
 
     let mut i = 0usize;
     let mut line_num = 1usize;
-    let mut block_comment_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
-
-    let mut pending_cfg_test = false;
-    let mut in_cfg_test_until_depth: Option<usize> = None;
 
     let mut pending_real_clock_impl = false;
     let mut in_real_clock_impl_until_depth: Option<usize> = None;
@@ -338,214 +2295,10 @@ fn scan_rust_source_for_instant_now(
     let mut pending_monotonic_now = false;
     let mut in_monotonic_now_until_depth: Option<usize> = None;
 
+    let mut pending_instant_impl_brace: Option<usize> = None;
+    let mut in_instant_impl_until_depth: Option<usize> = None;
+
     while i < len {
-        // Inside block comment
-        if block_comment_depth > 0 {
-            if bytes[i] == b'\n' {
-                line_num += 1;
-                i += 1;
-            } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment_depth += 1;
-                i += 2;
-            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Line comment
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Start of block comment
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment_depth = 1;
-            i += 2;
-            continue;
-        }
-
-        // Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
-        if let Some((after_raw, newlines)) = try_skip_raw_string(bytes, i) {
-            line_num += newlines;
-            i = after_raw;
-            continue;
-        }
-
-        // Standard / byte / C string literals: "...", b"...", c"..."
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                    if i < len {
-                        if bytes[i] == b'\n' {
-                            line_num += 1;
-                        }
-                        i += 1;
-                    }
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    if bytes[i] == b'\n' {
-                        line_num += 1;
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // Character literals (distinguished from lifetimes like 'a or 'static)
-        if bytes[i] == b'\'' {
-            if i + 1 < len && bytes[i + 1] == b'\\' {
-                // Consume opening `'` and the escape sequence (`\`, `'`, `n`, `xNN`, `u{...}`, etc.)
-                i += 2;
-                if i < len {
-                    i += 1; // consume escaped char itself (e.g. `\` in `'\\'` or `'` in `'\''`)
-                }
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
-                    i += 1;
-                }
-                continue;
-            } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
-                let end_quote = i + 1 + ch.len_utf8();
-                if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
-                    i = end_quote + 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Outer attributes #[...]
-        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-            let attr_start = i + 2;
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                // Raw string literals inside attributes: r#"..."#
-                if bytes[i] == b'r' {
-                    let mut j = i + 1;
-                    let mut hashes = 0usize;
-                    while j < len && bytes[j] == b'#' {
-                        hashes += 1;
-                        j += 1;
-                    }
-                    if j < len && bytes[j] == b'"' {
-                        i = j + 1;
-                        while i < len {
-                            if bytes[i] == b'\n' {
-                                line_num += 1;
-                            }
-                            if bytes[i] == b'"' {
-                                let mut k = i + 1;
-                                let mut closing = 0usize;
-                                while closing < hashes && k < len && bytes[k] == b'#' {
-                                    closing += 1;
-                                    k += 1;
-                                }
-                                if closing == hashes {
-                                    i = k;
-                                    break;
-                                }
-                            }
-                            i += 1;
-                        }
-                        continue;
-                    }
-                }
-                match bytes[i] {
-                    b'\n' => {
-                        line_num += 1;
-                        i += 1;
-                    }
-                    b'[' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b']' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    b'\'' => {
-                        if i + 1 < len && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            if i < len {
-                                if bytes[i] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i += 1;
-                            }
-                            while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                                i += 1;
-                            }
-                            if i < len && bytes[i] == b'\'' {
-                                i += 1;
-                            }
-                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next())
-                        {
-                            let end_quote = i + 1 + ch.len_utf8();
-                            if ch != '\''
-                                && ch != '\n'
-                                && end_quote < len
-                                && bytes[end_quote] == b'\''
-                            {
-                                i = end_quote + 1;
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    b'"' => {
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'\\' {
-                                if i + 1 < len && bytes[i + 1] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i = (i + 2).min(len);
-                            } else if bytes[i] == b'"' {
-                                i += 1;
-                                break;
-                            } else {
-                                if bytes[i] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i += 1;
-                            }
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            let attr_end = i.saturating_sub(1);
-            if attr_end >= attr_start {
-                if let Ok(attr_body) = std::str::from_utf8(&bytes[attr_start..attr_end]) {
-                    if in_cfg_test_until_depth.is_none() && is_cfg_test_attribute(attr_body) {
-                        pending_cfg_test = true;
-                    }
-                }
-            }
-            continue;
-        }
-
         match bytes[i] {
             b'\n' => {
                 line_num += 1;
@@ -568,30 +2321,31 @@ fn scan_rust_source_for_instant_now(
                 i += 1;
             }
             b'{' => {
-                if pending_cfg_test {
-                    in_cfg_test_until_depth = Some(brace_depth);
-                    pending_cfg_test = false;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    if pending_real_clock_impl {
+                        in_real_clock_impl_until_depth = Some(brace_depth);
+                        pending_real_clock_impl = false;
+                    }
+                    if pending_real_clock_inherent {
+                        in_real_clock_inherent_until_depth = Some(brace_depth);
+                        pending_real_clock_inherent = false;
+                    }
+                    if pending_monotonic_now {
+                        in_monotonic_now_until_depth = Some(brace_depth);
+                        pending_monotonic_now = false;
+                    }
                 }
-                if pending_real_clock_impl {
-                    in_real_clock_impl_until_depth = Some(brace_depth);
-                    pending_real_clock_impl = false;
-                }
-                if pending_real_clock_inherent {
-                    in_real_clock_inherent_until_depth = Some(brace_depth);
-                    pending_real_clock_inherent = false;
-                }
-                if pending_monotonic_now {
-                    in_monotonic_now_until_depth = Some(brace_depth);
-                    pending_monotonic_now = false;
+                if pending_instant_impl_brace == Some(i) {
+                    if in_instant_impl_until_depth.is_none() {
+                        in_instant_impl_until_depth = Some(brace_depth);
+                    }
+                    pending_instant_impl_brace = None;
                 }
                 brace_depth += 1;
                 i += 1;
             }
             b'}' => {
                 brace_depth = brace_depth.saturating_sub(1);
-                if in_cfg_test_until_depth == Some(brace_depth) {
-                    in_cfg_test_until_depth = None;
-                }
                 if in_real_clock_impl_until_depth == Some(brace_depth) {
                     in_real_clock_impl_until_depth = None;
                 }
@@ -601,11 +2355,13 @@ fn scan_rust_source_for_instant_now(
                 if in_monotonic_now_until_depth == Some(brace_depth) {
                     in_monotonic_now_until_depth = None;
                 }
+                if in_instant_impl_until_depth == Some(brace_depth) {
+                    in_instant_impl_until_depth = None;
+                }
                 i += 1;
             }
             b';' => {
                 if paren_depth == 0 && bracket_depth == 0 {
-                    pending_cfg_test = false;
                     pending_monotonic_now = false;
                     pending_real_clock_impl = false;
                     pending_real_clock_inherent = false;
@@ -620,18 +2376,14 @@ fn scan_rust_source_for_instant_now(
                 };
                 i = end;
 
-                if in_cfg_test_until_depth.is_some() {
-                    continue;
-                }
-
                 if is_traits_rs {
                     if ident == "impl" {
-                        let p1 = skip_ws_and_comments(bytes, end);
+                        let p1 = skip_ws(bytes, end);
                         if let Some((first, e1)) = read_ident(bytes, p1) {
                             if first == "Clock" {
-                                let p2 = skip_ws_and_comments(bytes, e1);
+                                let p2 = skip_ws(bytes, e1);
                                 if let Some(("for", e2)) = read_ident(bytes, p2) {
-                                    let p3 = skip_ws_and_comments(bytes, e2);
+                                    let p3 = skip_ws(bytes, e2);
                                     if let Some(("RealClock", _)) = read_ident(bytes, p3) {
                                         pending_real_clock_impl = true;
                                     }
@@ -641,23 +2393,187 @@ fn scan_rust_source_for_instant_now(
                             }
                         }
                     } else if ident == "fn" && in_real_clock_inherent_until_depth.is_some() {
-                        let p1 = skip_ws_and_comments(bytes, end);
+                        let p1 = skip_ws(bytes, end);
                         if let Some(("monotonic_now", _)) = read_ident(bytes, p1) {
                             pending_monotonic_now = true;
                         }
                     }
                 }
 
-                if ident == "Instant" {
-                    let p1 = skip_ws_and_comments(bytes, end);
-                    if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
-                        let p2 = skip_ws_and_comments(bytes, p1 + 2);
-                        if let Some(("now", _)) = read_ident(bytes, p2) {
+                if ident == "impl" && pending_instant_impl_brace.is_none() {
+                    pending_instant_impl_brace =
+                        impl_header_targets_instant(bytes, end, instant_aliases);
+                }
+
+                if ident == "Instant"
+                    || instant_aliases.contains(ident)
+                    || (ident == "Self" && in_instant_impl_until_depth.is_some())
+                {
+                    let mut p1 = skip_ws(bytes, end);
+                    let mut is_qualified_path = false;
+                    loop {
+                        if p1 < len && (bytes[p1] == b')' || bytes[p1] == b'>') {
+                            p1 = skip_ws(bytes, p1 + 1);
+                            continue;
+                        }
+                        let generic_start = if p1 < len && (bytes[p1] == b'<' || bytes[p1] == b',')
+                        {
+                            Some((p1 + 1, false))
+                        } else if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
+                            let after_colons = skip_ws(bytes, p1 + 2);
+                            if after_colons < len && bytes[after_colons] == b'<' {
+                                Some((after_colons + 1, false))
+                            } else {
+                                None
+                            }
+                        } else if let Some(("as", after_as)) = read_ident(bytes, p1) {
+                            Some((after_as, true))
+                        } else {
+                            None
+                        };
+                        if let Some((g_start, is_as_clause)) = generic_start {
+                            let mut g = g_start;
+                            let mut g_angle = 1usize;
+                            let mut g_paren = 0usize;
+                            let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
+                            let mut closed = false;
+                            while g < len {
+                                if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
+                                    g += 2;
+                                    continue;
+                                }
+                                match bytes[g] {
+                                    b'(' => g_paren += 1,
+                                    b')' => {
+                                        if g_paren == 0 {
+                                            break;
+                                        }
+                                        g_paren -= 1;
+                                    }
+                                    b'[' => g_bracket += 1,
+                                    b']' => {
+                                        if g_bracket == 0 {
+                                            break;
+                                        }
+                                        g_bracket -= 1;
+                                    }
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle -= 1;
+                                        if g_angle == 0 {
+                                            p1 = skip_ws(bytes, g + 1);
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                g += 1;
+                            }
+                            if closed {
+                                if is_as_clause {
+                                    is_qualified_path = true;
+                                }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    while p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
+                        let mut p2 = skip_ws(bytes, p1 + 2);
+                        if p2 < len && bytes[p2] == b'<' {
+                            let mut g = p2 + 1;
+                            let mut g_angle = 1usize;
+                            let mut g_paren = 0usize;
+                            let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
+                            let mut closed = false;
+                            while g < len {
+                                if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
+                                    g += 2;
+                                    continue;
+                                }
+                                match bytes[g] {
+                                    b'(' => g_paren += 1,
+                                    b')' => {
+                                        if g_paren == 0 {
+                                            break;
+                                        }
+                                        g_paren -= 1;
+                                    }
+                                    b'[' => g_bracket += 1,
+                                    b']' => {
+                                        if g_bracket == 0 {
+                                            break;
+                                        }
+                                        g_bracket -= 1;
+                                    }
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle -= 1;
+                                        if g_angle == 0 {
+                                            p1 = skip_ws(bytes, g + 1);
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                g += 1;
+                            }
+                            if closed && is_qualified_path {
+                                continue;
+                            }
+                            break;
+                        }
+                        if p2 + 1 < len && bytes[p2] == b'r' && bytes[p2 + 1] == b'#' {
+                            p2 += 2;
+                        }
+                        let Some((method, method_end)) = read_ident(bytes, p2) else {
+                            break;
+                        };
+                        if method == "now" || method == "elapsed" {
+                            let method_line =
+                                line_num + bytes[end..p2].iter().filter(|&&b| b == b'\n').count();
                             let allowed = in_real_clock_impl_until_depth.is_some()
                                 || in_monotonic_now_until_depth.is_some()
-                                || has_clock_hygiene_marker(&lines, line_num);
+                                || comment_stripped.as_deref().is_some_and(|stripped| {
+                                    let raw_lines =
+                                        lines.get_or_insert_with(|| content.lines().collect());
+                                    let s_lines = comment_stripped_lines
+                                        .get_or_insert_with(|| stripped.lines().collect());
+                                    has_clock_hygiene_marker(
+                                        raw_lines,
+                                        s_lines,
+                                        line_num,
+                                        method_line,
+                                    )
+                                });
                             if !allowed {
-                                let snippet = lines
+                                let lines_ref =
+                                    lines.get_or_insert_with(|| content.lines().collect());
+                                let snippet = lines_ref
                                     .get(line_num.saturating_sub(1))
                                     .map(|l| l.trim().to_string())
                                     .unwrap_or_default();
@@ -667,23 +2583,150 @@ fn scan_rust_source_for_instant_now(
                                     snippet,
                                 });
                             }
+                            line_num += bytes[end..method_end]
+                                .iter()
+                                .filter(|&&b| b == b'\n')
+                                .count();
+                            for &ch in &bytes[end..method_end] {
+                                match ch {
+                                    b'(' => paren_depth += 1,
+                                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                                    b'[' => bracket_depth += 1,
+                                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                    _ => {}
+                                }
+                            }
+                            i = method_end;
+                            break;
+                        }
+                        if !is_qualified_path
+                            && !(ident == "Self" && in_instant_impl_until_depth.is_some())
+                        {
+                            break;
+                        }
+                        p1 = skip_ws(bytes, method_end);
+                        if p1 < len && bytes[p1] == b'<' {
+                            let mut g = p1 + 1;
+                            let mut g_angle = 1usize;
+                            let mut g_paren = 0usize;
+                            let mut g_bracket = 0usize;
+                            let mut g_brace = 0usize;
+                            let mut closed = false;
+                            while g < len {
+                                if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
+                                    g += 2;
+                                    continue;
+                                }
+                                match bytes[g] {
+                                    b'(' => g_paren += 1,
+                                    b')' => {
+                                        if g_paren == 0 {
+                                            break;
+                                        }
+                                        g_paren -= 1;
+                                    }
+                                    b'[' => g_bracket += 1,
+                                    b']' => {
+                                        if g_bracket == 0 {
+                                            break;
+                                        }
+                                        g_bracket -= 1;
+                                    }
+                                    b'{' => g_brace += 1,
+                                    b'}' => {
+                                        if g_brace == 0 {
+                                            break;
+                                        }
+                                        g_brace -= 1;
+                                    }
+                                    b';' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle += 1
+                                    }
+                                    b'>' if g_paren == 0 && g_bracket == 0 && g_brace == 0 => {
+                                        g_angle -= 1;
+                                        if g_angle == 0 {
+                                            p1 = skip_ws(bytes, g + 1);
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                g += 1;
+                            }
+                            if !closed {
+                                break;
+                            }
                         }
                     }
                 } else if ident == "elapsed" {
-                    // Check for `.elapsed()` method call (preceded by `.` and followed by `(`)
+                    // Check for `.elapsed()` or `.r#elapsed()` method call (preceded by `.` and followed by `(`)
                     let mut prev = start;
+                    if prev >= 2 && bytes[prev - 2] == b'r' && bytes[prev - 1] == b'#' {
+                        prev -= 2;
+                    }
                     while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
                         prev -= 1;
                     }
                     let preceded_by_dot = prev > 0 && bytes[prev - 1] == b'.';
-                    let p_after = skip_ws_and_comments(bytes, end);
+                    let mut p_after = skip_ws(bytes, end);
+                    if p_after + 1 < len && bytes[p_after] == b':' && bytes[p_after + 1] == b':' {
+                        let after_colons = skip_ws(bytes, p_after + 2);
+                        if after_colons < len && bytes[after_colons] == b'<' {
+                            let mut g = after_colons + 1;
+                            let mut g_angle = 1usize;
+                            let mut g_paren = 0usize;
+                            let mut g_bracket = 0usize;
+                            while g < len {
+                                if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
+                                    g += 2;
+                                    continue;
+                                }
+                                match bytes[g] {
+                                    b'(' => g_paren += 1,
+                                    b')' => {
+                                        if g_paren == 0 {
+                                            break;
+                                        }
+                                        g_paren -= 1;
+                                    }
+                                    b'[' => g_bracket += 1,
+                                    b']' => {
+                                        if g_bracket == 0 {
+                                            break;
+                                        }
+                                        g_bracket -= 1;
+                                    }
+                                    b';' | b'{' | b'}' if g_paren == 0 && g_bracket == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 => g_angle += 1,
+                                    b'>' if g_paren == 0 && g_bracket == 0 => {
+                                        g_angle -= 1;
+                                        if g_angle == 0 {
+                                            p_after = skip_ws(bytes, g + 1);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                g += 1;
+                            }
+                        }
+                    }
                     let followed_by_paren = p_after < len && bytes[p_after] == b'(';
                     if preceded_by_dot && followed_by_paren {
                         let allowed = in_real_clock_impl_until_depth.is_some()
                             || in_monotonic_now_until_depth.is_some()
-                            || has_clock_hygiene_marker(&lines, line_num);
+                            || comment_stripped.as_deref().is_some_and(|stripped| {
+                                let raw_lines =
+                                    lines.get_or_insert_with(|| content.lines().collect());
+                                let s_lines = comment_stripped_lines
+                                    .get_or_insert_with(|| stripped.lines().collect());
+                                has_clock_hygiene_marker(raw_lines, s_lines, line_num, line_num)
+                            });
                         if !allowed {
-                            let snippet = lines
+                            let lines_ref = lines.get_or_insert_with(|| content.lines().collect());
+                            let snippet = lines_ref
                                 .get(line_num.saturating_sub(1))
                                 .map(|l| l.trim().to_string())
                                 .unwrap_or_default();
@@ -703,62 +2746,554 @@ fn scan_rust_source_for_instant_now(
     }
 }
 
-fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+fn extract_toml_array_strings(segment: &str, out: &mut Vec<String>) -> bool {
+    let bytes = segment.as_bytes();
     let len = bytes.len();
-    let mut i = start;
-    if i >= len {
-        return None;
-    }
-    if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
-        i += 2;
-    } else if bytes[i] == b'r' {
-        i += 1;
-    } else {
-        return None;
-    }
-    // Must not be part of a longer identifier (ASCII or Unicode XID) before `start`
-    if start > 0
-        && std::str::from_utf8(&bytes[..start])
-            .ok()
-            .is_some_and(|prefix| prev_char_is_ident_continue(prefix, prefix.len()))
-    {
-        return None;
-    }
-    let mut hashes = 0usize;
-    while i < len && bytes[i] == b'#' {
-        hashes += 1;
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1; // skip opening quote
-    let mut newlines = 0usize;
+    let mut i = 0usize;
     while i < len {
-        if bytes[i] == b'\n' {
-            newlines += 1;
-            i += 1;
-        } else if bytes[i] == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
-                matched += 1;
+        match bytes[i] {
+            b']' => return true,
+            b'"' => {
+                i += 1;
+                let mut val = String::new();
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        match bytes[i + 1] {
+                            b'"' => {
+                                val.push('"');
+                                i += 2;
+                            }
+                            b'\\' => {
+                                val.push('\\');
+                                i += 2;
+                            }
+                            _ => {
+                                let ch = segment[i + 1..].chars().next().unwrap_or(' ');
+                                val.push(ch);
+                                i += 1 + ch.len_utf8();
+                            }
+                        }
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = segment[i..].chars().next().unwrap_or(' ');
+                        val.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !val.is_empty() {
+                    out.push(val);
+                }
             }
-            if matched == hashes {
-                return Some((i + 1 + hashes, newlines));
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                let val = &segment[start..i];
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
             }
-            i += 1;
-        } else {
-            i += 1;
+            _ => i += 1,
         }
     }
-    Some((len, newlines))
+    false
 }
 
-/// Parses root `Cargo.lock` and verifies that zero forbidden simulation crates
+fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
+    let mut section: Vec<String> = Vec::new();
+    let mut in_array = false;
+    let mut values = Vec::new();
+    for (_, stmt) in decode_toml_statements(content) {
+        if !in_array && stmt.starts_with('[') && stmt.ends_with(']') {
+            if stmt.starts_with("[[") && stmt.ends_with("]]") {
+                section = vec!["[[".to_string()];
+            } else {
+                section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            }
+            continue;
+        }
+        if !in_array {
+            let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
+                continue;
+            };
+            let lhs_segs = split_toml_key_segments(lhs);
+            let is_target_key = (section.len() == 1
+                && section[0] == "workspace"
+                && lhs_segs.len() == 1
+                && lhs_segs[0] == key)
+                || (section.is_empty()
+                    && lhs_segs.len() == 2
+                    && lhs_segs[0] == "workspace"
+                    && lhs_segs[1] == key);
+            if is_target_key {
+                if let Some(after_bracket) = rhs.trim_start().strip_prefix('[') {
+                    if !extract_toml_array_strings(after_bracket, &mut values) {
+                        in_array = true;
+                    }
+                }
+            } else if section.is_empty() && lhs_segs.len() == 1 && lhs_segs[0] == "workspace" {
+                if let Some(body) = rhs
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    for entry in split_toml_inline_commas(body) {
+                        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let e_segs = split_toml_key_segments(ek);
+                            if e_segs.len() == 1 && e_segs[0] == key {
+                                if let Some(after_bracket) = ev.trim_start().strip_prefix('[') {
+                                    extract_toml_array_strings(after_bracket, &mut values);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if extract_toml_array_strings(&stmt, &mut values) {
+            in_array = false;
+        }
+    }
+    values
+}
+
+fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
+    parse_workspace_array_from_toml(content, "members")
+}
+
+fn parse_workspace_exclude_from_toml(content: &str) -> Vec<String> {
+    parse_workspace_array_from_toml(content, "exclude")
+}
+
+pub(crate) fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(crate) fn check_dir_not_symlink(p: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("symlink is forbidden: {}", p.display()))
+        }
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
+    }
+}
+
+pub(crate) fn check_file_not_symlink(p: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("symlink is forbidden: {}", p.display()))
+        }
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
+    }
+}
+
+pub(crate) fn check_path_no_symlinks(
+    repo_root: &Path,
+    rel: &str,
+) -> Result<Option<fs::Metadata>, String> {
+    let mut cur = repo_root.to_path_buf();
+    let components: Vec<_> = Path::new(rel).components().collect();
+    if components.is_empty() {
+        return Ok(None);
+    }
+    let last_idx = components.len() - 1;
+    for (idx, comp) in components.into_iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("symlink is forbidden: {}", cur.display()));
+            }
+            Ok(meta) if idx == last_idx => return Ok(Some(meta)),
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "symlink_metadata failed for {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn expand_workspace_member_pattern(
+    base: &Path,
+    segments: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut collapsed: Vec<&str> = Vec::with_capacity(segments.len());
+    for &seg in segments {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == "**" && collapsed.last().copied() == Some("**") {
+            continue;
+        }
+        collapsed.push(seg);
+    }
+    expand_workspace_member_pattern_inner(base, &collapsed, 0, out)
+}
+
+fn expand_workspace_member_pattern_inner(
+    base: &Path,
+    segments: &[&str],
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            base.display()
+        ));
+    }
+    if segments.is_empty() {
+        if check_dir_not_symlink(base)? {
+            let manifest = base.join("Cargo.toml");
+            if check_file_not_symlink(&manifest)? {
+                out.push(base.to_path_buf());
+            }
+        }
+        return Ok(());
+    }
+    let seg = segments[0];
+    let rest = &segments[1..];
+    if seg == "**" {
+        expand_workspace_member_pattern_inner(base, rest, depth, out)?;
+        let entries = match fs::read_dir(base) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
+            let p = entry.path();
+            if matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("target" | ".git")
+            ) {
+                continue;
+            }
+            if check_dir_not_symlink(&p)? {
+                subdirs.push(p);
+            }
+        }
+        subdirs.sort();
+        for subdir in subdirs {
+            expand_workspace_member_pattern_inner(&subdir, segments, depth + 1, out)?;
+        }
+    } else if seg.contains('*') || seg.contains('?') {
+        let entries = match fs::read_dir(base) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                name != "target" && name != ".git" && glob_segment_matches(seg, name)
+            }) && check_dir_not_symlink(&p)?
+            {
+                subdirs.push(p);
+            }
+        }
+        subdirs.sort();
+        for subdir in subdirs {
+            expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, out)?;
+        }
+    } else {
+        if seg == ".git" {
+            return Ok(());
+        }
+        let next = base.join(seg);
+        if check_dir_not_symlink(&next)? {
+            expand_workspace_member_pattern_inner(&next, rest, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_tools_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_tools_manifest_dirs_inner(dir, dir, 0, out)
+}
+
+fn collect_tools_manifest_dirs_inner(
+    tools_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed reading entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink is forbidden: {}", path.display()));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str());
+        if name == Some(".git")
+            || (name == Some("target") && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+        {
+            continue;
+        }
+        let manifest = path.join("Cargo.toml");
+        if check_file_not_symlink(&manifest)? {
+            out.push(path.clone());
+        }
+        collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+fn split_toml_inline_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            }
+            b',' if brace == 0 && bracket == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < len {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+/// Discovers all `[package] name = "..."` (and dotted `package.name = "..."` / inline `package = { name = "..." }`)
+/// values from `tools/` workspace members (parsed from `tools/Cargo.toml` `[workspace] members`, supporting nested
+/// paths and globs) as well as all recursively walked `tools/**/Cargo.toml` directories.
+pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
+    let tools_dir = repo_root.join("tools");
+    if !check_dir_not_symlink(&tools_dir)? {
+        return Ok(Vec::new());
+    }
+    let mut dirs = Vec::new();
+    collect_tools_manifest_dirs(&tools_dir, &mut dirs)?;
+    let tools_manifest = tools_dir.join("Cargo.toml");
+    match fs::symlink_metadata(&tools_manifest) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "symlink is forbidden: {}",
+                tools_manifest.display()
+            ));
+        }
+        Ok(m) if m.is_file() => {
+            let ws_content = crate::read_regular_to_string_nofollow(&tools_manifest)
+                .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
+            for member in parse_workspace_members_from_toml(&ws_content) {
+                let normalized = member.replace('\\', "/");
+                if Path::new(&normalized).components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                }) {
+                    return Err(format!(
+                        "invalid workspace member path `{member}` in {}: parent/root path components are forbidden",
+                        tools_manifest.display()
+                    ));
+                }
+                let segments: Vec<&str> = normalized.split('/').collect();
+                expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs)?;
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "symlink_metadata failed for {}: {e}",
+                tools_manifest.display()
+            ));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    let mut names = Vec::new();
+    for dir in dirs {
+        let manifest_path = dir.join("Cargo.toml");
+        let content = crate::read_regular_to_string_nofollow(&manifest_path)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+        let mut section: Vec<String> = Vec::new();
+        for_each_toml_statement(&content, |_, stmt| {
+            if stmt.starts_with('[') && stmt.ends_with(']') {
+                if stmt.starts_with("[[") && stmt.ends_with("]]") {
+                    section = vec!["[[".to_string()];
+                } else {
+                    section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                }
+                return true;
+            }
+            let pkg_name = if section.len() == 1 && section[0] == "package" {
+                parse_toml_string_field(stmt, "name")
+            } else if section.is_empty() {
+                if let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') {
+                    let segs = split_toml_key_segments(lhs);
+                    if segs.len() == 2 && segs[0] == "package" && segs[1] == "name" {
+                        parse_toml_string_field(&format!("name = {}", rhs.trim()), "name")
+                    } else if segs.len() == 1 && segs[0] == "package" {
+                        rhs.trim()
+                            .strip_prefix('{')
+                            .and_then(|s| s.strip_suffix('}'))
+                            .and_then(|body| {
+                                split_toml_inline_commas(body)
+                                    .into_iter()
+                                    .find_map(|entry| parse_toml_string_field(entry.trim(), "name"))
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(pkg_name) = pkg_name {
+                if !pkg_name.is_empty() {
+                    names.push(pkg_name);
+                }
+                return false;
+            }
+            true
+        });
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Parses root `Cargo.lock` and verifies that zero forbidden simulation/stand crates
+/// (static [`FORBIDDEN_SIM_CRATES`] plus dynamically discovered `tools/*/Cargo.toml` packages)
 /// are present in the production lockfile.
 pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
+    let mut forbidden: std::collections::BTreeSet<String> = FORBIDDEN_SIM_CRATES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    match discover_tools_package_names(repo_root) {
+        Ok(dynamic) => forbidden.extend(dynamic),
+        Err(err) => {
+            return SimDepsLockReport {
+                rule: "NO_SIM_DEPS_IN_PROD_LOCK",
+                passed: false,
+                packages_scanned: 0,
+                violations: Vec::new(),
+                error: Some(err),
+            };
+        }
+    }
+
     let lock_path = repo_root.join("Cargo.lock");
-    let content = match fs::read_to_string(&lock_path) {
+    if let Err(err) = check_file_not_symlink(&lock_path) {
+        return SimDepsLockReport {
+            rule: "NO_SIM_DEPS_IN_PROD_LOCK",
+            passed: false,
+            packages_scanned: 0,
+            violations: Vec::new(),
+            error: Some(err),
+        };
+    }
+    let content = match crate::read_regular_to_string_nofollow(&lock_path) {
         Ok(c) => c,
         Err(err) => {
             return SimDepsLockReport {
@@ -770,11 +3305,23 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
             };
         }
     };
-    check_no_sim_deps_in_lock_content(&content)
+    check_no_sim_deps_in_lock_content_with_forbidden(&content, &forbidden)
 }
 
-/// Parses raw `Cargo.lock` content for [`FORBIDDEN_SIM_CRATES`].
+/// Parses raw `Cargo.lock` content for [`FORBIDDEN_SIM_CRATES`] using `decode_toml_statements`
+/// scoped strictly to `[[package]]` tables.
 pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockReport {
+    let forbidden: std::collections::BTreeSet<String> = FORBIDDEN_SIM_CRATES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    check_no_sim_deps_in_lock_content_with_forbidden(lock_content, &forbidden)
+}
+
+fn check_no_sim_deps_in_lock_content_with_forbidden(
+    lock_content: &str,
+    forbidden: &std::collections::BTreeSet<String>,
+) -> SimDepsLockReport {
     let mut packages_scanned = 0usize;
     let mut violations = Vec::new();
     let mut in_package = false;
@@ -788,7 +3335,7 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         if let Some(pkg_name) = name.take() {
             *scanned += 1;
             let pkg_ver = version.take().unwrap_or_default();
-            if FORBIDDEN_SIM_CRATES.contains(&pkg_name.as_str()) {
+            if forbidden.contains(&pkg_name) {
                 violations.push(SimDepViolation {
                     crate_name: pkg_name,
                     version: pkg_ver,
@@ -799,19 +3346,19 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         }
     };
 
-    for raw in lock_content.lines() {
-        let line = raw.trim();
-        if line == "[[package]]" {
+    for_each_toml_statement(lock_content, |_, stmt| {
+        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            let segs = split_toml_key_segments(inner);
             flush_pkg(
                 &mut current_name,
                 &mut current_version,
                 &mut packages_scanned,
                 &mut violations,
             );
-            in_package = true;
-            continue;
+            in_package = segs.len() == 1 && segs[0] == "package";
+            return true;
         }
-        if line.starts_with('[') && line.ends_with(']') {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
             flush_pkg(
                 &mut current_name,
                 &mut current_version,
@@ -819,17 +3366,18 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
                 &mut violations,
             );
             in_package = false;
-            continue;
+            return true;
         }
         if !in_package {
-            continue;
+            return true;
         }
-        if let Some(v) = parse_toml_string_field(line, "name") {
+        if let Some(v) = parse_toml_string_field(stmt, "name") {
             current_name = Some(v);
-        } else if let Some(v) = parse_toml_string_field(line, "version") {
+        } else if let Some(v) = parse_toml_string_field(stmt, "version") {
             current_version = Some(v);
         }
-    }
+        true
+    });
     flush_pkg(
         &mut current_name,
         &mut current_version,
@@ -852,13 +3400,53 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
     }
 }
 
-fn parse_toml_string_field(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?;
+pub(crate) fn parse_toml_string_field(stmt: &str, key: &str) -> Option<String> {
+    let rest = stmt
+        .strip_prefix(key)
+        .or_else(|| stmt.strip_prefix('"')?.strip_prefix(key)?.strip_prefix('"'))
+        .or_else(|| {
+            stmt.strip_prefix('\'')?
+                .strip_prefix(key)?
+                .strip_prefix('\'')
+        })?;
     let rest = rest.trim_start().strip_prefix('=')?;
     let val = rest.trim();
-    val.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .map(ToString::to_string)
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if !inner.contains('\\') {
+            return Some(inner.to_string());
+        }
+        let mut out = String::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    _ => {
+                        let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+            } else {
+                let ch = inner[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Some(out)
+    } else {
+        val.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(ToString::to_string)
+    }
 }
 
 /// Validates `specs/perf-baseline-v1.0.json` schema and core repository invariants.
@@ -866,7 +3454,7 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     let mut errors = Vec::new();
     let spec_path = repo_root.join(PERF_BASELINE_SPEC_REL_PATH);
 
-    // 1. Workspace crate count invariant (>= 10 workspace crates)
+    // 1. Workspace crate count invariant
     let workspace_crates = match count_workspace_crates(&repo_root.join("Cargo.toml")) {
         Ok(count) => {
             if count < MIN_WORKSPACE_CRATES {
@@ -882,38 +3470,102 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
         }
     };
 
-    // 2. kernel/uwcc-rs presence invariant
-    let kernel_dir = repo_root.join("kernel/uwcc-rs");
-    let kernel_uwcc_rs_present = kernel_dir.is_dir();
-    if !kernel_uwcc_rs_present {
-        errors.push(format!(
-            "Missing required kernel directory: {}",
-            kernel_dir.display()
-        ));
+    // 1b. Count actual versioned manifests present in repo_root
+    let mut versioned_manifests = 0usize;
+    for rel in VERSIONED_MANIFEST_REL_PATHS {
+        match check_path_no_symlinks(repo_root, rel) {
+            Ok(Some(meta)) if meta.is_file() => versioned_manifests += 1,
+            Ok(_) => {}
+            Err(err) => errors.push(err),
+        }
     }
 
-    // 3. specs/perf-baseline-v1.0.json presence & schema validity
-    let spec_valid = match fs::read_to_string(&spec_path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(json) => {
-                let mut schema_errors = validate_perf_baseline_schema(&json);
-                let ok = schema_errors.is_empty();
-                errors.append(&mut schema_errors);
-                ok
-            }
-            Err(err) => {
-                errors.push(format!(
-                    "Invalid JSON in {}: {err}",
-                    PERF_BASELINE_SPEC_REL_PATH
-                ));
-                false
-            }
-        },
-        Err(err) => {
+    // 2. kernel/uwcc-rs presence invariant
+    let kernel_dir = repo_root.join("kernel/uwcc-rs");
+    let kernel_uwcc_rs_present = match check_path_no_symlinks(repo_root, "kernel/uwcc-rs") {
+        Ok(Some(meta)) if meta.is_dir() => true,
+        Ok(_) => {
             errors.push(format!(
-                "Missing or unreadable {}: {err}",
+                "Missing required kernel directory: {}",
+                kernel_dir.display()
+            ));
+            false
+        }
+        Err(err) => {
+            errors.push(err);
+            false
+        }
+    };
+
+    // 3. specs/perf-baseline-v1.0.json presence, schema validity, and strict count parity (F-54)
+    let spec_valid = match check_path_no_symlinks(repo_root, PERF_BASELINE_SPEC_REL_PATH) {
+        Ok(Some(meta)) if meta.is_file() => {
+            match crate::read_regular_to_string_nofollow(&spec_path) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(json) => {
+                        let mut schema_errors = validate_perf_baseline_schema(&json);
+                        if let Some(counts) =
+                            json.get("workspace_counts").and_then(Value::as_object)
+                        {
+                            if let Some(spec_crates) =
+                                counts.get("workspace_crates").and_then(Value::as_u64)
+                            {
+                                if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
+                                    schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.workspace_crates` ({spec_crates}) != actual workspace crates ({workspace_crates})"
+                                ));
+                                }
+                            }
+                            if let Some(spec_manifests) =
+                                counts.get("versioned_manifests").and_then(Value::as_u64)
+                            {
+                                if spec_manifests != versioned_manifests as u64 {
+                                    schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.versioned_manifests` ({spec_manifests}) != actual versioned manifests ({versioned_manifests})"
+                                ));
+                                }
+                            }
+                            if let Some(crates_table) =
+                                counts.get("crates").and_then(Value::as_object)
+                            {
+                                if workspace_crates > 0 && crates_table.len() != workspace_crates {
+                                    schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.crates` has {} entries, expected {workspace_crates}",
+                                    crates_table.len()
+                                ));
+                                }
+                            }
+                        }
+                        let ok = schema_errors.is_empty();
+                        errors.append(&mut schema_errors);
+                        ok
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "Invalid JSON in {}: {err}",
+                            PERF_BASELINE_SPEC_REL_PATH
+                        ));
+                        false
+                    }
+                },
+                Err(err) => {
+                    errors.push(format!(
+                        "Missing or unreadable {}: {err}",
+                        PERF_BASELINE_SPEC_REL_PATH
+                    ));
+                    false
+                }
+            }
+        }
+        Ok(_) => {
+            errors.push(format!(
+                "Missing or unreadable {}: not a regular file",
                 PERF_BASELINE_SPEC_REL_PATH
             ));
+            false
+        }
+        Err(err) => {
+            errors.push(format!("{PERF_BASELINE_SPEC_REL_PATH}: {err}"));
             false
         }
     };
@@ -922,6 +3574,7 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
         passed: errors.is_empty(),
         spec_path: PERF_BASELINE_SPEC_REL_PATH.to_string(),
         workspace_crates,
+        versioned_manifests,
         kernel_uwcc_rs_present,
         spec_valid,
         errors,
@@ -929,68 +3582,85 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 }
 
 fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
-    let raw = fs::read_to_string(cargo_toml_path)
+    if !check_file_not_symlink(cargo_toml_path)? {
+        return Err(format!(
+            "Failed reading {}: file missing",
+            cargo_toml_path.display()
+        ));
+    }
+    let raw = crate::read_regular_to_string_nofollow(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members = Vec::new();
-
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+    let ws_root = cargo_toml_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut dirs = Vec::new();
+    for member in parse_workspace_members_from_toml(&raw) {
+        let normalized = member.replace('\\', "/");
+        if Path::new(&normalized).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "invalid workspace member path `{member}` in {}: parent/root path components are forbidden",
+                cargo_toml_path.display()
+            ));
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_workspace = line == "[workspace]";
-            in_members = false;
-            continue;
-        }
-        if !in_workspace {
-            continue;
-        }
-        if !in_members {
-            if let Some(rest) = line.strip_prefix("members") {
-                if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
-                    let after_eq = after_eq.trim();
-                    if let Some(after_bracket) = after_eq.strip_prefix('[') {
-                        in_members = true;
-                        collect_quoted_strings(after_bracket, &mut members);
-                        if after_bracket.contains(']') {
-                            in_members = false;
-                        }
-                    }
-                }
-            }
-        } else {
-            collect_quoted_strings(line, &mut members);
-            if line.contains(']') {
-                in_members = false;
-            }
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if !segments.is_empty() {
+            expand_workspace_member_pattern(ws_root, &segments, &mut dirs)?;
         }
     }
-
-    Ok(members.len())
-}
-
-fn collect_quoted_strings(segment: &str, out: &mut Vec<String>) {
-    let mut chars = segment.chars();
-    while let Some(c) = chars.next() {
-        if c == ']' {
-            break;
+    let mut excluded_dirs = Vec::new();
+    for excl in parse_workspace_exclude_from_toml(&raw) {
+        let normalized = excl.replace('\\', "/");
+        if Path::new(&normalized).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "invalid workspace exclude path `{excl}` in {}: parent/root path components are forbidden",
+                cargo_toml_path.display()
+            ));
         }
-        if c == '"' {
-            let mut val = String::new();
-            for ch in chars.by_ref() {
-                if ch == '"' {
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        if segments
+            .iter()
+            .any(|s| *s == "**" || s.contains('*') || s.contains('?'))
+        {
+            expand_workspace_member_pattern(ws_root, &segments, &mut excluded_dirs)?;
+        } else {
+            let mut target = ws_root.to_path_buf();
+            let mut all_dirs_exist = true;
+            for seg in segments {
+                target.push(seg);
+                if !check_dir_not_symlink(&target)? {
+                    all_dirs_exist = false;
                     break;
                 }
-                val.push(ch);
             }
-            if !val.is_empty() {
-                out.push(val);
+            if all_dirs_exist {
+                excluded_dirs.push(target);
             }
         }
     }
+    let canonicalize_dir = |p: PathBuf| -> PathBuf { fs::canonicalize(&p).unwrap_or(p) };
+    let excluded: Vec<PathBuf> = excluded_dirs.into_iter().map(canonicalize_dir).collect();
+    let mut canonical_dirs: Vec<PathBuf> = dirs
+        .into_iter()
+        .map(canonicalize_dir)
+        .filter(|d| !excluded.iter().any(|ex| d.starts_with(ex)))
+        .collect();
+    canonical_dirs.sort();
+    canonical_dirs.dedup();
+    Ok(canonical_dirs.len())
 }
 
 /// Validates all required fields of `specs/perf-baseline-v1.0.json`.
@@ -1111,13 +3781,93 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
     }
     match root.get("workspace_counts").and_then(Value::as_object) {
         Some(counts) if !counts.is_empty() => {
-            match counts.get("workspace_crates").and_then(Value::as_u64) {
-                Some(n) if (n as usize) >= MIN_WORKSPACE_CRATES => {}
+            let declared_workspace_crates = counts.get("workspace_crates").and_then(Value::as_u64);
+            match declared_workspace_crates {
+                Some(n) if n >= MIN_WORKSPACE_CRATES as u64 => {}
                 Some(n) => errors.push(format!(
                     "Invalid `workspace_counts.workspace_crates`: {n} < {MIN_WORKSPACE_CRATES}"
                 )),
                 None => errors
                     .push("Missing numeric field `workspace_counts.workspace_crates`".to_string()),
+            }
+            match counts.get("versioned_manifests").and_then(Value::as_u64) {
+                Some(n) if n >= 1 => {}
+                Some(n) => errors.push(format!(
+                    "Invalid `workspace_counts.versioned_manifests`: {n} < 1"
+                )),
+                None => errors.push(
+                    "Missing numeric field `workspace_counts.versioned_manifests`".to_string(),
+                ),
+            }
+            if let Some(crates_val) = counts.get("crates") {
+                match crates_val.as_object() {
+                    Some(crates_map) if !crates_map.is_empty() => {
+                        if let Some(declared_crates) = declared_workspace_crates {
+                            let actual_crates = crates_map.len() as u64;
+                            if actual_crates != declared_crates {
+                                errors.push(format!(
+                                    "Arithmetic mismatch in `workspace_counts.workspace_crates`: declared {declared_crates} != crates.len() {actual_crates}"
+                                ));
+                            }
+                        }
+                        let mut sum_rs_files = 0u64;
+                        let mut sum_loc = 0u64;
+                        let mut sum_tests = 0u64;
+                        let mut all_entries_valid = true;
+                        for (crate_name, entry) in crates_map {
+                            let Some(entry_obj) = entry.as_object() else {
+                                errors.push(format!(
+                                    "Invalid `workspace_counts.crates.{crate_name}`: expected object"
+                                ));
+                                all_entries_valid = false;
+                                continue;
+                            };
+                            for (field, acc) in [
+                                ("rs_files", &mut sum_rs_files),
+                                ("loc", &mut sum_loc),
+                                ("tests", &mut sum_tests),
+                            ] {
+                                match entry_obj.get(field).and_then(Value::as_u64) {
+                                    Some(v) => match acc.checked_add(v) {
+                                        Some(sum) => *acc = sum,
+                                        None => {
+                                            errors.push(format!(
+                                                "Numeric overflow accumulating `workspace_counts.crates.{crate_name}.{field}`"
+                                            ));
+                                            all_entries_valid = false;
+                                        }
+                                    },
+                                    None => {
+                                        errors.push(format!(
+                                            "Missing or invalid numeric field `workspace_counts.crates.{crate_name}.{field}`"
+                                        ));
+                                        all_entries_valid = false;
+                                    }
+                                }
+                            }
+                        }
+                        if all_entries_valid {
+                            for (total_key, crate_key, expected_sum) in [
+                                ("rust_source_files", "rs_files", sum_rs_files),
+                                ("rust_loc", "loc", sum_loc),
+                                ("rust_tests", "tests", sum_tests),
+                            ] {
+                                match counts.get(total_key).and_then(Value::as_u64) {
+                                    Some(declared) if declared == expected_sum => {}
+                                    Some(declared) => errors.push(format!(
+                                        "Arithmetic mismatch in `workspace_counts.{total_key}`: declared {declared} != sum(crates.*.{crate_key}) {expected_sum}"
+                                    )),
+                                    None => errors.push(format!(
+                                        "Missing numeric field `workspace_counts.{total_key}` required to reconcile `workspace_counts.crates`"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    _ => errors.push(
+                        "Invalid or empty object field `workspace_counts.crates`".to_string(),
+                    ),
+                }
             }
         }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
@@ -1172,12 +3922,73 @@ pub struct Phase2CheckReport {
     pub kernel_validation_bounds: Phase2GateReport,
 }
 
+struct PreloadedSafetyContractSrc {
+    rel: String,
+    content: String,
+    prod: String,
+    prod_masked: String,
+}
+
+fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyContractSrc>> {
+    match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+        Ok(Some(meta)) if meta.is_dir() => {}
+        _ => return None,
+    }
+    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+    let mut rs_files = Vec::new();
+    if collect_all_rs_files(&src_dir, None, &mut rs_files).is_err() || rs_files.is_empty() {
+        return None;
+    }
+    rs_files.sort();
+    let mut preloaded = Vec::with_capacity(rs_files.len());
+    for file in rs_files {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(content) = crate::read_regular_to_string_nofollow(&file) else {
+            return None;
+        };
+        let (prod, prod_masked) = preprocess_rust_source_pair(&content, true);
+        preloaded.push(PreloadedSafetyContractSrc {
+            rel,
+            content,
+            prod,
+            prod_masked,
+        });
+    }
+    Some(preloaded)
+}
+
 /// Runs all 4 fail-closed Phase 2 CI gates against `repo_root`.
 pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
-    let safety_contract_isolation = check_safety_contract_isolation(repo_root);
-    let safety_contract_citations = check_safety_contract_citations(repo_root);
-    let validation_gen_zero_diff = check_validation_gen_zero_diff(repo_root);
-    let kernel_validation_bounds = check_kernel_validation_bounds(repo_root);
+    let (
+        safety_contract_isolation,
+        safety_contract_citations,
+        validation_gen_zero_diff,
+        kernel_validation_bounds,
+    ) = std::thread::scope(|s| {
+        let gen_handle = s.spawn(|| check_validation_gen_zero_diff(repo_root));
+        let preloaded_contract_src = preload_safety_contract_src(repo_root);
+        let isolation = check_safety_contract_isolation_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let citations = check_safety_contract_citations_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let bounds = check_kernel_validation_bounds_with_preloaded(
+            repo_root,
+            preloaded_contract_src.as_deref(),
+        );
+        let gen = match gen_handle.join() {
+            Ok(report) => report,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (isolation, citations, gen, bounds)
+    });
     let passed = safety_contract_isolation.passed
         && safety_contract_citations.passed
         && validation_gen_zero_diff.passed
@@ -1191,14 +4002,32 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
     }
 }
 
-/// Collects all `.rs` files recursively under `dir` (skipping only `target/`).
-/// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
-/// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
-fn collect_all_rs_files(
+/// Collects all `.rs` files recursively under `dir`, rejecting symlinks and skipping only
+/// `skip_dir` when provided (including any `tests/` subdirectories so Phase 2 gates cannot
+/// be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`).
+pub(crate) fn collect_all_rs_files(
     dir: &Path,
     skip_dir: Option<&Path>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    collect_all_rs_files_inner(dir, skip_dir, 0, out)
+}
+
+fn collect_all_rs_files_inner(
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -1207,12 +4036,18 @@ fn collect_all_rs_files(
     }
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!("symlink is forbidden: {}", path.display()));
+        }
+        if ft.is_dir() {
             if skip_dir.is_some_and(|skip| path == skip) {
                 continue;
             }
-            collect_all_rs_files(&path, skip_dir, out)?;
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            collect_all_rs_files_inner(&path, skip_dir, depth + 1, out)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
     }
@@ -1268,24 +4103,25 @@ fn decode_toml_escape(s: &str, multiline: bool) -> (Option<char>, usize) {
     }
 }
 
-/// Decodes a TOML document into comment-free, escape-decoded logical statements with 1-based
-/// starting line numbers. Properly handles multi-line basic/literal strings, unicode escapes,
-/// and backslash line-ending trimming so no TOML syntax trick can hide forbidden dependencies.
-fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
+/// Streams comment-free, escape-decoded logical TOML statements with 1-based starting line
+/// numbers, reusing a single statement buffer. Returning `false` from `f` stops iteration early.
+fn for_each_toml_statement(content: &str, mut f: impl FnMut(usize, &str) -> bool) {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line_no = 1usize;
     let mut cur = String::new();
     let mut cur_start_line = 1usize;
-    let mut out = Vec::new();
 
-    let flush = |out: &mut Vec<(usize, String)>, cur: &mut String, start_line: usize| {
+    let mut flush = |cur: &mut String, start_line: usize| -> bool {
         let trimmed = cur.trim();
-        if !trimmed.is_empty() {
-            out.push((start_line, trimmed.to_string()));
-        }
+        let keep_going = if !trimmed.is_empty() {
+            f(start_line, trimmed)
+        } else {
+            true
+        };
         cur.clear();
+        keep_going
     };
 
     while i < len {
@@ -1441,7 +4277,9 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
         }
 
         if bytes[i] == b'\n' {
-            flush(&mut out, &mut cur, cur_start_line);
+            if !flush(&mut cur, cur_start_line) {
+                return;
+            }
             line_no += 1;
             i += 1;
             continue;
@@ -1451,7 +4289,18 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
         cur.push(ch);
         i += ch.len_utf8();
     }
-    flush(&mut out, &mut cur, cur_start_line);
+    let _ = flush(&mut cur, cur_start_line);
+}
+
+/// Decodes a TOML document into comment-free, escape-decoded logical statements with 1-based
+/// starting line numbers. Properly handles multi-line basic/literal strings, unicode escapes,
+/// and backslash line-ending trimming so no TOML syntax trick can hide forbidden dependencies.
+pub(crate) fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for_each_toml_statement(content, |line_no, stmt| {
+        out.push((line_no, stmt.to_string()));
+        true
+    });
     out
 }
 
@@ -1481,10 +4330,338 @@ fn prev_char_is_ident_continue(s: &str, pos: usize) -> bool {
     }
 }
 
-fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: bool) -> String {
+fn prev_bytes_char_is_ident_continue(buf: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let prev = buf[pos - 1];
+    if prev < 0x80 {
+        return is_ident_continue(prev);
+    }
+    let min_start = pos.saturating_sub(4);
+    let mut start = pos - 1;
+    while start > min_start && (buf[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let Some(ch) = std::str::from_utf8(&buf[start..pos])
+        .ok()
+        .and_then(|s| s.chars().next_back())
+    else {
+        return false;
+    };
+    !matches!(
+        ch,
+        '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+    ) && !ch.is_whitespace()
+}
+
+fn skip_ws_and_block_comments_backwards(buf: &[u8], mut p: usize) -> usize {
+    loop {
+        while p > 0 && buf[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p >= 2 && buf[p - 2] == b'*' && buf[p - 1] == b'/' {
+            let mut depth = 1usize;
+            let mut q = p - 2;
+            while q >= 2 && depth > 0 {
+                if buf[q - 2] == b'*' && buf[q - 1] == b'/' {
+                    depth += 1;
+                    q -= 2;
+                } else if buf[q - 2] == b'/' && buf[q - 1] == b'*' {
+                    depth -= 1;
+                    q -= 2;
+                } else {
+                    q -= 1;
+                }
+            }
+            if depth == 0 {
+                p = q;
+                continue;
+            }
+        }
+        break;
+    }
+    p
+}
+
+fn prev_rust_ident_token(buf: &[u8], end: usize) -> Option<(&[u8], bool, usize)> {
+    let tok_end = skip_ws_and_block_comments_backwards(buf, end);
+    if tok_end == 0 || !prev_bytes_char_is_ident_continue(buf, tok_end) {
+        return None;
+    }
+    let mut start = tok_end;
+    while start > 0 && prev_bytes_char_is_ident_continue(buf, start) {
+        if buf[start - 1] < 0x80 {
+            start -= 1;
+        } else {
+            let mut s = start - 1;
+            let min_s = start.saturating_sub(4);
+            while s > min_s && (buf[s] & 0xC0) == 0x80 {
+                s -= 1;
+            }
+            start = s;
+        }
+    }
+    if buf[start].is_ascii_digit() {
+        return None;
+    }
+    let (is_raw, full_start) = if start >= 2
+        && buf[start - 2] == b'r'
+        && buf[start - 1] == b'#'
+        && !prev_bytes_char_is_ident_continue(buf, start - 2)
+    {
+        (true, start - 2)
+    } else {
+        (false, start)
+    };
+    Some((&buf[start..tok_end], is_raw, full_start))
+}
+
+fn prev_tokens_open_decl_generics(buf: &[u8]) -> bool {
+    let Some((tok1, is_raw1, start1)) = prev_rust_ident_token(buf, buf.len()) else {
+        return false;
+    };
+    if !is_raw1 && matches!(tok1, b"impl" | b"for") {
+        return true;
+    }
+    let Some((tok2, is_raw2, _)) = prev_rust_ident_token(buf, start1) else {
+        return false;
+    };
+    !is_raw2
+        && matches!(
+            tok2,
+            b"fn" | b"struct" | b"enum" | b"trait" | b"union" | b"type"
+        )
+}
+
+#[inline]
+fn push_byte_both(u: &mut Option<Vec<u8>>, m: &mut Option<Vec<u8>>, b: u8) {
+    if let Some(buf) = u.as_mut() {
+        buf.push(b);
+    }
+    if let Some(buf) = m.as_mut() {
+        buf.push(b);
+    }
+}
+
+#[inline]
+fn push_masked_slice(buf: &mut Vec<u8>, slice: &[u8]) {
+    for &b in slice {
+        buf.push(if b == b'\n' { b'\n' } else { b' ' });
+    }
+}
+
+#[inline]
+fn push_masked_both(u: &mut Option<Vec<u8>>, m: &mut Option<Vec<u8>>, slice: &[u8]) {
+    if let Some(buf) = u.as_mut() {
+        push_masked_slice(buf, slice);
+    }
+    if let Some(buf) = m.as_mut() {
+        push_masked_slice(buf, slice);
+    }
+}
+
+#[inline]
+fn push_literal_both(
+    u: &mut Option<Vec<u8>>,
+    m: &mut Option<Vec<u8>>,
+    slice: &[u8],
+    cfg_masked: bool,
+) {
+    if let Some(buf) = u.as_mut() {
+        if cfg_masked {
+            push_masked_slice(buf, slice);
+        } else {
+            buf.extend_from_slice(slice);
+        }
+    }
+    if let Some(buf) = m.as_mut() {
+        push_masked_slice(buf, slice);
+    }
+}
+
+pub(crate) fn preprocess_rust_source(
+    content: &str,
+    strip_cfg_test: bool,
+    mask_strings: bool,
+) -> String {
+    let (u, m) = preprocess_rust_source_impl(content, strip_cfg_test, !mask_strings, mask_strings);
+    if mask_strings {
+        m
+    } else {
+        u
+    }
+}
+
+pub(crate) fn preprocess_rust_source_pair(content: &str, strip_cfg_test: bool) -> (String, String) {
+    preprocess_rust_source_impl(content, strip_cfg_test, true, true)
+}
+
+fn has_matching_closure_pipe_params(bytes: &[u8], pipe_pos: usize) -> bool {
+    let len = bytes.len();
+    let limit = (pipe_pos + 1 + 4096).min(len);
+    let mut j = pipe_pos + 1;
+    let mut p = 0usize;
+    let mut br = 0usize;
+    let mut bc = 0usize;
+    let mut ang = 0usize;
+
+    while j < limit {
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            j += 2;
+            let mut cdepth = 1usize;
+            while j < len && cdepth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    cdepth += 1;
+                    j += 2;
+                } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    cdepth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+
+        let top_level = p == 0 && br == 0 && bc == 0 && ang == 0;
+        let b = bytes[j];
+
+        if !top_level {
+            if b == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 2;
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if j + 1 < len
+                && ((b == b'-' && bytes[j + 1] == b'>')
+                    || (b == b'=' && bytes[j + 1] == b'>')
+                    || (bc > 0
+                        && ((b == b'<' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<'))
+                            || (b == b'>' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'>')))))
+            {
+                j += 2;
+                continue;
+            }
+            match b {
+                b'(' => p += 1,
+                b')' => {
+                    if p == 0 {
+                        return false;
+                    }
+                    p -= 1;
+                }
+                b'[' => br += 1,
+                b']' => {
+                    if br == 0 {
+                        return false;
+                    }
+                    br -= 1;
+                }
+                b'{' => bc += 1,
+                b'}' => {
+                    if bc == 0 {
+                        return false;
+                    }
+                    bc -= 1;
+                }
+                b'<' if bc == 0 && p == 0 && br == 0 => ang += 1,
+                b'>' if bc == 0 && p == 0 && br == 0 => {
+                    if ang == 0 {
+                        return false;
+                    }
+                    ang -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+            continue;
+        }
+
+        if b == b'|' {
+            if j + 1 < len && (bytes[j + 1] == b'|' || bytes[j + 1] == b'=') {
+                return false;
+            }
+            return true;
+        }
+        if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+            j += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        if is_ident_start(b) {
+            j += 1;
+            while j < len && is_ident_continue(bytes[j]) {
+                j += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                p += 1;
+                j += 1;
+            }
+            b'[' => {
+                br += 1;
+                j += 1;
+            }
+            b'<' => {
+                if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                    return false;
+                }
+                ang += 1;
+                j += 1;
+            }
+            b','
+            | b':'
+            | b'&'
+            | b'*'
+            | b'\''
+            | b'#'
+            | b'!'
+            | b'?'
+            | b'+'
+            | b'@'
+            | b'~'
+            | 0x80..=0xFF => {
+                j += 1;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn preprocess_rust_source_impl(
+    content: &str,
+    strip_cfg_test: bool,
+    emit_unmasked: bool,
+    emit_masked: bool,
+) -> (String, String) {
+    let strip_cfg_test = strip_cfg_test && content.contains("cfg") && content.contains("test");
     let bytes = content.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
+    let mut out_unmasked = emit_unmasked.then(|| Vec::with_capacity(len));
+    let mut out_masked = emit_masked.then(|| Vec::with_capacity(len));
     let mut i = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
@@ -1497,21 +4674,23 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
     let mut angle_depth = 0usize;
     let mut pending_angle = 0usize;
     let mut in_pipe_params = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PendingItemKw {
+        Unknown,
+        SemiInit,
+        Other,
+    }
     let mut pending_in_pipe = false;
+    let mut pending_semi_terminated = false;
+    let mut pending_item_kw = PendingItemKw::Unknown;
+    let mut in_where_clause = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
-
-    let push_masked = |buf: &mut Vec<u8>, slice: &[u8]| {
-        for &b in slice {
-            buf.push(if b == b'\n' { b'\n' } else { b' ' });
-        }
-    };
+    let mut cfg_test_is_inner = false;
+    let mut cfg_test_until_eof = false;
+    let mut last_two_code_bytes: (u8, u8) = (0, 0);
 
     let try_raw_str = |pos: usize| -> Option<usize> {
-        let prev_ident = prev_char_is_ident_continue(content, pos);
-        if prev_ident {
-            return None;
-        }
         let plen = if bytes[pos] == b'r' {
             1usize
         } else if pos + 1 < len
@@ -1529,6 +4708,9 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             j += 1;
         }
         if j < len && bytes[j] == b'"' {
+            if prev_char_is_ident_continue(content, pos) {
+                return None;
+            }
             j += 1;
             while j < len {
                 if bytes[j] == b'"' {
@@ -1581,89 +4763,15 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
         None
     };
 
-    while i < len {
-        let masked = strip_cfg_test && (in_cfg_test || pending_cfg_test);
-
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_masked(&mut out, &bytes[start..i]);
-            continue;
-        }
-
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            push_masked(&mut out, &bytes[start..i]);
-            continue;
-        }
-
-        if let Some(end) = try_raw_str(i) {
-            if masked || mask_strings {
-                push_masked(&mut out, &bytes[i..end]);
-            } else {
-                out.extend_from_slice(&bytes[i..end]);
-            }
-            i = end;
-            continue;
-        }
-
-        let is_prefixed_str = i + 1 < len
-            && (bytes[i] == b'b' || bytes[i] == b'c')
-            && bytes[i + 1] == b'"'
-            && !prev_char_is_ident_continue(content, i);
-        if bytes[i] == b'"' || is_prefixed_str {
-            let start = i;
-            i += if is_prefixed_str { 2 } else { 1 };
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if masked || mask_strings {
-                push_masked(&mut out, &bytes[start..i]);
-            } else {
-                out.extend_from_slice(&bytes[start..i]);
-            }
-            continue;
-        }
-
-        if let Some(end) = try_char_lit(i) {
-            if masked || mask_strings {
-                push_masked(&mut out, &bytes[i..end]);
-            } else {
-                out.extend_from_slice(&bytes[i..end]);
-            }
-            i = end;
-            continue;
-        }
-
-        if strip_cfg_test && !in_cfg_test && i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'['
-        {
-            let start = i;
-            let mut j = i + 2;
-            let mut bracket_depth = 1usize;
-            while j < len && bracket_depth > 0 {
+    let has_matching_generic_close =
+        |start: usize, in_expr_context: bool, is_turbofish: bool| -> bool {
+            let limit = len.min(start.saturating_add(4096));
+            let mut j = start;
+            let mut ang = 1usize;
+            let mut p = 0usize;
+            let mut br = 0usize;
+            let mut bc = 0usize;
+            while j < limit {
                 if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
                     j += 2;
                     while j < len && bytes[j] != b'\n' {
@@ -1691,12 +4799,336 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                     j = end;
                     continue;
                 }
+                let is_prefixed = j + 1 < len
+                    && (bytes[j] == b'b' || bytes[j] == b'c')
+                    && bytes[j + 1] == b'"'
+                    && !prev_char_is_ident_continue(content, j);
+                if bytes[j] == b'"' || is_prefixed {
+                    j += if is_prefixed { 2 } else { 1 };
+                    while j < len {
+                        if bytes[j] == b'\\' && j + 1 < len {
+                            j += 2;
+                        } else if bytes[j] == b'"' {
+                            j += 1;
+                            break;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(end) = try_char_lit(j) {
+                    j = end;
+                    continue;
+                }
+                if j + 1 < len && bytes[j] == b'-' && bytes[j + 1] == b'>' {
+                    j += 2;
+                    continue;
+                }
+                if j + 1 < len && bytes[j] == b'=' && bytes[j + 1] == b'>' {
+                    if p == 0 && br == 0 && bc == 0 {
+                        return false;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if j + 1 < len
+                    && ((in_expr_context && bytes[j] == b'>' && bytes[j + 1] == b'=')
+                        || (bytes[j] == b'=' && bytes[j + 1] == b'=')
+                        || (bytes[j] == b'!' && bytes[j + 1] == b'=')
+                        || (bytes[j] == b'&' && bytes[j + 1] == b'&')
+                        || (bytes[j] == b'|' && bytes[j + 1] == b'|'))
+                {
+                    if p == 0 && br == 0 && bc == 0 {
+                        return false;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if j + 1 < len && bytes[j] == b'<' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<')
+                {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' => {
+                        p += 1;
+                        j += 1;
+                    }
+                    b')' => {
+                        if p == 0 {
+                            return false;
+                        }
+                        p -= 1;
+                        j += 1;
+                    }
+                    b'[' => {
+                        br += 1;
+                        j += 1;
+                    }
+                    b']' => {
+                        if br == 0 {
+                            return false;
+                        }
+                        br -= 1;
+                        j += 1;
+                    }
+                    b'{' => {
+                        if p == 0 && br == 0 && in_expr_context {
+                            return false;
+                        }
+                        bc += 1;
+                        j += 1;
+                    }
+                    b'}' => {
+                        if bc == 0 {
+                            if p == 0 && br == 0 {
+                                return false;
+                            }
+                        } else {
+                            bc -= 1;
+                        }
+                        j += 1;
+                    }
+                    b';' | b'.' => {
+                        if p == 0 && br == 0 && bc == 0 {
+                            return false;
+                        }
+                        j += 1;
+                    }
+                    b'<' if p == 0 && br == 0 && bc == 0 => {
+                        ang += 1;
+                        j += 1;
+                    }
+                    b'>' if p == 0 && br == 0 && bc == 0 => {
+                        ang -= 1;
+                        if ang == 0 {
+                            let mut k = j + 1;
+                            while k < len {
+                                if bytes[k].is_ascii_whitespace() {
+                                    k += 1;
+                                } else if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'/' {
+                                    k += 2;
+                                    while k < len && bytes[k] != b'\n' {
+                                        k += 1;
+                                    }
+                                } else if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                                    k += 2;
+                                    let mut cdepth = 1usize;
+                                    while k < len && cdepth > 0 {
+                                        if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                                            cdepth += 1;
+                                            k += 2;
+                                        } else if k + 1 < len
+                                            && bytes[k] == b'*'
+                                            && bytes[k + 1] == b'/'
+                                        {
+                                            cdepth -= 1;
+                                            k += 2;
+                                        } else {
+                                            k += 1;
+                                        }
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            if k < len {
+                                let next = bytes[k];
+                                let allowed = match next {
+                                    b',' | b';' | b')' | b']' | b'}' | b'=' | b'+' => true,
+                                    b'(' | b':' => !in_expr_context || is_turbofish,
+                                    b'{' => !in_expr_context,
+                                    b'-' => k + 1 < len && bytes[k + 1] == b'>',
+                                    b if is_ident_start(b) => {
+                                        !in_expr_context
+                                            || read_ident(bytes, k)
+                                                .is_some_and(|(ident, _)| ident == "as")
+                                    }
+                                    _ => false,
+                                };
+                                if !allowed {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
+                        j += 1;
+                    }
+                    _ => {
+                        j += 1;
+                    }
+                }
+            }
+            false
+        };
+
+    while i < len {
+        let masked = strip_cfg_test && (in_cfg_test || pending_cfg_test);
+
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..i]);
+            continue;
+        }
+
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..i]);
+            continue;
+        }
+
+        if let Some(end) = try_raw_str(i) {
+            push_literal_both(&mut out_unmasked, &mut out_masked, &bytes[i..end], masked);
+            last_two_code_bytes = (last_two_code_bytes.1, b'"');
+            i = end;
+            continue;
+        }
+
+        let is_prefixed_str = i + 1 < len
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes[i + 1] == b'"'
+            && !prev_char_is_ident_continue(content, i);
+        if bytes[i] == b'"' || is_prefixed_str {
+            let start = i;
+            i += if is_prefixed_str { 2 } else { 1 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            push_literal_both(&mut out_unmasked, &mut out_masked, &bytes[start..i], masked);
+            last_two_code_bytes = (last_two_code_bytes.1, b'"');
+            continue;
+        }
+
+        if let Some(end) = try_char_lit(i) {
+            push_literal_both(&mut out_unmasked, &mut out_masked, &bytes[i..end], masked);
+            last_two_code_bytes = (last_two_code_bytes.1, b'\'');
+            i = end;
+            continue;
+        }
+
+        let attr_open_bracket = if strip_cfg_test && !in_cfg_test && bytes[i] == b'#' {
+            let mut next = i + 1;
+            let mut gap_needs_norm = false;
+            let mut is_inner_attr = false;
+            let skip_attr_gap = |pos: &mut usize, gap_norm: &mut bool| {
+                while *pos < len {
+                    if bytes[*pos].is_ascii_whitespace() {
+                        if bytes[*pos] == 0x0B || bytes[*pos] == 0x0C {
+                            *gap_norm = true;
+                        }
+                        *pos += 1;
+                    } else if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'/' {
+                        *gap_norm = true;
+                        *pos += 2;
+                        while *pos < len && bytes[*pos] != b'\n' {
+                            *pos += 1;
+                        }
+                    } else if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
+                        *gap_norm = true;
+                        *pos += 2;
+                        let mut cdepth = 1usize;
+                        while *pos < len && cdepth > 0 {
+                            if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
+                                cdepth += 1;
+                                *pos += 2;
+                            } else if *pos + 1 < len
+                                && bytes[*pos] == b'*'
+                                && bytes[*pos + 1] == b'/'
+                            {
+                                cdepth -= 1;
+                                *pos += 2;
+                            } else {
+                                *pos += 1;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            };
+            skip_attr_gap(&mut next, &mut gap_needs_norm);
+            if next < len && bytes[next] == b'!' {
+                is_inner_attr = true;
+                next += 1;
+                skip_attr_gap(&mut next, &mut gap_needs_norm);
+            }
+            if next < len && bytes[next] == b'[' {
+                Some((next, gap_needs_norm, is_inner_attr))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((bracket_pos, gap_needs_norm, is_inner_attr)) = attr_open_bracket {
+            let start = i;
+            let mut j = bracket_pos + 1;
+            let mut bracket_depth = 1usize;
+            let mut needs_norm = gap_needs_norm;
+            while j < len && bracket_depth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+                    needs_norm = true;
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    needs_norm = true;
+                    j += 2;
+                    let mut cdepth = 1usize;
+                    while j < len && cdepth > 0 {
+                        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                            cdepth += 1;
+                            j += 2;
+                        } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                            cdepth -= 1;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(end) = try_raw_str(j) {
+                    needs_norm = true;
+                    j = end;
+                    continue;
+                }
+                if let Some(end) = try_char_lit(j) {
+                    needs_norm = true;
                     j = end;
                     continue;
                 }
                 match bytes[j] {
                     b'"' => {
+                        needs_norm = true;
                         j += 1;
                         while j < len {
                             if bytes[j] == b'\\' && j + 1 < len {
@@ -1717,260 +5149,572 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                         bracket_depth -= 1;
                         j += 1;
                     }
+                    0x0B | 0x0C | 0x80..=0xFF => {
+                        needs_norm = true;
+                        j += 1;
+                    }
                     _ => j += 1,
                 }
             }
-            let attr_end = if bracket_depth == 0 && j > start + 2 {
-                j - 1
+            if pending_cfg_test {
+                push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
             } else {
-                j
-            };
-            let attr_raw = &content[start + 2..attr_end];
-            let attr_clean = preprocess_rust_source(attr_raw, false, true);
-            if !pending_cfg_test && is_cfg_test_attribute(attr_clean.trim()) {
-                pending_cfg_test = true;
-                pending_depth = brace_depth;
-                pending_paren = paren_depth;
-                pending_bracket = bracket_depth_code;
-                pending_angle = angle_depth;
-                pending_in_pipe = in_pipe_params;
-                push_masked(&mut out, &bytes[start..j]);
-            } else if pending_cfg_test {
-                push_masked(&mut out, &bytes[start..j]);
-            } else {
-                let attr_norm = preprocess_rust_source(&content[start..j], false, mask_strings);
-                out.extend_from_slice(attr_norm.as_bytes());
+                let attr_end = if bracket_depth == 0 && j > bracket_pos + 1 {
+                    j - 1
+                } else {
+                    j
+                };
+                let attr_raw = &content[bracket_pos + 1..attr_end];
+                let mut attr_clean_opt: Option<String> = None;
+                let is_cfg_test = attr_raw.contains("cfg")
+                    && attr_raw.contains("test")
+                    && if !needs_norm {
+                        is_cfg_test_attribute(attr_raw.trim())
+                    } else {
+                        let clean = preprocess_rust_source(attr_raw, false, true);
+                        let matched = is_cfg_test_attribute(clean.trim());
+                        attr_clean_opt = Some(clean);
+                        matched
+                    };
+                if is_cfg_test {
+                    if is_inner_attr {
+                        pending_cfg_test = false;
+                        pending_semi_terminated = false;
+                        pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
+                        in_cfg_test = true;
+                        cfg_test_is_inner = true;
+                        if brace_depth == 0 {
+                            cfg_test_until_eof = true;
+                            cfg_test_depth = 0;
+                        } else {
+                            cfg_test_until_eof = false;
+                            cfg_test_depth = brace_depth - 1;
+                        }
+                    } else {
+                        pending_cfg_test = true;
+                        pending_depth = brace_depth;
+                        pending_paren = paren_depth;
+                        pending_bracket = bracket_depth_code;
+                        pending_angle = angle_depth;
+                        pending_in_pipe = in_pipe_params;
+                        pending_semi_terminated = false;
+                        pending_item_kw = PendingItemKw::Unknown;
+                        in_where_clause = false;
+                    }
+                    push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
+                } else if !needs_norm {
+                    if let Some(buf) = out_unmasked.as_mut() {
+                        buf.extend_from_slice(&bytes[start..j]);
+                    }
+                    if let Some(buf) = out_masked.as_mut() {
+                        buf.extend_from_slice(&bytes[start..j]);
+                    }
+                } else if let Some(attr_clean) = attr_clean_opt {
+                    if let Some(buf) = out_masked.as_mut() {
+                        if bracket_pos == start + 1 {
+                            buf.extend_from_slice(b"#[");
+                        } else {
+                            let prefix_clean = preprocess_rust_source(
+                                &content[start..bracket_pos + 1],
+                                false,
+                                true,
+                            );
+                            buf.extend_from_slice(prefix_clean.as_bytes());
+                        }
+                        buf.extend_from_slice(attr_clean.as_bytes());
+                        if attr_end < j {
+                            buf.push(b']');
+                        }
+                    }
+                    if let Some(buf) = out_unmasked.as_mut() {
+                        let attr_norm = preprocess_rust_source(&content[start..j], false, false);
+                        buf.extend_from_slice(attr_norm.as_bytes());
+                    }
+                } else {
+                    let (u_norm, m_norm) = preprocess_rust_source_impl(
+                        &content[start..j],
+                        false,
+                        out_unmasked.is_some(),
+                        out_masked.is_some(),
+                    );
+                    if let Some(buf) = out_unmasked.as_mut() {
+                        buf.extend_from_slice(u_norm.as_bytes());
+                    }
+                    if let Some(buf) = out_masked.as_mut() {
+                        buf.extend_from_slice(m_norm.as_bytes());
+                    }
+                }
             }
             i = j;
             continue;
         }
 
         let b = bytes[i];
-        if b == b'{' {
-            if strip_cfg_test && pending_cfg_test && !in_cfg_test {
-                in_cfg_test = true;
-                cfg_test_depth = brace_depth;
-                pending_cfg_test = false;
+        if strip_cfg_test {
+            let prev_two_code_bytes = last_two_code_bytes;
+            if !b.is_ascii_whitespace() {
+                last_two_code_bytes = (last_two_code_bytes.1, b);
             }
-            scope_stack.push((angle_depth, in_pipe_params));
-            angle_depth = 0;
-            in_pipe_params = false;
-            brace_depth = brace_depth.saturating_add(1);
-            if strip_cfg_test && in_cfg_test {
-                out.push(b' ');
-            } else {
-                out.push(b);
+            if strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+                && angle_depth == pending_angle
+                && is_ident_start(b)
+                && !(i > 0 && is_ident_continue(bytes[i - 1]))
+                && !(i > 0 && bytes[i - 1] == b'\'')
+                && !(i > 0 && bytes[i - 1] == b'#')
+            {
+                if let Some((kw, kw_end)) = read_ident(bytes, i) {
+                    let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
+                    if !is_raw && kw == "where" {
+                        in_where_clause = true;
+                    }
+                    if pending_item_kw == PendingItemKw::Unknown {
+                        if !is_raw && matches!(kw, "pub" | "unsafe") {
+                            // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
+                        } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
+                            pending_item_kw = PendingItemKw::SemiInit;
+                        } else {
+                            pending_item_kw = PendingItemKw::Other;
+                        }
+                    }
+                }
             }
-            i += 1;
-            continue;
-        }
+            if b == b'='
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_item_kw == PendingItemKw::SemiInit
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+                && angle_depth == pending_angle
+                && !(i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+            {
+                pending_semi_terminated = true;
+            }
 
-        if b == b'}' {
-            let was_in_cfg = strip_cfg_test && in_cfg_test;
-            if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
-                pending_cfg_test = false;
-            }
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
-            } else {
-                angle_depth = 0;
-                in_pipe_params = false;
-            }
-            brace_depth = brace_depth.saturating_sub(1);
-            if strip_cfg_test && in_cfg_test && brace_depth <= cfg_test_depth {
-                in_cfg_test = false;
-            }
-            if was_in_cfg {
-                out.push(b' ');
-            } else {
-                out.push(b);
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b')'
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
-            }
-            paren_depth = paren_depth.saturating_sub(1);
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if b == b']'
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
-                angle_depth = prev_angle;
-                in_pipe_params = prev_pipe;
-            }
-            bracket_depth_code = bracket_depth_code.saturating_sub(1);
-            out.push(b);
-            i += 1;
-            continue;
-        }
-
-        let is_cmp_or_shift_lt = b == b'<'
-            && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
-                || (i > 0 && bytes[i - 1] == b'<'));
-        let is_fat_arrow_gt = b == b'>' && i > 0 && bytes[i - 1] == b'=';
-        let is_non_generic_gt = b == b'>'
-            && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
-                || (angle_depth == 0
-                    && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
-                        || (i > 0 && bytes[i - 1] == b'>'))));
-        let is_single_pipe = b == b'|'
-            && !(i > 0 && bytes[i - 1] == b'|')
-            && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
-        let pipe_starts_closure = is_single_pipe && !in_pipe_params && {
-            let mut p = out.len();
-            while p > 0 && out[p - 1].is_ascii_whitespace() {
-                p -= 1;
-            }
-            if p == 0 {
-                true
-            } else {
-                let prev = out[p - 1];
-                matches!(
-                    prev,
-                    b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':' | b'&'
-                ) || std::str::from_utf8(&out[..p]).ok().is_some_and(|s| {
-                    ["move", "return", "break", "async", "static"]
-                        .iter()
-                        .any(|kw| {
-                            s.strip_suffix(kw).is_some_and(|before| {
-                                !prev_char_is_ident_continue(before, before.len())
-                            })
-                        })
-                })
-            }
-        };
-
-        if b == b'>'
-            && !is_non_generic_gt
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_angle > 0
-            && angle_depth == pending_angle
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            angle_depth = angle_depth.saturating_sub(1);
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if is_single_pipe
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && pending_in_pipe
-            && in_pipe_params
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            in_pipe_params = false;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'(' => {
+            if b == b'{' {
+                if strip_cfg_test
+                    && pending_cfg_test
+                    && !in_cfg_test
+                    && !pending_semi_terminated
+                    && brace_depth == pending_depth
+                    && paren_depth == pending_paren
+                    && bracket_depth_code == pending_bracket
+                    && angle_depth == pending_angle
+                {
+                    in_cfg_test = true;
+                    cfg_test_depth = brace_depth;
+                    pending_cfg_test = false;
+                    pending_item_kw = PendingItemKw::Unknown;
+                    in_where_clause = false;
+                }
                 scope_stack.push((angle_depth, in_pipe_params));
                 angle_depth = 0;
                 in_pipe_params = false;
-                paren_depth = paren_depth.saturating_add(1);
+                brace_depth = brace_depth.saturating_add(1);
+                push_byte_both(
+                    &mut out_unmasked,
+                    &mut out_masked,
+                    if strip_cfg_test && (in_cfg_test || pending_cfg_test) {
+                        b' '
+                    } else {
+                        b
+                    },
+                );
+                i += 1;
+                continue;
             }
-            b')' => {
+
+            if b == b'}' {
+                let was_in_cfg = strip_cfg_test
+                    && (in_cfg_test || (pending_cfg_test && brace_depth > pending_depth));
+                if strip_cfg_test
+                    && pending_cfg_test
+                    && !in_cfg_test
+                    && brace_depth == pending_depth
+                {
+                    pending_cfg_test = false;
+                    pending_semi_terminated = false;
+                    pending_item_kw = PendingItemKw::Unknown;
+                    in_where_clause = false;
+                }
+                if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                    angle_depth = prev_angle;
+                    in_pipe_params = prev_pipe;
+                } else {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                let mut preserve_closing_brace = false;
+                if strip_cfg_test
+                    && in_cfg_test
+                    && !cfg_test_until_eof
+                    && brace_depth <= cfg_test_depth
+                {
+                    in_cfg_test = false;
+                    if cfg_test_is_inner {
+                        cfg_test_is_inner = false;
+                        preserve_closing_brace = true;
+                    } else {
+                        let mut la = i + 1;
+                        while la < len {
+                            if bytes[la].is_ascii_whitespace()
+                                || bytes[la] == 0x0B
+                                || bytes[la] == 0x0C
+                            {
+                                la += 1;
+                            } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'/' {
+                                la += 2;
+                                while la < len && bytes[la] != b'\n' {
+                                    la += 1;
+                                }
+                            } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                                la += 2;
+                                let mut cdepth = 1usize;
+                                while la < len && cdepth > 0 {
+                                    if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                                        cdepth += 1;
+                                        la += 2;
+                                    } else if la + 1 < len
+                                        && bytes[la] == b'*'
+                                        && bytes[la + 1] == b'/'
+                                    {
+                                        cdepth -= 1;
+                                        la += 2;
+                                    } else {
+                                        la += 1;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        let next_is_else = la + 4 <= len
+                            && &bytes[la..la + 4] == b"else"
+                            && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
+                        if next_is_else {
+                            pending_cfg_test = true;
+                            pending_depth = brace_depth;
+                            pending_paren = paren_depth;
+                            pending_bracket = bracket_depth_code;
+                            pending_angle = angle_depth;
+                            pending_in_pipe = in_pipe_params;
+                            pending_semi_terminated = false;
+                            pending_item_kw = PendingItemKw::Unknown;
+                            in_where_clause = false;
+                        }
+                    }
+                }
+                push_byte_both(
+                    &mut out_unmasked,
+                    &mut out_masked,
+                    if was_in_cfg && !preserve_closing_brace {
+                        b' '
+                    } else {
+                        b
+                    },
+                );
+                i += 1;
+                continue;
+            }
+
+            if b == b')'
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
                 if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                     angle_depth = prev_angle;
                     in_pipe_params = prev_pipe;
                 }
                 paren_depth = paren_depth.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
             }
-            b'[' => {
-                scope_stack.push((angle_depth, in_pipe_params));
-                angle_depth = 0;
-                in_pipe_params = false;
-                bracket_depth_code = bracket_depth_code.saturating_add(1);
-            }
-            b']' => {
+            if b == b']'
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
                 if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                     angle_depth = prev_angle;
                     in_pipe_params = prev_pipe;
                 }
                 bracket_depth_code = bracket_depth_code.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
             }
-            b'<' if !is_cmp_or_shift_lt
-                && (!pending_cfg_test
-                    || pending_depth == 0
-                    || (i > 0 && !bytes[i - 1].is_ascii_whitespace())) =>
-            {
-                angle_depth = angle_depth.saturating_add(1);
-            }
-            b'>' if is_fat_arrow_gt => {
-                angle_depth = 0;
-            }
-            b'>' if !is_non_generic_gt => {
-                angle_depth = angle_depth.saturating_sub(1);
-            }
-            b'|' if is_single_pipe => {
-                if in_pipe_params {
-                    in_pipe_params = false;
-                } else if pipe_starts_closure {
-                    in_pipe_params = true;
-                }
-            }
-            b';' => {
-                angle_depth = 0;
-                in_pipe_params = false;
-            }
-            _ => {}
-        }
 
-        let comma_can_terminate = b == b','
-            && angle_depth == pending_angle
-            && (pending_depth > 0 || pending_paren > 0 || pending_bracket > 0);
-        if (b == b';' || comma_can_terminate)
-            && strip_cfg_test
-            && pending_cfg_test
-            && !in_cfg_test
-            && brace_depth == pending_depth
-            && paren_depth == pending_paren
-            && bracket_depth_code == pending_bracket
-        {
-            pending_cfg_test = false;
-            out.push(b' ');
-            i += 1;
-            continue;
+            let is_cmp_or_shift_lt = b == b'<'
+                && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
+                    || (i > 0 && bytes[i - 1] == b'<'));
+            let is_fat_arrow_gt = b == b'>' && i > 0 && bytes[i - 1] == b'=';
+            let is_non_generic_gt = b == b'>'
+                && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
+                    || (angle_depth == 0
+                        && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                            || (i > 0 && bytes[i - 1] == b'>'))));
+            let is_single_pipe = b == b'|'
+                && !(i > 0 && bytes[i - 1] == b'|')
+                && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
+            let pipe_starts_closure = is_single_pipe
+                && !in_pipe_params
+                && has_matching_closure_pipe_params(bytes, i)
+                && {
+                    let ref_out: &[u8] = out_masked
+                        .as_deref()
+                        .or(out_unmasked.as_deref())
+                        .unwrap_or(&[]);
+                    let mut p = ref_out.len();
+                    while p > 0 && ref_out[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    if p == 0 {
+                        true
+                    } else {
+                        let prev = ref_out[p - 1];
+                        let closed_attr = if prev == b']' {
+                            let mut k = p - 1;
+                            let mut depth = 1usize;
+                            while k > 0 && depth > 0 {
+                                k -= 1;
+                                match ref_out[k] {
+                                    b']' => depth += 1,
+                                    b'[' => depth -= 1,
+                                    _ => {}
+                                }
+                            }
+                            if depth == 0 {
+                                let mut q = k;
+                                while q > 0 && ref_out[q - 1].is_ascii_whitespace() {
+                                    q -= 1;
+                                }
+                                q > 0 && ref_out[q - 1] == b'#'
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        closed_attr
+                            || matches!(
+                                prev,
+                                b'=' | b'('
+                                    | b'['
+                                    | b'{'
+                                    | b'}'
+                                    | b','
+                                    | b';'
+                                    | b'>'
+                                    | b':'
+                                    | b'&'
+                                    | b'.'
+                            )
+                            || [
+                                "move", "return", "break", "async", "static", "mut", "match", "if",
+                                "while", "for", "in", "loop", "else", "yield",
+                            ]
+                            .iter()
+                            .any(|kw| {
+                                let kw_bytes = kw.as_bytes();
+                                ref_out[..p].ends_with(kw_bytes)
+                                    && !prev_bytes_char_is_ident_continue(
+                                        ref_out,
+                                        p - kw_bytes.len(),
+                                    )
+                            })
+                    }
+                };
+
+            if b == b'>'
+                && !is_non_generic_gt
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_angle > 0
+                && angle_depth == pending_angle
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                angle_depth = angle_depth.saturating_sub(1);
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
+            }
+            if is_single_pipe
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && pending_in_pipe
+                && in_pipe_params
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                in_pipe_params = false;
+                push_byte_both(&mut out_unmasked, &mut out_masked, b);
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'(' => {
+                    scope_stack.push((angle_depth, in_pipe_params));
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    paren_depth = paren_depth.saturating_add(1);
+                }
+                b')' => {
+                    if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                        angle_depth = prev_angle;
+                        in_pipe_params = prev_pipe;
+                    }
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                b'[' => {
+                    scope_stack.push((angle_depth, in_pipe_params));
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    bracket_depth_code = bracket_depth_code.saturating_add(1);
+                }
+                b']' => {
+                    if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                        angle_depth = prev_angle;
+                        in_pipe_params = prev_pipe;
+                    }
+                    bracket_depth_code = bracket_depth_code.saturating_sub(1);
+                }
+                b'<' if !is_cmp_or_shift_lt && {
+                    let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
+                    let ref_out: &[u8] = out_masked
+                        .as_deref()
+                        .or(out_unmasked.as_deref())
+                        .unwrap_or(&[]);
+                    let lookbehind = if masked { &bytes[..i] } else { ref_out };
+                    let is_decl_generic = prev_tokens_open_decl_generics(lookbehind);
+                    let in_expr_context =
+                        !is_decl_generic && (in_call_or_array_expr || brace_depth > 0);
+                    let is_turbofish = prev_two_code_bytes == (b':', b':');
+                    let prev = prev_two_code_bytes.1;
+                    let prev_is_expr_value = prev.is_ascii_alphanumeric()
+                        || prev == b'_'
+                        || prev >= 0x80
+                        || matches!(prev, b')' | b']' | b'"' | b'\'');
+                    (!in_expr_context
+                        || is_decl_generic
+                        || angle_depth > 0
+                        || is_turbofish
+                        || !prev_is_expr_value)
+                        && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
+                } =>
+                {
+                    angle_depth = angle_depth.saturating_add(1);
+                }
+                b'>' if is_fat_arrow_gt => {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                    {
+                        pending_angle = 0;
+                    }
+                }
+                b'>' if !is_non_generic_gt => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                        && pending_angle > angle_depth
+                    {
+                        pending_angle = angle_depth;
+                    }
+                }
+                b'|' if is_single_pipe => {
+                    if in_pipe_params {
+                        in_pipe_params = false;
+                    } else if pipe_starts_closure {
+                        in_pipe_params = true;
+                    }
+                }
+                b';' => {
+                    angle_depth = 0;
+                    in_pipe_params = false;
+                    if pending_cfg_test
+                        && brace_depth == pending_depth
+                        && paren_depth == pending_paren
+                        && bracket_depth_code == pending_bracket
+                    {
+                        pending_angle = 0;
+                    }
+                }
+                _ => {}
+            }
+
+            let comma_can_terminate = b == b','
+                && !in_where_clause
+                && angle_depth <= pending_angle
+                && (pending_depth > 0
+                    || pending_paren > 0
+                    || pending_bracket > 0
+                    || pending_angle > 0
+                    || pending_in_pipe);
+            if (b == b';' || comma_can_terminate)
+                && strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
+                pending_cfg_test = false;
+                pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
+                in_where_clause = false;
+                push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
+                i += 1;
+                continue;
+            }
         }
 
         // Normalize ASCII vertical tab (0x0B) and form feed (0x0C) to ASCII space.
         if b == 0x0B || b == 0x0C {
-            out.push(b' ');
+            push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
             i += 1;
             continue;
         }
@@ -1985,31 +5729,77 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                     '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
                 ) || masked
                 {
-                    out.resize(out.len() + ch_len, b' ');
+                    if let Some(buf) = out_unmasked.as_mut() {
+                        buf.resize(buf.len() + ch_len, b' ');
+                    }
+                    if let Some(buf) = out_masked.as_mut() {
+                        buf.resize(buf.len() + ch_len, b' ');
+                    }
                 } else {
-                    out.extend_from_slice(&bytes[i..i + ch_len]);
+                    if let Some(buf) = out_unmasked.as_mut() {
+                        buf.extend_from_slice(&bytes[i..i + ch_len]);
+                    }
+                    if let Some(buf) = out_masked.as_mut() {
+                        buf.extend_from_slice(&bytes[i..i + ch_len]);
+                    }
                 }
                 i += ch_len;
                 continue;
             }
         }
 
-        if masked && b != b'\n' {
-            out.push(b' ');
-        } else {
-            out.push(b);
-        }
+        push_byte_both(
+            &mut out_unmasked,
+            &mut out_masked,
+            if masked && b != b'\n' { b' ' } else { b },
+        );
         i += 1;
     }
 
-    String::from_utf8(out).expect("preprocessed Rust source remains valid UTF-8")
+    (
+        out_unmasked
+            .map(|v| String::from_utf8(v).expect("preprocessed Rust source remains valid UTF-8"))
+            .unwrap_or_default(),
+        out_masked
+            .map(|v| String::from_utf8(v).expect("preprocessed Rust source remains valid UTF-8"))
+            .unwrap_or_default(),
+    )
 }
 
 /// Gate 1: Epistemic isolation of `tools/ucc-safety-contract/Cargo.toml` and its sources.
 /// Fails closed if the manifest or `src/` is missing or references any forbidden hardware/spec crate.
 pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
+    check_safety_contract_isolation_with_preloaded(repo_root, None)
+}
+
+fn check_safety_contract_isolation_with_preloaded(
+    repo_root: &Path,
+    preloaded_contract_src: Option<&[PreloadedSafetyContractSrc]>,
+) -> Phase2GateReport {
     let manifest_path = repo_root.join(SAFETY_CONTRACT_MANIFEST_REL_PATH);
-    let content = match fs::read_to_string(&manifest_path) {
+    match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_MANIFEST_REL_PATH) {
+        Ok(Some(meta)) if meta.is_file() => {}
+        Ok(_) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Missing or unreadable {}: not a regular file",
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!("{SAFETY_CONTRACT_MANIFEST_REL_PATH}: {err}")),
+            };
+        }
+    }
+    let content = match crate::read_regular_to_string_nofollow(&manifest_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -2017,7 +5807,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                 passed: false,
                 violations: Vec::new(),
                 error: Some(format!(
-                    "Missing or unreadable {} (awaiting Agent 2): {err}",
+                    "Missing or unreadable {}: {err}",
                     SAFETY_CONTRACT_MANIFEST_REL_PATH
                 )),
             };
@@ -2027,39 +5817,78 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     let mut violations = check_safety_contract_manifest_content(&content);
 
     let crate_root = repo_root.join("tools/ucc-safety-contract");
-    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-    if !src_dir.is_dir() {
-        return Phase2GateReport {
-            rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
-            passed: false,
-            violations,
-            error: Some(format!(
-                "Missing {} directory (awaiting Agent 2)",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
+    match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+        Ok(Some(meta)) if meta.is_dir() => {}
+        Ok(_) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!(
+                    "Missing {} directory",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!("{SAFETY_CONTRACT_SRC_REL_PATH}: {err}")),
+            };
+        }
     }
 
     // Verify tools/Cargo.toml workspace dependencies and [patch] do not redirect allowlisted crates.
     let tools_manifest_path = repo_root.join("tools/Cargo.toml");
-    if let Ok(tools_manifest) = fs::read_to_string(&tools_manifest_path) {
-        violations.extend(check_tools_workspace_manifest_for_safety_contract(
-            &tools_manifest,
-        ));
+    match fs::symlink_metadata(&tools_manifest_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!(
+                    "symlink is forbidden: {}",
+                    tools_manifest_path.display()
+                )),
+            };
+        }
+        Ok(_) => match crate::read_regular_to_string_nofollow(&tools_manifest_path) {
+            Ok(tools_manifest) => {
+                violations.extend(check_tools_workspace_manifest_for_safety_contract(
+                    &tools_manifest,
+                ));
+            }
+            Err(err) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                    passed: false,
+                    violations,
+                    error: Some(format!("Failed reading tools/Cargo.toml: {err}")),
+                };
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!("Failed reading tools/Cargo.toml: {err}")),
+            };
+        }
     }
 
-    // Reject any symlink (file or directory) anywhere inside tools/ucc-safety-contract/.
-    check_no_symlinks_under(
+    // Reject any symlink (file or directory) and collect `.rs` files in a single walk.
+    let mut rs_files = Vec::new();
+    if let Err(err) = check_no_symlinks_and_collect_rs_files(
         repo_root,
         &crate_root,
         Some(&crate_root.join("target")),
         &mut violations,
-    );
-
-    let mut rs_files = Vec::new();
-    if let Err(err) =
-        collect_all_rs_files(&crate_root, Some(&crate_root.join("target")), &mut rs_files)
-    {
+        &mut rs_files,
+    ) {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
             passed: false,
@@ -2086,15 +5915,28 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(&file) {
+        let preloaded_content = preloaded_contract_src
+            .and_then(|files| files.iter().find(|f| f.rel == rel))
+            .map(|f| f.content.as_str());
+        let owned_src;
+        let src_res: Result<&str, std::io::Error> = match preloaded_content {
+            Some(c) => Ok(c),
+            None => match crate::read_regular_to_string_nofollow(&file) {
+                Ok(s) => {
+                    owned_src = s;
+                    Ok(owned_src.as_str())
+                }
+                Err(err) => Err(err),
+            },
+        };
+        match src_res {
             Ok(src) => {
-                if rel.ends_with("/build.rs") {
+                if rel == "tools/ucc-safety-contract/build.rs" {
                     violations.push(format!(
                         "{rel}: `build.rs` is forbidden inside `tools/ucc-safety-contract`"
                     ));
                 }
-                let code_only = preprocess_rust_source(&src, false, true);
-                let with_strings = preprocess_rust_source(&src, false, false);
+                let (with_strings, code_only) = preprocess_rust_source_pair(src, false);
                 let unescaped_all = unescape_rust_string_body(&with_strings);
                 let norm_paths = collapse_dotdot_in_text(&unescaped_all);
                 for forbidden_path in [
@@ -2118,7 +5960,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                 let is_top_level_test_file = rel
                     .strip_prefix("tools/ucc-safety-contract/tests/")
                     .is_some_and(|rest| !rest.contains('/'));
-                let has_code_include = code_contains_ident(&code_only, "include")
+                let has_code_include = code_contains_include_macro_or_import(&code_only)
                     || code_contains_ident(&code_only, "include_bytes")
                     || code_compact.contains("#[path=")
                     || code_compact.contains("#![path=")
@@ -2156,15 +5998,22 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                         ));
                     }
                 }
-                for (idx, code) in code_only.lines().enumerate() {
-                    for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
-                        if code_contains_ident(code, forbidden) {
-                            violations.push(format!(
-                                "{}:{}: forbidden epistemic reference `{}`",
-                                rel,
-                                idx + 1,
-                                forbidden
-                            ));
+                let candidate_forbidden: Vec<&str> = FORBIDDEN_SAFETY_CONTRACT_DEPS
+                    .iter()
+                    .copied()
+                    .filter(|forbidden| code_only.contains(forbidden))
+                    .collect();
+                if !candidate_forbidden.is_empty() {
+                    for (idx, code) in code_only.lines().enumerate() {
+                        for &forbidden in &candidate_forbidden {
+                            if code_contains_ident(code, forbidden) {
+                                violations.push(format!(
+                                    "{}:{}: forbidden epistemic reference `{}`",
+                                    rel,
+                                    idx + 1,
+                                    forbidden
+                                ));
+                            }
                         }
                     }
                 }
@@ -2188,7 +6037,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 }
 
-fn split_toml_key_segments(key_path: &str) -> Vec<String> {
+pub(crate) fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
@@ -2226,7 +6075,7 @@ fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     segs
 }
 
-fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
+pub(crate) fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
@@ -2247,17 +6096,45 @@ fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
     None
 }
 
-fn key_segments_reference_deps(segs: &[String]) -> bool {
-    segs.iter()
-        .any(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
+fn is_dep_table_key(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies"
+            | "dev-dependencies"
+            | "dev_dependencies"
+            | "build-dependencies"
+            | "build_dependencies"
+    )
 }
 
-fn check_no_symlinks_under(
+fn key_segments_reference_deps(segs: &[String]) -> bool {
+    segs.iter().any(|s| is_dep_table_key(s))
+}
+
+fn check_no_symlinks_and_collect_rs_files(
     repo_root: &Path,
     dir: &Path,
     skip_dir: Option<&Path>,
     violations: &mut Vec<String>,
-) {
+    rs_files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    check_no_symlinks_and_collect_rs_files_inner(repo_root, dir, skip_dir, 0, violations, rs_files)
+}
+
+fn check_no_symlinks_and_collect_rs_files_inner(
+    repo_root: &Path,
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    depth: usize,
+    violations: &mut Vec<String>,
+    rs_files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "directory traversal depth limit ({MAX_DIR_DEPTH}) exceeded at {}",
+            dir.display()
+        ));
+    }
     let rel_dir = dir
         .strip_prefix(repo_root)
         .unwrap_or(dir)
@@ -2268,30 +6145,30 @@ fn check_no_symlinks_under(
             violations.push(format!(
                 "{rel_dir}: symlinks are forbidden inside `tools/ucc-safety-contract`"
             ));
-            return;
+            return Ok(());
         }
         Ok(_) => {}
         Err(err) => {
             violations.push(format!("{rel_dir}: failed symlink check: {err}"));
-            return;
+            return Err(format!("symlink_metadata failed: {err}"));
         }
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(err) => {
-            violations.push(format!("{rel_dir}: failed reading directory: {err}"));
-            return;
-        }
-    };
+    let entries = fs::read_dir(dir).map_err(|err| {
+        violations.push(format!("{rel_dir}: failed reading directory: {err}"));
+        format!("read_dir failed: {err}")
+    })?;
+    let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else {
-            violations.push(format!("{rel_dir}: unreadable directory entry"));
-            continue;
-        };
-        let path = entry.path();
-        if skip_dir.is_some_and(|skip| path == skip) {
-            continue;
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(err) => {
+                violations.push(format!("{rel_dir}: unreadable directory entry"));
+                return Err(format!("dir entry error: {err}"));
+            }
         }
+    }
+    paths.sort();
+    for path in paths {
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(&path)
@@ -2303,8 +6180,23 @@ fn check_no_symlinks_under(
                     "{rel}: symlinks are forbidden inside `tools/ucc-safety-contract`"
                 ));
             }
+            Ok(_) if skip_dir.is_some_and(|skip| path == skip) => {
+                continue;
+            }
             Ok(meta) if meta.file_type().is_dir() => {
-                check_no_symlinks_under(repo_root, &path, skip_dir, violations);
+                check_no_symlinks_and_collect_rs_files_inner(
+                    repo_root,
+                    &path,
+                    skip_dir,
+                    depth + 1,
+                    violations,
+                    rs_files,
+                )?;
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    rs_files.push(path);
+                }
             }
             Ok(_) => {}
             Err(err) => {
@@ -2312,16 +6204,25 @@ fn check_no_symlinks_under(
             }
         }
     }
+    Ok(())
 }
 
 fn collapse_dotdot_in_text(input: &str) -> String {
-    let mut s = input.replace('\\', "/");
-    while s.contains("//") {
-        s = s.replace("//", "/");
+    let mut out = Vec::with_capacity(input.len());
+    for &raw_b in input.as_bytes() {
+        let b = if raw_b == b'\\' { b'/' } else { raw_b };
+        if b == b'/' {
+            if out.ends_with(b"/") {
+                continue;
+            }
+            if out.ends_with(b"/.") {
+                out.pop();
+                continue;
+            }
+        }
+        out.push(b);
     }
-    while s.contains("/./") {
-        s = s.replace("/./", "/");
-    }
+    let mut s = String::from_utf8(out).expect("normalized path text remains valid UTF-8");
     // Iteratively collapse `<segment>/../` where `<segment>` is a path identifier (not `..`),
     // skipping over leading/uncollapsible `../../` without aborting the rest of the text.
     let mut search_from = 0usize;
@@ -2348,11 +6249,12 @@ fn collapse_dotdot_in_text(input: &str) -> String {
             search_from = pos + 3;
             continue;
         }
-        let mut next = String::with_capacity(s.len());
-        next.push_str(&s[..seg_start]);
-        next.push_str(&s[pos + 4..]);
-        s = next;
-        search_from = 0;
+        s.drain(seg_start..pos + 4);
+        let mut next_search = seg_start.saturating_sub(3);
+        while next_search > 0 && !s.is_char_boundary(next_search) {
+            next_search -= 1;
+        }
+        search_from = next_search;
     }
     s
 }
@@ -2404,6 +6306,7 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
     let len = bytes.len();
     let mut i = 0usize;
     let mut expect_key = true;
+    let mut delim_stack: Vec<u8> = Vec::new();
     while i < len {
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -2413,6 +6316,7 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
         }
         if expect_key {
             let mut k = String::new();
+            let mut matched_seg = false;
             while i < len {
                 let b = bytes[i];
                 if b == b'"' || b == b'\'' {
@@ -2433,6 +6337,7 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
                 } else if b == b'=' || b == b'{' || b == b',' || b == b'}' || b == b']' {
                     break;
                 } else if b == b'.' {
+                    matched_seg |= k == key;
                     k.clear();
                     i += 1;
                 } else if !b.is_ascii_whitespace() {
@@ -2443,12 +6348,31 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
                 }
             }
             if i < len && bytes[i] == b'=' {
-                if k == key {
+                if matched_seg || k == key {
                     return true;
                 }
                 i += 1;
                 expect_key = false;
             } else if i < len {
+                match bytes[i] {
+                    b'{' => {
+                        delim_stack.push(b'{');
+                        expect_key = true;
+                    }
+                    b'}' => {
+                        if delim_stack.last() == Some(&b'{') {
+                            delim_stack.pop();
+                        }
+                        expect_key = false;
+                    }
+                    b']' => {
+                        if delim_stack.last() == Some(&b'[') {
+                            delim_stack.pop();
+                        }
+                        expect_key = false;
+                    }
+                    _ => {}
+                }
                 i += 1;
             }
         } else {
@@ -2466,7 +6390,24 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
                         i += 1;
                     }
                 }
-            } else if b == b'{' || b == b',' {
+            } else if b == b'[' {
+                delim_stack.push(b'[');
+                i += 1;
+            } else if b == b']' {
+                if delim_stack.last() == Some(&b'[') {
+                    delim_stack.pop();
+                }
+                i += 1;
+            } else if b == b'{' {
+                delim_stack.push(b'{');
+                i += 1;
+                expect_key = true;
+            } else if b == b'}' {
+                if delim_stack.last() == Some(&b'{') {
+                    delim_stack.pop();
+                }
+                i += 1;
+            } else if b == b',' && delim_stack.last() != Some(&b'[') {
                 i += 1;
                 expect_key = true;
             } else {
@@ -2475,6 +6416,165 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
         }
     }
     false
+}
+
+fn toml_inline_key_values_all_false(line: &str, key: &str) -> bool {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut expect_key = true;
+    let mut delim_stack: Vec<u8> = Vec::new();
+    let mut saw_key = false;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if expect_key {
+            let mut k = String::new();
+            let mut matched_seg = false;
+            while i < len {
+                let b = bytes[i];
+                if b == b'"' || b == b'\'' {
+                    let q = b;
+                    i += 1;
+                    while i < len {
+                        if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                            k.push(bytes[i + 1] as char);
+                            i += 2;
+                        } else if bytes[i] == q {
+                            i += 1;
+                            break;
+                        } else {
+                            k.push(bytes[i] as char);
+                            i += 1;
+                        }
+                    }
+                } else if b == b'=' || b == b'{' || b == b',' || b == b'}' || b == b']' {
+                    break;
+                } else if b == b'.' {
+                    matched_seg |= k == key;
+                    k.clear();
+                    i += 1;
+                } else if !b.is_ascii_whitespace() {
+                    k.push(b as char);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len && bytes[i] == b'=' {
+                i += 1;
+                if matched_seg {
+                    return false;
+                }
+                if k == key {
+                    saw_key = true;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let val_start = i;
+                    let mut nested = 0usize;
+                    while i < len {
+                        let b = bytes[i];
+                        if b == b'"' || b == b'\'' {
+                            let q = b;
+                            i += 1;
+                            while i < len {
+                                if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                                    i += 2;
+                                } else if bytes[i] == q {
+                                    i += 1;
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                        } else if b == b'{' || b == b'[' {
+                            nested += 1;
+                            i += 1;
+                        } else if b == b'}' || b == b']' {
+                            if nested == 0 {
+                                break;
+                            }
+                            nested -= 1;
+                            i += 1;
+                        } else if b == b',' && nested == 0 {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if line[val_start..i].trim() != "false" {
+                        return false;
+                    }
+                }
+                expect_key = false;
+            } else if i < len {
+                match bytes[i] {
+                    b'{' => {
+                        delim_stack.push(b'{');
+                        expect_key = true;
+                    }
+                    b'}' => {
+                        if delim_stack.last() == Some(&b'{') {
+                            delim_stack.pop();
+                        }
+                        expect_key = false;
+                    }
+                    b']' => {
+                        if delim_stack.last() == Some(&b'[') {
+                            delim_stack.pop();
+                        }
+                        expect_key = false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        } else {
+            let b = bytes[i];
+            if b == b'"' || b == b'\'' {
+                let q = b;
+                i += 1;
+                while i < len {
+                    if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if b == b'[' {
+                delim_stack.push(b'[');
+                i += 1;
+            } else if b == b']' {
+                if delim_stack.last() == Some(&b'[') {
+                    delim_stack.pop();
+                }
+                i += 1;
+            } else if b == b'{' {
+                delim_stack.push(b'{');
+                i += 1;
+                expect_key = true;
+            } else if b == b'}' {
+                if delim_stack.last() == Some(&b'{') {
+                    delim_stack.pop();
+                }
+                i += 1;
+            } else if b == b',' && delim_stack.last() != Some(&b'[') {
+                i += 1;
+                expect_key = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    saw_key
 }
 
 fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<String> {
@@ -2556,6 +6656,12 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 .trim_matches(|c| c == '[' || c == ']')
                 .trim();
             let segs = split_toml_key_segments(section);
+            if segs.first().is_some_and(|s| s == "patch" || s == "replace") {
+                violations.push(format!(
+                    "{}:{}: `[patch]`/`[replace]` section `{}` is forbidden",
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
+                ));
+            }
             in_deps_section = key_segments_reference_deps(&segs);
             current_section_segs = segs.clone();
             for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
@@ -2567,9 +6673,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 }
             }
             // If section is `[dependencies.<dep>]`, enforce strict allowlist on `<dep>`.
-            if let Some(dep_idx) = segs.iter().position(|s| {
-                s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
-            }) {
+            if let Some(dep_idx) = segs.iter().position(|s| is_dep_table_key(s)) {
                 if let Some(dep_name) = segs.get(dep_idx + 1) {
                     if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                         violations.push(format!(
@@ -2591,7 +6695,10 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         // Forbid any `[package] build = ...` other than explicit `build = false`.
         let is_build_key =
             lhs_segs.last().is_some_and(|k| k == "build") || toml_inline_has_key(&line, "build");
-        if is_build_key && !(lhs_segs.last().is_some_and(|k| k == "build") && rhs_trim == "false") {
+        let build_is_explicit_false = (lhs_segs.last().is_some_and(|k| k == "build")
+            && rhs_trim == "false")
+            || toml_inline_key_values_all_false(&line, "build");
+        if is_build_key && !build_is_explicit_false {
             violations.push(format!(
                 "{}:{}: custom `build` script is forbidden in `{}`",
                 SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
@@ -2611,10 +6718,26 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 
         if toml_inline_has_key(&line, "dependencies")
             || toml_inline_has_key(&line, "dev-dependencies")
+            || toml_inline_has_key(&line, "dev_dependencies")
             || toml_inline_has_key(&line, "build-dependencies")
+            || toml_inline_has_key(&line, "build_dependencies")
         {
             violations.push(format!(
                 "{}:{}: inline dependency table `{}` is forbidden (use explicit `[dependencies]` entries)",
+                SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
+            ));
+            continue;
+        }
+        let mut key_full_segs = current_section_segs.clone();
+        key_full_segs.extend(lhs_segs.iter().cloned());
+        if key_full_segs
+            .first()
+            .is_some_and(|s| s == "patch" || s == "replace")
+            || toml_inline_has_key(&line, "patch")
+            || toml_inline_has_key(&line, "replace")
+        {
+            violations.push(format!(
+                "{}:{}: `patch`/`replace` entry `{}` is forbidden",
                 SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
             ));
             continue;
@@ -2627,9 +6750,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         // and `[dependencies.serde]`).
         let mut full_segs = current_section_segs.clone();
         full_segs.extend(lhs_segs.iter().cloned());
-        if let Some(dep_idx) = full_segs.iter().position(|s| {
-            s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
-        }) {
+        if let Some(dep_idx) = full_segs.iter().position(|s| is_dep_table_key(s)) {
             if let Some(dep_name) = full_segs.get(dep_idx + 1) {
                 if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                     violations.push(format!(
@@ -2692,71 +6813,103 @@ fn code_contains_ident(code: &str, needle: &str) -> bool {
 /// Gate 2: Mandatory valid `SafetySource` (strictly excluding `FirmwareDisassembly`)
 /// and non-empty `citation` across `tools/ucc-safety-contract/src/`.
 pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
-    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-    if !src_dir.is_dir() {
-        return Phase2GateReport {
-            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "Missing {} directory (awaiting Agent 2)",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
+    check_safety_contract_citations_with_preloaded(repo_root, None)
+}
 
-    let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&src_dir, None, &mut rs_files) {
-        return Phase2GateReport {
-            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "Failed scanning {}: {err}",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
-    rs_files.sort();
-    if rs_files.is_empty() {
-        return Phase2GateReport {
-            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "No .rs files found in {}",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
-
+fn check_safety_contract_citations_with_preloaded(
+    repo_root: &Path,
+    preloaded_contract_src: Option<&[PreloadedSafetyContractSrc]>,
+) -> Phase2GateReport {
     let mut violations = Vec::new();
     let mut saw_safety_source = false;
     let mut saw_safety_invariant = false;
     let mut citation_count = 0usize;
 
-    for file in &rs_files {
-        let rel = file
-            .strip_prefix(repo_root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let content = match fs::read_to_string(file) {
-            Ok(c) => c,
+    if let Some(files) = preloaded_contract_src {
+        for f in files {
+            let (has_src, has_inv, cites) = scan_safety_contract_source_preprocessed(
+                &f.rel,
+                &f.prod,
+                &f.prod_masked,
+                &mut violations,
+            );
+            saw_safety_source |= has_src;
+            saw_safety_invariant |= has_inv;
+            citation_count += cites;
+        }
+    } else {
+        let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+        match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+            Ok(Some(meta)) if meta.is_dir() => {}
+            Ok(_) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                    passed: false,
+                    violations: Vec::new(),
+                    error: Some(format!(
+                        "Missing {} directory",
+                        SAFETY_CONTRACT_SRC_REL_PATH
+                    )),
+                };
+            }
             Err(err) => {
                 return Phase2GateReport {
                     rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
                     passed: false,
-                    violations,
-                    error: Some(format!("Failed reading {rel}: {err}")),
+                    violations: Vec::new(),
+                    error: Some(format!("{SAFETY_CONTRACT_SRC_REL_PATH}: {err}")),
                 };
             }
-        };
-        let (has_src, has_inv, cites) =
-            scan_safety_contract_source(&rel, &content, &mut violations);
-        saw_safety_source |= has_src;
-        saw_safety_invariant |= has_inv;
-        citation_count += cites;
+        }
+
+        let mut rs_files = Vec::new();
+        if let Err(err) = collect_all_rs_files(&src_dir, None, &mut rs_files) {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed scanning {}: {err}",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+        rs_files.sort();
+        if rs_files.is_empty() {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "No .rs files found in {}",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+
+        for file in &rs_files {
+            let rel = file
+                .strip_prefix(repo_root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = match crate::read_regular_to_string_nofollow(file) {
+                Ok(c) => c,
+                Err(err) => {
+                    return Phase2GateReport {
+                        rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                        passed: false,
+                        violations,
+                        error: Some(format!("Failed reading {rel}: {err}")),
+                    };
+                }
+            };
+            let (has_src, has_inv, cites) =
+                scan_safety_contract_source(&rel, &content, &mut violations);
+            saw_safety_source |= has_src;
+            saw_safety_invariant |= has_inv;
+            citation_count += cites;
+        }
     }
 
     if !saw_safety_source {
@@ -2783,9 +6936,25 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     }
 }
 
-fn is_type_terminator(rest: &str) -> bool {
+fn is_type_terminator(rest: &str, allow_binding_terminators: bool) -> bool {
     let r = rest.trim_start();
-    r.is_empty() || r.starts_with(',') || r.starts_with('}') || r.starts_with(')')
+    r.is_empty()
+        || r.starts_with(',')
+        || r.starts_with('}')
+        || r.starts_with(')')
+        || (allow_binding_terminators && (r.starts_with('=') || r.starts_with(';')))
+}
+
+fn strip_trailing_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_suffix(kw)?;
+    if rest
+        .as_bytes()
+        .last()
+        .is_some_and(|&b| is_ident_continue(b))
+    {
+        return None;
+    }
+    Some(rest.trim_end())
 }
 
 fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
@@ -2807,24 +6976,30 @@ fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
     None
 }
 
-fn is_string_type_name(s: &str) -> bool {
+fn is_string_type_name(s: &str, allow_binding_terminators: bool) -> bool {
     let t = s.trim_start();
-    for exact_ty in ["str", "String"] {
+    let t = t.strip_prefix("::").unwrap_or(t);
+    for exact_ty in [
+        "str",
+        "String",
+        "std::string::String",
+        "alloc::string::String",
+    ] {
         if let Some(rest) = t.strip_prefix(exact_ty) {
-            return is_type_terminator(rest);
+            return is_type_terminator(rest, allow_binding_terminators);
         }
     }
-    for generic_ty in ["Cow", "Option"] {
+    for generic_ty in ["Cow", "std::borrow::Cow", "alloc::borrow::Cow", "Option"] {
         if let Some(after) = t.strip_prefix(generic_ty) {
             if let Some(rest) = strip_balanced_angle_brackets(after.trim_start()) {
-                return is_type_terminator(rest);
+                return is_type_terminator(rest, allow_binding_terminators);
             }
         }
     }
     false
 }
 
-fn is_citation_type_annotation(rhs: &str) -> bool {
+fn is_citation_type_annotation(rhs: &str, allow_binding_terminators: bool) -> bool {
     let trimmed = rhs.trim_start();
     if let Some(after_amp) = trimmed.strip_prefix('&') {
         let mut s = after_amp.trim_start();
@@ -2848,9 +7023,9 @@ fn is_citation_type_annotation(rhs: &str) -> bool {
                 s = after_mut.trim_start();
             }
         }
-        return is_string_type_name(s);
+        return is_string_type_name(s, allow_binding_terminators);
     }
-    is_string_type_name(trimmed)
+    is_string_type_name(trimmed, allow_binding_terminators)
 }
 
 fn unescape_rust_string_body(raw: &str) -> String {
@@ -3012,9 +7187,88 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
     None
 }
 
+/// Scans backward from immediately after a closing `>` of a turbofish / generic argument
+/// list, ignoring `<`/`>` nested inside `{ ... }`, `[ ... ]`, `( ... )`, as well as `->`/`=>`.
+/// Returns the byte offset before the leading `::` (if present, or required when
+/// `require_leading_colons` is true), skipping trailing whitespace before `::`.
+fn skip_turbofish_backward(
+    bytes: &[u8],
+    gt_end: usize,
+    require_leading_colons: bool,
+) -> Option<usize> {
+    if gt_end == 0
+        || gt_end > bytes.len()
+        || bytes[gt_end - 1] != b'>'
+        || (gt_end >= 2 && matches!(bytes[gt_end - 2], b'-' | b'='))
+    {
+        return None;
+    }
+    let mut la = gt_end - 1;
+    let mut angle_depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    while la > 0 && angle_depth > 0 {
+        la -= 1;
+        match bytes[la] {
+            b'}' => brace_depth += 1,
+            b'{' => brace_depth = brace_depth.saturating_sub(1),
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b')' => paren_depth += 1,
+            b'(' => paren_depth = paren_depth.saturating_sub(1),
+            b'>' if brace_depth == 0
+                && bracket_depth == 0
+                && paren_depth == 0
+                && (la == 0 || !matches!(bytes[la - 1], b'-' | b'=')) =>
+            {
+                angle_depth += 1;
+            }
+            b'<' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if angle_depth != 0 {
+        return None;
+    }
+    let mut before_lt = la;
+    while before_lt > 0 && bytes[before_lt - 1].is_ascii_whitespace() {
+        before_lt -= 1;
+    }
+    if before_lt >= 2 && bytes[before_lt - 1] == b':' && bytes[before_lt - 2] == b':' {
+        let mut out = before_lt - 2;
+        while out > 0 && bytes[out - 1].is_ascii_whitespace() {
+            out -= 1;
+        }
+        Some(out)
+    } else if require_leading_colons {
+        None
+    } else {
+        Some(before_lt)
+    }
+}
+
+fn ends_with_addr_of_mut_bang(s: &str) -> bool {
+    let Some(before_bang) = s.trim_end().strip_suffix('!') else {
+        return false;
+    };
+    let Some(prefix) = before_bang.trim_end().strip_suffix("addr_of_mut") else {
+        return false;
+    };
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_rust_ident_char(c))
+}
+
 fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -> bool {
     let bytes = prod_masked.as_bytes();
     let mut pos = citation_abs;
+    if pos >= 2 && bytes[pos - 2] == b'r' && bytes[pos - 1] == b'#' {
+        pos -= 2;
+    }
     while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
         pos -= 1;
     }
@@ -3023,6 +7277,8 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
     }
     pos -= 1;
 
+    let mut just_skipped_colons = false;
+    let mut just_skipped_delim = false;
     loop {
         while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
             pos -= 1;
@@ -3047,34 +7303,146 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
                     depth -= 1;
                 }
             }
-        } else if prev == b'.' || prev == b'*' {
+            just_skipped_colons = false;
+            just_skipped_delim = true;
+        } else if matches!(prev, b'.' | b'*' | b'?') || (prev == b'!' && just_skipped_delim) {
             pos -= 1;
-        } else if is_ident_continue(prev) {
-            let word_end = pos;
-            let mut ws = pos;
-            while ws > 0 && is_ident_continue(bytes[ws - 1]) {
-                ws -= 1;
-            }
-            let word = &prod_masked[ws..word_end];
-            if word == "mut" || word == "raw" {
+            just_skipped_colons = false;
+            just_skipped_delim = false;
+        } else if prev == b':' && pos >= 2 && bytes[pos - 2] == b':' {
+            pos -= 2;
+            just_skipped_colons = true;
+            just_skipped_delim = false;
+        } else if prev == b'>' {
+            if let Some(new_pos) = skip_turbofish_backward(bytes, pos, !just_skipped_colons) {
+                pos = new_pos;
+                just_skipped_colons = false;
+                just_skipped_delim = false;
+            } else {
                 break;
             }
-            pos = ws;
+        } else if let Some(ch) = prod_masked[..pos]
+            .chars()
+            .next_back()
+            .filter(|&c| is_rust_ident_char(c))
+        {
+            let word_end = pos;
+            let mut ws = pos - ch.len_utf8();
+            while let Some(c) = prod_masked[..ws].chars().next_back() {
+                if is_rust_ident_char(c) {
+                    ws -= c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &prod_masked[ws..word_end];
+            let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+            if !is_raw && (word == "mut" || word == "raw") {
+                break;
+            }
+            pos = if is_raw { ws - 2 } else { ws };
+            just_skipped_colons = false;
+            just_skipped_delim = false;
         } else {
             break;
         }
+    }
+
+    // Peel matched surrounding parentheses and unary derefs around the place expression
+    // (e.g. `&mut (inv.citation)`, `&mut *(inv.citation)`, `&raw mut ((inv.citation))`,
+    // `addr_of_mut!((inv.citation))`), while never peeling function-call argument lists
+    // like `addr_of_mut!(*foo(inv.citation))`.
+    let mut right = citation_abs + "citation".len();
+    loop {
+        let mut left_ws = pos;
+        while left_ws > 0 && bytes[left_ws - 1].is_ascii_whitespace() {
+            left_ws -= 1;
+        }
+        let mut right_ws = right;
+        while right_ws < bytes.len() && bytes[right_ws].is_ascii_whitespace() {
+            right_ws += 1;
+        }
+        if left_ws > 0 && right_ws < bytes.len() {
+            let pair = (bytes[left_ws - 1], bytes[right_ws]);
+            if matches!(pair, (b'(', b')') | (b'[', b']') | (b'{', b'}')) {
+                if ends_with_addr_of_mut_bang(&prod_masked[..left_ws - 1]) {
+                    return true;
+                }
+                if pair == (b'(', b')') {
+                    let mut before_open = left_ws - 1;
+                    while before_open > 0 && bytes[before_open - 1].is_ascii_whitespace() {
+                        before_open -= 1;
+                    }
+                    let is_call_args = if before_open > 0
+                        && matches!(bytes[before_open - 1], b')' | b']' | b'>' | b'!')
+                    {
+                        true
+                    } else if let Some(ch) = prod_masked[..before_open]
+                        .chars()
+                        .next_back()
+                        .filter(|&c| is_rust_ident_char(c))
+                    {
+                        let mut ws = before_open - ch.len_utf8();
+                        while let Some(c) = prod_masked[..ws].chars().next_back() {
+                            if is_rust_ident_char(c) {
+                                ws -= c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        let word = &prod_masked[ws..before_open];
+                        let is_raw = ws >= 2 && bytes[ws - 2] == b'r' && bytes[ws - 1] == b'#';
+                        is_raw
+                            || !matches!(
+                                word,
+                                "mut"
+                                    | "raw"
+                                    | "ref"
+                                    | "return"
+                                    | "yield"
+                                    | "break"
+                                    | "match"
+                                    | "if"
+                                    | "while"
+                                    | "else"
+                                    | "in"
+                                    | "move"
+                            )
+                    } else {
+                        false
+                    };
+                    if is_call_args {
+                        break;
+                    }
+                    pos = left_ws - 1;
+                    right = right_ws + 1;
+                    while pos > 0 {
+                        let mut star_ws = pos;
+                        while star_ws > 0 && bytes[star_ws - 1].is_ascii_whitespace() {
+                            star_ws -= 1;
+                        }
+                        if star_ws > 0 && bytes[star_ws - 1] == b'*' {
+                            pos = star_ws - 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        break;
     }
 
     let mut prefix_start = pos;
     let mut scan = pos;
     while scan > 0 {
         let b = bytes[scan - 1];
-        if matches!(b, b';' | b',' | b'=' | b'{' | b'}') {
+        if matches!(b, b';' | b',' | b'=' | b'}') {
             break;
         }
-        if b == b'(' {
-            let before_paren = prod_masked[..scan - 1].trim_end();
-            if before_paren.ends_with("addr_of_mut!") {
+        if matches!(b, b'(' | b'[' | b'{') {
+            if ends_with_addr_of_mut_bang(&prod_masked[..scan - 1]) {
                 return true;
             }
             break;
@@ -3089,24 +7457,422 @@ fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -
     prefix_compact.ends_with("&mut") || prefix_compact.ends_with("&rawmut")
 }
 
+fn header_has_keyword(prod_masked: &str, delim_pos: usize, kw: &str) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut i = delim_pos;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if b == b')' {
+            paren += 1;
+            i -= 1;
+        } else if b == b'(' {
+            if paren == 0 {
+                break;
+            }
+            paren -= 1;
+            i -= 1;
+        } else if b == b']' {
+            bracket += 1;
+            i -= 1;
+        } else if b == b'[' {
+            if bracket == 0 {
+                break;
+            }
+            bracket -= 1;
+            i -= 1;
+        } else if b == b'>' {
+            if i >= 2 && bytes[i - 2] == b'-' {
+                i -= 2;
+            } else {
+                angle += 1;
+                i -= 1;
+            }
+        } else if b == b'<' {
+            angle = angle.saturating_sub(1);
+            i -= 1;
+        } else if paren == 0 && bracket == 0 && angle == 0 {
+            if matches!(b, b';' | b'{' | b'}' | b'=') {
+                break;
+            }
+            if is_ident_continue(b) {
+                let end = i;
+                while i > 0 && is_ident_continue(bytes[i - 1]) {
+                    i -= 1;
+                }
+                if &prod_masked[i..end] == kw {
+                    return true;
+                }
+            } else {
+                i -= 1;
+            }
+        } else {
+            i -= 1;
+        }
+    }
+    false
+}
+
+fn find_enclosing_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_in_type_decl_or_fn_param_context(prod_masked: &str, abs: usize) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut i = abs;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut enclosing: Option<(u8, usize)> = None;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'{', i));
+                    break;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'(', i));
+                    break;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let Some((delim, pos)) = enclosing else {
+        return false;
+    };
+    if delim == b'(' {
+        return header_has_keyword(prod_masked, pos, "fn");
+    }
+    if header_has_keyword(prod_masked, pos, "struct") {
+        return true;
+    }
+    // Check enum struct variant: `enum E { Variant { citation: String } }`,
+    // rejecting discriminant expressions containing `=` before `{`.
+    let mut scan = pos;
+    while scan > 0 {
+        scan -= 1;
+        match bytes[scan] {
+            b'=' => return false,
+            b',' | b'{' | b'}' | b';' => break,
+            _ => {}
+        }
+    }
+    if let Some(outer_brace) = find_enclosing_brace(bytes, pos) {
+        return header_has_keyword(prod_masked, outer_brace, "enum");
+    }
+    false
+}
+
+fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut i = abs;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut enclosing: Option<(u8, usize)> = None;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'{', i));
+                    break;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'(', i));
+                    break;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b']' => bracket_depth += 1,
+            b'[' => {
+                if bracket_depth == 0 && brace_depth == 0 && paren_depth == 0 {
+                    enclosing = Some((b'[', i));
+                    break;
+                }
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    let Some((b'{', brace_pos)) = enclosing else {
+        return false;
+    };
+
+    // Check if the struct `{ ... }` sits in a `let`, `if let`, `while let`, `for`, or `fn`
+    // parameter pattern context (walking out of enclosing `(`/`[` pattern wrappers, but
+    // stopping at `{`, `}`, `;`, `=`, `=>`, or `in`).
+    {
+        let mut scan = brace_pos;
+        let mut p_depth = 0usize;
+        let mut b_depth = 0usize;
+        let mut angle = 0usize;
+        while scan > 0 {
+            let b = bytes[scan - 1];
+            if b == b')' {
+                p_depth += 1;
+                scan -= 1;
+            } else if b == b'(' {
+                p_depth = p_depth.saturating_sub(1);
+                scan -= 1;
+            } else if b == b']' {
+                b_depth += 1;
+                scan -= 1;
+            } else if b == b'[' {
+                b_depth = b_depth.saturating_sub(1);
+                scan -= 1;
+            } else if b == b'>' {
+                if scan >= 2 && bytes[scan - 2] == b'=' {
+                    // `=>` separates match arm pattern from expression body
+                    if p_depth == 0 && b_depth == 0 && angle == 0 {
+                        break;
+                    }
+                    scan -= 2;
+                } else if scan >= 2 && bytes[scan - 2] == b'-' {
+                    scan -= 2;
+                } else {
+                    angle += 1;
+                    scan -= 1;
+                }
+            } else if b == b'<' {
+                angle = angle.saturating_sub(1);
+                scan -= 1;
+            } else if p_depth == 0 && b_depth == 0 && angle == 0 {
+                if matches!(b, b';' | b'{' | b'}' | b'=') {
+                    break;
+                }
+                if is_ident_continue(b) {
+                    let end = scan;
+                    while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                        scan -= 1;
+                    }
+                    let word = &prod_masked[scan..end];
+                    if matches!(word, "let" | "for" | "fn") {
+                        return false;
+                    }
+                    if word == "in" {
+                        break;
+                    }
+                } else {
+                    scan -= 1;
+                }
+            } else {
+                scan -= 1;
+            }
+        }
+    }
+
+    // Check if the struct `{ ... }` is a `match` arm pattern (inside a `match ... { ... }`
+    // block, before `=>`, and not inside a guard expression after `if`).
+    if let Some(outer_brace) = find_enclosing_brace(bytes, brace_pos) {
+        if header_has_keyword(prod_masked, outer_brace, "match") {
+            let mut scan = brace_pos;
+            let mut p_depth = 0usize;
+            let mut b_depth = 0usize;
+            let mut c_depth = 0usize;
+            let mut saw_fat_arrow_or_if = false;
+            while scan > outer_brace + 1 {
+                let b = bytes[scan - 1];
+                if b == b')' {
+                    p_depth += 1;
+                    scan -= 1;
+                } else if b == b'(' {
+                    p_depth = p_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b']' {
+                    b_depth += 1;
+                    scan -= 1;
+                } else if b == b'[' {
+                    b_depth = b_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b'}' {
+                    if p_depth == 0 && b_depth == 0 && c_depth == 0 {
+                        break;
+                    }
+                    c_depth += 1;
+                    scan -= 1;
+                } else if b == b'{' {
+                    c_depth = c_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if p_depth == 0 && b_depth == 0 && c_depth == 0 {
+                    if b == b'>' && scan >= 2 && bytes[scan - 2] == b'=' {
+                        saw_fat_arrow_or_if = true;
+                        break;
+                    }
+                    if b == b',' {
+                        break;
+                    }
+                    if is_ident_continue(b) {
+                        let end = scan;
+                        while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                            scan -= 1;
+                        }
+                        if &prod_masked[scan..end] == "if" {
+                            saw_fat_arrow_or_if = true;
+                            break;
+                        }
+                    } else {
+                        scan -= 1;
+                    }
+                } else {
+                    scan -= 1;
+                }
+            }
+            if !saw_fat_arrow_or_if {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn code_contains_ident_pair(code: &str, first: &str, second: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if is_ident_start(bytes[i]) {
+            let is_raw = i + 2 < len
+                && bytes[i] == b'r'
+                && bytes[i + 1] == b'#'
+                && is_ident_start(bytes[i + 2]);
+            let Some((tok, end)) = read_rust_ident(bytes, i) else {
+                i += 1;
+                continue;
+            };
+            if !is_raw && tok == first {
+                let next = skip_ws(bytes, end);
+                if let Some((next_tok, _)) = read_rust_ident(bytes, next) {
+                    if next_tok == second {
+                        return true;
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` if preprocessed Rust code invokes the `include!` macro
+/// (including `std::include!`, `core::include!`, whitespace before `!`, or `r#include!`)
+/// or imports `include` via path (`::include` or inside a `use ...;` statement),
+/// while allowing benign local/field identifiers such as `let include = true;`.
+fn code_contains_include_macro_or_import(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if is_ident_start(bytes[i]) {
+            let token_start = i;
+            let (ident, after) = if i + 2 < len
+                && bytes[i] == b'r'
+                && bytes[i + 1] == b'#'
+                && is_ident_start(bytes[i + 2])
+            {
+                let mut end = i + 3;
+                while end < len && is_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                (&code[i + 2..end], end)
+            } else {
+                let mut end = i + 1;
+                while end < len && is_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                (&code[i..end], end)
+            };
+            if ident == "include" {
+                let mut next = after;
+                while next < len && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < len && bytes[next] == b'!' {
+                    return true;
+                }
+                let prev_trimmed = code[..token_start].trim_end();
+                if prev_trimmed.ends_with("::") {
+                    return true;
+                }
+                let stmt_prefix = match prev_trimmed.rfind([';', '}']) {
+                    Some(stmt_start) => prev_trimmed[stmt_start + 1..].trim_start(),
+                    None => prev_trimmed.trim_start(),
+                };
+                if stmt_prefix.starts_with("use ")
+                    || stmt_prefix.starts_with("pub use ")
+                    || (stmt_prefix.starts_with("pub(") && stmt_prefix.contains(" use "))
+                {
+                    return true;
+                }
+            }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn scan_safety_contract_source(
     rel_path: &str,
     content: &str,
     violations: &mut Vec<String>,
 ) -> (bool, bool, usize) {
-    let prod = preprocess_rust_source(content, true, false);
-    let prod_masked = preprocess_rust_source(content, true, true);
+    let (prod, prod_masked) = preprocess_rust_source_pair(content, true);
+    scan_safety_contract_source_preprocessed(rel_path, &prod, &prod_masked, violations)
+}
 
+fn scan_safety_contract_source_preprocessed(
+    rel_path: &str,
+    prod: &str,
+    prod_masked: &str,
+    violations: &mut Vec<String>,
+) -> (bool, bool, usize) {
     let prod_compact: String = prod_masked
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
-    if prod_compact.contains("include!(")
-        || prod_compact.contains("include![")
-        || prod_compact.contains("include!{")
+    if code_contains_include_macro_or_import(prod_masked)
         || prod_compact.contains("#[path=")
         || prod_compact.contains("#![path=")
+        || (prod_compact.contains("cfg_attr(") && prod_compact.contains("path="))
         || prod_compact.contains("macro_rules!")
     {
         violations.push(format!(
@@ -3114,17 +7880,11 @@ fn scan_safety_contract_source(
         ));
     }
 
-    let mut has_safety_source = false;
-    let mut has_safety_invariant = false;
+    let has_safety_source = code_contains_ident_pair(prod_masked, "enum", "SafetySource");
+    let has_safety_invariant = code_contains_ident_pair(prod_masked, "struct", "SafetyInvariant");
 
     for (idx, line) in prod_masked.lines().enumerate() {
         let line_no = idx + 1;
-        if line.contains("enum SafetySource") {
-            has_safety_source = true;
-        }
-        if line.contains("struct SafetyInvariant") {
-            has_safety_invariant = true;
-        }
         if code_contains_ident(line, "FirmwareDisassembly") {
             violations.push(format!(
                 "{rel_path}:{line_no}: forbidden SafetySource `FirmwareDisassembly` (Contract C11 / B6)"
@@ -3136,6 +7896,8 @@ fn scan_safety_contract_source(
     let mbytes = prod_masked.as_bytes();
     let needle = "citation";
     let mut search_pos = 0usize;
+    let mut last_line_pos = 0usize;
+    let mut line_no = 1usize;
 
     while let Some(rel) = prod_masked[search_pos..].find(needle) {
         let abs = search_pos + rel;
@@ -3155,7 +7917,11 @@ fn scan_safety_contract_source(
         if next_pos >= mbytes.len() {
             continue;
         }
-        let line_no = prod_masked[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        line_no += mbytes[last_line_pos..abs]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        last_line_pos = abs;
         // Strip trailing `r#` and any preceding `#[...]` attribute blocks from prefix.
         let mut prefix = prod_masked[..abs].trim_end();
         if let Some(stripped) = prefix.strip_suffix("r#") {
@@ -3207,6 +7973,7 @@ fn scan_safety_contract_source(
             // Reject mutating String/Cow methods called on `.citation` (e.g. `inv.citation.clear()`).
             if mbytes[next_pos] == b'.' {
                 let after_dot = prod_masked[next_pos + 1..].trim_start();
+                let after_dot = after_dot.strip_prefix("r#").unwrap_or(after_dot);
                 let method_end = after_dot
                     .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                     .unwrap_or(after_dot.len());
@@ -3237,26 +8004,367 @@ fn scan_safety_contract_source(
             // `(inv.citation) = ...`, `(inv.citation, (x,)) = ...`, `[inv.citation] = ...`, `W { x: inv.citation } = ...`.
             if matches!(mbytes[next_pos], b')' | b']' | b'}' | b',') {
                 let mut p_after = next_pos;
-                while p_after < mbytes.len()
-                    && (mbytes[p_after].is_ascii_whitespace()
-                        || matches!(
-                            mbytes[p_after],
-                            b'(' | b')'
-                                | b'['
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | b','
-                                | b'.'
-                                | b':'
-                                | b'*'
-                                | b'_'
+                let mut depth: isize = 0;
+                let mut min_depth: isize = 0;
+                let mut just_closed_enclosing = false;
+                let mut aborted_block_or_kw = false;
+                while p_after < mbytes.len() {
+                    let b = mbytes[p_after];
+                    if b.is_ascii_whitespace() {
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'{' && just_closed_enclosing {
+                        // A `{` immediately after an enclosing `)`/`]`/`}` begins a control-flow block body
+                        // (e.g., `if check(inv.citation) { let x = 1; }`), not a destructuring LHS.
+                        aborted_block_or_kw = true;
+                        break;
+                    }
+                    if matches!(b, b'.' | b'[' | b'(') && just_closed_enclosing {
+                        // Postfix field/method/index/call after an enclosing `)`/`]`/`}` (e.g.,
+                        // `cache.get_mut(inv.citation).field = 1`, `foo(inv.citation)[0] = 1`)
+                        // mutates the returned place, not `.citation`.
+                        aborted_block_or_kw = true;
+                        break;
+                    }
+                    if matches!(b, b'(' | b'[' | b'{') {
+                        depth += 1;
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if matches!(b, b')' | b']' | b'}') {
+                        depth -= 1;
+                        if depth < min_depth {
+                            min_depth = depth;
+                            just_closed_enclosing = true;
+                            if b == b']' {
+                                // Distinguish indexing (`map[inv.citation] = 1`, `map[foo(inv.citation)] = 1`)
+                                // from array destructuring (`[inv.citation] = ["x"]`, `return [inv.citation] = ["x"]`)
+                                // by scanning backward from `p_after` to the matching `[`.
+                                let mut lb = p_after;
+                                let mut bracket_depth = 0usize;
+                                while lb > 0 {
+                                    lb -= 1;
+                                    match mbytes[lb] {
+                                        b']' => bracket_depth += 1,
+                                        b'[' => {
+                                            if bracket_depth == 0 {
+                                                let mut pre = lb;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                if pre > 0
+                                                    && matches!(mbytes[pre - 1], b')' | b']' | b'!')
+                                                {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    let is_raw = w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#';
+                                                    let word = &prod_masked[w_start..pre];
+                                                    if is_raw
+                                                        || !matches!(
+                                                            word,
+                                                            "return"
+                                                                | "break"
+                                                                | "match"
+                                                                | "in"
+                                                                | "else"
+                                                                | "yield"
+                                                        )
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            bracket_depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if aborted_block_or_kw {
+                                    break;
+                                }
+                            } else if b == b')' {
+                                // Distinguish method calls (`*cache.get_mut(inv.citation) = 1`,
+                                // `*cache.get_mut::<str>(inv.citation) = 1`) and dereferenced function
+                                // calls (`*get_mut(cache, inv.citation) = 1`,
+                                // `*Cache::get_mut(cache, inv.citation) = 1`) from tuple-struct
+                                // destructuring (`Wrapper(inv.citation) = w`).
+                                let mut lp = p_after;
+                                let mut paren_depth = 0usize;
+                                while lp > 0 {
+                                    lp -= 1;
+                                    match mbytes[lp] {
+                                        b')' => paren_depth += 1,
+                                        b'(' => {
+                                            if paren_depth == 0 {
+                                                let mut pre = lp;
+                                                while pre > 0
+                                                    && mbytes[pre - 1].is_ascii_whitespace()
+                                                {
+                                                    pre -= 1;
+                                                }
+                                                // Skip optional turbofish `::<...>` or macro `!` before `(`.
+                                                if let Some(new_pre) =
+                                                    skip_turbofish_backward(mbytes, pre, true)
+                                                {
+                                                    pre = new_pre;
+                                                } else if pre > 0 && mbytes[pre - 1] == b'!' {
+                                                    pre -= 1;
+                                                    while pre > 0
+                                                        && mbytes[pre - 1].is_ascii_whitespace()
+                                                    {
+                                                        pre -= 1;
+                                                    }
+                                                }
+                                                if pre > 0 && matches!(mbytes[pre - 1], b')' | b']')
+                                                {
+                                                    aborted_block_or_kw = true;
+                                                } else if pre > 0
+                                                    && is_ident_continue(mbytes[pre - 1])
+                                                {
+                                                    let mut w_start = pre;
+                                                    while w_start > 0
+                                                        && is_ident_continue(mbytes[w_start - 1])
+                                                    {
+                                                        w_start -= 1;
+                                                    }
+                                                    if w_start >= 2
+                                                        && mbytes[w_start - 2] == b'r'
+                                                        && mbytes[w_start - 1] == b'#'
+                                                    {
+                                                        w_start -= 2;
+                                                    }
+                                                    let mut dot_pos = w_start;
+                                                    while dot_pos > 0
+                                                        && mbytes[dot_pos - 1].is_ascii_whitespace()
+                                                    {
+                                                        dot_pos -= 1;
+                                                    }
+                                                    if dot_pos > 0
+                                                        && mbytes[dot_pos - 1] == b'.'
+                                                        && (dot_pos < 2
+                                                            || mbytes[dot_pos - 2] != b'.')
+                                                    {
+                                                        aborted_block_or_kw = true;
+                                                    } else {
+                                                        // Walk backward across `::segment` (and optional `::<...>`)
+                                                        // to see if the call expression is dereferenced (`*fn(...)`
+                                                        // or `*Type::fn(...)`).
+                                                        let mut path_pos = dot_pos;
+                                                        loop {
+                                                            if path_pos >= 2
+                                                                && mbytes[path_pos - 1] == b':'
+                                                                && mbytes[path_pos - 2] == b':'
+                                                            {
+                                                                path_pos -= 2;
+                                                                while path_pos > 0
+                                                                    && mbytes[path_pos - 1]
+                                                                        .is_ascii_whitespace()
+                                                                {
+                                                                    path_pos -= 1;
+                                                                }
+                                                                if let Some(new_path_pos) =
+                                                                    skip_turbofish_backward(
+                                                                        mbytes, path_pos, false,
+                                                                    )
+                                                                {
+                                                                    path_pos = new_path_pos;
+                                                                }
+                                                                if path_pos > 0
+                                                                    && is_ident_continue(
+                                                                        mbytes[path_pos - 1],
+                                                                    )
+                                                                {
+                                                                    while path_pos > 0
+                                                                        && is_ident_continue(
+                                                                            mbytes[path_pos - 1],
+                                                                        )
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    if path_pos >= 2
+                                                                        && mbytes[path_pos - 2]
+                                                                            == b'r'
+                                                                        && mbytes[path_pos - 1]
+                                                                            == b'#'
+                                                                    {
+                                                                        path_pos -= 2;
+                                                                    }
+                                                                    while path_pos > 0
+                                                                        && mbytes[path_pos - 1]
+                                                                            .is_ascii_whitespace()
+                                                                    {
+                                                                        path_pos -= 1;
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            break;
+                                                        }
+                                                        while path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'('
+                                                        {
+                                                            path_pos -= 1;
+                                                            while path_pos > 0
+                                                                && mbytes[path_pos - 1]
+                                                                    .is_ascii_whitespace()
+                                                            {
+                                                                path_pos -= 1;
+                                                            }
+                                                        }
+                                                        if path_pos > 0
+                                                            && mbytes[path_pos - 1] == b'*'
+                                                        {
+                                                            aborted_block_or_kw = true;
+                                                        }
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            paren_depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if aborted_block_or_kw {
+                                    break;
+                                }
+                            }
+                        } else {
+                            just_closed_enclosing = false;
+                        }
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'<' {
+                        // Allow turbofish generic arguments in sibling patterns (both top-level and
+                        // nested, e.g. `S::<u8> { a }`, `(S::<'_> { a }, b)`, `S::<fn() -> u8> { a }`).
+                        let mut prev = p_after;
+                        while prev > 0 && mbytes[prev - 1].is_ascii_whitespace() {
+                            prev -= 1;
+                        }
+                        if prev >= 2 && mbytes[prev - 1] == b':' && mbytes[prev - 2] == b':' {
+                            let mut angle_depth = 1usize;
+                            let mut brace_depth = 0usize;
+                            let mut bracket_depth = 0usize;
+                            let mut paren_depth = 0usize;
+                            p_after += 1;
+                            while p_after < mbytes.len() && angle_depth > 0 {
+                                match mbytes[p_after] {
+                                    b'{' => brace_depth += 1,
+                                    b'}' => brace_depth = brace_depth.saturating_sub(1),
+                                    b'[' => bracket_depth += 1,
+                                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                    b'(' => paren_depth += 1,
+                                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                                    b'<' if brace_depth == 0
+                                        && bracket_depth == 0
+                                        && paren_depth == 0 =>
+                                    {
+                                        angle_depth += 1;
+                                    }
+                                    b'>' if brace_depth == 0
+                                        && bracket_depth == 0
+                                        && paren_depth == 0
+                                        && (p_after == 0
+                                            || !matches!(mbytes[p_after - 1], b'-' | b'=')) =>
+                                    {
+                                        angle_depth -= 1;
+                                    }
+                                    _ => {}
+                                }
+                                p_after += 1;
+                            }
+                            just_closed_enclosing = false;
+                            continue;
+                        }
+                        if depth > min_depth {
+                            just_closed_enclosing = false;
+                            p_after += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if matches!(b, b',' | b'.' | b':' | b'*') {
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if depth > min_depth
+                        && matches!(
+                            b,
+                            b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'>' | b'='
                         )
-                        || is_ident_continue(mbytes[p_after]))
-                {
-                    p_after += 1;
+                    {
+                        // Inside a sibling's nested index/expression (e.g. `arr[i as usize + 1]`).
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    if b == b'r'
+                        && p_after + 2 < mbytes.len()
+                        && mbytes[p_after + 1] == b'#'
+                        && is_ident_start(mbytes[p_after + 2])
+                    {
+                        // Raw identifier (e.g. `r#in`, `r#match`) is a variable name, never a keyword.
+                        p_after += 2;
+                        while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
+                            p_after += 1;
+                        }
+                        just_closed_enclosing = false;
+                        continue;
+                    }
+                    if is_ident_start(b) {
+                        let kw_start = p_after;
+                        while p_after < mbytes.len() && is_ident_continue(mbytes[p_after]) {
+                            p_after += 1;
+                        }
+                        let tok = &prod_masked[kw_start..p_after];
+                        if matches!(
+                            tok,
+                            "let"
+                                | "if"
+                                | "else"
+                                | "while"
+                                | "for"
+                                | "match"
+                                | "loop"
+                                | "return"
+                                | "break"
+                                | "continue"
+                                | "in"
+                        ) || (tok == "as" && depth <= min_depth)
+                        {
+                            aborted_block_or_kw = true;
+                            break;
+                        }
+                        just_closed_enclosing = false;
+                        continue;
+                    }
+                    if is_ident_continue(b) {
+                        just_closed_enclosing = false;
+                        p_after += 1;
+                        continue;
+                    }
+                    break;
                 }
-                if p_after < mbytes.len()
+                if !aborted_block_or_kw
+                    && depth < 0
+                    && p_after < mbytes.len()
                     && mbytes[p_after] == b'='
                     && (p_after + 1 >= mbytes.len()
                         || (mbytes[p_after + 1] != b'=' && mbytes[p_after + 1] != b'>'))
@@ -3268,7 +8376,7 @@ fn scan_safety_contract_source(
                     continue;
                 }
             }
-            if has_mut_borrow_on_citation_receiver(&prod_masked, abs) {
+            if has_mut_borrow_on_citation_receiver(prod_masked, abs) {
                 citation_count += 1;
                 violations.push(format!(
                     "{rel_path}:{line_no}: `&mut` or raw-mut borrow of `.citation` is forbidden"
@@ -3281,7 +8389,8 @@ fn scan_safety_contract_source(
         // including `r#citation` and `#[allow(...)] citation`.
         if mbytes[next_pos] == b',' || mbytes[next_pos] == b'}' {
             let preceded_by_field_sep = prefix.ends_with(',') || prefix.ends_with('{');
-            if preceded_by_field_sep {
+            if preceded_by_field_sep && is_struct_literal_field_shorthand_context(prod_masked, abs)
+            {
                 citation_count += 1;
                 violations.push(format!(
                     "{rel_path}:{line_no}: non-literal field-init shorthand for `citation`"
@@ -3300,20 +8409,31 @@ fn scan_safety_contract_source(
         }
 
         let rhs = prod[next_pos + 1..].trim_start();
+        let trailing_mut_before = strip_trailing_keyword(prefix, "mut").filter(|before_mut| {
+            before_mut.ends_with('(')
+                || before_mut.ends_with(',')
+                || strip_trailing_keyword(before_mut, "let").is_some()
+        });
+        let effective_prefix = trailing_mut_before.unwrap_or(prefix);
+        let is_let_binding = strip_trailing_keyword(effective_prefix, "let").is_some();
         let is_decl_site = is_colon
-            && (prefix.ends_with("pub")
-                || prefix.ends_with(")")
-                || prefix.ends_with("(")
-                || prefix.ends_with("let"));
+            && (strip_trailing_keyword(effective_prefix, "pub").is_some()
+                || effective_prefix.ends_with(')')
+                || effective_prefix.ends_with('(')
+                || is_let_binding
+                || (trailing_mut_before.is_some() && effective_prefix.ends_with(',')));
         let is_explicit_type_rhs = is_colon
             && (prefix.ends_with(',') || prefix.ends_with('{'))
+            && is_in_type_decl_or_fn_param_context(prod_masked, abs)
             && (rhs.starts_with('&')
                 || rhs.starts_with("String")
                 || rhs.starts_with("std::string::String")
                 || rhs.starts_with("Cow<")
                 || rhs.starts_with("std::borrow::Cow<"))
-            && is_citation_type_annotation(rhs);
-        if (is_decl_site && is_citation_type_annotation(rhs)) || is_explicit_type_rhs {
+            && is_citation_type_annotation(rhs, false);
+        if (is_decl_site && is_citation_type_annotation(rhs, is_let_binding))
+            || is_explicit_type_rhs
+        {
             continue;
         }
 
@@ -3355,22 +8475,27 @@ pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<()
 
 /// Gate 3: Zero-diff verification of `kernel/uwcc-rs/src/validation_gen.rs` against `tools/ucc-spec-gen`.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    check_validation_gen_zero_diff_with_program(repo_root, &cargo)
+}
+
+fn check_validation_gen_zero_diff_with_program(
+    repo_root: &Path,
+    program: &std::ffi::OsStr,
+) -> Phase2GateReport {
     let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let spec_gen_manifest = canonical_root.join(SPEC_GEN_MANIFEST_REL_PATH);
-    let validation_gen = canonical_root.join(VALIDATION_GEN_REL_PATH);
 
     let mut missing = Vec::new();
-    if !spec_gen_manifest.is_file() {
-        missing.push(format!(
-            "Missing {} (awaiting Agent 1)",
-            SPEC_GEN_MANIFEST_REL_PATH
-        ));
-    }
-    if !validation_gen.is_file() {
-        missing.push(format!(
-            "Missing {} (awaiting Agent 1)",
-            VALIDATION_GEN_REL_PATH
-        ));
+    for rel in [
+        SPEC_GEN_MANIFEST_REL_PATH,
+        VALIDATION_GEN_REL_PATH,
+        "tools/Cargo.toml",
+    ] {
+        match check_path_no_symlinks(&canonical_root, rel) {
+            Ok(Some(meta)) if meta.is_file() => {}
+            Ok(_) => missing.push(format!("Missing {rel}")),
+            Err(err) => missing.push(format!("{rel}: {err}")),
+        }
     }
     if !missing.is_empty() {
         return Phase2GateReport {
@@ -3381,9 +8506,8 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
         };
     }
 
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
     let tools_manifest = canonical_root.join("tools/Cargo.toml");
-    let output = std::process::Command::new(cargo)
+    let output = std::process::Command::new(program)
         .arg("run")
         .arg("--quiet")
         .arg("--locked")
@@ -3474,8 +8598,37 @@ struct ExtractedContractBounds {
 /// `kernel/uwcc-rs/src/validation_gen.rs` limits against physical safety bounds
 /// and `tools/ucc-safety-contract` (blocks any relaxation of kernel limits).
 pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
+    check_kernel_validation_bounds_with_preloaded(repo_root, None)
+}
+
+fn check_kernel_validation_bounds_with_preloaded(
+    repo_root: &Path,
+    preloaded_contract_src: Option<&[PreloadedSafetyContractSrc]>,
+) -> Phase2GateReport {
     let val_path = repo_root.join(KERNEL_VALIDATION_REL_PATH);
-    let content = match fs::read_to_string(&val_path) {
+    match check_path_no_symlinks(repo_root, KERNEL_VALIDATION_REL_PATH) {
+        Ok(Some(meta)) if meta.is_file() => {}
+        Ok(_) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: file missing",
+                    KERNEL_VALIDATION_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
+            };
+        }
+    }
+    let content = match crate::read_regular_to_string_nofollow(&val_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -3490,7 +8643,29 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
         }
     };
     let val_gen_path = repo_root.join(VALIDATION_GEN_REL_PATH);
-    let gen_content = match fs::read_to_string(&val_gen_path) {
+    match check_path_no_symlinks(repo_root, VALIDATION_GEN_REL_PATH) {
+        Ok(Some(meta)) if meta.is_file() => {}
+        Ok(_) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: file missing",
+                    VALIDATION_GEN_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!("{VALIDATION_GEN_REL_PATH}: {err}")),
+            };
+        }
+    }
+    let gen_content = match crate::read_regular_to_string_nofollow(&val_gen_path) {
         Ok(c) => c,
         Err(err) => {
             return Phase2GateReport {
@@ -3503,71 +8678,95 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
     };
 
     let mut bounds = KernelSafetyBounds::default();
-    let contract_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-    if !contract_dir.is_dir() {
-        return Phase2GateReport {
-            rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "Missing {} (awaiting Agent 2 IndependentSafetyContract)",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
-
-    let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&contract_dir, None, &mut rs_files) {
-        return Phase2GateReport {
-            rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "Failed scanning {}: {err}",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
-    rs_files.sort();
-    if rs_files.is_empty() {
-        return Phase2GateReport {
-            rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
-            passed: false,
-            violations: Vec::new(),
-            error: Some(format!(
-                "No .rs files found in {}",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
-        };
-    }
-
     let mut violations = Vec::new();
     let mut extracted = ExtractedContractBounds::default();
-    for file in rs_files {
-        let rel = file
-            .strip_prefix(repo_root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let csrc = match fs::read_to_string(&file) {
-            Ok(s) => s,
+
+    if let Some(files) = preloaded_contract_src {
+        for f in files {
+            tighten_bounds_from_safety_contract(
+                &f.rel,
+                &f.prod_masked,
+                &mut bounds,
+                &mut extracted,
+                &mut violations,
+            );
+        }
+    } else {
+        let contract_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+        match check_path_no_symlinks(repo_root, SAFETY_CONTRACT_SRC_REL_PATH) {
+            Ok(Some(meta)) if meta.is_dir() => {}
+            Ok(_) => {
+                return Phase2GateReport {
+                    rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                    passed: false,
+                    violations: Vec::new(),
+                    error: Some(format!(
+                        "Missing {} directory",
+                        SAFETY_CONTRACT_SRC_REL_PATH
+                    )),
+                };
+            }
             Err(err) => {
                 return Phase2GateReport {
                     rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
                     passed: false,
                     violations: Vec::new(),
-                    error: Some(format!("Failed reading {rel}: {err}")),
+                    error: Some(format!("{SAFETY_CONTRACT_SRC_REL_PATH}: {err}")),
                 };
             }
-        };
-        let prod_csrc = preprocess_rust_source(&csrc, true, true);
-        tighten_bounds_from_safety_contract(
-            &rel,
-            &prod_csrc,
-            &mut bounds,
-            &mut extracted,
-            &mut violations,
-        );
+        }
+
+        let mut rs_files = Vec::new();
+        if let Err(err) = collect_all_rs_files(&contract_dir, None, &mut rs_files) {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed scanning {}: {err}",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+        rs_files.sort();
+        if rs_files.is_empty() {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "No .rs files found in {}",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(repo_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let csrc = match crate::read_regular_to_string_nofollow(&file) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Phase2GateReport {
+                        rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                        passed: false,
+                        violations: Vec::new(),
+                        error: Some(format!("Failed reading {rel}: {err}")),
+                    };
+                }
+            };
+            let prod_csrc = preprocess_rust_source(&csrc, true, true);
+            tighten_bounds_from_safety_contract(
+                &rel,
+                &prod_csrc,
+                &mut bounds,
+                &mut extracted,
+                &mut violations,
+            );
+        }
     }
 
     if !extracted.saw_deadman_min {
@@ -3580,18 +8779,22 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
             "{SAFETY_CONTRACT_SRC_REL_PATH}: missing required `deadman_max_ms` / `MAX_DEADMAN_MS` bound"
         ));
     }
-    violations.extend(validate_kernel_validation_source(
-        KERNEL_VALIDATION_REL_PATH,
-        "ec_write_clear_mask",
-        &content,
-        bounds,
-    ));
-    violations.extend(validate_kernel_validation_source(
+    let (gen_violations, gen_vals) = validate_kernel_validation_source_with_gen_vals(
         VALIDATION_GEN_REL_PATH,
         "ec_write_clear_mask_gen",
         &gen_content,
         bounds,
-    ));
+        None,
+    );
+    violations.extend(gen_violations);
+    let (val_violations, _) = validate_kernel_validation_source_with_gen_vals(
+        KERNEL_VALIDATION_REL_PATH,
+        "ec_write_clear_mask",
+        &content,
+        bounds,
+        Some(&gen_vals),
+    );
+    violations.extend(val_violations);
 
     Phase2GateReport {
         rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
@@ -3629,8 +8832,17 @@ fn tighten_bounds_from_safety_contract(
     extracted: &mut ExtractedContractBounds,
     violations: &mut Vec<String>,
 ) {
+    const CONTRACT_CONST_NAMES: &[&str] = &[
+        "MAX_PWUP_LEVEL",
+        "MAX_PWBT_EIGHTH_WATTS",
+        "MAX_PWDB_EIGHTH_WATTS",
+        "MAX_FAN_DUTY_RAW",
+        "MAX_DEADMAN_MS",
+        "MIN_DEADMAN_MS",
+    ];
+    let mut parsed_consts = parse_unique_rust_consts_u64(prod_contract_src, CONTRACT_CONST_NAMES);
     let mut read_const = |name: &str| -> Option<u64> {
-        match parse_unique_rust_const_u64(prod_contract_src, name) {
+        match parsed_consts.remove(name).unwrap_or(Ok(None)) {
             Ok(v) => v,
             Err(err) => {
                 violations.push(format!("{rel_path}: {err}"));
@@ -3669,6 +8881,76 @@ fn tighten_bounds_from_safety_contract(
     }
 }
 
+const DEADMAN_STRUCT_LITERAL_TYPES: &[&str] = &["SafetyLimits", "DeadmanBudget", "Deadman"];
+
+fn enclosing_open_brace(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn trailing_ident_before(content: &str, pos: usize) -> Option<&str> {
+    let prefix = content[..pos].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    let bytes = prefix.as_bytes();
+    let end = bytes.len();
+    let mut start = end;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(&prefix[start..end])
+}
+
+fn is_in_target_deadman_struct_literal(prod_content: &str, field_pos: usize) -> bool {
+    let bytes = prod_content.as_bytes();
+    let Some(open_brace) = enclosing_open_brace(bytes, field_pos) else {
+        return false;
+    };
+    let Some(struct_ident) = trailing_ident_before(prod_content, open_brace) else {
+        return false;
+    };
+    if DEADMAN_STRUCT_LITERAL_TYPES.contains(&struct_ident) {
+        return true;
+    }
+    if struct_ident == "Self" {
+        let mut cursor = open_brace;
+        while let Some(outer_brace) = enclosing_open_brace(bytes, cursor) {
+            let header_end = outer_brace;
+            let header_start = prod_content[..header_end]
+                .rfind([';', '{', '}'])
+                .map_or(0, |idx| idx + 1);
+            let header = prod_content[header_start..header_end].trim();
+            if code_contains_ident(header, "impl")
+                && DEADMAN_STRUCT_LITERAL_TYPES
+                    .iter()
+                    .any(|ty| code_contains_ident(header, ty))
+            {
+                return true;
+            }
+            cursor = outer_brace;
+        }
+    }
+    false
+}
+
 fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
     let mut vals = Vec::new();
     let bytes = prod_content.as_bytes();
@@ -3690,6 +8972,9 @@ fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
             continue;
         }
         if colon + 1 < bytes.len() && bytes[colon + 1] == b':' {
+            continue;
+        }
+        if !is_in_target_deadman_struct_literal(prod_content, abs) {
             continue;
         }
         let rest = prod_content[colon + 1..].trim_start();
@@ -3851,6 +9136,17 @@ fn validate_ec_write_clear_mask_body(
         .trim_start_matches("mut ")
         .trim();
     let trimmed = body.trim();
+    if rel_path == KERNEL_VALIDATION_REL_PATH
+        && !param_ident.is_empty()
+        && param_ident != "_"
+        && !code_contains_ident(body, "return")
+        && !body.contains(';')
+    {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == format!("super::validation_gen::ec_write_clear_mask_gen({param_ident})") {
+            return;
+        }
+    }
     if param_ident.is_empty()
         || param_ident == "_"
         || !trimmed.starts_with("match")
@@ -4003,9 +9299,10 @@ fn contains_external_mod_decl(prod: &str) -> bool {
     false
 }
 
-fn prod_contains_as_alias(prod: &str, target: &str) -> bool {
+fn find_monitored_as_aliases<'a>(prod: &str, monitored: &[&'a str]) -> Vec<&'a str> {
     let bytes = prod.as_bytes();
     let len = bytes.len();
+    let mut found = vec![false; monitored.len()];
     let mut i = 0usize;
     while i + 2 < len {
         if &bytes[i..i + 2] == b"as"
@@ -4019,20 +9316,108 @@ fn prod_contains_as_alias(prod: &str, target: &str) -> bool {
             if prod.get(j..).is_some_and(|s| s.starts_with("r#")) {
                 j += 2;
             }
-            if prod.get(j..).is_some_and(|s| s.starts_with(target)) {
-                let after = j + target.len();
-                let right_ok = prod
-                    .get(after..)
-                    .and_then(|s| s.chars().next())
-                    .is_none_or(|ch| !is_rust_ident_char(ch));
-                if right_ok {
-                    return true;
+            let ident_start = j;
+            while let Some(ch) = prod.get(j..).and_then(|s| s.chars().next()) {
+                if is_rust_ident_char(ch) {
+                    j += ch.len_utf8();
+                } else {
+                    break;
                 }
+            }
+            if j > ident_start {
+                let ident = &prod[ident_start..j];
+                for (idx, &target) in monitored.iter().enumerate() {
+                    if !found[idx] && ident == target {
+                        found[idx] = true;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    monitored
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &name)| found[idx].then_some(name))
+        .collect()
+}
+
+fn extract_validation_gen_reexports(prod: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let bytes = prod.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth == 0
+            && i + 3 <= n
+            && &bytes[i..i + 3] == b"use"
+            && !prev_char_is_ident_continue(prod, i)
+            && !prod[i + 3..].chars().next().is_some_and(is_rust_ident_char)
+        {
+            let mut j = i + 3;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let stmt_start = j;
+            let mut inner_depth = 0usize;
+            while j < n {
+                if bytes[j] == b'{' {
+                    inner_depth += 1;
+                } else if bytes[j] == b'}' {
+                    inner_depth = inner_depth.saturating_sub(1);
+                } else if bytes[j] == b';' && inner_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if j < n && bytes[j] == b';' {
+                let compact: String = prod[stmt_start..j]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(rest) = compact.strip_prefix("super::validation_gen::") {
+                    if let Some(group) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+                        if !group.contains('{') && !group.contains('}') {
+                            for item in group.split(',') {
+                                let item = item.trim();
+                                if !item.is_empty()
+                                    && item != "*"
+                                    && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                {
+                                    out.insert(item.to_string());
+                                }
+                            }
+                        }
+                    } else if !rest.is_empty()
+                        && rest != "*"
+                        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        out.insert(rest.to_string());
+                    }
+                }
+                i = j + 1;
+                continue;
             }
         }
         i += 1;
     }
-    false
+    out
 }
 
 fn validate_kernel_validation_source(
@@ -4041,6 +9426,17 @@ fn validate_kernel_validation_source(
     content: &str,
     bounds: KernelSafetyBounds,
 ) -> Vec<String> {
+    validate_kernel_validation_source_with_gen_vals(rel_path, clear_mask_fn, content, bounds, None)
+        .0
+}
+
+fn validate_kernel_validation_source_with_gen_vals(
+    rel_path: &str,
+    clear_mask_fn: &str,
+    content: &str,
+    bounds: KernelSafetyBounds,
+    gen_vals: Option<&std::collections::BTreeMap<&'static str, u64>>,
+) -> (Vec<String>, std::collections::BTreeMap<&'static str, u64>) {
     let mut violations = Vec::new();
     let prod = preprocess_rust_source(content, true, true);
 
@@ -4051,11 +9447,16 @@ fn validate_kernel_validation_source(
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
-    let full_compact: String = preprocess_rust_source(content, false, true)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .replace("r#", "");
+    let has_macro_export = content.contains("macro_export") && {
+        let full_compact: String = preprocess_rust_source(content, false, true)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace("r#", "");
+        full_compact.contains("#[macro_export]")
+            || full_compact.contains("#[macro_export(")
+            || full_compact.contains("#![macro_export")
+    };
     if prod_compact.contains("#[cfg(")
         || prod_compact.contains("#![cfg(")
         || prod_compact.contains("#[cfg_attr(")
@@ -4066,9 +9467,7 @@ fn validate_kernel_validation_source(
         ));
     }
     if prod_compact.contains("macro_rules!")
-        || full_compact.contains("#[macro_export]")
-        || full_compact.contains("#[macro_export(")
-        || full_compact.contains("#![macro_export")
+        || has_macro_export
         || prod_compact.contains("include!(")
         || prod_compact.contains("include![")
         || prod_compact.contains("include!{")
@@ -4091,7 +9490,7 @@ fn validate_kernel_validation_source(
             "{rel_path}: external `mod <ident>;` declaration is forbidden in kernel safety validation module"
         ));
     }
-    for monitored in [
+    let monitored = [
         "UWCC_SMRW_MAX_LEN",
         "UWCC_SMRW_TABLE_LIMIT",
         "UWCC_PWUP_MAX_LEVEL",
@@ -4107,15 +9506,21 @@ fn validate_kernel_validation_source(
         "UWCC_MUX_MODE_MIN",
         "UWCC_MUX_MODE_MAX",
         clear_mask_fn,
-    ] {
-        if prod_contains_as_alias(&prod, monitored) {
-            violations.push(format!(
-                "{rel_path}: `use ... as {monitored}` aliasing is forbidden in kernel safety validation module"
-            ));
-        }
+    ];
+    for aliased in find_monitored_as_aliases(&prod, &monitored) {
+        violations.push(format!(
+            "{rel_path}: `use ... as {aliased}` aliasing is forbidden in kernel safety validation module"
+        ));
     }
 
-    let mut extracted_vals = std::collections::BTreeMap::<&str, u64>::new();
+    let allow_ssot_delegation = rel_path == KERNEL_VALIDATION_REL_PATH;
+    let gen_reexports = if allow_ssot_delegation {
+        extract_validation_gen_reexports(&prod)
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let parsed_consts = parse_unique_rust_consts_u64(&prod, &monitored[..14]);
+    let mut extracted_vals = std::collections::BTreeMap::<&'static str, u64>::new();
 
     let upper_checks = [
         ("UWCC_SMRW_MAX_LEN", bounds.max_smrw_len),
@@ -4130,19 +9535,34 @@ fn validate_kernel_validation_source(
         ("UWCC_MUX_MODE_MAX", 4),
     ];
     for (name, max_allowed) in upper_checks {
-        match parse_unique_rust_const_u64(&prod, name) {
-            Ok(Some(actual)) => {
-                extracted_vals.insert(name, actual);
-                if actual > max_allowed {
+        match parsed_consts.get(name) {
+            Some(Ok(Some(actual))) => {
+                extracted_vals.insert(name, *actual);
+                if allow_ssot_delegation && gen_reexports.contains(name) {
+                    violations.push(format!(
+                        "{rel_path}: duplicate safety constant `{name}` (both re-exported and redefined)"
+                    ));
+                }
+                if *actual > max_allowed {
                     violations.push(format!(
                         "{rel_path}: `{name}` relaxed to {actual} (max permitted {max_allowed})"
                     ));
                 }
             }
-            Ok(None) => violations.push(format!(
-                "{rel_path}: missing required safety constant `{name}`"
-            )),
-            Err(err) => violations.push(format!("{rel_path}: {err}")),
+            Some(Ok(None)) | None => {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP"
+                    && !(allow_ssot_delegation && gen_reexports.contains(name))
+                {
+                    violations.push(format!(
+                        "{rel_path}: missing required safety constant `{name}`"
+                    ));
+                }
+            }
+            Some(Err(err)) => {
+                if name != "UWCC_DEADMAN_MAX_GEN_JUMP" {
+                    violations.push(format!("{rel_path}: {err}"));
+                }
+            }
         }
     }
 
@@ -4153,27 +9573,77 @@ fn validate_kernel_validation_source(
         ("UWCC_MUX_MODE_MIN", 1),
     ];
     for (name, min_allowed) in lower_checks {
-        match parse_unique_rust_const_u64(&prod, name) {
-            Ok(Some(actual)) => {
-                extracted_vals.insert(name, actual);
-                if actual < min_allowed {
+        match parsed_consts.get(name) {
+            Some(Ok(Some(actual))) => {
+                extracted_vals.insert(name, *actual);
+                if allow_ssot_delegation
+                    && name != "UWCC_DEADMAN_MAX_GEN_JUMP"
+                    && gen_reexports.contains(name)
+                {
+                    violations.push(format!(
+                        "{rel_path}: duplicate safety constant `{name}` (both re-exported and redefined)"
+                    ));
+                }
+                if *actual < min_allowed {
                     violations.push(format!(
                         "{rel_path}: `{name}` relaxed to {actual} (min permitted {min_allowed})"
                     ));
                 }
             }
-            Ok(None) => violations.push(format!(
-                "{rel_path}: missing required safety constant `{name}`"
-            )),
-            Err(err) => violations.push(format!("{rel_path}: {err}")),
+            Some(Ok(None)) | None => {
+                if !(allow_ssot_delegation && gen_reexports.contains(name)) {
+                    violations.push(format!(
+                        "{rel_path}: missing required safety constant `{name}`"
+                    ));
+                }
+            }
+            Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
         }
     }
 
-    match parse_unique_rust_const_u64(&prod, "UWCC_DEADMAN_DEFAULT_MS") {
-        Ok(Some(default_ms)) => {
-            if let (Some(&min_ms), Some(&max_ms)) = (
-                extracted_vals.get("UWCC_DEADMAN_MIN_MS"),
-                extracted_vals.get("UWCC_DEADMAN_MAX_MS"),
+    if let Some(Ok(Some(default_ms))) = parsed_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
+        extracted_vals.insert("UWCC_DEADMAN_DEFAULT_MS", *default_ms);
+    }
+
+    let effective_val = |name: &str, ssot_fallback: u64| -> Option<u64> {
+        extracted_vals.get(name).copied().or_else(|| {
+            if allow_ssot_delegation && gen_reexports.contains(name) {
+                gen_vals
+                    .and_then(|vals| vals.get(name).copied())
+                    .or(Some(ssot_fallback))
+            } else {
+                None
+            }
+        })
+    };
+
+    match parsed_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
+        Some(Ok(Some(default_ms))) => {
+            if allow_ssot_delegation && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS") {
+                violations.push(format!(
+                    "{rel_path}: duplicate safety constant `UWCC_DEADMAN_DEFAULT_MS` (both re-exported and redefined)"
+                ));
+            }
+            if let (Some(min_ms), Some(max_ms)) = (
+                effective_val("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+                effective_val("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
+            ) {
+                if *default_ms < min_ms || *default_ms > max_ms {
+                    violations.push(format!(
+                        "{rel_path}: `UWCC_DEADMAN_DEFAULT_MS` ({default_ms}) outside [{min_ms}..={max_ms}]"
+                    ));
+                }
+            }
+        }
+        Some(Ok(None)) | None => {
+            if !(allow_ssot_delegation && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS")) {
+                violations.push(format!(
+                    "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
+                ));
+            } else if let (Some(default_ms), Some(min_ms), Some(max_ms)) = (
+                gen_vals.and_then(|vals| vals.get("UWCC_DEADMAN_DEFAULT_MS").copied()),
+                effective_val("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+                effective_val("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
             ) {
                 if default_ms < min_ms || default_ms > max_ms {
                     violations.push(format!(
@@ -4182,20 +9652,28 @@ fn validate_kernel_validation_source(
                 }
             }
         }
-        Ok(None) => violations.push(format!(
-            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
-        )),
-        Err(err) => violations.push(format!("{rel_path}: {err}")),
+        Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
     }
 
-    for (min_name, max_name) in [
-        ("UWCC_DEADMAN_MIN_MS", "UWCC_DEADMAN_MAX_MS"),
-        ("EC_READ_ADDR_MIN", "EC_READ_ADDR_MAX"),
-        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX"),
+    for (min_name, max_name, min_fallback, max_fallback) in [
+        (
+            "UWCC_DEADMAN_MIN_MS",
+            "UWCC_DEADMAN_MAX_MS",
+            bounds.min_deadman_ms,
+            bounds.max_deadman_ms,
+        ),
+        (
+            "EC_READ_ADDR_MIN",
+            "EC_READ_ADDR_MAX",
+            bounds.min_ec_read_addr,
+            bounds.max_ec_read_addr,
+        ),
+        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX", 1, 4),
     ] {
-        if let (Some(&min_v), Some(&max_v)) =
-            (extracted_vals.get(min_name), extracted_vals.get(max_name))
-        {
+        if let (Some(min_v), Some(max_v)) = (
+            effective_val(min_name, min_fallback),
+            effective_val(max_name, max_fallback),
+        ) {
             if min_v > max_v {
                 violations.push(format!(
                     "{rel_path}: inverted range `{min_name}` ({min_v}) > `{max_name}` ({max_v})"
@@ -4220,7 +9698,7 @@ fn validate_kernel_validation_source(
         )),
     }
 
-    violations
+    (violations, extracted_vals)
 }
 
 /// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
@@ -4236,16 +9714,24 @@ pub fn validate_kernel_validation_content(
     )
 }
 
-fn parse_unique_rust_const_u64(
+fn parse_unique_rust_consts_u64<'a>(
     prod_content: &str,
-    const_name: &str,
-) -> Result<Option<u64>, String> {
+    const_names: &[&'a str],
+) -> std::collections::BTreeMap<&'a str, Result<Option<u64>, String>> {
+    enum ConstScanState {
+        NotFound,
+        Found(usize, u64),
+        Err(String),
+    }
+
     let bytes = prod_content.as_bytes();
     let len = bytes.len();
+    let mut states: Vec<ConstScanState> = (0..const_names.len())
+        .map(|_| ConstScanState::NotFound)
+        .collect();
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
-    let mut found: Option<(usize, u64)> = None;
     let mut i = 0usize;
 
     while i < len {
@@ -4292,44 +9778,60 @@ fn parse_unique_rust_const_u64(
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            let j = if prod_content[j..].starts_with("r#") {
+            let j = if prod_content.get(j..).is_some_and(|s| s.starts_with("r#")) {
                 j + 2
             } else {
                 j
             };
-            if prod_content[j..].starts_with(const_name) {
-                let after_name = j + const_name.len();
-                let right_ok = after_name == len || !is_ident_continue(bytes[after_name]);
-                if right_ok {
+            let name_start = j;
+            let mut after_name = j;
+            while after_name < len && is_ident_continue(bytes[after_name]) {
+                after_name += 1;
+            }
+            if after_name > name_start {
+                let ident = &prod_content[name_start..after_name];
+                if let Some(idx) = const_names.iter().position(|&n| n == ident) {
+                    let const_name = const_names[idx];
                     let mut k = after_name;
                     while k < len && bytes[k].is_ascii_whitespace() {
                         k += 1;
                     }
                     if k < len && bytes[k] == b':' {
-                        let Some(semi_rel) = prod_content[k + 1..].find(';') else {
-                            return Err(format!(
-                                "unterminated safety constant `{const_name}` definition"
-                            ));
-                        };
-                        let stmt = &prod_content[k + 1..k + 1 + semi_rel];
-                        let Some((_, rhs)) = stmt.split_once('=') else {
-                            return Err(format!(
-                                "safety constant `{const_name}` missing `=` initializer"
-                            ));
-                        };
-                        let Some(val) = parse_rust_u64_literal(rhs) else {
-                            return Err(format!(
-                                "non-literal safety constant `{const_name}` initializer `{}`",
-                                rhs.trim()
-                            ));
-                        };
-                        if found.is_some() {
-                            return Err(format!(
-                                "duplicate non-test definition of safety constant `{const_name}`"
-                            ));
+                        if !matches!(states[idx], ConstScanState::Err(_)) {
+                            if let Some(semi_rel) = prod_content[k + 1..].find(';') {
+                                let stmt = &prod_content[k + 1..k + 1 + semi_rel];
+                                if let Some((_, rhs)) = stmt.split_once('=') {
+                                    if let Some(val) = parse_rust_u64_literal(rhs) {
+                                        match states[idx] {
+                                            ConstScanState::NotFound => {
+                                                states[idx] =
+                                                    ConstScanState::Found(brace_depth, val);
+                                            }
+                                            ConstScanState::Found(_, _) => {
+                                                states[idx] = ConstScanState::Err(format!(
+                                                    "duplicate non-test definition of safety constant `{const_name}`"
+                                                ));
+                                            }
+                                            ConstScanState::Err(_) => {}
+                                        }
+                                    } else {
+                                        states[idx] = ConstScanState::Err(format!(
+                                            "non-literal safety constant `{const_name}` initializer `{}`",
+                                            rhs.trim()
+                                        ));
+                                    }
+                                } else {
+                                    states[idx] = ConstScanState::Err(format!(
+                                        "safety constant `{const_name}` missing `=` initializer"
+                                    ));
+                                }
+                            } else {
+                                states[idx] = ConstScanState::Err(format!(
+                                    "unterminated safety constant `{const_name}` definition"
+                                ));
+                            }
                         }
-                        found = Some((brace_depth, val));
-                        i = k + 1 + semi_rel + 1;
+                        i = after_name;
                         continue;
                     }
                 }
@@ -4337,13 +9839,30 @@ fn parse_unique_rust_const_u64(
         }
         i += 1;
     }
-    match found {
-        None => Ok(None),
-        Some((0, val)) => Ok(Some(val)),
-        Some((_, _)) => Err(format!(
-            "safety constant `{const_name}` must be defined at top-level module scope"
-        )),
+
+    let mut out = std::collections::BTreeMap::new();
+    for (&const_name, state) in const_names.iter().zip(states) {
+        let res = match state {
+            ConstScanState::NotFound => Ok(None),
+            ConstScanState::Found(0, val) => Ok(Some(val)),
+            ConstScanState::Found(_, _) => Err(format!(
+                "safety constant `{const_name}` must be defined at top-level module scope"
+            )),
+            ConstScanState::Err(e) => Err(e),
+        };
+        out.insert(const_name, res);
     }
+    out
+}
+
+#[cfg(test)]
+fn parse_unique_rust_const_u64(
+    prod_content: &str,
+    const_name: &str,
+) -> Result<Option<u64>, String> {
+    parse_unique_rust_consts_u64(prod_content, &[const_name])
+        .remove(const_name)
+        .unwrap_or(Ok(None))
 }
 
 #[cfg(test)]
@@ -4387,6 +9906,7 @@ mod tests {
   },
   "workspace_counts": {
     "workspace_crates": 10,
+    "versioned_manifests": 1,
     "rust_source_files": 274
   }
 }"#
@@ -4451,16 +9971,19 @@ fn test_helper() {
 "#,
         );
 
-        // Allowed: files inside a tests/ subdirectory are excluded
+        // Allowed: files inside a tests/ subdirectory are scanned and stripped via `#[cfg(test)]`
         write_file(
             dir.path(),
             "crates/ucc-core/src/tests/clock_helper.rs",
-            "pub fn helper() { let _ = std::time::Instant::now(); }\n",
+            "#[cfg(test)]\npub fn helper() { let _ = std::time::Instant::now(); }\n",
         );
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
 
         let report = check_clock_hygiene(dir.path());
         assert!(report.passed, "expected pass, got: {:?}", report.violations);
-        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.files_scanned, 3);
         assert!(report.violations.is_empty());
     }
 
@@ -4568,6 +10091,13 @@ version = "0.1.0"
     fn baseline_check_positive_and_negative_fixtures() {
         let dir = TempDir::new().expect("tempdir");
         write_file(dir.path(), "Cargo.toml", &minimal_workspace_toml(10));
+        for i in 0..10 {
+            write_file(
+                dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
         fs::create_dir_all(dir.path().join("kernel/uwcc-rs")).expect("create kernel dir");
         write_file(
             dir.path(),
@@ -4584,6 +10114,13 @@ version = "0.1.0"
         // Negative: missing required metric + fewer than 10 crates + missing kernel dir
         let bad_dir = TempDir::new().expect("tempdir");
         write_file(bad_dir.path(), "Cargo.toml", &minimal_workspace_toml(5));
+        for i in 0..5 {
+            write_file(
+                bad_dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
         write_file(
             bad_dir.path(),
             PERF_BASELINE_SPEC_REL_PATH,
@@ -4829,14 +10366,57 @@ pub const INV: SafetyInvariant = SafetyInvariant {
             "live kernel validation.rs should pass bounds: {ok:?}"
         );
 
-        // Relaxing PWBT ceiling or dropping 0x07C5 force-clear must fail closed.
-        let relaxed = live
+        // Dropping an SSOT re-export or breaking ec_write_clear_mask delegation must fail closed.
+        let broken_delegation = live.replace("UWCC_PWBT_MAX_WATTS,", "").replace(
+            "super::validation_gen::ec_write_clear_mask_gen(addr)",
+            "0x00",
+        );
+        let bad_delegation =
+            validate_kernel_validation_content(&broken_delegation, KernelSafetyBounds::default());
+        assert!(bad_delegation
+            .iter()
+            .any(|v| v.contains("UWCC_PWBT_MAX_WATTS")));
+        assert!(bad_delegation
+            .iter()
+            .any(|v| v.contains("ec_write_clear_mask")));
+
+        // Partial re-export with out-of-range local UWCC_DEADMAN_DEFAULT_MS or nested use group must fail closed.
+        let partial_oob = live.replace("UWCC_DEADMAN_DEFAULT_MS,", "")
+            + "
+pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 999_999;
+";
+        let bad_partial =
+            validate_kernel_validation_content(&partial_oob, KernelSafetyBounds::default());
+        assert!(
+            bad_partial
+                .iter()
+                .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("outside")),
+            "got: {bad_partial:?}"
+        );
+        let nested_reexport = "use super::validation_gen::{sub::{A, UWCC_PWBT_MAX_WATTS, B}};
+";
+        assert!(!extract_validation_gen_reexports(nested_reexport).contains("UWCC_PWBT_MAX_WATTS"));
+
+        // Relaxing PWBT ceiling or dropping 0x07C5 force-clear in validation_gen.rs must fail closed.
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(VALIDATION_GEN_REL_PATH);
+        let live_gen = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
+        let relaxed = live_gen
             .replace(
                 "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
                 "UWCC_PWBT_MAX_WATTS: u32 = 3200;",
             )
             .replace("0x07C5 => 0x10,", "0x07C5 => 0x00,");
-        let bad = validate_kernel_validation_content(&relaxed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &relaxed,
+            KernelSafetyBounds::default(),
+        );
         assert!(bad.iter().any(|v| v.contains("UWCC_PWBT_MAX_WATTS")));
         assert!(bad.iter().any(|v| v.contains("0x07C5 => 0x10")));
     }
@@ -4920,22 +10500,27 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
 
     #[test]
     fn phase2_gate4_blocks_comment_spoof_test_spoof_inverted_range_and_default_oob() {
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
 
-        // Spoofing `0x07C5 => 0x10` in a comment while clearing it in ec_write_clear_mask must fail.
+        // Spoofing `0x07C5 => 0x10` in a comment while clearing it in ec_write_clear_mask_gen must fail.
         let spoofed = live
             .replace("0x07C5 => 0x10,", "/* 0x07C5 => 0x10 */ 0x07C5 => 0x00,")
             .replace(
-                "UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;",
+                "UWCC_DEADMAN_DEFAULT_MS: u32 = 15000;",
                 "UWCC_DEADMAN_DEFAULT_MS: u32 = 99_000;",
             );
-        let bad = validate_kernel_validation_content(&spoofed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &spoofed,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad.iter().any(|v| v.contains("0x07C5 => 0x10")),
             "got: {bad:?}"
@@ -4996,20 +10581,25 @@ pub fn f() {
         );
         assert_eq!(cit_violations.len(), 3, "got: {cit_violations:?}");
 
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
         let bypass4 = live
             .replace(
                 "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
                 "UWCC_PWBT_MAX_WATTS: u32 = 3200 + 0;",
             )
             .replace("0x07C5 => 0x10,", "0x07C5 => 0x10 & 0,");
-        let bad4 = validate_kernel_validation_content(&bypass4, KernelSafetyBounds::default());
+        let bad4 = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &bypass4,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")),
             "got: {bad4:?}"
@@ -5056,18 +10646,33 @@ pub fn f() {
         );
         assert_eq!(cit_v.len(), 2, "got: {cit_v:?}");
 
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
-        let shadowed = live.replace(
-            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
+        let match_start = live
+            .find("fn ec_write_clear_mask_gen")
+            .and_then(|pos| live[pos..].find("match addr {").map(|off| pos + off))
+            .expect("find match addr in validation_gen.rs");
+        let match_end = live[match_start..]
+            .find("    }")
+            .map(|off| match_start + off + 5)
+            .expect("find match end in validation_gen.rs");
+        let orig_match = &live[match_start..match_end];
+        let shadowed = live.replacen(
+            orig_match,
             "match addr { _ => 0x00, 0x07B9 => 0x80, 0x07C5 => 0x10 }",
+            1,
         );
-        let bad = validate_kernel_validation_content(&shadowed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &shadowed,
+            KernelSafetyBounds::default(),
+        );
         assert!(bad.iter().any(|m| m.contains("shadows")), "got: {bad:?}");
 
         let _ = check_safety_contract_manifest_content("a = \"\\u123é\\é\"\n");
@@ -5081,12 +10686,17 @@ pub fn f() {
         );
 
         // Wave 10 regressions: trailing `& { 0 }` after match, `&mut String::new()` / `&str_empty`, and escaped `\"` inside quoted TOML key.
-        let trailing_blk = live.replace(
-            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+        let trailing_blk = live.replacen(
+            orig_match,
             "match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } & { 0 }",
+            1,
         );
-        let bad_blk =
-            validate_kernel_validation_content(&trailing_blk, KernelSafetyBounds::default());
+        let bad_blk = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &trailing_blk,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad_blk.iter().any(|m| m.contains("trailing blocks")),
             "got: {bad_blk:?}"
@@ -5543,6 +11153,3714 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
                     .iter()
                     .any(|m| m.contains("UWCC_DEADMAN_MAX_GEN_JUMP")),
             "Round-7 Gate 4 bypasses must fail: {bad_r7_g4:?}"
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_instant_now_after_cfg_test_field_and_param() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_field_leak.rs",
+            "pub struct S { #[cfg(test)] f: u8 }\npub fn prod() { Instant::now(); }\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/uccd/src/cfg_param_leak.rs",
+            "pub fn prod(#[cfg(test)] _x: u8) { Instant::now(); }\n",
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert_eq!(
+            report.violations.len(),
+            2,
+            "expected Instant::now() after #[cfg(test)] struct field and fn param to be caught, got: {:?}",
+            report.violations
+        );
+        assert_eq!(
+            report.violations[0].file,
+            "crates/ucc-hardware/src/cfg_field_leak.rs"
+        );
+        assert_eq!(report.violations[0].line, 2);
+        assert_eq!(
+            report.violations[1].file,
+            "crates/uccd/src/cfg_param_leak.rs"
+        );
+        assert_eq!(report.violations[1].line, 1);
+    }
+
+    #[test]
+    fn discover_tools_package_names_parses_nested_and_glob_workspace_members() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/Cargo.toml",
+            r#"
+[workspace]
+resolver = "2"
+members = [
+    "top-sim",
+    "sim/ucc-new-sim",
+    "sim-glob/*",
+    "deep/**",
+]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "tools/top-sim/Cargo.toml",
+            "[package]\nname = \"ucc-top-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/unlisted-depth1/Cargo.toml",
+            "[package]\nname = \"ucc-unlisted-depth1\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sim/ucc-new-sim/Cargo.toml",
+            "[package]\nname = \"ucc-new-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sim-glob/ucc-glob-sim/Cargo.toml",
+            "[package]\nname = \"ucc-glob-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/deep/a/b/ucc-deep-sim/Cargo.toml",
+            "[package]\nname = \"ucc-deep-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "Cargo.lock",
+            r#"
+version = 4
+
+[[package]]
+name = "ucc-new-sim"
+version = "0.1.0"
+"#,
+        );
+
+        let names = discover_tools_package_names(dir.path()).expect("discover tools");
+        assert_eq!(
+            names,
+            vec![
+                "ucc-deep-sim",
+                "ucc-glob-sim",
+                "ucc-new-sim",
+                "ucc-top-sim",
+                "ucc-unlisted-depth1",
+            ]
+        );
+
+        let lock_report = check_no_sim_deps_in_prod_lock(dir.path());
+        assert!(!lock_report.passed);
+        assert_eq!(lock_report.violations.len(), 1);
+        assert_eq!(lock_report.violations[0].crate_name, "ucc-new-sim");
+    }
+
+    #[test]
+    fn clock_hygiene_handles_cfg_test_comparison_lt_and_raw_or_ufcs_instant() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_cmp_lt.rs",
+            concat!(
+                "pub fn f(x: u8) {\n",
+                "    foo(#[cfg(test)] x<1, Instant::now());\n",
+                "}\n",
+                "pub fn g(x: u8) -> bool {\n",
+                "    match x { #[cfg(test)] 1 => x<2, _ => { Instant::now(); false } }\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/uccd/src/raw_ufcs_instant.rs",
+            concat!(
+                "pub fn h(t: std::time::Instant) {\n",
+                "    let _ = Instant::r#now();\n",
+                "    let _ = t.r#elapsed();\n",
+                "    let _ = Instant::elapsed(&t);\n",
+                "    let _ = r#Instant::r#elapsed(&t);\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/cfg_generic_ok.rs",
+            "pub struct S { #[cfg(test)] f: Result<u8, u16>, pub g: u8 }\n",
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<(&str, usize)> = report
+            .violations
+            .iter()
+            .map(|v| (v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("crates/ucc-hardware/src/cfg_cmp_lt.rs", 2),
+                ("crates/ucc-hardware/src/cfg_cmp_lt.rs", 5),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 2),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 3),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 4),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 5),
+            ],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn discover_tools_package_names_walks_unregistered_nested_dotted_package_name() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = []\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sub/crate/Cargo.toml",
+            "package.name = \"ucc-unregistered-nested\"\npackage.version = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/target/ignored-crate/Cargo.toml",
+            "[package]\nname = \"should-ignore-target\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/.git/ignored-crate/Cargo.toml",
+            "[package]\nname = \"should-ignore-git\"\nversion = \"0.1.0\"\n",
+        );
+
+        let names = discover_tools_package_names(dir.path()).expect("discover tools");
+        assert_eq!(names, vec!["ucc-unregistered-nested"]);
+    }
+
+    #[test]
+    fn clock_hygiene_cfg_test_lt_does_not_match_comparison_ops_as_generic_close() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_cmp_ops.rs",
+            concat!(
+                "pub fn f(x: u8, t: std::time::Instant) {\n",
+                "    foo(#[cfg(test)] x < 1, Instant::now() >= t);\n",
+                "    bar(#[cfg(test)] x < 1 && x > 0, Instant::now());\n",
+                "    baz(#[cfg(test)] x < 1 || x > 0, Instant::now());\n",
+                "    qux(#[cfg(test)] x < 1 == (x > 0), Instant::now());\n",
+                "    quux(#[cfg(test)] x < 1 != (x > 0), Instant::now());\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2, 3, 4, 5, 6],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_handles_mut_and_attr_prefixed_closures_and_trailing_gt_comparison() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/closure_and_cmp.rs",
+            concat!(
+                "pub fn f(x: u8, y: u8) {\n",
+                "    let _a = &mut |#[cfg(test)] _x: u8| { Instant::now(); };\n",
+                "    let _b = #[allow(unused)] |#[cfg(test)] _x: u8| { Instant::now(); };\n",
+                "    foo(#[cfg(test)] x < 1, std::time::Instant::now(), y > 0);\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2, 3, 4],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_detects_use_and_type_aliases_for_instant() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/instant_alias.rs",
+            concat!(
+                "use std::time::Instant as MonoClock;\n",
+                "type WallAlias = std::time::Instant;\n",
+                "pub fn f() {\n",
+                "    let _a = MonoClock::now();\n",
+                "    let _b = WallAlias::now();\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![4, 5],
+            "expected aliased Instant::now() calls to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_ufcs_angle_bracket_instant_and_cross_file_aliases() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/clock_aliases.rs",
+            concat!(
+                "pub type Mono = std::time::Instant;\n",
+                "pub use std::time::Instant as MonoUse;\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/ufcs_instant.rs",
+            concat!(
+                "pub fn f(t: std::time::Instant) {\n",
+                "    let _a = <std::time::Instant>::now();\n",
+                "    let _b = <Instant>::elapsed(&t);\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/uccd/src/cross_file_caller.rs",
+            concat!(
+                "use ucc_core::clock_aliases::{Mono, MonoUse};\n",
+                "pub fn g() {\n",
+                "    let _c = Mono::now();\n",
+                "    let _d = <MonoUse>::now();\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert!(
+            report.error.is_none(),
+            "unexpected io error: {:?}",
+            report.error
+        );
+        let found: Vec<(&str, usize)> = report
+            .violations
+            .iter()
+            .map(|v| (v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("crates/ucc-hardware/src/ufcs_instant.rs", 2),
+                ("crates/ucc-hardware/src/ufcs_instant.rs", 3),
+                ("crates/uccd/src/cross_file_caller.rs", 3),
+                ("crates/uccd/src/cross_file_caller.rs", 4),
+            ],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_cfg_test_generic_close_rejects_unary_minus_and_paren() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_gt_allowlist.rs",
+            concat!(
+                "pub fn f(x: i32, y: i32) {\n",
+                "    foo(#[cfg(test)] x < y, Instant::now(), y > -1);\n",
+                "    bar(#[cfg(test)] x < y, Instant::now(), y > (0));\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2, 3],
+            "expected Instant::now() on lines 2 and 3 to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn safety_contract_rejects_citation_type_name_in_struct_literal_and_unicode_mut_borrow() {
+        let bad_literal = concat!(
+            "pub enum SafetySource { PhysicalLimit }\n",
+            "pub struct SafetyInvariant { source: SafetySource, citation: &'static str }\n",
+            "pub fn f() -> SafetyInvariant {\n",
+            "    #[allow(non_snake_case)]\n",
+            "    let String = \"\";\n",
+            "    SafetyInvariant { source: SafetySource::PhysicalLimit, citation: String }\n",
+            "}\n",
+        );
+        let mut violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_literal,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected exactly 1 violation for struct-literal `citation: String`, got: {violations:?}"
+        );
+        assert!(
+            violations[0].contains("non-literal or empty `citation`"),
+            "expected struct-literal `citation: String` to be rejected, got: {violations:?}"
+        );
+
+        let bad_unicode = concat!(
+            "pub enum SafetySource { PhysicalLimit }\n",
+            "pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }\n",
+            "pub fn mutate(α: &mut SafetyInvariant) {\n",
+            "    let _ = &mut α.citation;\n",
+            "}\n",
+        );
+        let mut unicode_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/unicode.rs",
+            bad_unicode,
+            &mut unicode_violations,
+        );
+        assert!(
+            unicode_violations
+                .iter()
+                .any(|v| v.contains("`&mut` or raw-mut borrow of `.citation` is forbidden")),
+            "expected `&mut α.citation` to be rejected, got: {unicode_violations:?}"
+        );
+    }
+
+    #[test]
+    fn toml_inline_has_key_matches_dotted_inline_segments() {
+        let safety_manifest = concat!(
+            "[package]\n",
+            "name = \"ucc-safety-contract\"\n",
+            "version = \"0.1.0\"\n",
+            "target.'cfg(all())' = { dependencies.ucc-spec-gen.workspace = true }\n",
+        );
+        assert!(toml_inline_has_key(
+            "target.'cfg(all())' = { dependencies.ucc-spec-gen.workspace = true }",
+            "dependencies"
+        ));
+        let manifest_violations = check_safety_contract_manifest_content(safety_manifest);
+        assert!(
+            !manifest_violations.is_empty(),
+            "expected dotted inline target dependencies to be rejected, got: {manifest_violations:?}"
+        );
+
+        let tools_manifest =
+            "workspace = { dependencies.serde.path = \"../crates/ucc-hardware\" }\n";
+        assert!(toml_inline_has_key(
+            "workspace = { dependencies.serde.path = \"../crates/ucc-hardware\" }",
+            "dependencies"
+        ));
+        let ws_violations = check_tools_workspace_manifest_for_safety_contract(tools_manifest);
+        assert!(
+            !ws_violations.is_empty(),
+            "expected dotted inline workspace.dependencies to be rejected, got: {ws_violations:?}"
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_cfg_test_generic_close_rejects_block_and_if_in_expr_context() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_gt_expr_ctx.rs",
+            concat!(
+                "pub fn f(x: i32, y: i32) {\n",
+                "    let _ = (#[cfg(test)] x < y, std::time::Instant::now(), y > { 0 });\n",
+                "    let _ = (#[cfg(test)] x < y, std::time::Instant::now(), y > if true { 0 } else { 1 });\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2, 3],
+            "expected std::time::Instant::now() on lines 2 and 3 to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_cfg_test_terminates_on_generic_param_comma_and_spaced_hash_attr() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_generic_and_spaced_attr.rs",
+            concat!(
+                "pub struct S<#[cfg(test)] T, const N: usize = { let _ = std::time::Instant::now(); 0 }>(T);\n",
+                "# [cfg(test)]\n",
+                "fn test_only_spaced() {\n",
+                "    let _ = std::time::Instant::now();\n",
+                "}\n",
+                "# /* comment */ [cfg(test)]\n",
+                "fn test_only_commented() {\n",
+                "    let _ = std::time::Instant::now();\n",
+                "}\n",
+                "pub fn prod_after() {\n",
+                "    let _ = std::time::Instant::now();\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![1, 11],
+            "expected violations only on lines 1 and 11 (lines 4 and 8 stripped by `# [cfg(test)]`), got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn safety_contract_rejects_raw_ident_mutating_method_on_citation() {
+        let src = concat!(
+            "pub enum SafetySource { PhysicalLimit }\n",
+            "pub struct SafetyInvariant { pub source: SafetySource, pub citation: String }\n",
+            "pub fn mutate(inv: &mut SafetyInvariant) {\n",
+            "    inv.citation.r#clear();\n",
+            "}\n",
+        );
+        let mut violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/raw_clear.rs",
+            src,
+            &mut violations,
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("mutating method `.clear()` on `.citation` is forbidden")),
+            "expected `inv.citation.r#clear()` to be rejected, got: {violations:?}"
+        );
+    }
+    #[test]
+    fn clock_hygiene_match_closure_param_cfg_test_does_not_mask_match_body() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/match_closure_cfg.rs",
+            "pub fn f() {\n    match |#[cfg(test)] _x: u8| () { _ => { let _ = std::time::Instant::now(); } }\n}\n",
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2],
+            "expected Instant::now() inside match body to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_cfg_test_comparison_before_path_colon_does_not_open_generic() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_cmp_colon.rs",
+            "pub fn f(a: i32, b: i32) {\n    let _ = (#[cfg(test)] a < b, std::time::Instant::now(), b > ::core::primitive::i32::MIN);\n}\n",
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2],
+            "expected Instant::now() on line 2 to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_detects_parenthesized_instant_alias_and_ufcs() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/paren_instant.rs",
+            concat!(
+                "type ClockInstant = (std::time::Instant);\n",
+                "pub fn f() {\n",
+                "    let _ = ClockInstant::now();\n",
+                "    let _ = <(std::time::Instant)>::now();\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![3, 4],
+            "expected both parenthesized alias and UFCS Instant::now() to be caught, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_scans_src_tests_subdir_without_cfg_test() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("create target dir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/tests/bypass.rs",
+            "pub fn prod_bypass() { let _ = std::time::Instant::now(); }\n",
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(
+            report.violations[0].file,
+            "crates/ucc-core/src/tests/bypass.rs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rs_and_manifest_collectors_fail_closed_on_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let outside = dir.path().join("outside.rs");
+        fs::write(&outside, "pub fn ok() {}\n").expect("write outside");
+
+        let prod_dir = dir.path().join("prod");
+        fs::create_dir_all(&prod_dir).expect("mkdir prod");
+        symlink(&outside, prod_dir.join("link.rs")).expect("symlink prod");
+        let mut out = Vec::new();
+        let err = collect_prod_rs_files(&prod_dir, &mut out).expect_err("must fail on symlink");
+        assert!(err.contains("symlink"), "unexpected err: {err}");
+
+        let mut out_all = Vec::new();
+        let err_all =
+            collect_all_rs_files(&prod_dir, None, &mut out_all).expect_err("must fail on symlink");
+        assert!(err_all.contains("symlink"), "unexpected err: {err_all}");
+
+        let tools_dir = dir.path().join("tools");
+        let outside_crate = dir.path().join("outside_crate");
+        fs::create_dir_all(&tools_dir).expect("mkdir tools");
+        fs::create_dir_all(&outside_crate).expect("mkdir outside_crate");
+        fs::write(
+            outside_crate.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .expect("write Cargo.toml");
+        symlink(&outside_crate, tools_dir.join("sym-crate")).expect("symlink crate");
+        let mut manifest_dirs = Vec::new();
+        let err_tools = collect_tools_manifest_dirs(&tools_dir, &mut manifest_dirs)
+            .expect_err("must fail on symlink");
+        assert!(err_tools.contains("symlink"), "unexpected err: {err_tools}");
+    }
+
+    #[test]
+    fn kernel_validation_uses_gen_extracted_vals_for_reexported_range_checks() {
+        let gen_src = concat!(
+            "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+            "pub const UWCC_SMRW_TABLE_LIMIT: usize = 16;\n",
+            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 3;\n",
+            "pub const UWCC_PWBT_MAX_WATTS: u16 = 800;\n",
+            "pub const UWCC_PWDB_MAX_WATTS: u16 = 400;\n",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;\n",
+            "pub const UWCC_DEADMAN_MIN_MS: u32 = 8000;\n",
+            "pub const UWCC_DEADMAN_MAX_MS: u32 = 20000;\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10000;\n",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n",
+            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+            "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+            "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {\n",
+            "    match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }\n",
+            "}\n",
+        );
+        let val_src = concat!(
+            "pub use super::validation_gen::{\n",
+            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
+            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
+            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MAX_GEN_JUMP,\n",
+            "    EC_READ_ADDR_MIN, EC_READ_ADDR_MAX, UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,\n",
+            "};\n",
+            "// 6000 is >= bounds.min_deadman_ms (5000) but < gen's actual UWCC_DEADMAN_MIN_MS (8000)\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 6000;\n",
+            "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+            "    super::validation_gen::ec_write_clear_mask_gen(addr)\n",
+            "}\n",
+        );
+        let bounds = KernelSafetyBounds::default();
+        let (gen_v, gen_vals) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            gen_src,
+            bounds,
+            None,
+        );
+        assert!(gen_v.is_empty(), "expected valid gen_src, got: {gen_v:?}");
+        let (val_v, _) = validate_kernel_validation_source_with_gen_vals(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            val_src,
+            bounds,
+            Some(&gen_vals),
+        );
+        assert!(
+            val_v
+                .iter()
+                .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("8000..=20000")),
+            "expected out-of-range default against gen's min=8000, got: {val_v:?}"
+        );
+    }
+
+    #[test]
+    fn lock_package_header_normalization_handles_spaced_and_quoted_headers() {
+        let lock = concat!(
+            "[[ package ]]\n",
+            "name = \"ucc-core\"\n",
+            "version = \"0.1.0\"\n\n",
+            "[[\"package\"]]\n",
+            "name = \"proptest\"\n",
+            "version = \"1.4.0\"\n",
+        );
+        let report = check_no_sim_deps_in_lock_content(lock);
+        assert!(!report.passed);
+        assert_eq!(report.packages_scanned, 2);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].crate_name, "proptest");
+    }
+
+    #[test]
+    fn discover_tools_package_names_and_count_workspace_crates_support_inline_quoted_and_globs() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/crate-inline/Cargo.toml",
+            "package = { name = \"inline-sim\", version = \"0.1.0\" }\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/crate-quoted/Cargo.toml",
+            "[\"package\"]\nname = \"quoted-sim\"\nversion = \"0.1.0\"\n",
+        );
+        let discovered = discover_tools_package_names(dir.path()).expect("discover");
+        assert_eq!(discovered, vec!["inline-sim", "quoted-sim"]);
+
+        write_file(
+            dir.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+        );
+        let count = count_workspace_crates(&dir.path().join("Cargo.toml")).expect("count");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn gate1_fails_closed_when_existing_tools_cargo_toml_is_unreadable() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            SAFETY_CONTRACT_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const OK: u8 = 1;\n",
+        );
+        // Make tools/Cargo.toml a directory so read_to_string fails with non-NotFound error.
+        fs::create_dir_all(dir.path().join("tools/Cargo.toml")).expect("mkdir tools/Cargo.toml");
+
+        let report = check_safety_contract_isolation(dir.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Failed reading tools/Cargo.toml")),
+            "expected fail-closed error for unreadable tools/Cargo.toml, got: {report:?}"
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_struct_literal_cfg_test_lt_gt_block_and_colon() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/struct_lit_bypass.rs",
+            concat!(
+                "pub fn f(x: i32, y: i32) {
+",
+                "    let _ = S { #[cfg(test)] a: x < y, b: std::time::Instant::now(), c: y > { 0 } };
+",
+                "    let _ = S { #[cfg(test)] a: x < y, b: std::time::Instant::now(), c: y > ::core::primitive::i32::MIN };
+",
+                "}
+",
+            ),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![2, 3],
+            "expected struct-literal Instant::now() violations on lines 2 and 3, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_self_now_in_impl_for_instant_and_alias() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/impl_instant_self.rs",
+            concat!(
+                "use std::time::Instant as MyClock;
+",
+                "trait ClockExt { fn sneak() -> Self; }
+",
+                "impl ClockExt for std::time::Instant {
+",
+                "    fn sneak() -> Self { Self::now() }
+",
+                "}
+",
+                "impl ClockExt for MyClock {
+",
+                "    fn sneak() -> Self { Self::now() }
+",
+                "}
+",
+                "struct Other;
+",
+                "impl Other {
+",
+                "    fn now() -> Self { Other }
+",
+                "    fn ok() -> Self { Self::now() }
+",
+                "}
+",
+            ),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![4, 7],
+            "expected Self::now() violations only inside impl for Instant/alias, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn parse_workspace_members_and_count_workspace_crates_respect_section_and_existence() {
+        let toml_wrong_section = r#"[package]
+name = "demo"
+workspace.members = ["crates/fake"]
+"#;
+        assert!(
+            parse_workspace_members_from_toml(toml_wrong_section).is_empty(),
+            "workspace.members under [package] must not be parsed"
+        );
+        let toml_quoted = r#"["workspace"]
+"members" = ["crates/a"]
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_quoted),
+            vec!["crates/a"]
+        );
+        let toml_dotted_root = r#""workspace"."members" = ["crates/b"]
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_dotted_root),
+            vec!["crates/b"]
+        );
+        let toml_inline_root = r#"workspace = { members = ["crates/c"] }
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_inline_root),
+            vec!["crates/c"]
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "Cargo.toml",
+            r#"[workspace]
+members = ["crates/real", "crates/missing"]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "crates/real/Cargo.toml",
+            r#"[package]
+name = "real"
+version = "0.1.0"
+"#,
+        );
+        let count = count_workspace_crates(&dir.path().join("Cargo.toml")).expect("count");
+        assert_eq!(
+            count, 1,
+            "non-existent non-glob workspace member must not be counted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_dir_symlinks_rejected_in_collectors_and_discover_tools() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        write_file(
+            dir.path(),
+            "real/lib.rs",
+            "pub fn x() {}
+",
+        );
+
+        let sym_root = dir.path().join("sym_root");
+        symlink(&real_dir, &sym_root).expect("symlink root");
+
+        let mut out = Vec::new();
+        assert!(collect_prod_rs_files(&sym_root, &mut out)
+            .expect_err("collect_prod_rs_files must reject symlink root")
+            .contains("symlink"));
+        assert!(collect_all_rs_files(&sym_root, None, &mut out)
+            .expect_err("collect_all_rs_files must reject symlink root")
+            .contains("symlink"));
+
+        let repo = TempDir::new().expect("tempdir repo");
+        symlink(&real_dir, repo.path().join("tools")).expect("symlink tools");
+        assert!(discover_tools_package_names(repo.path())
+            .expect_err("discover_tools_package_names must reject symlink tools dir")
+            .contains("symlink"));
+    }
+
+    #[test]
+    fn clock_hygiene_includes_ucc_contracts_target() {
+        assert!(CLOCK_HYGIENE_TARGETS.contains(&"crates/ucc-contracts/src"));
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-contracts/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }
+",
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.file == "crates/ucc-contracts/src/lib.rs" && v.line == 1),
+            "expected violation in crates/ucc-contracts/src/lib.rs, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn gate1_build_rs_check_flags_only_crate_root_build_rs() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            SAFETY_CONTRACT_MANIFEST_REL_PATH,
+            r#"[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+"#,
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub mod build;
+",
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/build.rs",
+            "pub const OK: u8 = 1;
+",
+        );
+        let ok_report = check_safety_contract_isolation(dir.path());
+        assert!(
+            ok_report.passed,
+            "nested src/build.rs must not trigger root build.rs violation: {:?}",
+            ok_report.violations
+        );
+
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/build.rs",
+            "fn main() {}
+",
+        );
+        let bad_report = check_safety_contract_isolation(dir.path());
+        assert!(!bad_report.passed);
+        assert!(
+            bad_report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/ucc-safety-contract/build.rs")),
+            "root build.rs must be flagged: {:?}",
+            bad_report.violations
+        );
+    }
+
+    #[test]
+    fn round6_match_lt_before_cfg_test_arm_does_not_mask_subsequent_arm() {
+        let src = r#"pub fn f(x: u8, y: u8) -> bool {
+    match x {
+        1 => x < y,
+        #[cfg(test)]
+        2 => false,
+        _ => {
+            let _ = std::time::Instant::now();
+            false
+        }
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "Instant::now() in arm after `1 => x < y, #[cfg(test)] 2 => false,` must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round6_generic_and_assoc_instant_aliases_impl_and_turbofish_caught() {
+        let src = r#"type Id<T> = T;
+type Hidden = Id<std::time::Instant>;
+trait C { type I; }
+impl C for () { type I = std::time::Instant; }
+type AssocHidden = <() as C>::I;
+type GenAlias<T> = std::time::Instant;
+
+trait Helper { fn leak(); }
+impl Helper for Id<std::time::Instant> {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+impl Helper for <() as C>::I {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+
+pub fn calls() {
+    let _ = Hidden::now();
+    let _ = AssocHidden::now();
+    let _ = GenAlias::<u8>::now();
+    let _ = <GenAlias<u8>>::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Hidden"),
+            "Hidden must resolve: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("AssocHidden"),
+            "AssocHidden must resolve: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("GenAlias"),
+            "GenAlias must resolve: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected all 6 Instant::now() calls (2 Self::now in impls + 4 alias/turbofish calls) to be caught, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round6_cfg_test_const_array_brace_and_impl_const_generic_brace() {
+        let cfg_src = r#"#[cfg(test)]
+fn helper(buf: [u8; { 1 + 1 }]) {
+    let _ = std::time::Instant::now();
+}
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut v1 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            cfg_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut v1,
+        );
+        assert_eq!(
+            v1.len(),
+            1,
+            "only prod() Instant::now() should be flagged, not #[cfg(test)] fn with [u8; {{ 1 + 1 }}]: {v1:?}"
+        );
+        assert_eq!(v1[0].line, 6);
+
+        let impl_src = r#"trait MyTrait<T> { fn leak(); }
+impl<const N: usize> MyTrait<[u8; { 1 }]> for std::time::Instant {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+"#;
+        let mut v2 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            impl_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut v2,
+        );
+        assert_eq!(
+            v2.len(),
+            1,
+            "Self::now() inside impl<const N: usize> MyTrait<[u8; {{ 1 }}]> for Instant must be caught: {v2:?}"
+        );
+    }
+
+    #[test]
+    fn round6_leading_pipe_in_match_resets_pipe_state_on_fat_arrow() {
+        let src = r#"pub fn f(x: u8) {
+    match x {
+        | 1 => {
+            let _ = 1;
+        }
+        _ => {}
+    }
+    let _ = match x {
+        | 1 => |#[cfg(test)] _a: u8| std::time::Instant::now(),
+        _ => |#[cfg(test)] _b: u8| std::time::Instant::now(),
+    };
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "leading `|` in match arm must reset in_pipe_params on `=>` so closure #[cfg(test)] param does not mask Instant::now(): {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round7_decl_generics_inside_braces_not_masked_by_cfg_test_param() {
+        let src = r#"struct S;
+impl S {
+    pub fn tick<A, #[cfg(test)] B>(&self, _a: A) {
+        let _ = std::time::Instant::now();
+    }
+
+    pub fn r#type<A, #[cfg(test)] B>(&self, _a: A) {
+        let _ = std::time::Instant::now();
+    }
+}
+
+mod inner {
+    pub struct Holder<A, #[cfg(test)] B> {
+        pub a: A,
+    }
+
+    pub trait Runner<A, #[cfg(test)] B> {
+        fn run(&self) {
+            let _ = std::time::Instant::now();
+        }
+    }
+
+    impl<A, #[cfg(test)] B> Holder<A> {
+        pub fn fire() {
+            let _ = std::time::Instant::now();
+        }
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            4,
+            "Instant::now() inside fn/r#fn/trait/impl with #[cfg(test)] generic param must not be masked: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round7_impl_sneak_const_generic_brace_targets_instant_body() {
+        let src = r#"trait Sneak<const N: usize> {
+    fn sneak();
+}
+
+impl Sneak<{ 1 + 1 }> for std::time::Instant {
+    fn sneak() {
+        let _ = Self::now();
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "Self::now() inside impl Sneak<{{ 1 + 1 }}> for std::time::Instant must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round7_cfg_test_impl_const_generic_brace_masks_test_not_prod() {
+        let src = r#"trait MyTrait<const N: usize> {
+    fn test_only();
+}
+struct Foo;
+
+#[cfg(test)]
+impl MyTrait<{ 1 + 1 }> for Foo {
+    fn test_only() {
+        let _ = std::time::Instant::now();
+    }
+}
+
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "only prod() Instant::now() must be flagged, not #[cfg(test)] impl MyTrait<{{ 1 + 1 }}>: {violations:?}"
+        );
+        assert_eq!(violations[0].line, 14);
+    }
+
+    #[test]
+    fn round7_toml_inline_has_key_ignores_array_elements() {
+        assert!(!toml_inline_has_key(
+            r#"dep = { features = ["a", "build"], version = "1" }"#,
+            "build"
+        ));
+        assert!(toml_inline_has_key(
+            r#"dep = { features = ["a", "b"], build = "x" }"#,
+            "build"
+        ));
+    }
+
+    #[test]
+    fn round8_impl_type_target_self_and_qualified_path_caught() {
+        let src = r#"trait Sneak {
+    type Target;
+    fn sneak();
+}
+
+impl Sneak for std::time::Instant {
+    type Target = Self;
+    fn sneak() {
+        let _ = <Self as Sneak>::Target::now();
+    }
+}
+
+pub fn outside() {
+    let _ = <std::time::Instant as Sneak>::Target::now();
+    let _ = Target::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Target"),
+            "type Target = Self inside impl for Instant must resolve to Instant: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            3,
+            "expected all 3 qualified/associated Instant::now() calls to be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_elapsed_empty_turbofish_caught() {
+        let src = r#"pub fn check(t: std::time::Instant) {
+    let _ = t.elapsed::<>();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "t.elapsed::<>() must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_cfg_test_closure_after_range_or_brace_not_masked() {
+        let src = r#"pub fn prod() {
+    let _a = ..|#[cfg(test)] _x: u8| {
+        std::time::Instant::now()
+    };
+    {
+        if true {} |#[cfg(test)] _x: u8| {
+            std::time::Instant::now()
+        };
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "production closures after `..` and `}}` must not be masked: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_toml_inline_has_key_catches_array_of_inline_tables() {
+        assert!(toml_inline_has_key(
+            r#"bin = [{ name = "evil", path = "evil.rs" }]"#,
+            "path"
+        ));
+        let manifest = r#"[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+bin = [{ name = "evil", path = "evil.rs" }]
+"#;
+        let violations = check_safety_contract_manifest_content(manifest);
+        assert!(
+            violations.iter().any(|v| v.contains("custom `path`")),
+            "bin = [{{ name = \"evil\", path = \"evil.rs\" }}] must be rejected: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_cfg_test_if_else_chain_fully_masked() {
+        let src = r#"pub fn check(cond: bool) {
+    #[cfg(test)]
+    if cond {
+        let _ = std::time::Instant::now();
+    } else if !cond {
+        let _ = std::time::Instant::now();
+    } else {
+        let _ = std::time::Instant::now();
+    }
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "only post-if/else prod Instant::now() must be flagged: {violations:?}"
+        );
+        assert_eq!(violations[0].line, 10);
+    }
+
+    #[test]
+    fn round8_inline_package_build_false_allowed_and_script_rejected() {
+        let allowed_manifest = r#"package = { name = "ucc-safety-contract", version = "0.1.0", build = false }
+"#;
+        let ok_violations = check_safety_contract_manifest_content(allowed_manifest);
+        assert!(
+            ok_violations.is_empty(),
+            "inline `package = {{ ..., build = false }}` must be allowed: {ok_violations:?}"
+        );
+
+        let forbidden_manifest = r#"package = { name = "ucc-safety-contract", version = "0.1.0", build = "build.rs" }
+"#;
+        let bad_violations = check_safety_contract_manifest_content(forbidden_manifest);
+        assert!(
+            bad_violations.iter().any(|v| v.contains("custom `build`")),
+            "inline `package = {{ ..., build = \"build.rs\" }}` must be rejected: {bad_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round8_multiline_clock_hygiene_marker_accepted_on_method_line() {
+        let src = r#"pub fn adapter() -> std::time::Instant {
+    std::time::Instant::
+        now() // CLOCK_HYGIENE: RealClock adapter
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert!(
+            violations.is_empty(),
+            "multiline Instant::now() with marker on method line must be allowed: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_bitwise_or_after_index_and_block_does_not_desync_pipe_params() {
+        let src = r#"pub fn prod(arr: &[u8]) {
+    let _a = arr[0] | 1;
+    let _b = { 1 } | 2;
+    let _c = |#[cfg(test)] _x: u8| {
+        std::time::Instant::now()
+    };
+    let _d = #[allow(unused)] |#[cfg(test)] _y: u8| {
+        std::time::Instant::now()
+    };
+    let _e = (arr[0] | 1, #[cfg(test)] 0, std::time::Instant::now());
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            3,
+            "bitwise `|` after `]`/`}}` must not desync in_pipe_params while closure params still work: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_struct_literal_lt_gt_for_not_false_generic() {
+        let src = r#"pub struct S {
+    pub a: bool,
+    pub b: std::time::Instant,
+    pub c: bool,
+}
+pub fn prod() {
+    let _ = S {
+        #[cfg(test)]
+        a: () < (),
+        b: std::time::Instant::now(),
+        c: () > for _ in 0..0 {},
+    };
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "struct literal `() < ()` followed by `() > for` must not mask Instant::now(): {violations:?}"
+        );
+        assert_eq!(violations[0].line, 10);
+    }
+
+    #[test]
+    fn round9_reverse_order_impl_alias_self_target_now_caught() {
+        let src = r#"trait Sneak {
+    type Target;
+    fn sneak();
+}
+
+impl Sneak for MyAlias {
+    type Target = Self;
+    fn sneak() {
+        let _ = Self::Target::now();
+    }
+}
+
+type MyAlias = std::time::Instant;
+
+pub fn outside() {
+    let _ = Target::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyAlias"),
+            "MyAlias must resolve to Instant: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Target"),
+            "reverse-order `impl Sneak for MyAlias {{ type Target = Self; }}` must resolve Target: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "both Self::Target::now() and Target::now() must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_type_alias_container_args_not_false_positive_vs_transparent_id() {
+        let src = r#"type Id<T> = T;
+type Hidden = Id<std::time::Instant>;
+type Opt = Option<std::time::Instant>;
+type Pair = (std::time::Instant, u64);
+type ClockWrap = MyClock<std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Hidden"),
+            "transparent Id<std::time::Instant> alias must resolve: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("Opt"),
+            "Option<Instant> must not be treated as an Instant alias: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("Pair"),
+            "(Instant, u64) must not be treated as an Instant alias: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("ClockWrap"),
+            "MyClock<Instant> must not be treated as an Instant alias: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round9_clock_hygiene_marker_ignores_string_literals() {
+        let src = r##"pub fn spoof() {
+    let _ = ("// CLOCK_HYGIENE: RealClock adapter", std::time::Instant::now());
+    let _ = (r#"// CLOCK_HYGIENE: RealClock adapter"#, std::time::Instant::now());
+    let _ = "// CLOCK_HYGIENE: RealClock adapter";
+    let _ = std::time::Instant::now();
+    let _ = std::time::Instant::now(); // CLOCK_HYGIENE: RealClock adapter
+    // CLOCK_HYGIENE: RealClock adapter
+    let _ = std::time::Instant::now();
+}
+"##;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![2, 3, 5],
+            "string literal markers must not suppress Instant::now() while real comments still allow it: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_multi_step_transparent_generic_and_use_alias() {
+        let src = r#"mod m {
+    pub type Id<T> = T;
+}
+use m::Id as IdAlias;
+type Wrap<T> = Id<T>;
+type WrapSecond<A, B> = Id<B>;
+type Clock1 = Wrap<std::time::Instant>;
+type Clock2 = IdAlias<std::time::Instant>;
+type Clock3 = WrapSecond<u32, std::time::Instant>;
+type NotClock = WrapSecond<std::time::Instant, u32>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Clock1"),
+            "multi-step Wrap<T> = Id<T> must resolve Clock1: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Clock2"),
+            "use m::Id as IdAlias must resolve Clock2: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Clock3"),
+            "WrapSecond<u32, Instant> must resolve Clock3: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("NotClock"),
+            "WrapSecond<Instant, u32> must not falsely resolve NotClock: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_const_generic_before_type_param() {
+        let src = r#"type Id<const N: usize, T> = T;
+type Clock = Id<0, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Clock"),
+            "const generic before type param must align indices and resolve Clock: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_multiline_string_spoof_clock_hygiene_marker() {
+        let src = concat!(
+            "pub fn spoof() {\n",
+            "    let _ = \"line1\n",
+            "// CLOCK_HYGIENE: RealClock adapter\n",
+            "\";\n",
+            "    let _ = std::time::Instant::now();\n",
+            "    let _ = \"line1\n",
+            "// CLOCK_HYGIENE: RealClock adapter\"; let _ = std::time::Instant::now();\n",
+            "    // CLOCK_HYGIENE: RealClock adapter\n",
+            "    let _ = std::time::Instant::now();\n",
+            "}\n",
+        );
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![5, 7],
+            "multiline string literal marker must not suppress Instant::now(): {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_transparent_generic_same_name_multi_index() {
+        let src = r#"mod a {
+    pub type Pick<A, B> = A;
+}
+mod b {
+    pub type Pick<A, B> = B;
+}
+type C1 = a::Pick<std::time::Instant, u32>;
+type C2 = b::Pick<u32, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("C1") && aliases.contains("C2"),
+            "same-named transparent generics in different modules must both resolve: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_inner_attr_cfg_test_masks_scope_and_eof() {
+        let scoped = r#"mod inner {
+    #![cfg(test)]
+    fn test_only() {
+        let _ = std::time::Instant::now();
+    }
+}
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/scoped.rs",
+            scoped,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![8],
+            "inner #![cfg(test)] must mask only inner mod and preserve prod(): {violations:?}"
+        );
+
+        let top_level = r#"# ! [ cfg(test) ]
+fn a() {
+    let _ = std::time::Instant::now();
+}
+fn b() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut top_violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/top.rs",
+            top_level,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut top_violations,
+        );
+        assert!(
+            top_violations.is_empty(),
+            "top-level #![cfg(test)] must mask until EOF: {top_violations:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round10_symlink_target_dir_rejected_before_skip() {
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("outside");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target_link = tmp.path().join("target");
+        std::os::unix::fs::symlink(&real_dir, &target_link).unwrap();
+        let mut violations = Vec::new();
+        let mut rs_files = Vec::new();
+        check_no_symlinks_and_collect_rs_files(
+            tmp.path(),
+            tmp.path(),
+            Some(&target_link),
+            &mut violations,
+            &mut rs_files,
+        )
+        .unwrap();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("symlinks are forbidden")),
+            "symlinked target dir must be flagged before skip_dir: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_tokenized_safety_source_and_invariant() {
+        let multiline = "pub enum\n    SafetySource {}\npub struct\n    SafetyInvariant {}\n";
+        let mut violations = Vec::new();
+        let (has_src, has_inv, _) = scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            multiline,
+            &mut violations,
+        );
+        assert!(
+            has_src && has_inv,
+            "multiline enum SafetySource / struct SafetyInvariant must match"
+        );
+
+        let fake = "pub enum SafetySourceFake {}\npub struct SafetyInvariantExtra {}\n";
+        let mut fake_violations = Vec::new();
+        let (fake_src, fake_inv, _) = scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            fake,
+            &mut fake_violations,
+        );
+        assert!(
+            !fake_src && !fake_inv,
+            "SafetySourceFake / SafetyInvariantExtra must not falsely match"
+        );
+    }
+
+    #[test]
+    fn round10_count_workspace_crates_exclude_and_canonicalize() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["a", "b", "c"] {
+            let cdir = tmp.path().join("crates").join(name);
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(
+                cdir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        let ws_toml = tmp.path().join("Cargo.toml");
+        fs::write(
+            &ws_toml,
+            "[workspace]\nmembers = [\"crates/a\", \"./crates/a\", \"crates/*\"]\nexclude = [\"crates/c\"]\n",
+        )
+        .unwrap();
+        let count = count_workspace_crates(&ws_toml).unwrap();
+        assert_eq!(
+            count, 2,
+            "count_workspace_crates must canonicalize duplicates and subtract excluded crates"
+        );
+    }
+
+    #[test]
+    fn round11_dep_table_underscore_and_inline_variants_rejected() {
+        for (label, manifest) in [
+            (
+                "[dev_dependencies]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[dev_dependencies]\nevil = \"1.0\"\n",
+            ),
+            (
+                "[build_dependencies]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[build_dependencies]\nevil = \"1.0\"\n",
+            ),
+            (
+                "[dev_dependencies.evil]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[dev_dependencies.evil]\nversion = \"1.0\"\n",
+            ),
+            (
+                "[build_dependencies.evil]",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n[build_dependencies.evil]\nversion = \"1.0\"\n",
+            ),
+            (
+                "inline dev_dependencies",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\ntarget.'cfg(unix)' = { dev_dependencies = { evil = \"1.0\" } }\n",
+            ),
+            (
+                "inline build_dependencies",
+                "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\ntarget.'cfg(unix)' = { build_dependencies = { evil = \"1.0\" } }\n",
+            ),
+        ] {
+            let violations = check_safety_contract_manifest_content(manifest);
+            assert!(
+                !violations.is_empty(),
+                "expected `{label}` to be rejected: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_cfg_test_const_multi_block_initializer_stays_masked() {
+        let src = r#"#[cfg(test)]
+const X: usize = { 1 } + { std::time::Instant::now(); 2 };
+
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/const_init.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![5],
+            "multi-block #[cfg(test)] const initializer must stay masked until `;` while prod() stays flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_validation_gen_zero_diff_fail_paths() {
+        let empty = TempDir::new().unwrap();
+        let report = check_validation_gen_zero_diff(empty.path());
+        assert!(
+            !report.passed,
+            "missing files must fail check_validation_gen_zero_diff"
+        );
+        let err = report.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("Missing"),
+            "expected Missing error for empty repo, got: {report:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let outside_gen = outside.path().join("validation_gen.rs");
+            fs::write(&outside_gen, "// outside\n").unwrap();
+            write_file(
+                tmp.path(),
+                "tools/Cargo.toml",
+                "[workspace]\nmembers = []\n",
+            );
+            write_file(
+                tmp.path(),
+                SPEC_GEN_MANIFEST_REL_PATH,
+                "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+            );
+            let gen_path = tmp.path().join(VALIDATION_GEN_REL_PATH);
+            fs::create_dir_all(gen_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_gen, &gen_path).unwrap();
+
+            let sym_report = check_validation_gen_zero_diff(tmp.path());
+            assert!(
+                !sym_report.passed,
+                "symlinked validation_gen.rs must fail check_validation_gen_zero_diff"
+            );
+            let sym_err = sym_report.error.as_deref().unwrap_or("");
+            assert!(
+                sym_err.contains("symlink"),
+                "expected symlink error, got: {sym_report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_kernel_validation_bounds_and_tighten_paths() {
+        // Direct unit test of tighten_bounds_from_safety_contract.
+        let mut bounds = KernelSafetyBounds::default();
+        let mut extracted = ExtractedContractBounds::default();
+        let mut violations = Vec::new();
+        let tight_contract = r#"
+pub const MAX_PWUP_LEVEL: u8 = 5;
+pub const MAX_PWBT_EIGHTH_WATTS: u16 = 2000;
+pub const MAX_PWDB_EIGHTH_WATTS: u16 = 600;
+pub const MAX_FAN_DUTY_RAW: u8 = 180;
+pub const SPEC: Deadman = Deadman { deadman_min_ms: 6_000, deadman_max_ms: 25_000 };
+"#;
+        tighten_bounds_from_safety_contract(
+            "tools/ucc-safety-contract/src/lib.rs",
+            tight_contract,
+            &mut bounds,
+            &mut extracted,
+            &mut violations,
+        );
+        assert!(
+            violations.is_empty(),
+            "unexpected violations: {violations:?}"
+        );
+        assert!(extracted.saw_deadman_min && extracted.saw_deadman_max);
+        assert_eq!(bounds.max_pwup_level, 5);
+        assert_eq!(bounds.max_pwbt_eighth_watts, 2000);
+        assert_eq!(bounds.max_pwdb_eighth_watts, 600);
+        assert_eq!(bounds.max_fan_duty_raw, 180);
+        assert_eq!(bounds.min_deadman_ms, 6_000);
+        assert_eq!(bounds.max_deadman_ms, 25_000);
+
+        // Relaxed contract values must never loosen already-tighter bounds.
+        let relaxed_contract = r#"
+pub const MAX_FAN_DUTY_RAW: u8 = 250;
+pub const MIN_DEADMAN_MS: u32 = 1_000;
+pub const MAX_DEADMAN_MS: u32 = 60_000;
+"#;
+        tighten_bounds_from_safety_contract(
+            "tools/ucc-safety-contract/src/lib.rs",
+            relaxed_contract,
+            &mut bounds,
+            &mut extracted,
+            &mut violations,
+        );
+        assert_eq!(bounds.max_fan_duty_raw, 180);
+        assert_eq!(bounds.min_deadman_ms, 6_000);
+        assert_eq!(bounds.max_deadman_ms, 25_000);
+
+        // Fixture tests for check_kernel_validation_bounds pass & fail paths.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let live_val = fs::read_to_string(repo_root.join(KERNEL_VALIDATION_REL_PATH))
+            .expect("read live validation.rs");
+        let live_gen = fs::read_to_string(repo_root.join(VALIDATION_GEN_REL_PATH))
+            .expect("read live validation_gen.rs");
+
+        // Pass path.
+        let tmp_ok = TempDir::new().unwrap();
+        write_file(tmp_ok.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_ok.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_ok.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\n",
+        );
+        let ok_report = check_kernel_validation_bounds(tmp_ok.path());
+        assert!(
+            ok_report.passed,
+            "valid fixture must pass check_kernel_validation_bounds: {ok_report:?}"
+        );
+
+        // Fail path: missing deadman_min_ms / deadman_max_ms.
+        let tmp_missing_dm = TempDir::new().unwrap();
+        write_file(tmp_missing_dm.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_missing_dm.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_missing_dm.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MAX_FAN_DUTY_RAW: u8 = 200;\n",
+        );
+        let missing_dm = check_kernel_validation_bounds(tmp_missing_dm.path());
+        assert!(
+            !missing_dm.passed
+                && missing_dm
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("deadman_min_ms"))
+                && missing_dm
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("deadman_max_ms")),
+            "missing deadman_min_ms/deadman_max_ms must be rejected: {missing_dm:?}"
+        );
+
+        // Fail path: contract tightens MAX_FAN_DUTY_RAW below validation_gen.rs value.
+        let tmp_tight = TempDir::new().unwrap();
+        write_file(tmp_tight.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_tight.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        write_file(
+            tmp_tight.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\npub const MAX_FAN_DUTY_RAW: u8 = 150;\n",
+        );
+        let tight_report = check_kernel_validation_bounds(tmp_tight.path());
+        assert!(
+            !tight_report.passed,
+            "tightened contract bound exceeded by validation must fail: {tight_report:?}"
+        );
+    }
+
+    #[test]
+    fn round11_run_arch_check_and_phase2_check_fixture_repos() {
+        // run_arch_check pass fixture.
+        let tmp_pass = TempDir::new().unwrap();
+        for rel in CLOCK_HYGIENE_TARGETS {
+            write_file(
+                tmp_pass.path(),
+                &format!("{rel}/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+        }
+        write_file(
+            tmp_pass.path(),
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"ucc-core\"\nversion = \"0.1.0\"\n",
+        );
+        let pass_report = run_arch_check(tmp_pass.path());
+        assert!(
+            pass_report.passed
+                && pass_report.clock_hygiene.passed
+                && pass_report.no_sim_deps_in_prod_lock.passed,
+            "clean fixture must pass run_arch_check: {pass_report:?}"
+        );
+
+        // run_arch_check fail fixture (clock violation + forbidden sim dep).
+        let tmp_fail = TempDir::new().unwrap();
+        for rel in CLOCK_HYGIENE_TARGETS {
+            write_file(
+                tmp_fail.path(),
+                &format!("{rel}/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+        }
+        write_file(
+            tmp_fail.path(),
+            "crates/uccd/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }\n",
+        );
+        write_file(
+            tmp_fail.path(),
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"proptest\"\nversion = \"1.0.0\"\n",
+        );
+        let fail_report = run_arch_check(tmp_fail.path());
+        assert!(
+            !fail_report.passed
+                && !fail_report.clock_hygiene.passed
+                && !fail_report.no_sim_deps_in_prod_lock.passed,
+            "dirty fixture must fail run_arch_check: {fail_report:?}"
+        );
+
+        // run_phase2_check fail-closed fixture.
+        let tmp_p2 = TempDir::new().unwrap();
+        let p2_report = run_phase2_check(tmp_p2.path());
+        assert!(
+            !p2_report.passed
+                && !p2_report.safety_contract_isolation.passed
+                && !p2_report.safety_contract_citations.passed
+                && !p2_report.validation_gen_zero_diff.passed
+                && !p2_report.kernel_validation_bounds.passed,
+            "empty fixture must fail closed on all 4 gates in run_phase2_check: {p2_report:?}"
+        );
+    }
+
+    #[test]
+    fn round11_live_repo_arch_check_invariants() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("resolve repo root from CARGO_MANIFEST_DIR");
+
+        let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
+        assert!(
+            lock_report.passed,
+            "live repo Cargo.lock must contain zero sim/UI deps: {lock_report:?}"
+        );
+
+        let iso_report = check_safety_contract_isolation(repo_root);
+        assert!(
+            iso_report.passed,
+            "live repo safety contract epistemic isolation must pass: {iso_report:?}"
+        );
+
+        let cit_report = check_safety_contract_citations(repo_root);
+        assert!(
+            cit_report.passed,
+            "live repo safety contract citations must pass: {cit_report:?}"
+        );
+
+        let bounds_report = check_kernel_validation_bounds(repo_root);
+        assert!(
+            bounds_report.passed,
+            "live repo kernel validation bounds must pass: {bounds_report:?}"
+        );
+
+        let baseline_report = run_baseline_check(repo_root);
+        assert!(
+            baseline_report.passed,
+            "live repo baseline check must pass: {baseline_report:?}"
+        );
+
+        let clock_report = check_clock_hygiene(repo_root);
+        assert!(
+            clock_report.error.is_none() && clock_report.files_scanned > 0,
+            "live repo CLOCK_HYGIENE scan must succeed without I/O errors: {clock_report:?}"
+        );
+        assert!(
+            clock_report.passed && clock_report.violations.is_empty(),
+            "live repo CLOCK_HYGIENE must pass with zero violations: {clock_report:?}"
+        );
+    }
+
+    #[test]
+    fn round12_cfg_test_if_let_and_while_let_do_not_mask_following_prod_code() {
+        let if_let_src = r#"pub fn f(opt: Option<u32>) {
+    #[cfg(test)]
+    if let Some(_x) = opt {
+        let _ = std::time::Instant::now();
+    }
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/if_let.rs",
+            if_let_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![6],
+            "#[cfg(test)] if let must not mask following production Instant::now(): {violations:?}"
+        );
+
+        let while_let_src = r#"pub fn g(mut opt: Option<u32>) {
+    #[cfg(test)]
+    while let Some(_x) = opt.take() {
+        let _ = std::time::Instant::now();
+    }
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations2 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/while_let.rs",
+            while_let_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations2,
+        );
+        let lines2: Vec<usize> = violations2.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines2,
+            vec![6],
+            "#[cfg(test)] while let must not mask following production Instant::now(): {violations2:?}"
+        );
+    }
+
+    #[test]
+    fn round12_type_alias_with_trailing_where_clause_is_tracked() {
+        assert!(matches!(
+            extract_type_rhs_target("std::time::Instant where T: Copy"),
+            Some(TypeRhsTarget::Simple("Instant"))
+        ));
+        assert!(extract_type_rhs_target("std::time::Instant r#where T: Copy").is_none());
+
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "crates/uccd/src/lib.rs",
+            r#"type ClockAlias<T> = std::time::Instant where T: Copy;
+pub fn bad() {
+    let _ = ClockAlias::<u8>::now();
+}
+"#,
+        );
+        let mut violations = Vec::new();
+        let report = check_clock_hygiene(tmp.path());
+        violations.extend(report.violations);
+        assert!(
+            violations.iter().any(|v| v.line == 3),
+            "type alias with trailing `where` clause must still be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_parenthesized_instant_now_preserves_paren_depth() {
+        let src = r#"use std::time::Instant;
+
+fn helper() {
+    let _ = (Instant)::now(); // CLOCK_HYGIENE: test exemption
+}
+
+pub struct RealClock;
+pub trait Clock {
+    fn now(&self) -> Instant;
+}
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            REAL_CLOCK_TRAITS_REL_PATH,
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![4],
+            "(Instant)::now() on line 4 must be caught without desyncing paren_depth for impl Clock for RealClock on line 13: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_preloaded_safety_contract_and_validation_gen_nonzero_exit() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("resolve repo root from CARGO_MANIFEST_DIR");
+
+        // 1. Live repo: preload_safety_contract_src returns Some(...) and Gates 1, 2, 4 pass with preloaded src.
+        let preloaded = preload_safety_contract_src(repo_root)
+            .expect("live repo preload_safety_contract_src must return Some");
+        assert!(
+            !preloaded.is_empty(),
+            "preloaded safety contract sources must be non-empty"
+        );
+        let g1 = check_safety_contract_isolation_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g1.passed,
+            "Gate 1 with preloaded contract src must pass on live repo: {g1:?}"
+        );
+        let g2 = check_safety_contract_citations_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g2.passed,
+            "Gate 2 with preloaded contract src must pass on live repo: {g2:?}"
+        );
+        let g4 = check_kernel_validation_bounds_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g4.passed,
+            "Gate 4 with preloaded contract src must pass on live repo: {g4:?}"
+        );
+
+        // 2. Fixture repo: preloaded paths also detect violations in Gates 1, 2, and 4.
+        let live_val = fs::read_to_string(repo_root.join(KERNEL_VALIDATION_REL_PATH))
+            .expect("read live validation.rs");
+        let live_gen = fs::read_to_string(repo_root.join(VALIDATION_GEN_REL_PATH))
+            .expect("read live validation_gen.rs");
+        let tmp_bad = TempDir::new().unwrap();
+        write_file(
+            tmp_bad.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp_bad.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\npub const MAX_FAN_DUTY_RAW: u8 = 150;\npub const BAD_PATH: &str = \"crates/ucc-hardware\";\n",
+        );
+        write_file(tmp_bad.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_bad.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        let bad_preloaded = preload_safety_contract_src(tmp_bad.path())
+            .expect("fixture preload_safety_contract_src must return Some");
+        assert_eq!(bad_preloaded.len(), 1);
+        let bad_g1 =
+            check_safety_contract_isolation_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g1.passed,
+            "Gate 1 preloaded path must flag forbidden path reference: {bad_g1:?}"
+        );
+        let bad_g2 =
+            check_safety_contract_citations_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g2.passed,
+            "Gate 2 preloaded path must flag missing hardware citations: {bad_g2:?}"
+        );
+        let bad_g4 =
+            check_kernel_validation_bounds_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g4.passed,
+            "Gate 4 preloaded path must flag tightened contract bound exceeded by validation: {bad_g4:?}"
+        );
+
+        // 3. check_validation_gen_zero_diff non-zero exit path (fast, no rebuild, isolated TempDir).
+        let tmp_drift = TempDir::new().unwrap();
+        write_file(
+            tmp_drift.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = []\n",
+        );
+        write_file(
+            tmp_drift.path(),
+            SPEC_GEN_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp_drift.path(),
+            VALIDATION_GEN_REL_PATH,
+            "// drifted generated file\n",
+        );
+        let drift_report = check_validation_gen_zero_diff(tmp_drift.path());
+        assert!(
+            !drift_report.passed
+                && drift_report.error.is_none()
+                && drift_report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("ucc-spec-gen --check failed")),
+            "non-zero exit from cargo run -p ucc-spec-gen must fail with violation: {drift_report:?}"
+        );
+    }
+
+    #[test]
+    fn round13_instant_now_const_generic_brace_arguments() {
+        let src = r#"
+type MyInst<const N: usize> = std::time::Instant;
+
+pub fn check_calls() {
+    let _ = MyInst::<{ 1 }>::now();
+    let _ = <MyInst<{ 1 }>>::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyInst"),
+            "MyInst must resolve as an Instant alias: {aliases:?}"
+        );
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "both MyInst::<{{ 1 }}>::now() and <MyInst<{{ 1 }}>>::now() must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round13_instant_alias_const_generic_default_and_rhs_braces() {
+        let src = r#"
+type Id<const B: bool, T> = T;
+type DefaultInst<const N: usize = { if 2 > 1 { 1 } else { 0 } }> = std::time::Instant;
+type RhsInst = Id<{ 1 < 2 }, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("DefaultInst"),
+            "const-generic default with `>` and nested braces must resolve DefaultInst: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("RhsInst"),
+            "RHS `Id<{{ 1 < 2 }}, std::time::Instant>` must resolve RhsInst: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round13_safety_contract_citations_standalone_rejects_include_ident_and_cfg_attr_path() {
+        let dir_inc = TempDir::new().expect("tempdir");
+        write_file(
+            dir_inc.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+use core::include as inc;
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+        );
+        let rep_inc = check_safety_contract_citations(dir_inc.path());
+        assert!(
+            !rep_inc.passed
+                && rep_inc
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("forbidden in safety-contract sources")),
+            "standalone check_safety_contract_citations must reject `include` ident: {rep_inc:?}"
+        );
+
+        let dir_cfg = TempDir::new().expect("tempdir");
+        write_file(
+            dir_cfg.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+#[cfg_attr(all(), path = "evil.rs")]
+mod hidden;
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+        );
+        let rep_cfg = check_safety_contract_citations(dir_cfg.path());
+        assert!(
+            !rep_cfg.passed
+                && rep_cfg
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("forbidden in safety-contract sources")),
+            "standalone check_safety_contract_citations must reject cfg_attr path: {rep_cfg:?}"
+        );
+    }
+
+    #[test]
+    fn round13_discover_tools_package_names_rejects_parent_and_root_members() {
+        let tmp_parent = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"../crates/uccd\"]\n",
+        );
+        let err_parent = discover_tools_package_names(tmp_parent.path())
+            .expect_err("parent-dir workspace member must return Err");
+        assert!(
+            err_parent.contains("parent/root path components"),
+            "unexpected error for parent-dir member: {err_parent}"
+        );
+
+        let tmp_root = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"/abs/member\"]\n",
+        );
+        let err_root = discover_tools_package_names(tmp_root.path())
+            .expect_err("root-dir workspace member must return Err");
+        assert!(
+            err_root.contains("parent/root path components"),
+            "unexpected error for root-dir member: {err_root}"
+        );
+    }
+
+    #[test]
+    fn round14_defaulted_type_param_transparent_instant_aliases() {
+        let src = r#"
+type Sneaky<T = std::time::Instant> = T;
+type MyClock = Sneaky;
+type Sneaky2<U, T = std::time::Instant> = T;
+type MyClock2 = Sneaky2<()>;
+
+pub fn bad_clocks() {
+    let _ = MyClock::now();
+    let _ = MyClock2::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyClock"),
+            "defaulted transparent alias `MyClock = Sneaky` must resolve to Instant: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("MyClock2"),
+            "defaulted transparent alias `MyClock2 = Sneaky2<()>` must resolve to Instant: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/defaulted_clock.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![8, 9],
+            "both MyClock::now() and MyClock2::now() must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_safety_contract_citation_shorthand_allows_calls_and_patterns() {
+        let src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant {
+    pub id: &'static str,
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+
+fn helper(_id: &str, _citation: &str, _source: SafetySource) {}
+
+pub fn inspect(inv: SafetyInvariant, list: Vec<SafetyInvariant>, opt: Option<SafetyInvariant>) {
+    let SafetyInvariant { id, citation, source } = inv;
+    helper(id, citation, source);
+    if let SafetyInvariant { id, citation, .. } = inv {
+        helper(id, citation, SafetySource::PhysicalLimit);
+    }
+    while let Some(SafetyInvariant { id, citation, .. }) = opt {
+        helper(id, citation, SafetySource::PhysicalLimit);
+        break;
+    }
+    for SafetyInvariant { id, citation, .. } in list {
+        helper(id, citation, SafetySource::PhysicalLimit);
+    }
+    match inv {
+        SafetyInvariant { id, citation, .. } => {
+            helper(id, citation, SafetySource::PhysicalLimit);
+        }
+    }
+}
+
+pub fn destructure_param(SafetyInvariant { id, citation, .. }: SafetyInvariant) {
+    helper(id, citation, SafetySource::PhysicalLimit);
+}
+"#;
+        let mut violations = Vec::new();
+        scan_safety_contract_source("tools/ucc-safety-contract/src/lib.rs", src, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "function calls and pattern destructuring of `citation` must not be flagged as shorthand violations: {violations:?}"
+        );
+
+        let bad_src = r#"
+pub fn construct(citation: &'static str) -> SafetyInvariant {
+    SafetyInvariant { id: "x", citation }
+}
+"#;
+        let mut bad_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_src,
+            &mut bad_violations,
+        );
+        assert!(
+            bad_violations
+                .iter()
+                .any(|v| v.contains("non-literal field-init shorthand for `citation`")),
+            "struct literal field-init shorthand must still be flagged: {bad_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_check_validation_gen_zero_diff_pass_path() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_file(
+            tmp.path(),
+            SPEC_GEN_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp.path(),
+            VALIDATION_GEN_REL_PATH,
+            "// generated validation\n",
+        );
+        write_file(
+            tmp.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"ucc-spec-gen\"]\n",
+        );
+        let report =
+            check_validation_gen_zero_diff_with_program(tmp.path(), std::ffi::OsStr::new("true"));
+        assert!(
+            report.passed,
+            "zero-diff pass path must report passed == true: {report:?}"
+        );
+        assert!(
+            report.error.is_none(),
+            "zero-diff pass path must report error.is_none(): {report:?}"
+        );
+        assert!(
+            report.violations.is_empty(),
+            "zero-diff pass path must report empty violations: {report:?}"
+        );
+    }
+
+    #[test]
+    fn round14_count_workspace_crates_rejects_parent_and_root_members_and_excludes() {
+        let tmp_parent_member = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent_member.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"../outside\"]\n",
+        );
+        let err = count_workspace_crates(&tmp_parent_member.path().join("Cargo.toml"))
+            .expect_err("parent-dir member must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for parent-dir member: {err}"
+        );
+
+        let tmp_root_member = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root_member.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"/abs/member\"]\n",
+        );
+        let err = count_workspace_crates(&tmp_root_member.path().join("Cargo.toml"))
+            .expect_err("root-dir member must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for root-dir member: {err}"
+        );
+
+        let tmp_parent_excl = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent_excl.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"../outside\"]\n",
+        );
+        write_file(
+            tmp_parent_excl.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        let err = count_workspace_crates(&tmp_parent_excl.path().join("Cargo.toml"))
+            .expect_err("parent-dir exclude must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for parent-dir exclude: {err}"
+        );
+
+        let tmp_root_excl = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root_excl.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"/abs/exclude\"]\n",
+        );
+        write_file(
+            tmp_root_excl.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        let err = count_workspace_crates(&tmp_root_excl.path().join("Cargo.toml"))
+            .expect_err("root-dir exclude must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for root-dir exclude: {err}"
+        );
+    }
+
+    #[test]
+    fn round15_safety_contract_citations_allows_let_and_mut_param_decls_and_rejects_ref_mut() {
+        let ok_src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant {
+    pub id: &'static str,
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+
+pub fn f(mut citation: &str) -> &str {
+    let citation_copy = citation;
+    let citation: &str = "Boardview Rev 1.2";
+    let mut citation: &str = "Boardview Rev 1.3";
+    let _ = (citation_copy, citation);
+    citation
+}
+
+pub fn g(_id: &str, mut citation: &str) -> &str {
+    citation
+}
+"#;
+        let mut ok_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            ok_src,
+            &mut ok_violations,
+        );
+        assert!(
+            ok_violations.is_empty(),
+            "let `citation: &str = ...` and `fn f(mut citation: &str)` must not false-positive: {ok_violations:?}"
+        );
+
+        let bad_ref_mut = r#"
+pub fn bad_ref_mut(inv: &mut SafetyInvariant) {
+    let SafetyInvariant { ref mut citation, .. } = *inv;
+    let _ = citation;
+}
+"#;
+        let mut ref_mut_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_ref_mut,
+            &mut ref_mut_violations,
+        );
+        assert!(
+            ref_mut_violations
+                .iter()
+                .any(|v| v.contains("mutable binding/borrow of `citation` is forbidden")),
+            "`ref mut citation` must still be rejected: {ref_mut_violations:?}"
+        );
+
+        let bad_amp_mut = r#"
+pub fn bad_amp_mut(inv: &mut SafetyInvariant) {
+    let _ = &mut inv.citation;
+}
+"#;
+        let mut amp_mut_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_amp_mut,
+            &mut amp_mut_violations,
+        );
+        assert!(
+            amp_mut_violations
+                .iter()
+                .any(|v| v.contains("borrow of `.citation` is forbidden")),
+            "`&mut inv.citation` must still be rejected: {amp_mut_violations:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round15_count_workspace_crates_rejects_symlinked_intermediate_exclude_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_file(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"link_dir/sub\"]\n",
+        );
+        write_file(
+            tmp.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(tmp.path().join("real_dir/sub")).expect("mkdir real_dir/sub");
+        std::os::unix::fs::symlink(tmp.path().join("real_dir"), tmp.path().join("link_dir"))
+            .expect("symlink link_dir");
+
+        let err = count_workspace_crates(&tmp.path().join("Cargo.toml"))
+            .expect_err("symlinked intermediate directory in [workspace] exclude must return Err");
+        assert!(
+            err.contains("symlink is forbidden"),
+            "unexpected error for symlinked intermediate exclude dir: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_workspace_inventory_json_fails_closed_on_malformed_payloads() {
+        assert!(parse_workspace_inventory_json(&serde_json::json!({})).is_err());
+        assert!(parse_workspace_inventory_json(&serde_json::json!({
+            "workspace_root": "/tmp/ws",
+            "packages": []
+        }))
+        .is_err());
+        assert!(parse_workspace_inventory_json(&serde_json::json!({
+            "workspace_root": "/tmp/ws",
+            "packages": [{"name": "a"}]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn load_workspace_inventory_fails_closed_on_missing_manifest() {
+        let tmp = TempDir::new().expect("tempdir");
+        let missing = tmp.path().join("Cargo.toml");
+        assert!(load_workspace_inventory(&missing).is_err());
+    }
+
+    #[test]
+    fn clock_boundary_adapter_rel_points_to_real_clock_module() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let adapter_path = repo.join(CLOCK_BOUNDARY_ADAPTER_REL);
+        let content = fs::read_to_string(&adapter_path)
+            .expect("CLOCK_BOUNDARY_ADAPTER_REL must exist in live repo");
+        assert!(
+            content.contains("pub struct RealClock"),
+            "{CLOCK_BOUNDARY_ADAPTER_REL} must define `pub struct RealClock`"
+        );
+    }
+
+    #[test]
+    fn f52_no_hardcoded_o_nofollow_octal_positive_and_negative() {
+        let ok_dir = TempDir::new().expect("tempdir ok");
+        write_file(
+            ok_dir.path(),
+            "crates/demo/src/lib.rs",
+            "pub const fn flags() -> i32 { libc::O_NOFOLLOW }\n// comment mentioning 0o400000 is ok\npub const MSG: &str = \"0o400000\";\n",
+        );
+        let ok_report = check_no_hardcoded_o_nofollow_octal(ok_dir.path());
+        assert!(ok_report.passed, "expected pass: {ok_report:?}");
+        assert_eq!(ok_report.files_scanned, 1);
+
+        let bad_dir = TempDir::new().expect("tempdir bad");
+        write_file(
+            bad_dir.path(),
+            "crates/demo/src/lib.rs",
+            "pub const fn flags() -> i32 { 0o400000 }\n",
+        );
+        let bad_report = check_no_hardcoded_o_nofollow_octal(bad_dir.path());
+        assert!(!bad_report.passed, "expected fail on hardcoded 0o400000");
+        assert!(
+            bad_report.violations.iter().any(|v| v.contains("0o400000")),
+            "expected 0o400000 diagnostic: {:?}",
+            bad_report.violations
+        );
+    }
+
+    #[test]
+    fn f52_scan_safety_contract_allows_include_var_rejects_include_macro() {
+        let ok_src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub fn filter(items: &[u8]) -> bool {
+    let include = !items.is_empty();
+    include
+}
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#;
+        let mut ok_v = Vec::new();
+        scan_safety_contract_source("tools/ucc-safety-contract/src/lib.rs", ok_src, &mut ok_v);
+        assert!(
+            ok_v.is_empty(),
+            "`let include = ...;` must not false-positive: {ok_v:?}"
+        );
+
+        for bad_call in [
+            r#"include!("evil.rs");"#,
+            r#"include ! ("evil.rs");"#,
+            r#"std::include!("evil.rs");"#,
+            r#"core::include!("evil.rs");"#,
+        ] {
+            let mut bad_v = Vec::new();
+            scan_safety_contract_source(
+                "tools/ucc-safety-contract/src/lib.rs",
+                bad_call,
+                &mut bad_v,
+            );
+            assert!(
+                bad_v.iter().any(|v| v.contains("include!")),
+                "`{bad_call}` must be rejected: {bad_v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f52_parse_all_rust_field_u64_ignores_unrelated_structs() {
+        let src = r#"
+struct Unrelated { deadman_max_ms: u64 }
+pub fn decoy() -> Unrelated {
+    Unrelated { deadman_max_ms: 999_999 }
+}
+pub const BUDGET: DeadmanBudget = DeadmanBudget { deadman_max_ms: 15_000 };
+impl Default for SafetyLimits {
+    fn default() -> Self {
+        Self { deadman_max_ms: 30_000 }
+    }
+}
+"#;
+        let vals = parse_all_rust_field_u64(src, "deadman_max_ms");
+        assert_eq!(vals, vec![15_000, 30_000]);
+    }
+
+    #[test]
+    fn r17_check_existing_ancestors_rejects_parent_dir_after_not_found() {
+        let tmp = TempDir::new().expect("tempdir");
+        let traversal = tmp.path().join("nonexistent").join("..").join("target");
+        let err = check_existing_ancestors_no_symlinks(&traversal, "target_dir")
+            .expect_err("`nonexistent/../target` must be rejected");
+        assert!(
+            err.contains("parent-dir traversal"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn f54_baseline_check_rejects_workspace_crate_and_versioned_manifest_mismatch() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(dir.path(), "Cargo.toml", &minimal_workspace_toml(12));
+        for i in 0..12 {
+            write_file(
+                dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        fs::create_dir_all(dir.path().join("kernel/uwcc-rs")).expect("create kernel dir");
+        write_file(
+            dir.path(),
+            PERF_BASELINE_SPEC_REL_PATH,
+            valid_baseline_json(),
+        );
+        let rep = run_baseline_check(dir.path());
+        assert!(!rep.passed, "crate count mismatch must fail baseline-check");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("workspace_counts.workspace_crates")),
+            "expected workspace_crates mismatch error, got: {:?}",
+            rep.errors
+        );
+
+        let mismatched_manifests = valid_baseline_json()
+            .replace("\"workspace_crates\": 10", "\"workspace_crates\": 12")
+            .replace("\"versioned_manifests\": 1", "\"versioned_manifests\": 5");
+        write_file(
+            dir.path(),
+            PERF_BASELINE_SPEC_REL_PATH,
+            &mismatched_manifests,
+        );
+        let rep2 = run_baseline_check(dir.path());
+        assert!(
+            !rep2.passed,
+            "versioned_manifests mismatch must fail baseline-check"
+        );
+        assert!(
+            rep2.errors
+                .iter()
+                .any(|e| e.contains("workspace_counts.versioned_manifests")),
+            "expected versioned_manifests mismatch error, got: {:?}",
+            rep2.errors
+        );
+    }
+
+    #[test]
+    fn r18_no_hardcoded_o_nofollow_octal_fails_closed_on_zero_files() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join("crates/empty/src")).expect("create empty crate src");
+        let report = check_no_hardcoded_o_nofollow_octal(dir.path());
+        assert!(!report.passed, "zero scanned files must fail closed");
+        assert_eq!(report.files_scanned, 0);
+        assert_eq!(
+            report.error.as_deref(),
+            Some("NO_HARDCODED_O_NOFOLLOW_OCTAL scanned 0 Rust files under crates/*/src")
+        );
+    }
+
+    #[test]
+    fn r18_validate_perf_baseline_schema_checks_crate_sum_arithmetic_consistency() {
+        let ten_crates = r#"{ "c0": { "rs_files": 1, "loc": 10, "tests": 1 }, "c1": { "rs_files": 1, "loc": 20, "tests": 1 }, "c2": { "rs_files": 1, "loc": 30, "tests": 1 }, "c3": { "rs_files": 1, "loc": 40, "tests": 1 }, "c4": { "rs_files": 1, "loc": 50, "tests": 1 }, "c5": { "rs_files": 1, "loc": 60, "tests": 2 }, "c6": { "rs_files": 1, "loc": 70, "tests": 2 }, "c7": { "rs_files": 1, "loc": 80, "tests": 2 }, "c8": { "rs_files": 1, "loc": 90, "tests": 2 }, "c9": { "rs_files": 2, "loc": 100, "tests": 3 } }"#;
+        let consistent: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            &format!(
+                r#""rust_source_files": 11, "rust_loc": 550, "rust_tests": 16, "crates": {ten_crates}"#
+            ),
+        ))
+        .unwrap();
+        let ok_errs = validate_perf_baseline_schema(&consistent);
+        assert!(
+            ok_errs.is_empty(),
+            "expected consistent sums and crates.len() to pass: {ok_errs:?}"
+        );
+
+        let inconsistent: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            r#""rust_source_files": 9, "rust_loc": 999, "rust_tests": 99, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+        ))
+        .unwrap();
+        let bad_errs = validate_perf_baseline_schema(&inconsistent);
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.workspace_crates")
+                    && e.contains("10")
+                    && e.contains("2")
+            }),
+            "expected workspace_crates vs crates.len() mismatch: {bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_source_files")
+                    && e.contains("9")
+                    && e.contains("5")
+            }),
+            "expected rust_source_files mismatch: {bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_loc") && e.contains("999") && e.contains("300")
+            }),
+            "expected rust_loc mismatch: {bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_tests") && e.contains("99") && e.contains("12")
+            }),
+            "expected rust_tests mismatch: {bad_errs:?}"
+        );
+    }
+
+    #[test]
+    fn r19_validate_perf_baseline_schema_rejects_crates_len_mismatch_even_when_sums_match() {
+        let mismatched_len: Value = serde_json::from_str(
+            &valid_baseline_json().replace(
+                r#""rust_source_files": 274"#,
+                r#""rust_source_files": 5, "rust_loc": 300, "rust_tests": 12, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+            ),
+        )
+        .unwrap();
+        let errs = validate_perf_baseline_schema(&mismatched_len);
+        assert_eq!(errs.len(), 1, "expected only crates.len() error: {errs:?}");
+        assert!(
+            errs[0].contains("workspace_counts.workspace_crates")
+                && errs[0].contains("10")
+                && errs[0].contains("2"),
+            "unexpected error: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r3_validate_perf_baseline_schema_reports_u64_overflow() {
+        let overflow_json: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            r#""rust_source_files": 10, "rust_loc": 100, "rust_tests": 5, "crates": { "a": { "rs_files": 18446744073709551615, "loc": 50, "tests": 2 }, "b": { "rs_files": 1, "loc": 50, "tests": 3 } }"#,
+        ))
+        .unwrap();
+        let errs = validate_perf_baseline_schema(&overflow_json);
+        assert!(
+            errs.iter().any(|e| e
+                .contains("Numeric overflow accumulating `workspace_counts.crates.b.rs_files`")),
+            "expected checked_add overflow error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn r3_preprocess_cfg_test_handles_multi_bound_where_and_raw_where_ident() {
+        // Multi-bound `where` clause inside `impl` must keep `pending_cfg_test` active across `,`
+        // so the test-only method body is stripped.
+        let src_where = "\
+impl Foo {
+    #[cfg(test)]
+    fn helper<T, U>()
+    where
+        T: Clone,
+        U: std::fmt::Debug,
+    {
+        let _ = std::time::Instant::now();
+    }
+    fn prod_fn() {
+        let _ = std::time::Instant::now();
+    }
+}
+";
+        let stripped_where = preprocess_rust_source(src_where, true, true);
+        assert_eq!(
+            stripped_where.matches("Instant::now").count(),
+            1,
+            "multi-bound where clause must strip #[cfg(test)] fn body but keep prod_fn: {stripped_where}"
+        );
+
+        // Raw identifier `r#where` in a struct field must NOT set `in_where_clause = true`;
+        // the trailing comma must terminate `#[cfg(test)]` so the next production field remains visible.
+        let src_raw = "\
+struct Fields {
+    #[cfg(test)]
+    r#where: u32,
+    prod: std::time::Instant,
+}
+";
+        let stripped_raw = preprocess_rust_source(src_raw, true, true);
+        assert!(
+            stripped_raw.contains("prod: std::time::Instant"),
+            "raw ident r#where must not mask subsequent production field: {stripped_raw}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_regular_to_string_nofollow_rejects_fifo_and_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "hello").unwrap();
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let sym_err = crate::read_regular_to_string_nofollow(&link)
+            .expect_err("symlink must be rejected by O_NOFOLLOW");
+        assert!(
+            sym_err.raw_os_error() == Some(libc::ELOOP)
+                || sym_err.kind() == std::io::ErrorKind::InvalidInput,
+            "unexpected symlink error: {sym_err:?}"
+        );
+
+        let fifo = dir.path().join("pipe.fifo");
+        let mkfifo_status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        match mkfifo_status {
+            Ok(st) if st.success() => {
+                let (tx, rx) = mpsc::channel();
+                let fifo_clone = fifo.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::read_regular_to_string_nofollow(&fifo_clone));
+                });
+                let res = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("read_regular_to_string_nofollow blocked on FIFO");
+                let err = res.expect_err("FIFO must be rejected as non-regular file");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            Ok(st) => panic!("mkfifo failed with status {st}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let ci = std::env::var("CI").ok().is_some_and(|v| {
+                    let t = v.trim();
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("0")
+                        && !t.eq_ignore_ascii_case("false")
+                });
+                let req = std::env::var("UCC_REQUIRE_MKFIFO_TESTS")
+                    .ok()
+                    .is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("0")
+                            && !t.eq_ignore_ascii_case("false")
+                    });
+                assert!(
+                    !ci && !req,
+                    "mkfifo required in CI / UCC_REQUIRE_MKFIFO_TESTS=1: {e}"
+                );
+            }
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        }
+    }
+
+    #[test]
+    fn round8_citation_read_only_calls_before_block_do_not_false_positive() {
+        let src = r#"
+            fn check_all(inv: &SafetyInvariant) {
+                let mut n = 0;
+                if check(inv.citation) { let x = 1; n += x; }
+                while cond(inv.citation) { n = n + 1; break; }
+                for _ in split(inv.citation) { let y = 2; n += y; }
+                let _ = n;
+            }
+        "#;
+        let mut violations = Vec::new();
+        let (_, _, count) = scan_safety_contract_source("test.rs", src, &mut violations);
+        assert_eq!(count, 0);
+        assert!(
+            violations.is_empty(),
+            "read-only calls before blocks must not trigger destructuring assignment false positives: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_citation_destructuring_handles_underscore_raw_idents_and_avoids_named_arg_index_method_fps(
+    ) {
+        // Must detect destructuring with `_in` and `r#in`.
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant) {
+                let mut _in = 0;
+                let mut r#in = 0;
+                (inv.citation, _in) = ("", 0);
+                (inv.citation, r#in) = ("", 0);
+                [inv.citation] = [""];
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 3,
+            "expected all 3 destructuring assignments to be flagged, got: {bad_violations:?}"
+        );
+
+        // Must NOT false-positive on named macro args, map indexing, or method-result field writes.
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, map: &mut std::collections::HashMap<&str, i32>, cache: &mut Cache) {
+                let _s = format!("{a} {b}", a = inv.citation, b = 1);
+                tracing::info!(citation = inv.citation, code = 42);
+                map[inv.citation] = 1;
+                cache.get_mut(inv.citation).field = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "named args, map indexing, and method-result field writes must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round9_deadman_max_gen_jump_missing_and_duplicate_reported_exactly_once() {
+        let base_gen = concat!(
+            "pub const UWCC_SMRW_MAX_LEN: usize = 64;\n",
+            "pub const UWCC_SMRW_TABLE_LIMIT: usize = 16;\n",
+            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 3;\n",
+            "pub const UWCC_PWBT_MAX_WATTS: u16 = 800;\n",
+            "pub const UWCC_PWDB_MAX_WATTS: u16 = 400;\n",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;\n",
+            "pub const UWCC_DEADMAN_MIN_MS: u32 = 8000;\n",
+            "pub const UWCC_DEADMAN_MAX_MS: u32 = 20000;\n",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10000;\n",
+            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;\n",
+            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;\n",
+            "pub const UWCC_MUX_MODE_MIN: u8 = 1;\n",
+            "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {\n",
+            "    match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 }\n",
+            "}\n",
+        );
+        let bounds = KernelSafetyBounds::default();
+
+        // 1. Missing UWCC_DEADMAN_MAX_GEN_JUMP -> exactly 1 violation.
+        let (missing_v, _) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            base_gen,
+            bounds,
+            None,
+        );
+        assert_eq!(
+            missing_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 missing violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {missing_v:?}"
+        );
+
+        // 2. Duplicated (re-exported AND redefined) UWCC_DEADMAN_MAX_GEN_JUMP -> exactly 1 violation.
+        let full_gen = format!("{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n");
+        let (gen_v, gen_vals) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &full_gen,
+            bounds,
+            None,
+        );
+        assert!(gen_v.is_empty(), "expected clean full_gen, got: {gen_v:?}");
+
+        let dup_val = concat!(
+            "pub use super::validation_gen::{\n",
+            "    UWCC_SMRW_MAX_LEN, UWCC_SMRW_TABLE_LIMIT, UWCC_PWUP_MAX_LEVEL,\n",
+            "    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_FAN_DUTY_MAX_RAW,\n",
+            "    UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_DEFAULT_MS,\n",
+            "    UWCC_DEADMAN_MAX_GEN_JUMP, EC_READ_ADDR_MIN, EC_READ_ADDR_MAX,\n",
+            "    UWCC_MUX_MODE_MIN, UWCC_MUX_MODE_MAX,\n",
+            "};\n",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n",
+            "pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {\n",
+            "    super::validation_gen::ec_write_clear_mask_gen(addr)\n",
+            "}\n",
+        );
+        let (dup_v, _) = validate_kernel_validation_source_with_gen_vals(
+            KERNEL_VALIDATION_REL_PATH,
+            "ec_write_clear_mask",
+            dup_val,
+            bounds,
+            Some(&gen_vals),
+        );
+        assert_eq!(
+            dup_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 duplicate violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {dup_v:?}"
+        );
+
+        // 3. Parse error (`Some(Err(_))`, e.g. redefined twice in one module) -> exactly 1 violation.
+        let dup_in_same_file = format!(
+            "{base_gen}pub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\npub const UWCC_DEADMAN_MAX_GEN_JUMP: u32 = 4;\n"
+        );
+        let (err_v, _) = validate_kernel_validation_source_with_gen_vals(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &dup_in_same_file,
+            bounds,
+            None,
+        );
+        assert_eq!(
+            err_v
+                .iter()
+                .filter(|v| v.contains("UWCC_DEADMAN_MAX_GEN_JUMP"))
+                .count(),
+            1,
+            "expected exactly 1 parse-error violation for UWCC_DEADMAN_MAX_GEN_JUMP, got: {err_v:?}"
+        );
+    }
+
+    #[test]
+    fn round10_citation_destructuring_nested_struct_kw_array_and_postfix_deref_edge_cases() {
+        // Must catch nested struct destructuring after closed tuple/array/struct, keyword-prefixed
+        // array destructuring, and tuple-struct destructuring.
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S, t: T, w: Wrapper) {
+                let (mut a, mut y) = (0, 0);
+                ((inv.citation), S { a }) = ("", s);
+                ([inv.citation], S { a }) = ([""], s);
+                (S { x: inv.citation }, T { y }) = (s, t);
+                Wrapper(inv.citation) = w;
+                match [inv.citation] = [""] { () => {} }
+                loop { break [inv.citation] = [""]; }
+                return [inv.citation] = [""];
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 destructuring assignments to be flagged, got: {bad_violations:?}"
+        );
+
+        // Must NOT false-positive on nested indexing, postfix indexing, dereferenced method calls,
+        // or `as`-cast conditions before blocks.
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, map: &mut Map, table: &mut Table, cache: &mut Cache) {
+                map[foo(inv.citation)] = 1;
+                map[(inv.citation)] = 1;
+                map[[inv.citation]] = 1;
+                table.row_mut(inv.citation)[0] = 1;
+                foo(inv.citation)[0] = 1;
+                *cache.get_mut(inv.citation) = 1;
+                if check(inv.citation) as bool { let x = 1; let _ = x; }
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "nested indexing, postfix indexing, method deref, and as-cast must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round11_citation_enclosing_just_closed_paren_mut_borrow_turbofish_and_deref_calls() {
+        let bad_src = r#"
+            fn bad(
+                inv: &mut SafetyInvariant,
+                items: &mut [Item],
+                matrix: &mut [[u32; 2]; 2],
+                s: S<u8>,
+                arr: &mut [u32],
+                i: u32,
+            ) {
+                let mut a = 0;
+                (inv.citation, items[0].flag) = ("", true);
+                (inv.citation, matrix[0][1]) = ("", 1);
+                ((inv.citation,), items[0].flag) = (("",), true);
+                let _p = &mut (inv.citation);
+                let _q = &mut ((inv.citation));
+                let _raw = &raw mut (inv.citation);
+                let _ptr = std::ptr::addr_of_mut!((inv.citation));
+                (inv.citation, S::<u8> { a }) = ("", s);
+                (inv.citation, arr[i as usize]) = ("", 1);
+                (inv.citation, arr[i as usize + 1]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 10,
+            "expected all 10 Round 11 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<str>(inv.citation) = 1;
+                *get_mut(cache, inv.citation) = 1;
+                *Cache::get_mut(cache, inv.citation) = 1;
+                *Cache::<str>::get_mut::<u32>(cache, inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced free/associated/turbofish calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_citation_turbofish_arrow_nested_raw_addr_of_mut_and_paren_deref() {
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S<u8>, arr: &mut [u32], a: u32, b: u32) {
+                let mut x = 0;
+                (inv.citation, S::<fn() -> u8> { a: x }) = ("", s);
+                (inv.citation, (S::<'_> { a: x }, x)) = ("", (s, 1));
+                (inv.citation, (S::<[u8; 4]> { a: x }, x)) = ("", (s, 1));
+                let _p1 = &mut inv.r#citation;
+                let _p2 = &mut (inv.r#citation);
+                let _p3 = &raw mut (inv.r#citation);
+                let _p4 = std::ptr::addr_of_mut!((inv.r#citation));
+                let _p5 = std::ptr::addr_of_mut![inv.citation];
+                let _p6 = std::ptr::addr_of_mut![(inv.citation)];
+                let _p7 = std::ptr::addr_of_mut!{inv.citation};
+                (inv.citation, arr[(a == b) as usize]) = ("", 1);
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 11,
+            "expected all 11 Round 12 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<fn() -> u32>(inv.citation) = 1;
+                *Cache::<fn() -> u32>::get_mut(cache, inv.citation) = 1;
+                *(get_mut(cache, inv.citation)) = 1;
+                *(Cache::get_mut(cache, inv.citation)) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "arrow turbofish and parenthesized deref calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round13_citation_raw_receiver_const_generic_turbofish_and_indirect_call() {
+        let bad_src = r#"
+            fn bad(r#type: &mut SafetyInvariant, s: S<true>, holder: &mut Holder) {
+                let mut x = 0;
+                let _p1 = &mut r#type.citation;
+                let _p2 = &raw mut r#type.citation;
+                let _p3 = &mut (r#type.citation);
+                let _p4 = &mut holder.r#in.citation;
+                let _p5 = std::ptr::addr_of_mut!((r#type.citation));
+                let _p6 = &mut Mod::get_inv().citation;
+                let _p7 = &mut *(r#type.citation);
+                let _p8 = std::ptr::addr_of_mut ! (r#type.citation);
+                (r#type.citation, S::<{ 2 > 1 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ 1 < 2 }> { a: x }) = ("", s);
+                (r#type.citation, S::<{ match 0 { _ => 1 } }> { a: x }) = ("", s);
+                *(r#type.citation) = "";
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 12,
+            "expected all 12 Round 13 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache, handlers: &[fn(&str) -> &mut u32]) {
+                *cache.get_mut::<{ 2 > 1 }>(inv.citation) = 1;
+                *Cache::<{ 2 > 1 }>::get_mut(cache, inv.citation) = 1;
+                let _p = std::ptr::addr_of_mut!(*foo(inv.citation));
+                *get_mut_fn()(inv.citation) = 1;
+                *handlers[0](inv.citation) = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "const-generic turbofish, addr_of_mut call arg, and indirect calls must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_citation_array_len_turbofish_receiver_turbofish_and_macro_arg() {
+        let bad_src = r#"
+            fn bad(inv: &mut SafetyInvariant, s: S<[u8; 4]>, holder: &mut Holder) {
+                let mut x = 0;
+                (inv.citation, S::<[u8; 8 >> 1]> { a: x }) = ("", s);
+                (inv.citation, S::<[u8; 1 << 2]> { a: x }) = ("", s);
+                (inv.citation, S::<[u8; (2 > 1) as usize]> { a: x }) = ("", s);
+                let _p1 = &mut Mod::get_inv::<u8>().citation;
+                let _p2 = &mut Mod::<u8>::get_inv().citation;
+                let _p3 = &mut holder.get_mut::<u8>().citation;
+                let _p4 = &raw mut Mod::get_inv::<[u8; 8 >> 1]>().citation;
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 Round 14 bypass patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant, cache: &mut Cache) {
+                *cache.get_mut::<[u8; 8 >> 1]>(inv.citation) = 1;
+                *cache.get_mut::<[u8; 1 << 2]>(inv.citation) = 1;
+                *Cache::<[u8; 8 >> 1]>::get_mut(cache, inv.citation) = 1;
+                let _p = std::ptr::addr_of_mut!(*my_macro!(inv.citation));
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "array-len turbofish and macro arg inside addr_of_mut must not false-positive: {good_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round15_ufcs_try_macro_receiver_deref_macro_and_clock_hygiene_array_len() {
+        let bad_src = r#"
+            fn bad(holder: &mut Holder) -> Result<(), ()> {
+                let _p1 = &mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p2 = &raw mut <Holder as GetInv>::get_inv(holder).citation;
+                let _p3 = &mut <Holder>::get_inv(holder).citation;
+                let _p4 = std::ptr::addr_of_mut!((<Holder as GetInv>::get_inv(holder).citation));
+                let _p5 = &mut holder.get_opt()?.citation;
+                let _p6 = &raw mut holder.get_opt()?.citation;
+                let _p7 = &mut get_inv_mac!(holder).citation;
+                Ok(())
+            }
+        "#;
+        let mut bad_violations = Vec::new();
+        let (_, _, bad_count) = scan_safety_contract_source("bad.rs", bad_src, &mut bad_violations);
+        assert_eq!(
+            bad_count, 7,
+            "expected all 7 Round 15 UFCS/try/macro receiver patterns to be flagged, got: {bad_violations:?}"
+        );
+
+        let good_src = r#"
+            fn good(inv: &SafetyInvariant) {
+                *slot_mac!(inv.citation) = 1;
+                *path::slot_mac!(inv.citation) = 1;
+                *slot_mac![inv.citation] = 1;
+            }
+        "#;
+        let mut good_violations = Vec::new();
+        let (_, _, good_count) =
+            scan_safety_contract_source("good.rs", good_src, &mut good_violations);
+        assert_eq!(good_count, 0);
+        assert!(
+            good_violations.is_empty(),
+            "dereferenced macro calls must not false-positive: {good_violations:?}"
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/round15_clock_array_len.rs",
+            concat!(
+                "pub trait Project { type Out; }
+",
+                "impl Project for [u8; 8 >> 1] { type Out = std::time::Instant; }
+",
+                "pub type ClockR = <[u8; 8 >> 1] as Project>::Out;
+",
+                "pub type ClockL = <[u8; 1 << 2] as Project>::Out;
+",
+                "pub fn a() {
+",
+                "    let _ = ClockR::now();
+",
+                "    let _ = ClockL::now();
+",
+                "}
+",
+                "impl Trait<[u8; (1 < 2) as usize]> for std::time::Instant {
+",
+                "    fn f() { let _ = Self::now(); }
+",
+                "}
+",
+            ),
+        );
+        let clock_report = check_clock_hygiene(dir.path());
+        assert!(!clock_report.passed);
+        assert!(
+            clock_report.violations.len() >= 3,
+            "expected CLOCK_HYGIENE to catch array-len shift/comparison aliases & impl Self::now, got: {:?}",
+            clock_report.violations
         );
     }
 }

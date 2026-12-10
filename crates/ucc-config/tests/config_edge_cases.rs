@@ -172,7 +172,7 @@ fn legacy_settings_manager_rejects_oversized_files_and_falls_back() {
     let primary = dir.path().join("settings.json");
     let bak = dir.path().join("settings.json.bak");
 
-    // Create a sparse/oversized primary file (> 16 MiB).
+    // Create a sparse/oversized primary file (> 8 MiB).
     let f = fs::File::create(&primary).unwrap();
     f.set_len(17 * 1024 * 1024).unwrap();
 
@@ -184,7 +184,7 @@ fn legacy_settings_manager_rejects_oversized_files_and_falls_back() {
     fs::write(&bak, r#"{"keyboardLayout":"recovered-from-bak"}"#).unwrap();
     let recovered = mgr
         .read_settings()
-        .expect("should fall back to .bak when primary exceeds 16 MiB");
+        .expect("should fall back to .bak when primary exceeds 8 MiB");
     assert_eq!(recovered.keyboard_layout, "recovered-from-bak");
 }
 

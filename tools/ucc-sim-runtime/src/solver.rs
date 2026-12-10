@@ -13,9 +13,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::math::{
-    canonicalize_f64, det_exp, serialize_canonical_f64, serialize_canonical_opt_f64,
-};
+use crate::math::{canonicalize_f64, det_exp};
 
 static FAN_COOLING_EXP_LUT: OnceLock<[f64; 101]> = OnceLock::new();
 
@@ -29,7 +27,7 @@ fn finite_residual(r: f64) -> Option<f64> {
 }
 
 #[inline]
-fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
+pub(crate) fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
     let lut = FAN_COOLING_EXP_LUT.get_or_init(|| {
         let mut table = [0.0; 101];
         for (pct, slot) in table.iter_mut().enumerate() {
@@ -43,23 +41,33 @@ fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
 
 /// Failure returned by `BackwardEulerSolver` on non-convergence or non-finite values.
 #[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SolverError {
     #[error("solver non-convergence after {iter} iterations (residual={residual:?}): {reason}")]
     SolverNonConvergence {
         reason: String,
         iter: usize,
-        #[serde(serialize_with = "serialize_canonical_opt_f64")]
+        #[serde(
+            default,
+            serialize_with = "crate::math::serialize_canonical_opt_f64",
+            deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+        )]
         residual: Option<f64>,
     },
 }
 
 /// Structured reasons for `Verdict::InfrastructureError` (Contract C11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum InfraErrorReason {
     SolverNonConvergence {
         reason: String,
         iter: usize,
-        #[serde(serialize_with = "serialize_canonical_opt_f64")]
+        #[serde(
+            default,
+            serialize_with = "crate::math::serialize_canonical_opt_f64",
+            deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+        )]
         residual: Option<f64>,
     },
     SameTimeMicrostepLimitExceeded {
@@ -74,6 +82,7 @@ pub enum InfraErrorReason {
 
 /// Simulation / oracle verdict taxonomy (Contract C11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Verdict {
     Pass,
     Violation { reasons: Vec<String> },
@@ -102,10 +111,17 @@ impl From<SolverError> for Verdict {
 
 /// Deterministic implicit Backward Euler solver (`y_{n+1} = y_n + dt * f(t_{n+1}, y_{n+1})`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackwardEulerSolver {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub abs_tol: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub rel_tol: f64,
     pub max_iters: usize,
 }
@@ -192,6 +208,13 @@ impl BackwardEulerSolver {
             let abs_g = g.abs();
             last_residual = abs_g;
             let tol = self.abs_tol + self.rel_tol * y.abs().max(y_prev.abs());
+            if !abs_g.is_finite() || !tol.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite residual or tolerance overflow".to_owned(),
+                    iter,
+                    residual: None,
+                });
+            }
             if abs_g <= tol {
                 return Ok(canonicalize_f64(y));
             }
@@ -227,7 +250,15 @@ impl BackwardEulerSolver {
                     });
                 }
                 let final_g = (y - y_prev - dt * final_f).abs();
-                if final_g <= tol * 10.0 {
+                let final_tol = tol * 10.0;
+                if !final_g.is_finite() || !final_tol.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite converged residual or tolerance overflow".to_owned(),
+                        iter,
+                        residual: None,
+                    });
+                }
+                if final_g <= final_tol {
                     return Ok(y);
                 }
                 last_residual = final_g;
@@ -256,10 +287,23 @@ impl BackwardEulerSolver {
         fan_duty_pct: u8,
         dt_s: f64,
     ) -> Result<f64, SolverError> {
+        if !self.abs_tol.is_finite()
+            || self.abs_tol <= 0.0
+            || !self.rel_tol.is_finite()
+            || self.rel_tol <= 0.0
+            || self.max_iters == 0
+        {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "invalid solver tolerances or max_iters".to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
         if !t_next_s.is_finite()
             || !temp_prev_c.is_finite()
             || !ambient_c.is_finite()
             || !power_w.is_finite()
+            || power_w < 0.0
             || !dt_s.is_finite()
             || dt_s <= 0.0
         {

@@ -17,7 +17,7 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
 | `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` | Implemented + Linux contract-tested |
 | `M15.3` | `nvml.dll` resolution, Windows Power Management GUIDs, display refresh/brightness, lid events | `ucc-hardware`, `uccd` | Implemented + Linux contract-tested |
 | `M15.4` | WinRT BLE GATT cooler transport seam & Windows USB HID lighting transport | `ucc-hardware`, `ucc-lighting` | Seam + contract tests done; live WinRT async GATT methods return `E_NOTIMPL` |
-| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for `ucc-core`/`ucc-config`/`ucc-dbus`; tray/GUI pipe client post-RC1 |
+| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for 8 crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`); tray/GUI pipe client post-RC1 |
 
 ## 2. `M15.1` — Named Pipe IPC & Windows Service Wrapper
 
@@ -31,8 +31,8 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
 ### Security Boundary (SDDL ACL & Remote Rejection)
 
 - **Pipe creation & client flags (`Win32NamedPipeTransport` / `Win32NamedPipeClient`):**
-  - Server creates the pipe with `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect and no rogue process can squat the pipe name.
-  - Clients connect with `PIPE_CLIENT_ACCESS = 0x0012_019b` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
+  - Server creates the pipe with `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED` (plus `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance) and `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect and no rogue process can squat the pipe name.
+  - Clients connect with `PIPE_CLIENT_ACCESS = 0x0012_019b` and `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
 - **Hardened SDDL DACL (`WINDOWS_PIPE_SDDL`):**
   ```text
   D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)
@@ -85,7 +85,8 @@ Canonical Uniwill EC registers (`ec_reg`, shared with `uniwill_ec::reg` and `WIN
 | Capability | Driverless (`root\WMI:AcpiTest_MULong::GetSetULong`) | Signed KMDF (`UWACPIDriver.sys`, EV/WHQL) |
 |---|---|---|
 | Performance modes (`0x0752`) | Supported | Supported |
-| Manual fan duty & Fan Boost (`0x0751`, `0x1804`, `0x1809`) | Supported | Supported |
+| Manual fan duty (`0x1804`, `0x1809`, `0x0F00..=0x0F5F`) | Fail-closed (`Unsupported` in preview, `M16.WIN-PREVIEW-SAFETY`) | Required (`G-WIN-FAN`, kernel dead-man) |
+| Fan Boost (`0x0751 BIT(6)`) & `set_fans_auto()` | Supported | Supported |
 | EC CPU/GPU temperatures (`0x043E`, `0x044F`) | Supported | Supported |
 | TDP limits `PL1`/`PL2`/`PL4` (`0x0783`–`0x0785`) & cTGP/Dynamic Boost (`0x0744`, `0x0746`) | Supported (within EC register bounds) | Supported |
 | Battery charge thresholds (`0x07D0`, `0x07B9`), Fn Lock (`0x074E`), Webcam (`0x0761`), Lightbar power (`0x0748`) | Supported where firmware exposes EC R/W via `AcpiTest_MULong` | Supported |
@@ -127,6 +128,7 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 - `UniwillHidTransport` sits atop the portable `HidDeviceTransport` trait, backed by `/dev/hidraw*` on Linux and `ucc-lighting::windows_hid` (`WindowsHidTransport` / `WinHidSysApi` / `LiveWinHidSysApi`) using `HidD_SetFeature` / `HidD_GetFeature` over direct `hid.dll` / `setupapi.dll` / `kernel32.dll` FFI on Windows.
 - **Supported ITE controllers (`VID 0x048D`):**
   - `048D:600B` — Per-key RGB keyboard (126 zones, 6 rows × 21 columns, calibrated layout mapping): hardware brightness scaled `0..=50` via `0x08 0x02 0x33 0x00 <level> 0x00 0x00 0x00` (off/reset via `0x08 0x01 0x00 ...`); per-key updates select each row via 8-byte feature report `0x16 0x00 <row> ...` followed by a 64-byte planar output report (`[0x00, B[0..21], G[0..21], R[0..21]]`) and commit with `0x08 0x02 0x33 0x00 <level>`.
+  - `048D:CE00` — RGB keyboard (4-zone `0xFF12` and per-key rev `0.03` via `UniwillHidTransport`).
   - `048D:7001` (4-zone front Lightbar + optional Zone 3 lid logo) and `048D:7000` (Lightbar + lid logo LED, topology probed via `0xA2`) — per-zone color via `0x14 <zone_flag> <slot> <r> <g> <b> 0x00 0x00`; brightness/apply via `0x08 <ctrl> 0x01 0x01 <level> 0x01 0x00 0x00` where `<ctrl>` is `0x21` (Hinge), `0x22` (Base/front Lightbar), or `0x23` (Lid logo) (`0..=100` on `7001`, `0..=50` on `7000`); `0x08 0x01 <zone_flag> 0x00 ...` is off/reset.
 - **Interface disambiguation:** Composite ITE HID devices expose multiple top-level collections (keyboard input vs vendor lighting). `UniwillHidTransport` and `WindowsHidTransport` select the vendor lighting collection by requiring HID `usage_page >= 0xFF00` while explicitly excluding `usage_page == 0xFF89` (`ITE_USAGE_PAGE_EXCLUDED_FF89`, non-LED vendor collection on `048D:600B` `MI_00`; priority `0xFF03 > 0xFF12 > 0xFF02 > other >= 0xFF00`), falling back to USB `bInterfaceNumber == 1` when usage page metadata is unavailable.
 
@@ -155,13 +157,14 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 
 ### Exact CI Coverage (`.github/workflows/windows-check.yml`) & Local Commands
 
-Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml) (pinned Rust toolchain `1.99.1`; triggers on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, on `pull_request`, and on `workflow_dispatch`).
+Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml) (pinned Rust toolchain `1.99.1`; triggers on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, on `pull_request`, and on `workflow_dispatch`).
 
 | CI Job | Runner | Trigger | Scope & Commands |
 |---|---|---|---|
+| `changes` | `ubuntu-24.04` | `pull_request` only | Runs `scripts/check_pkgbuild_sha_only.py` (`pkgbuild_sha_only`) to skip Windows jobs on `PKGBUILD` `_release_sha256`-only PRs |
 | `linux-contract-tests` | `ubuntu-24.04` | `workflow_dispatch` only | `--locked` contract tests for `ucc-dbus`, `ucc-hardware`, `ucc-lighting`, `ucc-config`, `uccd` |
-| `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked` |
-| `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings` and `cargo test ... --no-fail-fast` for `ucc-core`, `ucc-config`, `ucc-dbus` |
+| `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check` for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui` (`x86_64-pc-windows-gnu`, `--locked`) |
+| `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings`, `cargo test ... --no-fail-fast`, and binary smoke tests for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` |
 
 1. **Linux contract tests for Windows protocol seams:**
    ```bash
@@ -175,13 +178,17 @@ Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workf
 2. **Linux-hosted Windows GNU cross-compilation check:**
    ```bash
    rustup target add x86_64-pc-windows-gnu
-   cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
+   cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
+   cargo check --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-gnu --locked
    ```
 
 3. **Native Windows MSVC clippy & tests:**
    ```powershell
-   cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
-   cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+   cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+   cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-msvc --locked --no-fail-fast
    ```
 
-Note: `windows-gnu-cross-check` and `windows-msvc-check` are currently scoped to the Windows-clean crates (`ucc-core`, `ucc-config`, `ucc-dbus`) because `crates/ucc-hardware/src/lib.rs` still contains unconditional Unix modules (which also blocks Windows target compilation for `ucc-lighting` and `uccd`).
+Note: `windows-gnu-cross-check` and `windows-msvc-check` are currently scoped to the Windows-clean crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`) because `crates/ucc-hardware/src/lib.rs` still contains unconditional Unix modules (which also blocks Windows target compilation for `ucc-lighting` and `uccd`).

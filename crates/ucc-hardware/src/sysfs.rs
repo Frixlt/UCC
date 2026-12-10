@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
@@ -180,14 +180,19 @@ impl SysfsRoot {
     /// Creates a SysfsRoot rooted at a custom directory (test mode).
     pub fn custom(path: impl Into<PathBuf>) -> Self {
         let root_path = path.into();
-        let is_production = root_path == Path::new("/");
         let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+        let is_production = root_path == Path::new("/") || canonical_root == Path::new("/");
         Self {
             root_path,
             canonical_root,
             is_production,
             journal: SysfsWriteJournal::new(),
         }
+    }
+
+    /// Returns `true` when this sysfs root targets the host root filesystem (`/`).
+    pub fn is_production(&self) -> bool {
+        self.is_production
     }
 
     /// Returns the underlying base path of this sysfs root.
@@ -226,17 +231,13 @@ impl SysfsRoot {
             }
         }
         let mut buf = [0u8; 32];
-        let fd_path = Self::format_proc_fd_path(fd, &mut buf);
+        let fd_len = Self::format_proc_fd_path(fd, &mut buf).as_os_str().len();
         let mut link_buf = [0u8; 512];
         // SAFETY: `buf` is NUL-terminated (`format_proc_fd_path` writes at most 25 bytes into a
         // zero-initialized 32-byte array) and `link_buf` is a valid writable 512-byte buffer.
         let n = unsafe {
             libc::readlink(
-                fd_path
-                    .as_os_str()
-                    .as_bytes()
-                    .as_ptr()
-                    .cast::<libc::c_char>(),
+                buf.as_ptr().cast::<libc::c_char>(),
                 link_buf.as_mut_ptr().cast::<libc::c_char>(),
                 link_buf.len(),
             )
@@ -249,7 +250,7 @@ impl SysfsRoot {
         let proc_link: &Path = if n < link_buf.len() {
             Path::new(OsStr::from_bytes(&link_buf[..n]))
         } else {
-            fallback_link = fs::read_link(fd_path)?;
+            fallback_link = fs::read_link(Path::new(std::ffi::OsStr::from_bytes(&buf[..fd_len])))?;
             fallback_link.as_path()
         };
         if self.is_production {
@@ -307,6 +308,16 @@ impl SysfsRoot {
                 return Err(SysfsError::UnsafePath(joined));
             }
         } else {
+            for anc in joined.ancestors() {
+                if anc == self.root_path {
+                    break;
+                }
+                if let Ok(meta) = fs::symlink_metadata(anc) {
+                    if meta.file_type().is_symlink() {
+                        return Err(SysfsError::UnsafePath(joined));
+                    }
+                }
+            }
             for anc in joined.ancestors().skip(1) {
                 if let Ok(canon_anc) = fs::canonicalize(anc) {
                     if !canon_anc.starts_with(&self.canonical_root) {
@@ -326,10 +337,15 @@ impl SysfsRoot {
         self.resolve_cow(target_path.as_ref()).map(Cow::into_owned)
     }
 
-    /// Reads raw string content from a sysfs node.
-    pub fn read_string(&self, path: impl AsRef<Path>) -> Result<String, SysfsError> {
+    /// Reads a sysfs node into a stack buffer (falling back to heap for nodes >= 256 bytes)
+    /// and passes the trimmed UTF-8 slice directly to `parse` without allocating a `String`.
+    pub fn read_with<T>(
+        &self,
+        path: impl AsRef<Path>,
+        parse: impl FnOnce(&str) -> T,
+    ) -> Result<T, SysfsError> {
         let full_path = self.resolve_cow(path.as_ref())?;
-        let res = (|| -> io::Result<String> {
+        let res = (|| -> io::Result<T> {
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
@@ -341,43 +357,118 @@ impl SysfsRoot {
 
             let mut buf = [0u8; 256];
             let mut n = 0usize;
+            let mut eintr_retries = 0usize;
             while n < buf.len() {
                 match file.read(&mut buf[n..]) {
                     Ok(0) => break,
-                    Ok(read) => n += read,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(read) => {
+                        eintr_retries = 0;
+                        n += read;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                    {
+                        eintr_retries += 1;
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
             }
 
-            let s = if n < buf.len() {
+            if n < buf.len() {
                 let text = std::str::from_utf8(&buf[..n])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                text.trim_end_matches(['\r', '\n']).to_string()
+                Ok(parse(text.trim_end_matches(['\r', '\n'])))
             } else {
+                const MAX_SYSFS_READ_BYTES: usize = 64 * 1024;
                 let mut bytes = Vec::with_capacity(512);
                 bytes.extend_from_slice(&buf[..n]);
-                file.read_to_end(&mut bytes)?;
-                let mut s = String::from_utf8(bytes)
+                crate::traits::read_to_end_bounded_eintr(
+                    &mut file,
+                    &mut bytes,
+                    MAX_SYSFS_READ_BYTES - n,
+                    crate::traits::DEFAULT_MAX_EINTR_RETRIES,
+                )?;
+                if bytes.len() > MAX_SYSFS_READ_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("sysfs node exceeds maximum {MAX_SYSFS_READ_BYTES} bytes"),
+                    ));
+                }
+                let text = std::str::from_utf8(&bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let trimmed_len = s.trim_end_matches(['\r', '\n']).len();
-                s.truncate(trimmed_len);
-                s
+                Ok(parse(text.trim_end_matches(['\r', '\n'])))
+            }
+        })();
+        res.map_err(|e| SysfsError::from_io(e, full_path.into_owned()))
+    }
+
+    /// Reads raw string content from a sysfs node.
+    pub fn read_string(&self, path: impl AsRef<Path>) -> Result<String, SysfsError> {
+        self.read_with(path, str::to_string)
+    }
+
+    /// Reads up to `max_bytes` (capped at 64 KiB) from a sysfs/procfs node without
+    /// failing when the underlying file is larger than `max_bytes` (e.g. `/proc/cpuinfo`
+    /// on 32+ logical CPU systems).
+    pub fn read_prefix(
+        &self,
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+    ) -> Result<String, SysfsError> {
+        const MAX_PREFIX_BYTES: usize = 64 * 1024;
+        let cap = max_bytes.min(MAX_PREFIX_BYTES);
+        let full_path = self.resolve_cow(path.as_ref())?;
+        let res = (|| -> io::Result<String> {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let mut file = opts.open(full_path.as_ref())?;
+
+            #[cfg(target_os = "linux")]
+            self.verify_fd_within_root(file.as_raw_fd())?;
+            let mut bytes = Vec::with_capacity(cap.min(4096));
+            let mut chunk = [0u8; 4096];
+            let mut eintr_retries = 0usize;
+            while bytes.len() < cap {
+                let want = (cap - bytes.len()).min(chunk.len());
+                match file.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        eintr_retries = 0;
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && eintr_retries < crate::traits::DEFAULT_MAX_EINTR_RETRIES =>
+                    {
+                        eintr_retries += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(s) => s,
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
             };
-            Ok(s)
+            Ok(text.trim_end_matches(['\r', '\n']).to_string())
         })();
         res.map_err(|e| SysfsError::from_io(e, full_path.into_owned()))
     }
 
     /// Writes raw string content to a sysfs node, logging to the journal.
     pub fn write_string(&self, path: impl AsRef<Path>, data: &str) -> Result<(), SysfsError> {
-        let full_path = self.resolve(path.as_ref())?;
+        let full_path = self.resolve_cow(path.as_ref())?;
         let res = (|| -> io::Result<()> {
             let mut opts = OpenOptions::new();
             opts.write(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW);
-            let mut file = opts.open(&full_path)?;
+            let mut file = opts.open(full_path.as_ref())?;
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;
@@ -387,33 +478,79 @@ impl SysfsRoot {
                 // with a shorter payload; real /sys and /proc virtual files must not be truncated.
                 let _ = file.set_len(0);
             }
-            file.write_all(data.as_bytes())?;
+            crate::traits::write_all_bounded_eintr(
+                &mut file,
+                data.as_bytes(),
+                crate::traits::DEFAULT_MAX_EINTR_RETRIES,
+            )?;
             file.flush()?;
             Ok(())
         })();
 
         let success = res.is_ok();
-        self.journal.record(&full_path, data, success);
+        self.journal.record(full_path.as_ref(), data, success);
 
         match res {
             Ok(()) => Ok(()),
-            Err(e) => Err(SysfsError::from_io(e, full_path)),
+            Err(e) => Err(SysfsError::from_io(e, full_path.into_owned())),
         }
     }
 
-    /// Checks if a sysfs node exists without following terminal symlinks.
+    /// Checks if a sysfs node exists and verifies containment within the root.
+    ///
+    /// On Linux in production mode (`SysfsRoot::production()`), opens with `O_PATH` (allowing
+    /// kernel `/sys` class and bus symlinks such as `/sys/class/drm/card0`,
+    /// `/sys/class/hwmon/hwmon*`, and `/sys/bus/pci/devices/*`) and verifies the resolved target
+    /// stays within `/sys` or `/proc` via `verify_fd_within_root`. In sandbox/custom and
+    /// non-Linux modes, refuses terminal symlinks (`O_PATH | O_NOFOLLOW` + `S_IFLNK` check on
+    /// Linux).
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
-        match self.resolve_cow(path.as_ref()) {
-            Ok(p) => std::fs::symlink_metadata(p.as_ref()).is_ok(),
-            Err(_) => false,
+        let Ok(p) = self.resolve_cow(path.as_ref()) else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            let flags = if self.is_production {
+                libc::O_PATH
+            } else {
+                libc::O_PATH | libc::O_NOFOLLOW
+            };
+            opts.custom_flags(flags);
+            let Ok(file) = opts.open(p.as_ref()) else {
+                return false;
+            };
+            if !self.is_production {
+                // On Linux, `O_PATH | O_NOFOLLOW` opens the symlink inode itself rather than failing
+                // with `ELOOP`, so verify via `fstat` that the descriptor is not a symlink.
+                // SAFETY: `libc::stat` is a plain C POD struct and `file.as_raw_fd()` is a valid open fd.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
+                if rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return false;
+                }
+            }
+            self.verify_fd_within_root(file.as_raw_fd()).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::symlink_metadata(p.as_ref()).is_ok_and(|m| !m.file_type().is_symlink())
         }
     }
 
-    /// Reads directory entries with `O_NOFOLLOW | O_DIRECTORY` containment on Unix.
+    /// Reads directory entries with `O_DIRECTORY` + `verify_fd_within_root` containment in
+    /// Linux production mode (allowing kernel `/sys` class symlinks) and `O_DIRECTORY | O_NOFOLLOW`
+    /// in sandbox/non-Linux modes.
     pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, SysfsError> {
-        let full_path = self.resolve(path.as_ref())?;
+        let full_path = self.resolve_cow(path.as_ref())?;
         #[cfg(unix)]
         {
+            use std::ffi::CStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::IntoRawFd;
+
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(target_os = "linux")]
@@ -426,37 +563,73 @@ impl SysfsRoot {
             let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
             opts.custom_flags(flags);
             let dir_file = opts
-                .open(&full_path)
-                .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                .open(full_path.as_ref())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
             #[cfg(target_os = "linux")]
-            {
-                let fd = dir_file.as_raw_fd();
-                self.verify_fd_within_root(fd)
-                    .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-                let mut buf = [0u8; 32];
-                let fd_path = Self::format_proc_fd_path(fd, &mut buf);
-                let mut entries = Vec::new();
-                for entry in
-                    fs::read_dir(fd_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
-                {
-                    let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-                    entries.push(full_path.join(entry.file_name()));
+            self.verify_fd_within_root(dir_file.as_raw_fd())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
+
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir`.
+                        unsafe {
+                            libc::closedir(self.0);
+                        }
+                    }
                 }
-                drop(dir_file);
-                Ok(entries)
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                drop(dir_file);
+            let raw_fd = dir_file.into_raw_fd();
+            // SAFETY: `raw_fd` is a valid owned open directory fd.
+            let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+            if dir_ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: POSIX `fdopendir` does not close `raw_fd` on failure.
+                unsafe {
+                    libc::close(raw_fd);
+                }
+                return Err(SysfsError::from_io(err, full_path.into_owned()));
             }
+            let dir_guard = DirGuard(dir_ptr);
+            let mut entries = Vec::new();
+            loop {
+                nix::errno::Errno::clear();
+                // SAFETY: `dir_guard.0` is valid for the duration of the loop.
+                let ent = unsafe { libc::readdir(dir_guard.0) };
+                if ent.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(SysfsError::from_io(err, full_path.into_owned()));
+                    }
+                    break;
+                }
+                // SAFETY: `ent` is non-null and `d_name` is NUL-terminated. Using `addr_of!`
+                // avoids materializing a `&[c_char; 256]` reference past the actual POSIX `dirent`
+                // allocation size (Stacked/Tree Borrows sound).
+                let name_c = unsafe {
+                    CStr::from_ptr(std::ptr::addr_of!((*ent).d_name).cast::<libc::c_char>())
+                };
+                let name_bytes = name_c.to_bytes();
+                if name_bytes != b"." && name_bytes != b".." {
+                    entries.push(
+                        full_path
+                            .as_ref()
+                            .join(std::ffi::OsStr::from_bytes(name_bytes)),
+                    );
+                }
+            }
+            drop(dir_guard);
+            Ok(entries)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let mut entries = Vec::new();
-            for entry in
-                fs::read_dir(&full_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+            for entry in fs::read_dir(full_path.as_ref())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?
             {
-                let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                let entry =
+                    entry.map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
                 entries.push(entry.path());
             }
             Ok(entries)

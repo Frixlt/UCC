@@ -42,8 +42,9 @@ fn uniwill_hid_transport_handles_keyboard_lightbar_and_logo_zones() {
     transport
         .write_lightbar_color(RgbColor::new(255, 64, 0))
         .unwrap();
-    // 3 (uncached 0xA2 fallback probes) + 1 kbd brightness + 6*(0x16 + 64B row) + 1 latch + 2 lb brightness (hinge+base) + 2 lb color (hinge+base) = 21.
-    assert_eq!(hid.recorded_reports().len(), 21);
+    // 3 (uncached 0xA2 fallback probes) + 1 kbd brightness + 6*(0x16 + 64B row) + 1 latch
+    // + 3 lb brightness (hinge + base + 500ms base repeat) + 4 lb color (2x 0x14 + 2x 0x08 apply) = 24.
+    assert_eq!(hid.recorded_reports().len(), 24);
 
     hid.set_fail_writes(true);
     assert!(transport.write_lightbar_color(RgbColor::default()).is_err());

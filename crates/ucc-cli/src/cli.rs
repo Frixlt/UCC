@@ -5,17 +5,109 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Maximum duration accepted by `--for` (30 days).
+pub const MAX_PROFILE_DURATION_SECS: u64 = 30 * 86_400;
+
+/// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
+pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+    if !s.as_bytes()[0].is_ascii_digit() {
+        return Err(format!("invalid duration '{raw}'"));
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = s
+            .parse::<u64>()
+            .map_err(|_| format!("duration '{raw}' too large"))?;
+        if secs == 0 {
+            return Err("duration must be > 0".to_string());
+        }
+        if secs > MAX_PROFILE_DURATION_SECS {
+            return Err(format!(
+                "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+            ));
+        }
+        return Ok(Duration::from_secs(secs));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u128 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("invalid duration '{raw}'"));
+        }
+        let val: u128 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("invalid number in duration '{raw}'"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult_ms: u128 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => return Err(format!("unsupported duration unit '{unit}' in '{raw}'")),
+        };
+        let part_ms = val
+            .checked_mul(mult_ms)
+            .ok_or_else(|| format!("duration '{raw}' overflows"))?;
+        total_ms = total_ms
+            .checked_add(part_ms)
+            .ok_or_else(|| format!("duration '{raw}' overflows"))?;
+    }
+    if total_ms == 0 {
+        return Err("duration must be > 0".to_string());
+    }
+    let max_ms = u128::from(MAX_PROFILE_DURATION_SECS) * 1_000;
+    if total_ms > max_ms {
+        return Err(format!(
+            "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+        ));
+    }
+    let secs = (total_ms / 1_000) as u64;
+    let sub_ms = (total_ms % 1_000) as u32;
+    Ok(Duration::new(secs, sub_ms * 1_000_000))
+}
+
+/// Target platform label for portable configuration export.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPlatformArg {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "linux")]
+    Linux,
+    #[value(name = "windows")]
+    Windows,
+}
 
 /// Validate a JSON argument locally before attempting a D-Bus call.
 pub fn parse_valid_json(raw: &str) -> Result<String, String> {
-    serde_json::from_str::<serde_json::Value>(raw)
+    if raw.len() > ucc_dbus::MAX_JSON_PAYLOAD_BYTES {
+        return Err(format!(
+            "JSON payload exceeds maximum size of {} bytes",
+            ucc_dbus::MAX_JSON_PAYLOAD_BYTES
+        ));
+    }
+    serde_json::from_str::<serde::de::IgnoredAny>(raw)
         .map(|_| raw.to_string())
         .map_err(|e| format!("invalid JSON: {e}"))
 }
 
 /// Validate water cooler pump voltage code (0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected).
 pub fn validate_pump_code(code: i32) -> Result<i32, String> {
-    if matches!(code, 0 | 2 | 3 | 4) {
+    if ucc_dbus::is_valid_pump_voltage_code(code) {
         Ok(code)
     } else {
         Err(format!(
@@ -233,6 +325,18 @@ pub enum Commands {
         action: HotkeysAction,
     },
 
+    /// Launch a command (e.g. Steam `%command%`) with an optional temporary profile
+    Run(RunArgs),
+
+    /// Export UCC configuration to a portable Linux/Windows 11 bundle
+    Export(ExportArgs),
+
+    /// Import a portable Linux/Windows 11 configuration bundle or settings JSON
+    Import(ImportArgs),
+
+    /// Reset manual overrides back to a safe balanced state
+    Reset(ResetArgs),
+
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Shell to generate completions for
@@ -245,6 +349,61 @@ pub enum Commands {
 
     /// Show version information
     Version,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    /// Optional profile ID to activate while the child command runs
+    #[arg(short = 'p', long = "profile", value_name = "PROFILE_ID")]
+    pub profile: Option<String>,
+
+    /// Command and arguments to execute (use `--` before `%command%` in Steam)
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportArgs {
+    /// Output file path (prints to stdout if omitted)
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Platform metadata label (`auto`, `linux`, `windows`)
+    #[arg(long = "platform", value_enum, default_value_t = ExportPlatformArg::Auto)]
+    pub platform: ExportPlatformArg,
+
+    /// Optional explicit settings.json source path
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Target schema version (`1.2` default, or `1.0`)
+    #[arg(long = "schema", default_value = "1.2")]
+    pub schema: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ImportArgs {
+    /// Input portable bundle or settings JSON path
+    pub input: PathBuf,
+
+    /// Optional explicit settings.json destination path
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Explicitly downgrade imported settings to schema v1.0
+    #[arg(long = "downgrade-to-v1-0")]
+    pub downgrade_to_v1_0: bool,
+
+    /// Validate without writing changes
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ResetArgs {
+    /// Confirm reverting manual fan overrides and activating the safe balanced profile
+    #[arg(long = "safe")]
+    pub safe: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -281,11 +440,14 @@ pub enum ProfileAction {
         id: Option<String>,
     },
 
-    /// Activate profile by ID
+    /// Activate profile by ID (optionally for a bounded duration with `--for`)
     #[command(visible_alias = "activate")]
     Set {
         /// Profile ID to activate
         id: String,
+        /// Optional temporary duration (e.g. `15m`, `2h`, `30s`); restores previous profile on expiry
+        #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration_arg)]
+        duration: Option<Duration>,
     },
 
     /// Show built-in default profiles
@@ -449,8 +611,8 @@ pub enum CoolerAction {
         /// Blue (0-255)
         #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         b: i32,
-        /// Mode (0=static, 1=breathing, etc.)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
+        /// Mode (0=static, 1=breathe, 2=colorful, 3=breathe_color)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=3))]
         mode: i32,
     },
 
@@ -481,11 +643,17 @@ pub enum ChargingAction {
     /// Set battery charge start and end thresholds (percent)
     #[command(visible_alias = "set_thresholds")]
     SetThresholds {
-        /// Start charging threshold % (0-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
+        /// Start charging threshold % (20-95)
+        #[arg(value_parser = clap::value_parser!(i32).range(
+            i64::from(*ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start())
+                ..=i64::from(*ucc_dbus::CHARGE_START_THRESHOLD_RANGE.end())
+        ))]
         start: i32,
-        /// End / stop charging threshold % (1-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(1..=100))]
+        /// End / stop charging threshold % (20-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(
+            i64::from(*ucc_dbus::CHARGE_END_THRESHOLD_RANGE.start())
+                ..=i64::from(*ucc_dbus::CHARGE_END_THRESHOLD_RANGE.end())
+        ))]
         end: i32,
     },
 }

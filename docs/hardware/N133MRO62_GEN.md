@@ -14,7 +14,7 @@
 | `UWCC_FAN_DUTY_MAX_RAW` | `200` |
 | `UWCC_MUX_MODE_MIN..=UWCC_MUX_MODE_MAX` | `1..=4` |
 | `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `5000` / `15000` / `30000` ms |
-| `deadman_claim_flag` | `1` |
+| `UWCC_HB_CLAIM` | `1` |
 | `UWCC_DEADMAN_MAX_GEN_JUMP` | `1000000` |
 
 ## 2. Writable EC Register Allowlist
@@ -33,7 +33,8 @@
 | `0x0767` | `false` | `E5` | USB sleep charging and WinLock trigger |
 | `0x0769..=0x076B` | `false` | `E5` | Lid logo RGB registers |
 | `0x0783..=0x0785` | `false` | `E6` | Upstream Uniwill TDP limits (PL1/PL2/PL4) |
-| `0x0786..=0x0787` | `true` | `E5` | TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787) |
+| `0x0786` | `false` | `E5` | TCC/fan default (0x0786) |
+| `0x0787` | `true` | `E5` | FAN_SWITCH_SPEED (0x0787) |
 | `0x078C` | `false` | `E5` | Lid logo EC commit trigger |
 | `0x07A6` | `false` | `E6` | Battery charging mode (preserves BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0) |
 | `0x07AB` | `false` | `E5` | Lid logo brightness and existence latch |
@@ -75,6 +76,7 @@
 | Address | `clear_mask` | Evidence | Notes |
 | :--- | :---: | :---: | :--- |
 | `0x0751` | `0xF0` | `E6` | Clearing all writable control bits 0xF0 restores EC auto fan control safely |
+| `0x0786` | `0xFF` | `E5` | Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease |
 | `0x07C6` | `0x07` | `E6` | Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely |
 
 ## 5. Explicitly Forbidden / Read-Only Registers

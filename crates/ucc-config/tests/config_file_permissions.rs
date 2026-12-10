@@ -47,7 +47,7 @@ fn save_rejects_settings_that_its_loader_would_reject() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings");
     let settings = ucc_config::UccSettings::from_json(
-        r#"{"profiles":{"p":{"id":"p","name":"P","fan":{"tableCPU":[{"temp":60,"speed":200}]}}}}"#,
+        r#"{"chargeStartThreshold":90,"chargeEndThreshold":50}"#,
     )
     .unwrap();
     let result = ConfigManager::with_custom_path(&path).save(&settings);

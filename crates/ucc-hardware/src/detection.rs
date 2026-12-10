@@ -280,10 +280,6 @@ pub struct DeviceCapabilities {
     pub hwp_dynamic_boost_supported: bool,
 }
 
-/// Detects the hardware vendor from device capabilities and ioctl checks.
-///
-/// Complies with `FT-F01-02`: Clevo, Uniwill and Dummy are selected from
-/// hardware capabilities, never from laptop marketing name.
 /// Probes the active Uniwill TDP channel count (`0..=3`) by querying `R_UW_TDP2..0` (`ISSUE-20`).
 pub fn probe_uniwill_tdp_channels(hardware: &dyn HardwareIo) -> usize {
     if hardware.read_i32(requests::R_UW_TDP2).is_ok() {
@@ -297,6 +293,10 @@ pub fn probe_uniwill_tdp_channels(hardware: &dyn HardwareIo) -> usize {
     }
 }
 
+/// Detects the hardware vendor from device capabilities and ioctl checks.
+///
+/// Complies with `FT-F01-02`: Clevo, Uniwill and Dummy are selected from
+/// hardware capabilities, never from laptop marketing name.
 pub fn detect_vendor(hardware: &dyn HardwareIo) -> DeviceVendor {
     if !hardware.is_available() {
         return DeviceVendor::Unsupported;
@@ -498,8 +498,13 @@ impl CpuVendor {
     }
 
     /// Reads CPU vendor from `/proc/cpuinfo` via [`Sysfs`].
+    ///
+    /// Uses [`Sysfs::read_prefix`] so systems with 32+ logical CPUs (where `/proc/cpuinfo`
+    /// exceeds the 64 KiB `SysfsRoot` full-read limit) still resolve `vendor_id` reliably.
     pub fn read_from_sysfs(sysfs: &dyn Sysfs) -> Self {
-        let Ok(raw) = sysfs.read(Path::new("/proc/cpuinfo")) else {
+        const CPUINFO_VENDOR_PREFIX_BYTES: usize = 8 * 1024;
+        let Ok(raw) = sysfs.read_prefix(Path::new("/proc/cpuinfo"), CPUINFO_VENDOR_PREFIX_BYTES)
+        else {
             return Self::Unknown;
         };
         for line in raw.lines() {
@@ -895,7 +900,8 @@ pub(crate) fn detect_device_capabilities_with_tdp(
             let device_id = identify_device(dmi.unwrap_or(&empty_dmi), Some(hardware));
             let min_speed = hardware
                 .read_i32(requests::R_UW_FANS_MIN_SPEED)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .clamp(0, 100);
             let off_available = hardware
                 .read_i32(requests::R_UW_FANS_OFF_AVAILABLE)
                 .map(|v| v == 1)

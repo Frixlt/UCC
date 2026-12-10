@@ -271,11 +271,20 @@ async fn deep_03_stalled_cpu_freq_priming_publishes_dbus_in_degraded_mode_withou
         .unwrap();
 
     assert!(backend.is_prime_degraded());
+    assert!(
+        backend.is_telemetry_poll_in_flight(),
+        "hung scaling_cur_freq reader must still hold the single-flight poll guard"
+    );
     let t0 = Instant::now();
     let _snap = backend.poll_telemetry_once();
     assert!(
-        t0.elapsed() < Duration::from_millis(100),
-        "single-flight poll guard must return cached telemetry immediately instead of queueing behind hung reader"
+        backend.is_telemetry_poll_in_flight(),
+        "poll_telemetry_once must return cached telemetry while hung reader is still in flight"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "single-flight poll guard must return cached telemetry promptly instead of queueing behind hung reader ({:?})",
+        t0.elapsed()
     );
 
     let proxy = UccdProxy::builder(&conn)
@@ -499,6 +508,7 @@ fn deep_08_apply_profile_refuses_charging_write_when_baseline_readback_is_unread
     assert_eq!(sysfs.get_file(&end_path).as_deref(), Some("80"));
 }
 
+#[cfg(unix)]
 #[test]
 fn deep_09_ctgp_direct_setter_rejects_noop_sysfs_and_nvml_readback() {
     let root = tempfile::tempdir().unwrap();

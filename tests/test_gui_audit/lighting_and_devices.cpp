@@ -36,26 +36,81 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
 #ifdef UCC_READ_ONLY_PREVIEW
     QVERIFY(!selected->isEnabled());QVERIFY(!window.findChild<QPushButton*>("terminateGpuAll")->isEnabled());
 #else
-    QVERIFY(selected->isEnabled());QTimer::singleShot(0,[]{auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(box);QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));box->reject();});QTest::mouseClick(selected,Qt::LeftButton);QCOMPARE(table->rowCount(),1);
+    QVERIFY(selected->isEnabled());QTimer::singleShot(0,[]{auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(box);const auto closeBox=qScopeGuard([box]{box->reject();});QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));});QTest::mouseClick(selected,Qt::LeftButton);QCOMPARE(table->rowCount(),1);
 #endif
     const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QTest::qWait(350);QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/battery-processes.png"));QVERIFY(ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},snapshot,"max perfomance").pixmap(64,64).save(output+"/tray-manual.png"));}
-    window.showMinimized();QTest::qWait(50);QVERIFY(!widget->monitor()->isActive());window.hide();QVERIFY(!widget->monitor()->isActive());
+    window.showMinimized();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);window.hide();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);
     QVERIFY(stats()["writes"].toArray().isEmpty());
   }
 void GuiAudit::sessionAgentRelaysOnlyNotificationEvents() {
-    const auto agentPath=QCoreApplication::applicationDirPath()+"/ucc-session-agent";
-    if(!QFile::exists(agentPath)) QSKIP("Session agent not built");
+    QString agentPath=qEnvironmentVariable("UCC_SESSION_AGENT_BIN").trimmed();
+    if(!agentPath.isEmpty()) {
+      QVERIFY2(QFile::exists(agentPath), qPrintable(QString("UCC_SESSION_AGENT_BIN does not exist: %1").arg(agentPath)));
+    } else {
+      const QString sibling=QCoreApplication::applicationDirPath()+"/ucc-session-agent";
+      if(QFile::exists(sibling)) {
+        agentPath=sibling;
+      }
+    }
+    if(agentPath.isEmpty() || !QFile::exists(agentPath)) {
+      const auto isCiEnv=[](const char *name){
+        const QString v=qEnvironmentVariable(name).trimmed();
+        return !v.isEmpty() && v!=QLatin1String("0") && v.compare(QLatin1String("false"),Qt::CaseInsensitive)!=0;
+      };
+      if(qEnvironmentVariable("UCC_REQUIRE_SESSION_AGENT_TEST")==QLatin1String("1")
+         || isCiEnv("CI") || isCiEnv("GITHUB_ACTIONS"))
+        QFAIL("Session agent not built (set UCC_SESSION_AGENT_BIN or place ucc-session-agent alongside test_gui_audit)");
+      QSKIP("Session agent not built (local skip; set UCC_SESSION_AGENT_BIN or CI=1 to fail)");
+    }
     control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());
     QFile monitor(root.path()+"/dbus-monitor");QVERIFY(monitor.open(QIODevice::WriteOnly));
-    monitor.write("#!/bin/sh\nprintf '%s\\n' 'method call time=1 sender=:1.2 -> destination=:1.3 serial=4 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify' '   string \"private body\"'\nexec /bin/sleep 5\n");monitor.close();QVERIFY(monitor.setPermissions(QFile::ReadOwner|QFile::WriteOwner|QFile::ExeOwner));
-    QProcess agent;auto environment=QProcessEnvironment::systemEnvironment();environment.insert("PATH",root.path()+":"+environment.value("PATH"));environment.insert("XDG_RUNTIME_DIR",root.path());agent.setProcessEnvironment(environment);agent.start(agentPath,{});QVERIFY(agent.waitForStarted());
-    const auto cleanup=qScopeGuard([&]{if(agent.state()!=QProcess::NotRunning) {agent.terminate();if(!agent.waitForFinished(1500)) {agent.kill();agent.waitForFinished();}}});
+    // Use a synthetic external sender (:1.9999) that cannot collide with ucc-session-agent's
+    // own unique D-Bus name on a fresh private dbus-run-session bus.
+    monitor.write("#!/bin/sh\nprintf '%s\\n' 'method call time=1 sender=:1.9999 -> destination=:1.3 serial=4 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify' '   string \"ExternalApp\"' '   string \"private body\"'\nexec /bin/sleep 5\n");monitor.close();QVERIFY(monitor.setPermissions(QFile::ReadOwner|QFile::WriteOwner|QFile::ExeOwner));
+    auto startAgent=[&](QProcess &proc){
+      auto environment=QProcessEnvironment::systemEnvironment();
+      environment.insert("PATH",root.path()+":"+environment.value("PATH"));
+      environment.insert("XDG_RUNTIME_DIR",root.path());
 #ifdef UCC_READ_ONLY_PREVIEW
-    QTRY_COMPARE(agent.state(),QProcess::NotRunning);QVERIFY(stats()["writes"].toArray().isEmpty());
+      environment.insert("UCC_READ_ONLY_PREVIEW","1");
+#endif
+      proc.setProcessEnvironment(environment);
+      proc.start(agentPath,{});
+      return proc.waitForStarted();
+    };
+    {
+      QProcess agent;QVERIFY(startAgent(agent));
+      const auto cleanup=qScopeGuard([&]{if(agent.state()!=QProcess::NotRunning) {agent.terminate();if(!agent.waitForFinished(1500)) {agent.kill();agent.waitForFinished();}}});
+#ifdef UCC_READ_ONLY_PREVIEW
+      QTRY_COMPARE(agent.state(),QProcess::NotRunning);QVERIFY(stats()["writes"].toArray().isEmpty());
 #else
-    QTRY_VERIFY(stats()["writes"].toArray().contains("TriggerLightbarAnimation"));
-    QCOMPARE(stats()["writes"].toArray().size(),1);
-    agent.terminate();QVERIFY(agent.waitForFinished(1500));QCOMPARE(agent.exitStatus(),QProcess::NormalExit);QCOMPARE(agent.exitCode(),0);
+      // Current protocol: ucc-session-agent invokes TriggerLightbarNotification(dnd_active).
+      QTRY_VERIFY2(stats()["writes"].toArray().contains("TriggerLightbarNotification"),
+        qPrintable(QString("Expected TriggerLightbarNotification, writes=%1, stderr=%2")
+          .arg(QString::fromUtf8(QJsonDocument(stats()["writes"].toArray()).toJson(QJsonDocument::Compact)),
+               QString::fromUtf8(agent.readAllStandardError()))));
+      QVERIFY(!stats()["writes"].toArray().contains("TriggerLightbarAnimation"));
+      QCOMPARE(stats()["writes"].toArray().size(),1);
+      agent.terminate();QVERIFY(agent.waitForFinished(1500));QCOMPARE(agent.exitStatus(),QProcess::NormalExit);QCOMPARE(agent.exitCode(),0);
+#endif
+    }
+#ifndef UCC_READ_ONLY_PREVIEW
+    // Legacy daemon fallback: when TriggerLightbarNotification returns UnknownMethod,
+    // ucc-session-agent falls back to TriggerLightbarAnimation(false).
+    control("TestReset");
+    control("TestVisualFixture");
+    control("TestLegacyLightbar",{true});
+    {
+      QProcess legacyAgent;QVERIFY(startAgent(legacyAgent));
+      const auto cleanup=qScopeGuard([&]{if(legacyAgent.state()!=QProcess::NotRunning) {legacyAgent.terminate();if(!legacyAgent.waitForFinished(1500)) {legacyAgent.kill();legacyAgent.waitForFinished();}}});
+      QTRY_VERIFY2(stats()["writes"].toArray().contains("TriggerLightbarAnimation"),
+        qPrintable(QString("Expected legacy fallback TriggerLightbarAnimation, writes=%1, stderr=%2")
+          .arg(QString::fromUtf8(QJsonDocument(stats()["writes"].toArray()).toJson(QJsonDocument::Compact)),
+               QString::fromUtf8(legacyAgent.readAllStandardError()))));
+      QVERIFY(!stats()["writes"].toArray().contains("TriggerLightbarNotification"));
+      QCOMPARE(stats()["writes"].toArray().size(),1);
+      legacyAgent.terminate();QVERIFY(legacyAgent.waitForFinished(1500));QCOMPARE(legacyAgent.exitStatus(),QProcess::NormalExit);QCOMPARE(legacyAgent.exitCode(),0);
+    }
 #endif
   }
 void GuiAudit::lightbarKeepsSourceValuesAndRejectsFailedCommands() {
@@ -104,8 +159,11 @@ void GuiAudit::calibratedKeyboardKeepsPhysicalLedIdentities() {
     QCOMPARE(leds[56]->text(),QString("Enter"));
     QCOMPARE(leds[118]->text(),QString("SC"));
     QCOMPARE(leds[119]->text(),QString("PrtSc"));
-    keyboard.resize(1200,360);keyboard.show();QTest::qWait(20);
-    QCOMPARE(keyboard.findChild<QScrollArea *>()->horizontalScrollBar()->maximum(),0);
+    keyboard.resize(1200,360);keyboard.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&keyboard));
+    auto *scrollArea=keyboard.findChild<QScrollArea *>();
+    QVERIFY(scrollArea!=nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(scrollArea->horizontalScrollBar()->maximum(),0,2000);
     QTest::mouseClick(leds[21],Qt::LeftButton,Qt::ShiftModifier);
     QTest::mouseClick(leds[56],Qt::LeftButton,Qt::ShiftModifier);
     QVERIFY(QMetaObject::invokeMethod(&keyboard,"onColorChanged",Qt::DirectConnection,Q_ARG(QColor,QColor(1,2,3))));
@@ -179,13 +237,13 @@ void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     QVERIFY(payload["lid"]["turnOffKeyboardBacklightOnLidClose"].toBool());
     QVERIFY(!payload["lid"]["turnOffWaterCoolerLedOnLidClose"].toBool());
 #endif
-    QTest::qWait(80);
+    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible() && window.size()==QSize(1280,900) && table->columnWidth(0)>=120, 2000);
     verifyWindowFitsLayout(window, QSize(1280,900), "power-devices-1280x900");
     if(QTest::currentTestFailed()) return;
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) QVERIFY(window.grab().save(output+"/power-devices.png"));
     window.resize(1024,768);
-    QTest::qWait(100);
+    QTRY_VERIFY_WITH_TIMEOUT(window.size()==QSize(1024,768) && table->columnWidth(0)>=120, 2000);
     verifyWindowFitsLayout(window, QSize(1024,768), "power-devices-1024x768");
     if(QTest::currentTestFailed()) return;
   }

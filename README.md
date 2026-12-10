@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Frixlt/UCC?include_prereleases&label=release)](https://github.com/Frixlt/UCC/releases)
 [![Downloads](https://img.shields.io/github/downloads/Frixlt/UCC/total?label=downloads)](https://github.com/Frixlt/UCC/releases)
 [![Stars](https://img.shields.io/github/stars/Frixlt/UCC?style=flat&label=stars)](https://github.com/Frixlt/UCC/stargazers)
-[![Version: 1.1.3](https://img.shields.io/badge/version-1.1.3-brightgreen.svg)](CHANGELOG.md)
+[![Version: 1.2.0](https://img.shields.io/badge/version-1.2.0-brightgreen.svg)](CHANGELOG.md)
 [![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=main&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
 [![Release Staging](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/release.yml?label=Release%20Staging)](https://github.com/Frixlt/UCC/actions/workflows/release.yml)
 [![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=main&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
@@ -16,7 +16,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17366/badge)](https://www.bestpractices.dev/projects/17366)
 [![License: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 
-**ucc-rusted `1.1.3`** is the Rust system control suite for Uniwill, Clevo, Mechrevo, and TUXEDO laptops (Linux-first `x86_64`, with L1/L2 Windows port checks in CI), migrated from Uniwill Control Center (`UCC`). The 10-crate Rust workspace (`MSRV 1.89` in `Cargo.toml`, pinned CI toolchain `1.99.1` in `rust-toolchain.toml`, edition `2021`) delivers the background daemon, `/dev/uwcc` + `tuxedo-drivers` + sysfs/BlueZ/NVML backends, direct USB HID lighting engine, CLI, SNI tray, session agent, and systemd sleep/recovery helpers, alongside the in-tree Rust-for-Linux kernel driver (`kernel/uwcc-rs`, `GPL-2.0-only`). The configuration window (`ucc-gui`) is a standalone on-demand `C++20 / Qt6` D-Bus client with zero `KF6` or `QML` dependencies per `ADR-01`. Pre-GA security hardening and optimization audit logs live in [`docs/hardening/`](docs/hardening/), and the post-GA roadmap is tracked in [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
+**ucc-rusted `1.2.0`** is the Rust system control suite for Uniwill, Clevo, Mechrevo, and TUXEDO laptops (Linux-first `x86_64`, with L1/L2 Windows port checks in CI), migrated from Uniwill Control Center (`UCC`). The 12-crate Rust workspace (`MSRV 1.89` in `Cargo.toml`, pinned CI toolchain `1.99.1` in `rust-toolchain.toml`, edition `2021`) delivers the background daemon, `/dev/uwcc` + `tuxedo-drivers` + sysfs/BlueZ/NVML backends, direct USB HID lighting engine, CLI, SNI tray, session agent, and systemd sleep/recovery helpers, alongside the in-tree Rust-for-Linux kernel driver (`kernel/uwcc-rs`, `GPL-2.0-only`). The configuration window (`ucc-gui`) is a standalone on-demand `C++20 / Qt6` D-Bus client with zero `KF6` or `QML` dependencies per `ADR-01`. Pre-GA security hardening and optimization audit logs live in [`docs/hardening/`](docs/hardening/), and the post-GA roadmap is tracked in [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
 
 <p align="center">
   <picture>
@@ -30,7 +30,7 @@
 
 ## Project Scope & Process Architecture
 
-All privileged hardware operations execute inside a single root daemon (`uccd`) serialized through an internal command path. Desktop clients run unprivileged in the user session and communicate exclusively over the system D-Bus (`com.uniwill.uccd` at `/com/uniwill/uccd`, with a transparent legacy alias `de.uniwill.uccd` at `/de/uniwill/uccd` exposing 130 methods—including read-only `HasTemporaryFanCurves`—and 7 signals).
+All privileged hardware operations execute inside a single root daemon (`uccd`) serialized through an internal command path. Desktop clients run unprivileged in the user session and communicate exclusively over the system D-Bus (`com.uniwill.uccd` at `/com/uniwill/uccd`, with a transparent legacy alias `de.uniwill.uccd` at `/de/uniwill/uccd` exposing 135 methods—including read-only `HasTemporaryFanCurves` and additive M16/notification methods—and 7 signals).
 
 ### Runtime Binaries (7 Rust + 1 Standalone Qt6 GUI)
 
@@ -41,41 +41,42 @@ All privileged hardware operations execute inside a single root daemon (`uccd`) 
 | `ucc-desktop-tray` | `/usr/bin/ucc-desktop-tray` | Rust (`crates/ucc-desktop`) | User | Standalone StatusNotifierItem (SNI) tray: power modes, signal-driven sync & live `HasTemporaryFanCurves` fan-auto state, battery watts, user NVIDIA process list (`pidfd` termination), Wayland activation-token forwarding |
 | `ucc-session-agent` | `/usr/bin/ucc-session-agent` | Rust (`crates/ucc-session-agent`) | User | Session D-Bus observer: Lightbar notification triggers, KDE (`kscreen`) / Hyprland (`hyprctl`) refresh-rate offers, driver-health login alert |
 | `ucc-hardware` | `/usr/lib/ucc/ucc-hardware` | Rust (`crates/uccd`) | `root` (helper) | Direct hardware helper invoked by `uccd.service` `ExecStopPost` (`--fan-auto`) to restore firmware fan control on exit or crash |
-| `ucc-sleep` | `/usr/lib/ucc/ucc-sleep` | Rust (`crates/uccd`) | `root` (helper) | Suspend/resume hook invoked by `uccd-pre-sleep.service` and `uccd-sleep.service` |
+| `ucc-sleep` | `/usr/lib/ucc/ucc-sleep` | Rust (`crates/uccd`) | `root` (helper) | Suspend/resume hook invoked by `uccd-sleep.service` (with legacy alias symlink `uccd-pre-sleep.service`) |
 | `ucc-import-check` | `/usr/lib/ucc/ucc-import-check` | Rust (`crates/uccd`) | User / `root` | Offline configuration importer and schema validator |
 | `ucc-gui` | `/usr/bin/ucc-gui` | C++20 / `Qt6::Widgets` + `Qt6::Charts` | User (on-demand) | Standalone settings window (`ADR-01`): zero `KF6`, `QML`, `Qt6::Bluetooth`, or `libucc-dbus.so`; 0 MB background footprint when closed |
 
 The deprecated Plasma C++/QML applet (`ucc-tray`) is excluded from packaged builds (`-DBUILD_TRAY=OFF`, `ADR-03`); `ucc-desktop-tray` replaces it across KDE Plasma, Hyprland, Sway/Waybar, and GNOME (with an SNI/AppIndicator host). `ucc-gnome` remains an optional external GJS D-Bus adapter.
 
-### Cargo Workspace Layout (10 Crates)
+### Cargo Workspace Layout (12 Crates)
 
 | Crate | Type | Role |
 | --- | --- | --- |
 | `ucc-core` | Library | Domain types, profiles, fan curves, telemetry structs, error definitions (`#![forbid(unsafe_code)]`) |
+| `ucc-contracts` | Library | Versioned M16 action, capability, privilege, lease, and execution contracts (`#![forbid(unsafe_code)]`) |
+| `ucc-daemon-core` | Library | Hardware arbiter, `ProfileTxEngine`, durable journal (`C05`), `LeaseManager`, `StateStore`, and `ActionExecutor` (`#![forbid(unsafe_code)]`) |
 | `ucc-config` | Library | `/etc/ucc/settings` (with `/etc/ucc/settings.json` fallback) and `~/.config/ucc/settings.json` persistence, dirfd-pinned `O_NOFOLLOW` atomic saves with `.bak` recovery, offline importer (`#![forbid(unsafe_code)]`) |
 | `ucc-hardware` | Library | DMI/platform detection, `/dev/uwcc` (`uwcc-rs`) & `tuxedo-drivers` ioctl, `O_NOFOLLOW` sysfs/procfs CPU/PCI/USB/ASPM/charging control, NVML (`libloading`, D3cold-safe), BlueZ GATT cooler, Windows WMI/WinRT seams |
 | `ucc-lighting` | Library | Per-key RGB keyboard state, Mechrevo physical LED mapping, front Lightbar state machine and 5 notification animations, direct USB `hidraw` & Windows HID transports (`048D:600B`, `CE00`, `7001`, `7000`) |
-| `ucc-dbus` | Library | `zbus` 5.5 D-Bus interface (`com.uniwill.uccd` + `de.uniwill.uccd`, 130 methods / 7 signals including `HasTemporaryFanCurves`), typed client proxies, unified Polkit authorizer |
+| `ucc-dbus` | Library | `zbus` 5.5 D-Bus interface (`com.uniwill.uccd` + `de.uniwill.uccd`, 135 methods / 7 signals including `HasTemporaryFanCurves`), typed client proxies, unified Polkit authorizer |
 | `uccd` | Binaries | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Lib + Bin | `ucc-cli`, shell completion and man-page generation |
 | `ucc-desktop` | Lib + Bin | Desktop utilities + `ucc-desktop-tray` |
 | `ucc-session-agent` | Lib + Bin | Session integration + `ucc-session-agent` |
-| `xtask` | Tooling | Workspace build/staging/release automation (`install-runtime`, `check-versions`, `parser-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
+| `xtask` | Tooling | Workspace build/staging/release automation (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
 
 ---
 
 ## GUI Sections
 
-`ucc-gui` exposes 11 functional tabs plus an inline driver-health warning banner on `Overview`:
+`ucc-gui` exposes 10 top-level sections plus an inline driver-health warning banner on `Overview`:
 
-| GUI Tab / State | Scope |
+| GUI Section / State | Scope |
 | --- | --- |
 | Overview | CPU/GPU telemetry, active profile, water-cooler quick controls, driver status |
 | Profiles | CPU cores/frequencies, power limits, TCC/Dynamic Boost, charging, display refresh, keyboard, state assignments |
 | Cooler Settings | CPU/GPU fan curves, copy/save presets, `sameSpeed` shared fan duty |
 | Watercool Settings | Bluetooth LCT connection, fan/pump manual overrides, LED, temperature curves |
-| Keyboard & Hardware | Per-key RGB editor, brightness, hardware toggles (webcam, Fn Lock, display) |
-| Lightbar | Per-power-mode color/brightness, 5 notification animations, Silent, Welcome, Test |
+| Lighting | Consolidated Keyboard (per-key RGB, brightness), Lightbar (per-power-mode color/brightness, 5 animations, Silent/Welcome/Test), and Logo subtabs |
 | Power & Devices | Independent AC / Type-C / Battery CPU & device policies (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
 | Battery & Processes | Battery discharge watts, current user's NVIDIA processes, startup & KDE refresh preferences |
 | Monitor | Time-series history (temperature, power, clocks, fans, voltage) with zoom and markers |
@@ -160,7 +161,7 @@ UCC_SOURCE_DIR="$PWD" makepkg -si
 
 ### Debian / Ubuntu (DEB)
 
-Packaging metadata resides in `debian/` (requires `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `g++ >= 9`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `qt6-tools-dev`, `nlohmann-json3-dev`, `libsystemd-dev`, `libxrandr-dev`, `libudev-dev`):
+Packaging metadata resides in `debian/` (requires `debhelper >= 13`, `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `ninja-build`, `g++ >= 10`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `libxcb1-dev`):
 
 ```bash
 make deb
@@ -187,7 +188,7 @@ nix flake check
 
 ### Building from Source
 
-Prerequisites: Rust toolchain `>= 1.89` (CI pinned to `1.99.1` via [`rust-toolchain.toml`](rust-toolchain.toml)), CMake `>= 3.20`, Ninja, C++20 compiler, `qt6-base`, `qt6-charts`, `nlohmann-json`, `systemd` / `dbus` / `polkit` headers.
+Prerequisites: Rust toolchain `>= 1.89` (CI pinned to `1.99.1` via [`rust-toolchain.toml`](rust-toolchain.toml)), CMake `>= 3.20`, Ninja, C++20 compiler, `qt6-base`, `qt6-charts`, `libxcb`, `systemd` / `dbus` / `polkit` runtime packages.
 
 ```bash
 git clone https://github.com/Frixlt/UCC.git
@@ -279,7 +280,7 @@ Inspect `ucc-gui` against an isolated fixture without touching `/etc/ucc` or liv
 
 ## Verification & Testing
 
-The repository ships **1,196 Rust workspace tests** across 10 crates plus **13** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,209 Rust tests** total), and **27 CTest targets** (3 C++ unit tests, 5 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict SPDX enforcement (`401/401`), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
+The repository ships **1,440+ Rust workspace tests** across 12 crates plus **21** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,460+ Rust tests** total), and **28 CTest targets** (3 C++ unit tests, 6 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict 100% SPDX enforcement (tracked live via CI SPDX badge), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -305,8 +306,8 @@ Full CTest (`normal` `-DUCC_READ_ONLY_PREVIEW=OFF` and `preview` `-DUCC_READ_ONL
 - **Privilege separation**: Only `uccd` (and root helper hooks `ucc-hardware`, `ucc-sleep`) executes privileged hardware operations. `ucc-gui`, `ucc-cli`, `ucc-desktop-tray`, and `ucc-session-agent` run unprivileged.
 - **Polkit authorization**: D-Bus and IPC access is uniformly gated by `com.uniwill.uccd.read`, `com.uniwill.uccd.control`, and `com.uniwill.uccd.manage-hardware` (with legacy `de.uniwill.uccd.*` fallback), backed by fail-closed `PolkitCancelGuard` and isolated per-UID / per-sender read quotas. Active local sessions are authorized for standard control.
 - **Process termination boundary**: `ucc-desktop-tray` / `ucc-gui` terminate only the current unprivileged user's NVIDIA client processes via `pidfd` after confirmation. No privileged process-kill D-Bus API exists in `uccd`.
-- **Supply-chain & udev hardening**: [`deny.toml`](deny.toml) enforces license, crate-source, and RustSec advisory checks across Linux and Windows CI targets (`cargo-deny`), and [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) restricts the ITE HID lighting device (`048d:ce00`) to `MODE="0660", GROUP="root"`.
-- **Systemd sandboxing**: `uccd.service` enforces `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, and `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN`.
+- **Supply-chain & udev hardening**: [`deny.toml`](deny.toml) enforces license, crate-source, and RustSec advisory checks across Linux and Windows CI targets (`cargo-deny`), and [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) restricts `/dev/uwcc` and the ITE HID lighting devices (`048d:600b` and `048d:ce00` interface `01`, excluding boot keyboard interface `00`, plus `048d:7001`, `048d:7000`) to `OWNER="root", GROUP="root", MODE="0600"`.
+- **Systemd sandboxing**: `uccd.service` enforces `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, and `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE`.
 
 ### Hardware & Behavioral Invariants
 
@@ -328,18 +329,19 @@ Full CTest (`normal` `-DUCC_READ_ONLY_PREVIEW=OFF` and `preview` `-DUCC_READ_ONL
 | [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) | Supported Uniwill/Clevo/Mechrevo/TUXEDO chassis, capability probes, LED calibration |
 | [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md) | In-tree `uwcc-rs` Rust-for-Linux kernel driver (`/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon`, DKMS) |
 | [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Windows L1/L2 port architecture (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI checks |
-| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (130 methods including `HasTemporaryFanCurves`, 7 signals, Polkit actions) |
+| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (135 methods including `HasTemporaryFanCurves`, 7 signals, Polkit actions) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | `ucc-cli` subcommands, flags, JSON output schemas, exit codes |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, CMake/Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
-| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,196+13 Rust / 27 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
+| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,440+ / 21 kernel Rust / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Offline config migration, backup/rollback procedures, kernel driver recovery |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Feature and architectural comparison against `0.3.0`, upstream UCC Revorked (`eb98bfa`), and 6 tools |
+| [`docs/releases/1.2.0.md`](docs/releases/1.2.0.md) | `v1.2.0` Release Notes ([RU](docs/releases/1.2.0.ru.md)) |
 | [`docs/releases/1.1.3.md`](docs/releases/1.1.3.md) | `v1.1.3` Release Notes ([RU](docs/releases/1.1.3.ru.md)) |
 | [`docs/releases/1.0.1.md`](docs/releases/1.0.1.md) | `v1.0.1` Hotfix Release Notes ([RU](docs/releases/1.0.1.ru.md)) |
 | [`docs/releases/1.0.0.md`](docs/releases/1.0.0.md) | `v1.0.0` GA Release Notes ([RU](docs/releases/1.0.0.ru.md)) |
 | [`docs/releases/1.0.0-rc2.md`](docs/releases/1.0.0-rc2.md) | `v1.0.0-rc2` Pre-Release Notes & `rc1` vs `rc2` summary ([RU](docs/releases/1.0.0-rc2.ru.md)) |
 | [`docs/releases/1.0.0-rc1.md`](docs/releases/1.0.0-rc1.md) | `v1.0.0-rc1` Pre-Release Notes & `main (0.3.0)` vs `1.0.0-rc1` comparison ([RU](docs/releases/1.0.0-rc1.ru.md)) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history (`1.1.3`, `1.0.1`, `1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history (`1.2.0`, `1.1.3`, `1.0.1`, `1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
 | [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) | Codebase navigation, test harnesses, and modification constraints for automated agents |
 | [`AGENTS.md`](AGENTS.md) | Repository commit discipline, pre-commit Cargo checks, fixture rules, privilege rules |
 

@@ -4,12 +4,10 @@
 //! parser-check workflows ported to pure Rust (`M11.1–M11.4`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +17,9 @@ use ucc_config::{
     write_offline_import_bundle, OfflineUserData,
 };
 
-use crate::sha256_reader;
+use crate::{create_unique_temp_file, sha256_reader};
+#[cfg(unix)]
+use crate::{o_nofollow_flag, o_nonblock_flag};
 
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
@@ -64,10 +64,10 @@ pub const GALLERY_PAGES: [&str; 11] = [
     "cooler-settings",
     "watercool-settings",
     "monitor",
-    "keyboard-hardware",
+    "lighting",
     "about",
     "power-devices",
-    "lightbar",
+    "experimental",
     "battery-processes",
     "driver-warning",
 ];
@@ -186,9 +186,10 @@ fn run_unchecked(
 }
 
 fn read_json_value(path: &Path) -> Result<Value, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+    let (file, _) = crate::open_regular_file_nonblock(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
 fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
@@ -197,24 +198,22 @@ fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> 
         .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
-fn unique_temp_path(path: &Path) -> PathBuf {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = OsString::from(".");
-    if let Some(file_name) = path.file_name() {
-        name.push(file_name);
-    } else {
-        name.push("ucc");
-    }
-    name.push(format!(".tmp.{}.{seq}", std::process::id()));
-    path.with_file_name(name)
-}
-
 fn open_regular_file_nofollow(
     path: &Path,
     open_ctx: &str,
     non_regular_verb: &str,
 ) -> Result<(fs::File, fs::Metadata), String> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to {non_regular_verb} symlink {}",
+                path.display()
+            ));
+        }
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -245,21 +244,17 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         src_meta.permissions().mode() & 0o777
     };
+    #[cfg(not(unix))]
+    let mode: u32 = {
+        let _ = src_meta;
+        0o644
+    };
 
-    if let Some(parent) = dst.parent() {
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir restore failed: {e}"))?;
     }
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, mode)
+        .map_err(|e| format!("Failed creating temp file for {}: {e}", dst.display()))?;
     let copy_res = (|| -> io::Result<()> {
         io::copy(&mut src_file, &mut dst_file)?;
         #[cfg(unix)]
@@ -269,36 +264,29 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         }
         dst_file.sync_all()
     })();
+    drop(dst_file);
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Restore copy failed for {}: {e}", dst.display()));
     }
-    drop(dst_file);
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Restore replace failed for {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(())
 }
 
 fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
     use std::io::Write as _;
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
-    let tmp = unique_temp_path(path);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed to create {}: {e}", tmp.display()))?;
+    let (tmp, mut file) = create_unique_temp_file(path, mode)
+        .map_err(|e| format!("Failed to create temp file for {}: {e}", path.display()))?;
     let write_res = (|| -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -308,111 +296,100 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
         file.write_all(content.as_bytes())?;
         file.sync_all()
     })();
+    drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to write {}: {e}", tmp.display()));
     }
-    drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to replace {}: {e}", path.display()));
     }
+    crate::sync_parent_dir(path).map_err(|e| {
+        format!(
+            "Failed to sync parent directory for {}: {e}",
+            path.display()
+        )
+    })?;
     #[cfg(not(unix))]
     let _ = mode;
     Ok(())
 }
 
-#[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
-
-#[cfg(unix)]
-const fn o_nonblock_flag() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
-
-fn set_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
+fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("Failed to open {} for chmod: {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("Failed to chmod {}: {e}", path.display()))?;
     }
-    let _ = mode;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn check_trusted_root_dir_meta(path: &Path, uid: u32, mode: u32) -> Result<(), String> {
+    let perms = mode & 0o777;
+    if uid != 0 || (perms & 0o022) != 0 {
+        return Err(format!(
+            "Refusing untrusted root-owned directory {} (uid={uid}, mode={perms:04o}; expected uid=0 without group/other write bits)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_dst_dir_not_symlink(dst: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
+            "Refusing to use non-directory or symlink destination {}",
+            dst.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Stat failed on {}: {e}", dst.display())),
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+    let src_dir_meta =
+        fs::symlink_metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
+    if src_dir_meta.file_type().is_symlink() || !src_dir_meta.is_dir() {
+        return Err(format!(
+            "Refusing to recursively copy non-directory or symlink {}",
+            src.display()
+        ));
+    }
+    ensure_dst_dir_not_symlink(dst)?;
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    match dir_builder.create(dst) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            ensure_dst_dir_not_symlink(dst)?;
+        }
+        Err(e) => return Err(format!("Failed to create {}: {e}", dst.display())),
+    }
+    #[cfg(unix)]
+    {
+        ensure_dst_dir_not_symlink(dst)?;
+        set_path_mode(dst, 0o700)?;
+    }
     for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
         let src_path = entry.path();
@@ -424,23 +401,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             {
                 let target = fs::read_link(&src_path)
                     .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                let tmp = unique_temp_path(&dst_path);
-                std::os::unix::fs::symlink(&target, &tmp)
-                    .map_err(|e| format!("symlink failed on {}: {e}", tmp.display()))?;
-                if let Err(e) = fs::rename(&tmp, &dst_path) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!(
-                        "symlink replace failed on {}: {e}",
-                        dst_path.display()
-                    ));
-                }
+                crate::atomic_symlink(&target, &dst_path).map_err(|e| {
+                    format!("symlink replace failed on {}: {e}", dst_path.display())
+                })?;
             }
         } else if meta.is_dir() {
+            ensure_dst_dir_not_symlink(&dst_path)?;
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
             copy_regular_file_atomic(&src_path, &dst_path)?;
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure_dst_dir_not_symlink(dst)?;
+        set_path_mode(dst, src_dir_meta.permissions().mode() & 0o777)?;
+    }
+    #[cfg(not(unix))]
+    let _ = src_dir_meta;
     Ok(())
 }
 
@@ -480,24 +459,24 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
     builder
         .create(path)
         .map_err(|e| format!("{ctx} {}: {e}", path.display()))?;
-    set_dir_mode(path, 0o700)?;
+    set_path_mode(path, 0o700)?;
     Ok(())
 }
 
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
     let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
-    if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
+        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
+    let copy_res = (|| -> io::Result<()> {
+        io::copy(&mut src_file, &mut dst_file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        dst_file.sync_all()
+    })();
+    if let Err(e) = copy_res {
         drop(dst_file);
         let _ = fs::remove_file(&tmp);
         return Err(format!(
@@ -511,28 +490,26 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed replacing {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(())
 }
 
 fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
     let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
 
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
+        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
     let tee = TeeReader {
         reader: src_file,
         writer: &mut dst_file,
     };
     let digest = match sha256_reader(tee).and_then(|(_, d)| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         dst_file.sync_all()?;
         Ok(d)
     }) {
@@ -552,11 +529,13 @@ fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<Strin
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed replacing {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(digest)
 }
 
-#[cfg(unix)]
-fn current_euid_is_root() -> bool {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn current_euid_is_root() -> bool {
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -569,8 +548,20 @@ fn current_euid_is_root() -> bool {
         == Some(0)
 }
 
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn current_euid_is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        == Some(0)
+}
+
 #[cfg(not(unix))]
-fn current_euid_is_root() -> bool {
+pub fn current_euid_is_root() -> bool {
     false
 }
 
@@ -664,34 +655,58 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
     let mut tcc_archive = None;
     let mut brightness = None;
 
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
+        if after_double_dash {
+            positional.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+            }
             "--capabilities" => {
+                if capabilities.is_some() {
+                    return Err("Duplicate --capabilities flag".to_string());
+                }
                 i += 1;
                 capabilities = Some(PathBuf::from(
                     args.get(i).ok_or("--capabilities requires a path")?,
                 ));
             }
             "--settings" => {
+                if settings.is_some() {
+                    return Err("Duplicate --settings flag".to_string());
+                }
                 i += 1;
                 settings = Some(PathBuf::from(
                     args.get(i).ok_or("--settings requires a path")?,
                 ));
             }
             "--tcc-dir" => {
+                if tcc_dir.is_some() {
+                    return Err("Duplicate --tcc-dir flag".to_string());
+                }
                 i += 1;
                 tcc_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--tcc-dir requires a path")?,
                 ));
             }
             "--tcc-archive" => {
+                if tcc_archive.is_some() {
+                    return Err("Duplicate --tcc-archive flag".to_string());
+                }
                 i += 1;
                 tcc_archive = Some(PathBuf::from(
                     args.get(i).ok_or("--tcc-archive requires a path")?,
                 ));
             }
             "--brightness" => {
+                if brightness.is_some() {
+                    return Err("Duplicate --brightness flag".to_string());
+                }
                 i += 1;
                 let raw = args.get(i).ok_or("--brightness requires an integer")?;
                 brightness = Some(
@@ -747,10 +762,56 @@ pub struct JUnitSummary {
     pub failed_names: Vec<String>,
 }
 
+fn find_xml_tag_end(xml: &str, tag_start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = tag_start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_close_tag_skipping_special(
+    xml: &str,
+    start: usize,
+    close_tag: &str,
+    path: &Path,
+) -> Result<Option<usize>, String> {
+    let mut pos = start;
+    while let Some(rel) = xml[pos..].find('<') {
+        let lt = pos + rel;
+        if xml[lt..].starts_with("<![CDATA[") {
+            let end = xml[lt + 9..]
+                .find("]]>")
+                .ok_or_else(|| format!("Unterminated CDATA section in {}", path.display()))?;
+            pos = lt + 9 + end + 3;
+        } else if xml[lt..].starts_with("<!--") {
+            let end = xml[lt + 4..]
+                .find("-->")
+                .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
+            pos = lt + 4 + end + 3;
+        } else if xml[lt..].starts_with(close_tag) {
+            return Ok(Some(lt));
+        } else {
+            pos = lt + 1;
+        }
+    }
+    Ok(None)
+}
+
 /// Parses JUnit XML `<testcase>` elements without external XML dependencies.
 pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
-    let xml =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let xml = crate::read_regular_to_string_nofollow(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     if !xml.trim_start().starts_with('<') {
         return Err(format!("Malformed XML in {}", path.display()));
     }
@@ -758,30 +819,45 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
     let mut total = 0_usize;
     let mut failed_names = Vec::new();
     let mut pos = 0_usize;
-    while let Some(rel) = xml[pos..].find("<testcase") {
+    while let Some(rel) = xml[pos..].find('<') {
         let tag_start = pos + rel;
+        if xml[tag_start..].starts_with("<![CDATA[") {
+            let end = xml[tag_start + 9..]
+                .find("]]>")
+                .ok_or_else(|| format!("Unterminated CDATA section in {}", path.display()))?;
+            pos = tag_start + 9 + end + 3;
+            continue;
+        }
+        if xml[tag_start..].starts_with("<!--") {
+            let end = xml[tag_start + 4..]
+                .find("-->")
+                .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
+            pos = tag_start + 4 + end + 3;
+            continue;
+        }
+        if !xml[tag_start..].starts_with("<testcase") {
+            pos = tag_start + 1;
+            continue;
+        }
         let after_kw = tag_start + "<testcase".len();
         let next_b = xml.as_bytes().get(after_kw).copied().unwrap_or(0);
         if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
             pos = after_kw;
             continue;
         }
-        let open_end = xml[tag_start..]
-            .find('>')
-            .map(|r| tag_start + r)
+        let open_end = find_xml_tag_end(&xml, tag_start)
             .ok_or_else(|| format!("Unterminated <testcase> tag in {}", path.display()))?;
         let open_tag = &xml[tag_start..=open_end];
-        let self_closing = open_tag.trim_end().ends_with("/>");
+        let self_closing = open_tag.ends_with("/>");
         let name = extract_xml_attr(open_tag, "name").unwrap_or_else(|| "unnamed".to_string());
         total += 1;
 
         if self_closing {
             pos = open_end + 1;
         } else {
-            let close_start = xml[open_end + 1..]
-                .find("</testcase>")
-                .map(|r| open_end + 1 + r)
-                .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
+            let close_start =
+                find_close_tag_skipping_special(&xml, open_end + 1, "</testcase>", path)?
+                    .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
             let body = &xml[open_end + 1..close_start];
             if has_child_tag(body, "failure") || has_child_tag(body, "error") {
                 failed_names.push(name);
@@ -799,34 +875,105 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
 fn has_child_tag(body: &str, tag: &str) -> bool {
     let pat = format!("<{tag}");
     let mut pos = 0;
-    while let Some(rel) = body[pos..].find(&pat) {
-        let after = pos + rel + pat.len();
-        let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
-        if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
-            return true;
+    while let Some(rel) = body[pos..].find('<') {
+        let lt = pos + rel;
+        if body[lt..].starts_with("<![CDATA[") {
+            match body[lt + 9..].find("]]>") {
+                Some(end) => pos = lt + 9 + end + 3,
+                None => return false,
+            }
+        } else if body[lt..].starts_with("<!--") {
+            match body[lt + 4..].find("-->") {
+                Some(end) => pos = lt + 4 + end + 3,
+                None => return false,
+            }
+        } else if body[lt..].starts_with(&pat) {
+            let after = lt + pat.len();
+            let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
+            if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
+                return true;
+            }
+            pos = after;
+        } else {
+            pos = lt + 1;
         }
-        pos = after;
     }
     false
 }
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let mut pos = 0;
-    while let Some(rel) = tag[pos..].find(attr) {
-        let start = pos + rel;
-        let before_ok = start == 0 || tag.as_bytes()[start - 1].is_ascii_whitespace();
-        let after = start + attr.len();
-        if before_ok && tag[after..].starts_with('=') {
-            let rest = &tag[after + 1..];
-            if let Some(q) = rest.as_bytes().first().copied() {
-                if q == b'"' || q == b'\'' {
-                    if let Some(end) = rest[1..].find(q as char) {
-                        return Some(rest[1..1 + end].to_string());
-                    }
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    if i < len && bytes[i] == b'<' {
+        i += 1;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+    }
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        if name_start == name_end {
+            i += 1;
+            continue;
+        }
+        let key = &tag[name_start..name_end];
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != q {
+                i += 1;
+            }
+            if i < len && bytes[i] == q {
+                let val_end = i;
+                i += 1;
+                if key == attr {
+                    return Some(tag[val_start..val_end].to_string());
                 }
+            } else {
+                break;
+            }
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+            {
+                i += 1;
             }
         }
-        pos = after;
     }
     None
 }
@@ -933,16 +1080,22 @@ fn dir_files_total_size(root: &Path) -> Result<u64, String> {
 }
 
 fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
-    for line in cmake_lists.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("VERSION") {
-            let tok = rest.split_whitespace().next().unwrap_or("");
-            if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return Ok(tok.to_string());
+    let info = crate::scan_cmake_version(cmake_lists)
+        .map_err(|_| "Could not determine VERSION in CMakeLists.txt".to_string())?;
+    if info.base.is_empty() || !info.base.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(format!("Invalid VERSION '{}' in CMakeLists.txt", info.base));
+    }
+    Ok(match info.prerelease {
+        Some(pre) => {
+            let pre_sanitized: String = pre.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if pre_sanitized.is_empty() {
+                info.base
+            } else {
+                format!("{}{pre_sanitized}", info.base)
             }
         }
-    }
-    Err("Could not determine VERSION in CMakeLists.txt".to_string())
+        None => info.base,
+    })
 }
 
 pub fn prepare_deployment(
@@ -967,10 +1120,16 @@ pub fn prepare_deployment(
             args.preview_tests.display()
         )
     })?;
+    let build_dir = fs::canonicalize(&args.build_dir).map_err(|e| {
+        format!(
+            "Failed resolving build-dir path {}: {e}",
+            args.build_dir.display()
+        )
+    })?;
     let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
     let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
 
-    let cache_text = fs::read_to_string(args.build_dir.join("CMakeCache.txt"))
+    let cache_text = crate::read_regular_to_string_nofollow(&build_dir.join("CMakeCache.txt"))
         .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
     let cache_lines: Vec<&str> = cache_text.lines().collect();
     for required in [
@@ -984,265 +1143,304 @@ pub fn prepare_deployment(
         }
     }
 
-    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
-    let bundle = fs::canonicalize(&args.output_dir)
-        .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
-
     let (capabilities, brightness) = discover_sysfs_keyboard(&args.sysfs_leds)?;
-    write_private_file(
-        &bundle.join("capabilities.json"),
-        &(serde_json::to_string_pretty(&capabilities).unwrap() + "\n"),
-        0o600,
-    )?;
 
-    let snapshot = bundle.join("source");
-    create_private_dir(&snapshot, "mkdir source failed")?;
+    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
+    let stage_result: Result<Value, String> = (|| {
+        let bundle = fs::canonicalize(&args.output_dir)
+            .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
 
-    let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
-        .into_iter()
-        .map(|k| args.data_dir.join(format!("{k}.json")))
-        .collect();
-    let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
+        write_private_file(
+            &bundle.join("capabilities.json"),
+            &(serde_json::to_string_pretty(&capabilities).unwrap() + "\n"),
+            0o600,
+        )?;
 
-    let snap_data = snapshot.join("Data");
-    create_private_dir(&snap_data, "mkdir Data failed")?;
+        let snapshot = bundle.join("source");
+        create_private_dir(&snapshot, "mkdir source failed")?;
 
-    let snap_tcc = snapshot.join("tcc");
-    create_private_dir(&snap_tcc, "mkdir tcc failed")?;
+        let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
+            .into_iter()
+            .map(|k| args.data_dir.join(format!("{k}.json")))
+            .collect();
+        let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
 
-    let snap_asar = snapshot.join("app.asar");
+        let snap_data = snapshot.join("Data");
+        create_private_dir(&snap_data, "mkdir Data failed")?;
 
-    let mut fingerprints = Vec::new();
-    let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
-        let resolved = fs::canonicalize(origin)
-            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
-        fingerprints.push(json!({
-            "path": resolved.display().to_string(),
-            "sha256": digest,
-        }));
-        Ok(())
-    };
-    for origin in &data_origins {
-        copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
-    }
-    for origin in &tcc_origins {
-        copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
-    }
-    copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
+        let snap_tcc = snapshot.join("tcc");
+        create_private_dir(&snap_tcc, "mkdir tcc failed")?;
 
-    let import_dir = bundle.join("import");
-    let report = run_import_offline(&ImportOfflineArgs {
-        data_dir: snap_data,
-        output_dir: import_dir.clone(),
-        capabilities: bundle.join("capabilities.json"),
-        settings: None,
-        tcc_dir: Some(snap_tcc),
-        tcc_archive: Some(snap_asar),
-        brightness: Some(brightness),
-    })?;
-    write_private_file(
-        &bundle.join("migration.log"),
-        &(serde_json::to_string_pretty(&report).unwrap() + "\n"),
-        0o600,
-    )?;
+        let snap_asar = snapshot.join("app.asar");
 
-    if report
-        .get("unresolvedProfiles")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return Err("Some original profiles remain unresolved".to_string());
-    }
+        let mut fingerprints = Vec::new();
+        let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
+            let resolved = fs::canonicalize(origin)
+                .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
+            let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
+            fingerprints.push(json!({
+                "path": resolved.display().to_string(),
+                "sha256": digest,
+            }));
+            Ok(())
+        };
+        for origin in &data_origins {
+            copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
+        }
+        for origin in &tcc_origins {
+            copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
+        }
+        copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
 
-    let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("target"));
-    let rust_release_dir = rust_target_dir.join("release");
-    let cpp_import_check = args.build_dir.join("bin/ucc-import-check");
-    let import_check_bin = if cpp_import_check.is_file() {
-        cpp_import_check
-    } else if rust_release_dir.join("ucc-import-check").is_file() {
-        rust_release_dir.join("ucc-import-check")
-    } else if rust_target_dir.join("debug/ucc-import-check").is_file() {
-        rust_target_dir.join("debug/ucc-import-check")
-    } else {
-        rust_release_dir.join("ucc-import-check")
-    };
-    let import_check_str = import_check_bin.display().to_string();
-    let import_settings_str = import_dir.join("settings").display().to_string();
-    let caps_path_str = bundle.join("capabilities.json").display().to_string();
-    run_checked(
-        runner,
-        &import_check_str,
-        &[&import_settings_str, &caps_path_str],
-        &[],
-    )?;
+        let import_dir = bundle.join("import");
+        let report = run_import_offline(&ImportOfflineArgs {
+            data_dir: snap_data,
+            output_dir: import_dir.clone(),
+            capabilities: bundle.join("capabilities.json"),
+            settings: None,
+            tcc_dir: Some(snap_tcc),
+            tcc_archive: Some(snap_asar),
+            brightness: Some(brightness),
+        })?;
+        write_private_file(
+            &bundle.join("migration.log"),
+            &(serde_json::to_string_pretty(&report).unwrap() + "\n"),
+            0o600,
+        )?;
 
-    let stage = bundle.join("stage");
-    let build_str = args.build_dir.display().to_string();
-    let stage_str = stage.display().to_string();
-    let install_out = run_checked(
-        runner,
-        "cmake",
-        &["--install", &build_str],
-        &[("DESTDIR", &stage_str)],
-    )?;
-    let xtask_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed resolving current xtask executable: {e}"))?;
-    let xtask_exe_str = xtask_exe.display().to_string();
-    let stage_usr_str = stage.join("usr").display().to_string();
-    let rust_bin_str = rust_release_dir.display().to_string();
-    let runtime_out = run_checked(
-        runner,
-        &xtask_exe_str,
-        &["install-runtime", &stage_usr_str, &rust_bin_str],
-        &[],
-    )?;
-    write_private_file(
-        &bundle.join("install.log"),
-        &format!(
-            "{}{}{}{}",
-            install_out.stdout, install_out.stderr, runtime_out.stdout, runtime_out.stderr
-        ),
-        0o600,
-    )?;
+        if report
+            .get("unresolvedProfiles")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return Err("Some original profiles remain unresolved".to_string());
+        }
 
-    let etc_ucc = stage.join("etc/ucc");
-    fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
-    set_dir_mode(&etc_ucc, 0o755)?;
-    let staged_settings = etc_ucc.join("settings");
-    copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
-        .map_err(|e| format!("Copy settings failed: {e}"))?;
+        let rust_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_root.join("target"));
+        let rust_release_dir = rust_target_dir.join("release");
+        let cpp_import_check = build_dir.join("bin/ucc-import-check");
+        let import_check_bin = if cpp_import_check.is_file() {
+            cpp_import_check
+        } else if rust_release_dir.join("ucc-import-check").is_file() {
+            rust_release_dir.join("ucc-import-check")
+        } else if rust_target_dir.join("debug/ucc-import-check").is_file() {
+            rust_target_dir.join("debug/ucc-import-check")
+        } else {
+            rust_release_dir.join("ucc-import-check")
+        };
+        let import_check_str = import_check_bin.display().to_string();
+        let import_settings_str = import_dir.join("settings").display().to_string();
+        let caps_path_str = bundle.join("capabilities.json").display().to_string();
+        run_checked(
+            runner,
+            &import_check_str,
+            &[&import_settings_str, &caps_path_str],
+            &[],
+        )?;
 
-    let repo_str = repo_root.display().to_string();
-    let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
+        let stage = bundle.join("stage");
+        let build_str = build_dir.display().to_string();
+        let stage_str = stage.display().to_string();
+        let install_out = run_checked(
+            runner,
+            "cmake",
+            &["--install", &build_str],
+            &[("DESTDIR", &stage_str)],
+        )?;
+        let xtask_exe = std::env::current_exe()
+            .map_err(|e| format!("Failed resolving current xtask executable: {e}"))?;
+        let xtask_exe_str = xtask_exe.display().to_string();
+        let stage_usr_str = stage.join("usr").display().to_string();
+        let rust_bin_str = rust_release_dir.display().to_string();
+        let runtime_out = run_checked(
+            runner,
+            &xtask_exe_str,
+            &["install-runtime", "--", &stage_usr_str, &rust_bin_str],
+            &[],
+        )?;
+        write_private_file(
+            &bundle.join("install.log"),
+            &format!(
+                "{}{}{}{}",
+                install_out.stdout, install_out.stderr, runtime_out.stdout, runtime_out.stderr
+            ),
+            0o600,
+        )?;
+
+        let etc_ucc = stage.join("etc/ucc");
+        fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
+        set_path_mode(&etc_ucc, 0o755)?;
+        let staged_settings = etc_ucc.join("settings");
+        copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
+            .map_err(|e| format!("Copy settings failed: {e}"))?;
+
+        let repo_str = repo_root.display().to_string();
+        let commit = run_checked(runner, "git", &["-C", &repo_str, "rev-parse", "HEAD"], &[])?
+            .stdout
+            .trim()
+            .to_string();
+        let revision = run_checked(
+            runner,
+            "git",
+            &["-C", &repo_str, "rev-list", "--count", "HEAD"],
+            &[],
+        )?
         .stdout
         .trim()
         .to_string();
-    let revision = run_checked(
-        runner,
-        "git",
-        &["-C", &repo_str, "rev-list", "--count", "HEAD"],
-        &[],
-    )?
-    .stdout
-    .trim()
-    .to_string();
-    let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
-        .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
-    let base_version = parse_cmake_version(&cmake_lists)?;
-    let commit_prefix: String = commit.chars().take(8).collect();
-    let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
+        let cmake_lists = fs::read_to_string(repo_root.join("CMakeLists.txt"))
+            .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
+        let base_version = parse_cmake_version(&cmake_lists)?;
+        let commit_prefix: String = commit.chars().take(8).collect();
+        let pkgbuild_content = fs::read_to_string(repo_root.join("PKGBUILD"))
+            .map_err(|e| format!("Failed reading PKGBUILD: {e}"))?;
+        let epoch = parse_pkgbuild_epoch(&pkgbuild_content)?;
+        let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
+        let epoch_prefix = if epoch == "0" {
+            String::new()
+        } else {
+            format!("{epoch}:")
+        };
+        let full_pkgver = format!("{epoch_prefix}{version}");
 
-    let mut metadata = vec![
-        format!("pkgname = {PACKAGE_NAME}"),
-        format!("pkgbase = {PACKAGE_NAME}"),
-        format!("pkgver = {version}"),
-        "pkgdesc = Frixit Control Center fork with original personal configuration".to_string(),
-        format!("builddate = {}", unix_secs_now()),
-        "packager = Local Frixit build".to_string(),
-        format!("size = {}", dir_files_total_size(&stage)?),
-        "arch = x86_64".to_string(),
-        "license = GPL-3.0-or-later".to_string(),
-        "backup = etc/ucc/settings".to_string(),
-        format!("provides = uniwill-control-center={base_version}"),
-        "conflict = uniwill-control-center".to_string(),
-    ];
-    for dep in [
-        "qt6-base",
-        "qt6-charts",
-        "systemd-libs",
-        "dbus",
-        "polkit",
-        "hicolor-icon-theme",
-        "libxcb",
-    ] {
-        metadata.push(format!("depend = {dep}"));
+        let mut metadata = vec![
+            format!("pkgname = {PACKAGE_NAME}"),
+            format!("pkgbase = {PACKAGE_NAME}"),
+            format!("pkgver = {full_pkgver}"),
+            "pkgdesc = ucc-rusted system control center for Uniwill/Clevo/TUXEDO laptops"
+                .to_string(),
+            format!("builddate = {}", unix_secs_now()),
+            "packager = Local ucc-rusted build".to_string(),
+            format!("size = {}", dir_files_total_size(&stage)?),
+            "arch = x86_64".to_string(),
+            "license = GPL-3.0-or-later".to_string(),
+            "backup = etc/ucc/settings".to_string(),
+        ];
+        for autostart_rel in [
+            "etc/xdg/autostart/ucc-desktop-tray.desktop",
+            "etc/xdg/autostart/ucc-session-agent.desktop",
+        ] {
+            if stage.join(autostart_rel).is_file() {
+                metadata.push(format!("backup = {autostart_rel}"));
+            }
+        }
+        metadata.extend([
+            format!("provides = uniwill-control-center={epoch_prefix}{base_version}"),
+            format!("provides = frixit-control-center={epoch_prefix}{base_version}"),
+            "conflict = uniwill-control-center".to_string(),
+            "conflict = uniwill-control-center-mechrevo".to_string(),
+            "conflict = frixit-control-center".to_string(),
+            "replaces = frixit-control-center".to_string(),
+        ]);
+        for dep in [
+            "qt6-base",
+            "qt6-charts",
+            "qt6-svg",
+            "systemd-libs",
+            "dbus",
+            "polkit",
+            "hicolor-icon-theme",
+            "libxcb",
+        ] {
+            metadata.push(format!("depend = {dep}"));
+        }
+        write_private_file(
+            &stage.join(".PKGINFO"),
+            &(metadata.join("\n") + "\n"),
+            0o644,
+        )?;
+        let install_script = repo_root.join("ucc.install");
+        if install_script.is_file() {
+            let install_content = fs::read_to_string(&install_script)
+                .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
+            write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
+        }
+
+        let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
+        let package_path = bundle.join(&package_name);
+        let package_str = package_path.display().to_string();
+        let mut entries: Vec<String> = fs::read_dir(&stage)
+            .map_err(|e| format!("Failed reading stage dir: {e}"))?
+            .map(|res| {
+                res.map(|e| e.file_name().to_string_lossy().into_owned())
+                    .map_err(|e| format!("Stage dir entry error: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort();
+
+        let mut tar_args: Vec<String> = vec![
+            "--create",
+            "--zstd",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--uname",
+            "root",
+            "--gname",
+            "root",
+            "--file",
+            &package_str,
+            "-C",
+            &stage_str,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        tar_args.push("--".to_string());
+        tar_args.extend(entries);
+        let tar_res = runner.run("bsdtar", &tar_args)?;
+        if tar_res.status != 0 {
+            return Err(format!("bsdtar failed: {}", tar_res.stderr));
+        }
+        set_path_mode(&package_path, 0o600)?;
+
+        let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
+        write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
+
+        copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
+            .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
+        copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
+            .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
+
+        let manifest = json!({
+            "commit": commit,
+            "version": full_pkgver,
+            "package": package_name,
+            "packageSha256": file_sha256(&package_path)?,
+            "capabilitiesSha256": file_sha256(&bundle.join("capabilities.json"))?,
+            "inputs": fingerprints,
+            "tests": {
+                "normal": normal_summary.total,
+                "preview": preview_summary.total,
+            },
+            "migration": report,
+            "testFailures": {
+                "normal": normal_summary.failed_names,
+                "preview": preview_summary.failed_names,
+            },
+            "guiAuditFailureAcceptedForLaunch": args.allow_gui_audit_failure,
+        });
+        write_private_file(
+            &bundle.join("deployment.json"),
+            &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
+            0o600,
+        )?;
+
+        Ok(json!({
+            "bundle": bundle.display().to_string(),
+            "package": package_name,
+            "tests": [normal_summary.total, preview_summary.total],
+        }))
+    })();
+    if let Err(err) = stage_result {
+        let _ = fs::remove_dir_all(&args.output_dir);
+        return Err(err);
     }
-    write_private_file(
-        &stage.join(".PKGINFO"),
-        &(metadata.join("\n") + "\n"),
-        0o644,
-    )?;
-
-    let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
-    let package_path = bundle.join(&package_name);
-    let package_str = package_path.display().to_string();
-    let mut entries: Vec<String> = fs::read_dir(&stage)
-        .map_err(|e| format!("Failed reading stage dir: {e}"))?
-        .map(|res| {
-            res.map(|e| e.file_name().to_string_lossy().into_owned())
-                .map_err(|e| format!("Stage dir entry error: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    entries.sort();
-
-    let mut tar_args: Vec<String> = vec![
-        "--create",
-        "--zstd",
-        "--uid",
-        "0",
-        "--gid",
-        "0",
-        "--uname",
-        "root",
-        "--gname",
-        "root",
-        "--file",
-        &package_str,
-        "-C",
-        &stage_str,
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    tar_args.extend(entries);
-    let tar_res = runner.run("bsdtar", &tar_args)?;
-    if tar_res.status != 0 {
-        return Err(format!("bsdtar failed: {}", tar_res.stderr));
-    }
-    if package_path.exists() {
-        set_dir_mode(&package_path, 0o600)?;
-    }
-
-    let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
-    write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
-
-    copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
-        .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
-        .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
-
-    let manifest = json!({
-        "commit": commit,
-        "version": version,
-        "package": package_name,
-        "packageSha256": file_sha256(&package_path)?,
-        "inputs": fingerprints,
-        "tests": {
-            "normal": normal_summary.total,
-            "preview": preview_summary.total,
-        },
-        "migration": report,
-        "testFailures": {
-            "normal": normal_summary.failed_names,
-            "preview": preview_summary.failed_names,
-        },
-        "guiAuditFailureAcceptedForLaunch": args.allow_gui_audit_failure,
-    });
-    write_private_file(
-        &bundle.join("deployment.json"),
-        &(serde_json::to_string_pretty(&manifest).unwrap() + "\n"),
-        0o600,
-    )?;
-
-    Ok(json!({
-        "bundle": bundle.display().to_string(),
-        "package": package_name,
-        "tests": [normal_summary.total, preview_summary.total],
-    }))
+    stage_result
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,6 +1463,43 @@ pub struct DeploymentState {
     pub package_install_started: bool,
     pub services_touched: bool,
     pub units: BTreeMap<String, UnitSnapshot>,
+}
+
+fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for line in pkgbuild.lines() {
+        let code = crate::strip_toml_comment(line).trim_end();
+        if let Some(rest) = code.strip_prefix("epoch=") {
+            let trimmed = rest.trim();
+            let unquoted = if trimmed.starts_with('"') {
+                trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .ok_or_else(|| {
+                        format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else if trimmed.starts_with('\'') {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .ok_or_else(|| {
+                        format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else {
+                trimmed
+            };
+            if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
+                ));
+            }
+            let epoch: u64 = unquoted.parse().map_err(|_| {
+                format!("Invalid epoch= in PKGBUILD (expected non-negative integer): {line}")
+            })?;
+            found = Some(epoch.to_string());
+        }
+    }
+    Ok(found.unwrap_or_else(|| "0".to_string()))
 }
 
 fn sanitize_root_relative_path(abs_path: &str) -> Result<PathBuf, String> {
@@ -1315,16 +1550,77 @@ impl<'a> DeploymentManager<'a> {
         root: &Path,
         runner: &'a dyn CommandRunner,
     ) -> Result<Self, String> {
-        let state: DeploymentState =
-            read_regular_json(&backup.join("state.json"), "reading backup state.json")?;
+        let probe = Self {
+            bundle: backup.to_path_buf(),
+            root: root.to_path_buf(),
+            runner,
+            backup: None,
+            state: None,
+        };
+        let deployments_dir = probe.path("/var/lib/ucc/deployments")?;
+        let canonical_deployments = fs::canonicalize(&deployments_dir).map_err(|e| {
+            format!(
+                "Failed resolving deployments directory {}: {e}",
+                deployments_dir.display()
+            )
+        })?;
+        let canonical_backup = fs::canonicalize(backup)
+            .map_err(|e| format!("Failed resolving backup {}: {e}", backup.display()))?;
+        if canonical_backup.parent() != Some(canonical_deployments.as_path()) {
+            return Err(format!(
+                "Refusing backup outside {}: {}",
+                canonical_deployments.display(),
+                canonical_backup.display()
+            ));
+        }
+        let backup_meta = fs::symlink_metadata(&canonical_backup).map_err(|e| {
+            format!(
+                "Failed inspecting backup {}: {e}",
+                canonical_backup.display()
+            )
+        })?;
+        if !backup_meta.is_dir() {
+            return Err(format!(
+                "Backup path is not a directory: {}",
+                canonical_backup.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            if canonical_root == Path::new("/") {
+                let deployments_meta =
+                    fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments directory {}: {e}",
+                            canonical_deployments.display()
+                        )
+                    })?;
+                check_trusted_root_dir_meta(
+                    &canonical_deployments,
+                    deployments_meta.uid(),
+                    deployments_meta.permissions().mode(),
+                )?;
+                check_trusted_root_dir_meta(
+                    &canonical_backup,
+                    backup_meta.uid(),
+                    backup_meta.permissions().mode(),
+                )?;
+            }
+        }
+        let state: DeploymentState = read_regular_json(
+            &canonical_backup.join("state.json"),
+            "reading backup state.json",
+        )?;
         if state.phase == "rolled-back" {
             return Err("This deployment was already rolled back".to_string());
         }
         Ok(Self {
-            bundle: backup.to_path_buf(),
+            bundle: canonical_backup.clone(),
             root: root.to_path_buf(),
             runner,
-            backup: Some(backup.to_path_buf()),
+            backup: Some(canonical_backup),
             state: Some(state),
         })
     }
@@ -1377,7 +1673,7 @@ impl<'a> DeploymentManager<'a> {
         write_private_file(&target, &content, 0o600)
     }
 
-    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
+    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String, String), String> {
         let manifest: Value = read_regular_json(
             &self.bundle.join("deployment.json"),
             "reading deployment.json",
@@ -1412,6 +1708,24 @@ impl<'a> DeploymentManager<'a> {
             return Err("Package checksum mismatch".to_string());
         }
 
+        let expected_caps_sha = manifest
+            .get("capabilitiesSha256")
+            .and_then(Value::as_str)
+            .ok_or("Missing capabilitiesSha256 in deployment.json")?
+            .to_string();
+        if !is_hex64(&expected_caps_sha) {
+            return Err("Invalid capabilitiesSha256 in deployment.json".to_string());
+        }
+        let caps_path = self.bundle.join("capabilities.json");
+        let caps_meta = fs::symlink_metadata(&caps_path)
+            .map_err(|e| format!("Missing capabilities.json {}: {e}", caps_path.display()))?;
+        if caps_meta.file_type().is_symlink() || !caps_meta.is_file() {
+            return Err(format!(
+                "Refusing symlink or non-regular capabilities.json: {}",
+                caps_path.display()
+            ));
+        }
+
         let inputs = manifest
             .get("inputs")
             .and_then(Value::as_array)
@@ -1438,7 +1752,7 @@ impl<'a> DeploymentManager<'a> {
             }
         }
 
-        Ok((manifest, package, expected_sha))
+        Ok((manifest, package, expected_sha, expected_caps_sha))
     }
 
     fn verify_host_clean_for_first_install(&self) -> Result<(), String> {
@@ -1457,9 +1771,13 @@ impl<'a> DeploymentManager<'a> {
     }
 
     pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
-        let (manifest, package, expected_sha) = self.verify_bundle_preflight()?;
+        let (manifest, package, expected_sha, expected_caps_sha) =
+            self.verify_bundle_preflight()?;
         if file_sha256(&package)? != expected_sha {
             return Err("Package checksum mismatch".to_string());
+        }
+        if file_sha256(&self.bundle.join("capabilities.json"))? != expected_caps_sha {
+            return Err("capabilities.json checksum mismatch".to_string());
         }
         if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
             for item in inputs {
@@ -1482,12 +1800,61 @@ impl<'a> DeploymentManager<'a> {
     }
 
     pub fn install(&mut self) -> Result<PathBuf, String> {
-        let (manifest, package, expected_pkg_sha) = self.verify_bundle_preflight()?;
+        let (manifest, package, expected_pkg_sha, expected_caps_sha) =
+            self.verify_bundle_preflight()?;
         self.verify_host_clean_for_first_install()?;
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        match fs::symlink_metadata(&deployments_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "Deployments directory is not a real directory: {}",
+                        deployments_root.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                create_private_dir(&deployments_root, "Failed creating deployments directory")?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting deployments directory {}: {e}",
+                    deployments_root.display()
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+            if canonical_root == Path::new("/") {
+                let canonical_deployments = fs::canonicalize(&deployments_root).map_err(|e| {
+                    format!(
+                        "Failed resolving deployments directory {}: {e}",
+                        deployments_root.display()
+                    )
+                })?;
+                let deployments_meta =
+                    fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments directory {}: {e}",
+                            canonical_deployments.display()
+                        )
+                    })?;
+                let deployments_mode = deployments_meta.permissions().mode() & 0o777;
+                if deployments_meta.uid() != 0 || (deployments_mode & 0o022) != 0 {
+                    return Err(format!(
+                        "Refusing untrusted deployments directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
+                        canonical_deployments.display(),
+                        deployments_meta.uid(),
+                        deployments_mode
+                    ));
+                }
+            }
+        }
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
         create_private_dir(&backup, "Failed creating backup")?;
 
@@ -1498,8 +1865,14 @@ impl<'a> DeploymentManager<'a> {
             if copied_sha != expected_pkg_sha {
                 return Err("Package checksum mismatch".to_string());
             }
-            copy_private_regular_file(&self.bundle.join("capabilities.json"), &private_caps)
-                .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
+            let copied_caps_sha = copy_private_regular_file_with_sha256(
+                &self.bundle.join("capabilities.json"),
+                &private_caps,
+            )
+            .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
+            if copied_caps_sha != expected_caps_sha {
+                return Err("capabilities.json checksum mismatch".to_string());
+            }
 
             for dir_abs in ["/etc/tcc", "/etc/ucc"] {
                 let source = self.path(dir_abs)?;
@@ -1691,6 +2064,16 @@ impl<'a> DeploymentManager<'a> {
         let prev_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
         let previous: Value = serde_json::from_str(&prev_out.stdout)
             .map_err(|e| format!("Invalid JSON from ucc-cli power status: {e}"))?;
+        let prev_manual_mode = previous
+            .get("manual_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "auto" | "ac" | "type_c" | "bat"))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid manual power mode before sleep: {:?}",
+                    previous.get("manual_mode")
+                )
+            })?;
         run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["prepare"], &[])?;
         run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["resume"], &[])?;
         self.health()?;
@@ -1698,8 +2081,20 @@ impl<'a> DeploymentManager<'a> {
         let res_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
         let resumed: Value = serde_json::from_str(&res_out.stdout)
             .map_err(|e| format!("Invalid JSON from ucc-cli power status after resume: {e}"))?;
-        if resumed.get("manual_mode") != previous.get("manual_mode") {
-            return Err("Resume lifecycle did not preserve the manual power mode".to_string());
+        let resumed_manual_mode = resumed
+            .get("manual_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "auto" | "ac" | "type_c" | "bat"))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid manual power mode after resume: {:?}",
+                    resumed.get("manual_mode")
+                )
+            })?;
+        if resumed_manual_mode != prev_manual_mode {
+            return Err(format!(
+                "Resume lifecycle did not preserve the manual power mode (before={prev_manual_mode}, after={resumed_manual_mode})"
+            ));
         }
 
         if let Some(state) = self.state.as_mut() {
@@ -1799,21 +2194,88 @@ impl<'a> DeploymentManager<'a> {
                                 let _ = fs::remove_dir_all(&retired_tmp);
                                 format!("Failed finalizing cross-device /etc/ucc backup: {e}")
                             })?;
+                            crate::sync_parent_dir(&retired).map_err(|e| {
+                                format!(
+                                    "Failed syncing parent directory for {}: {e}",
+                                    retired.display()
+                                )
+                            })?;
                             fs::remove_dir_all(&settings_dir).map_err(|e| {
                                 format!("Failed removing /etc/ucc after cross-device copy: {e}")
                             })?;
                         } else {
                             return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
                         }
+                    } else {
+                        crate::sync_parent_dir(&retired).map_err(|e| {
+                            format!(
+                                "Failed syncing parent directory for {}: {e}",
+                                retired.display()
+                            )
+                        })?;
+                        crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                            format!(
+                                "Failed syncing parent directory for {}: {e}",
+                                settings_dir.display()
+                            )
+                        })?;
                     }
                 } else {
                     fs::remove_dir_all(&settings_dir)
                         .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
                 }
             }
-            let previous = backup.join("etc/ucc");
-            if previous.exists() {
-                copy_dir_recursive(&previous, &settings_dir)?;
+            let previous_etc = backup.join("etc");
+            if let Ok(etc_meta) = fs::symlink_metadata(&previous_etc) {
+                if etc_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to follow symlink in backup restore path: {}",
+                        previous_etc.display()
+                    ));
+                }
+            }
+            let previous = previous_etc.join("ucc");
+            match fs::symlink_metadata(&previous) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to follow symlink in backup restore path: {}",
+                            previous.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Backup restore path is not a directory: {}",
+                            previous.display()
+                        ));
+                    }
+                    let restore_tmp = crate::unique_temp_path(&settings_dir);
+                    if let Err(copy_err) = copy_dir_recursive(&previous, &restore_tmp) {
+                        let _ = fs::remove_dir_all(&restore_tmp);
+                        return Err(copy_err);
+                    }
+                    if let Err(rename_err) = fs::rename(&restore_tmp, &settings_dir) {
+                        let _ = fs::remove_dir_all(&restore_tmp);
+                        return Err(format!(
+                            "Failed atomically restoring {} from {}: {rename_err}",
+                            settings_dir.display(),
+                            previous.display()
+                        ));
+                    }
+                    crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                        format!(
+                            "Failed syncing parent directory for {}: {e}",
+                            settings_dir.display()
+                        )
+                    })?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Failed inspecting backup restore path {}: {err}",
+                        previous.display()
+                    ));
+                }
             }
             state.package_installed = false;
             self.state = Some(state.clone());
@@ -1821,11 +2283,12 @@ impl<'a> DeploymentManager<'a> {
         }
 
         if state.services_touched {
-            let _ = run_unchecked(
+            run_checked(
                 self.runner,
                 "systemctl",
                 &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"],
-            );
+                &[],
+            )?;
             run_checked(self.runner, "systemctl", &["daemon-reload"], &[])?;
             let _ = run_unchecked(self.runner, "systemctl", &["reload", "dbus.service"]);
 
@@ -1948,18 +2411,69 @@ impl<'a> DesktopTransition<'a> {
         )
     }
 
-    pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
-        create_private_dir(&self.directory, "Failed creating state dir")?;
+    fn resolve_safe_home_path(&self, relative: &str, action: &str) -> Result<PathBuf, String> {
+        if relative.starts_with('/') {
+            return Err(format!("Absolute transition path rejected: {relative}"));
+        }
+        let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+        let safe_rel = sanitize_root_relative_path(relative)?;
+        let mut target = canonical_home.clone();
+        for comp in safe_rel.components() {
+            target.push(comp);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Refusing to {action} desktop file through symlink: {}",
+                        target.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("Failed inspecting {}: {e}", target.display()));
+                }
+            }
+        }
+        if fs::symlink_metadata(&target).is_ok() {
+            let canonical_target = fs::canonicalize(&target)
+                .map_err(|e| format!("Failed resolving {}: {e}", target.display()))?;
+            if !canonical_target.starts_with(&canonical_home) {
+                return Err(format!(
+                    "Desktop {action} path escapes home {}: {relative}",
+                    canonical_home.display()
+                ));
+            }
+        }
+        Ok(target)
+    }
 
+    fn prepare_quiesce_state(
+        &self,
+        source: &Path,
+        origins: Vec<(&str, PathBuf)>,
+    ) -> Result<DesktopTransitionState, String> {
         let resolved_source = fs::canonicalize(source)
             .unwrap_or_else(|_| source.to_path_buf())
             .display()
             .to_string();
 
         let mut files = BTreeMap::new();
-        for relative in DESKTOP_FILES {
-            let origin = self.home.join(relative);
-            let exists = origin.exists();
+        for (relative, origin) in origins {
+            let exists = match fs::symlink_metadata(&origin) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to quiesce desktop file through symlink: {}",
+                            origin.display()
+                        ));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(format!("Failed inspecting {}: {e}", origin.display()));
+                }
+            };
             files.insert(relative.to_string(), exists);
             if exists {
                 let target = self.directory.join("files").join(relative);
@@ -1996,43 +2510,147 @@ impl<'a> DesktopTransition<'a> {
 
         let state = DesktopTransitionState {
             source: resolved_source,
-            phase: "quiesced".to_string(),
+            phase: "quiescing".to_string(),
             files,
-            old_units: old_units.clone(),
+            old_units,
         };
         self.save(&state)?;
+        Ok(state)
+    }
 
-        if !old_units.is_empty() {
-            let mut stop_args: Vec<&str> = vec!["--user", "stop"];
-            stop_args.extend(old_units.iter().map(String::as_str));
-            run_checked(self.runner, "systemctl", &stop_args, &[])?;
+    pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
+        let mut origins = Vec::with_capacity(DESKTOP_FILES.len());
+        for relative in DESKTOP_FILES {
+            origins.push((relative, self.resolve_safe_home_path(relative, "quiesce")?));
         }
+
+        create_private_dir(&self.directory, "Failed creating state dir")?;
+
+        let mut state = match self.prepare_quiesce_state(source, origins) {
+            Ok(state) => state,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&self.directory);
+                return Err(err);
+            }
+        };
+
+        if !state.old_units.is_empty() {
+            let mut stop_args: Vec<&str> = vec!["--user", "stop"];
+            stop_args.extend(state.old_units.iter().map(String::as_str));
+            if let Err(err) = run_checked(self.runner, "systemctl", &stop_args, &[]) {
+                let _ = fs::remove_dir_all(&self.directory);
+                return Err(err);
+            }
+        }
+        state.phase = "quiesced".to_string();
+        self.save(&state)?;
         Ok(state)
     }
 
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
+        let desktop_override =
+            self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
+        for relative in DESKTOP_FILES {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
         let mut state = self.load()?;
+        for relative in state.files.keys() {
+            self.resolve_safe_home_path(relative, "activate")?;
+        }
+        if state.phase != "quiesced" {
+            return Err(format!(
+                "Cannot activate desktop transition from phase '{}' (expected 'quiesced')",
+                state.phase
+            ));
+        }
         if run_unchecked(self.runner, "systemctl", &["is-active", "uccd.service"])?.status != 0 {
             return Err("The system UCC daemon is not active".to_string());
         }
 
-        let desktop_override = self.home.join(".config/autostart/control-center.desktop");
-        write_private_file(
-            &desktop_override,
-            "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
-            0o644,
-        )?;
+        let rollback_desktop_files = |st: &DesktopTransitionState| {
+            let backup_files_root = self.directory.join("files");
+            for (relative, existed) in &st.files {
+                let target = match self.resolve_safe_home_path(relative, "rollback") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("warning: rollback resolve {relative} failed: {e}");
+                        continue;
+                    }
+                };
+                if *existed {
+                    let safe_rel = match sanitize_root_relative_path(relative) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("warning: rollback sanitize {relative} failed: {e}");
+                            continue;
+                        }
+                    };
+                    let mut cur = backup_files_root.clone();
+                    let mut symlink_err = false;
+                    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                        eprintln!(
+                            "warning: refusing to rollback through symlink: {}",
+                            cur.display()
+                        );
+                        continue;
+                    }
+                    for comp in safe_rel.components() {
+                        cur.push(comp);
+                        match fs::symlink_metadata(&cur) {
+                            Ok(m) if m.file_type().is_symlink() => {
+                                eprintln!(
+                                    "warning: refusing to rollback through symlink: {}",
+                                    cur.display()
+                                );
+                                symlink_err = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: rollback inspect {} failed: {e}",
+                                    cur.display()
+                                );
+                                symlink_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !symlink_err {
+                        if let Err(restore_err) = copy_regular_file_atomic(&cur, &target) {
+                            eprintln!(
+                                "warning: rollback restore {} failed: {restore_err}",
+                                target.display()
+                            );
+                        }
+                    }
+                } else if let Err(rm_err) = fs::remove_file(&target) {
+                    if rm_err.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "warning: rollback remove {} failed: {rm_err}",
+                            target.display()
+                        );
+                    }
+                }
+            }
+        };
 
         let pref_str = preferences.display().to_string();
-        run_checked(
+        if let Err(err) = run_checked(
             self.runner,
             "/usr/bin/ucc-gui",
             &["--import-preferences", &pref_str, "--preferences-only"],
             &[],
-        )?;
-        run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
+        ) {
+            rollback_desktop_files(&state);
+            return Err(err);
+        }
+        if let Err(err) = run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[]) {
+            rollback_desktop_files(&state);
+            return Err(err);
+        }
 
-        let rollback_started = |units: &[(&str, bool)]| {
+        let rollback_started = |units: &[(&str, bool)], st: &DesktopTransitionState| {
             for (prev_unit, was_packaged) in units.iter().rev() {
                 if let Err(stop_err) =
                     run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
@@ -2047,6 +2665,7 @@ impl<'a> DesktopTransition<'a> {
                     }
                 }
             }
+            rollback_desktop_files(st);
         };
 
         let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
@@ -2080,7 +2699,7 @@ impl<'a> DesktopTransition<'a> {
             };
             if let Err(err) = step_result {
                 // Roll back any units enabled or started in this activation attempt.
-                rollback_started(&started_units);
+                rollback_started(&started_units, &state);
                 return Err(err);
             }
         }
@@ -2088,16 +2707,39 @@ impl<'a> DesktopTransition<'a> {
         for attempt in 0..self.poll_attempts {
             let mut all_active = true;
             for unit in DESKTOP_ACTIVATE_UNITS {
-                if run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit])?.status
-                    != 0
-                {
+                let is_active =
+                    match run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit]) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            rollback_started(&started_units, &state);
+                            return Err(err);
+                        }
+                    };
+                if is_active.status != 0 {
                     all_active = false;
                     break;
                 }
             }
             if all_active {
+                if let Err(err) = write_private_file(
+                    &desktop_override,
+                    "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
+                    0o644,
+                ) {
+                    rollback_started(&started_units, &state);
+                    return Err(err);
+                }
                 state.phase = "activated".to_string();
-                self.save(&state)?;
+                if let Err(err) = self.save(&state) {
+                    rollback_started(&started_units, &state);
+                    if !state
+                        .files
+                        .contains_key(".config/autostart/control-center.desktop")
+                    {
+                        let _ = fs::remove_file(&desktop_override);
+                    }
+                    return Err(err);
+                }
                 return Ok(state);
             }
             if attempt + 1 < self.poll_attempts && !self.poll_interval.is_zero() {
@@ -2105,12 +2747,15 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
-        rollback_started(&started_units);
+        rollback_started(&started_units, &state);
         Err("One or more UCC desktop clients failed to start".to_string())
     }
 
     pub fn restore(&self) -> Result<DesktopTransitionState, String> {
         let mut state = self.load()?;
+        if state.phase == "restored" {
+            return Err("Desktop transition has already been restored".to_string());
+        }
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
         let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
@@ -2132,51 +2777,38 @@ impl<'a> DesktopTransition<'a> {
                     disable_out.stderr.trim()
                 );
             }
-            let reload_out = run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
-            if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
-                eprintln!(
-                    "warning: systemctl --user daemon-reload exited with {}: {}",
-                    reload_out.status,
-                    reload_out.stderr.trim()
-                );
-            }
         }
 
-        let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+        let backup_files_root = self.directory.join("files");
         for (relative, existed) in &state.files {
-            if relative.starts_with('/') {
-                return Err(format!("Absolute transition path rejected: {relative}"));
-            }
-            let safe_rel = sanitize_root_relative_path(relative)?;
-            let mut target = canonical_home.clone();
-            for comp in safe_rel.components() {
-                target.push(comp);
-                match fs::symlink_metadata(&target) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
+            let target = self.resolve_safe_home_path(relative, "restore")?;
+            if *existed {
+                let safe_rel = sanitize_root_relative_path(relative)?;
+                let mut cur = backup_files_root.clone();
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
                         return Err(format!(
-                            "Refusing to restore desktop file through symlink: {}",
-                            target.display()
+                            "Refusing to restore through symlink: {}",
+                            cur.display()
                         ));
                     }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(format!("Failed inspecting {}: {e}", target.display()));
+                }
+                for comp in safe_rel.components() {
+                    cur.push(comp);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        format!(
+                            "Failed inspecting backup restore path {}: {e}",
+                            cur.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to restore through symlink: {}",
+                            cur.display()
+                        ));
                     }
                 }
-            }
-            if target.exists() {
-                let canonical_target = fs::canonicalize(&target)
-                    .map_err(|e| format!("Failed resolving {}: {e}", target.display()))?;
-                if !canonical_target.starts_with(&canonical_home) {
-                    return Err(format!(
-                        "Desktop restore path escapes home {}: {relative}",
-                        canonical_home.display()
-                    ));
-                }
-            }
-            if *existed {
-                copy_regular_file_atomic(&self.directory.join("files").join(&safe_rel), &target)?;
+                copy_regular_file_atomic(&cur, &target)?;
             } else {
                 match fs::remove_file(&target) {
                     Ok(()) => {}
@@ -2201,11 +2833,34 @@ impl<'a> DesktopTransition<'a> {
                         .to_string(),
                 );
             }
-            let launch_sh = Path::new(&state.source)
-                .join("launch.sh")
-                .display()
-                .to_string();
-            run_checked(self.runner, "bash", &[&launch_sh], &[])?;
+            let source_path = Path::new(&state.source);
+            let source_meta = fs::symlink_metadata(source_path).map_err(|e| {
+                format!(
+                    "Failed inspecting original desktop source {}: {e}",
+                    source_path.display()
+                )
+            })?;
+            if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
+                return Err(format!(
+                    "Refusing to launch from non-directory or symlinked source: {}",
+                    source_path.display()
+                ));
+            }
+            let launch_path = source_path.join("launch.sh");
+            let launch_meta = fs::symlink_metadata(&launch_path).map_err(|e| {
+                format!(
+                    "Failed inspecting desktop launch script {}: {e}",
+                    launch_path.display()
+                )
+            })?;
+            if launch_meta.file_type().is_symlink() || !launch_meta.is_file() {
+                return Err(format!(
+                    "Refusing to execute symlinked or non-regular launch script: {}",
+                    launch_path.display()
+                ));
+            }
+            let launch_sh = launch_path.display().to_string();
+            run_checked(self.runner, "bash", &["--", &launch_sh], &[])?;
         }
 
         state.phase = "restored".to_string();
@@ -2234,6 +2889,20 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let entry = entry.map_err(|e| format!("Gallery dir entry error: {e}"))?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("png") {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Failed inspecting gallery file {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Gallery entry {} must be a regular file (not a symlink or directory)",
+                    path.display()
+                ));
+            }
+            if meta.len() == 0 {
+                return Err(format!(
+                    "Gallery entry {} is empty (0 bytes)",
+                    path.display()
+                ));
+            }
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -2255,17 +2924,24 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn read_build_version(version_h: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(version_h)
+    let text = crate::read_regular_to_string_nofollow(version_h)
         .map_err(|e| format!("Failed reading {}: {e}", version_h.display()))?;
     for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("#define UCC_VERSION_FULL") {
+        if let Some(rest) = line
+            .trim()
+            .strip_prefix("#define UCC_VERSION_FULL")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
             let trimmed = rest.trim().trim_matches('"');
             if !trimmed.is_empty() {
                 return Ok(trimmed.to_string());
             }
         }
     }
-    Ok(text.trim().to_string())
+    Err(format!(
+        "Missing #define UCC_VERSION_FULL in {}",
+        version_h.display()
+    ))
 }
 
 pub fn capture_gallery(
@@ -2279,9 +2955,32 @@ pub fn capture_gallery(
             args.build_dir.display()
         )
     })?;
-    fs::create_dir_all(&args.output_dir)
+    // Normalize trailing path separators so POSIX `lstat` never follows a symlinked output_dir
+    // when invoked with a trailing slash (e.g. `.../out/`).
+    let normalized_output_dir: PathBuf = args.output_dir.components().collect();
+    if let Ok(meta) = fs::symlink_metadata(&normalized_output_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Gallery output dir {} must be a real directory (not a symlink or file)",
+                args.output_dir.display()
+            ));
+        }
+    }
+    fs::create_dir_all(&normalized_output_dir)
         .map_err(|e| format!("Failed creating {}: {e}", args.output_dir.display()))?;
-    let output = fs::canonicalize(&args.output_dir)
+    let out_meta = fs::symlink_metadata(&normalized_output_dir).map_err(|e| {
+        format!(
+            "Failed inspecting output dir {}: {e}",
+            args.output_dir.display()
+        )
+    })?;
+    if out_meta.file_type().is_symlink() || !out_meta.is_dir() {
+        return Err(format!(
+            "Gallery output dir {} must be a real directory (not a symlink)",
+            args.output_dir.display()
+        ));
+    }
+    let output = fs::canonicalize(&normalized_output_dir)
         .map_err(|e| format!("Failed resolving output dir: {e}"))?;
 
     let build_version = read_build_version(&build.join("include/version.h"))?;
@@ -2294,8 +2993,47 @@ pub fn capture_gallery(
     let mut image_hashes = Map::new();
     for theme in ["light", "dark"] {
         let folder = output.join(theme);
+        if let Ok(meta) = fs::symlink_metadata(&folder) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Gallery theme dir {} must be a real directory (not a symlink or file)",
+                    folder.display()
+                ));
+            }
+        }
         fs::create_dir_all(&folder)
             .map_err(|e| format!("Failed creating theme dir {}: {e}", folder.display()))?;
+        let folder_meta = fs::symlink_metadata(&folder)
+            .map_err(|e| format!("Failed inspecting theme dir {}: {e}", folder.display()))?;
+        if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+            return Err(format!(
+                "Gallery theme dir {} must be a real directory (not a symlink)",
+                folder.display()
+            ));
+        }
+        for entry in fs::read_dir(&folder)
+            .map_err(|e| format!("Failed reading theme dir {}: {e}", folder.display()))?
+        {
+            let entry = entry.map_err(|e| format!("Theme dir entry error: {e}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("png") {
+                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                    format!(
+                        "Failed inspecting stale gallery file {}: {e}",
+                        path.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "Refusing to remove symlinked or non-regular gallery entry: {}",
+                        path.display()
+                    ));
+                }
+                fs::remove_file(&path).map_err(|e| {
+                    format!("Failed removing stale gallery file {}: {e}", path.display())
+                })?;
+            }
+        }
         let folder_str = folder.display().to_string();
         run_checked(
             runner,
@@ -2303,6 +3041,7 @@ pub fn capture_gallery(
             &[
                 "--",
                 "bash",
+                "--",
                 &audit_script,
                 &audit_bin,
                 "renderReleaseGallery",
@@ -2917,6 +3656,447 @@ mod tests {
                     "ucc-session-agent.service".to_string(),
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn parse_cmake_version_scoped_to_project_and_sanitizes_prerelease() {
+        let cmake = concat!(
+            "find_package(Qt6\n  VERSION 9.9.9\n)\n",
+            "project( ucc\n  VERSION 1.2.0\n  LANGUAGES CXX\n)\n",
+            "set( UCC_PRERELEASE_EXTRA \"ignored\" )\n",
+            "set( UCC_PRERELEASE \"rc.1\" )\n",
+        );
+        assert_eq!(parse_cmake_version(cmake).unwrap(), "1.2.0rc1");
+
+        let stable = "project(ucc VERSION 1.2.0 LANGUAGES CXX)\nset( UCC_PRERELEASE \"\" )\n";
+        assert_eq!(parse_cmake_version(stable).unwrap(), "1.2.0");
+
+        let missing = "find_package(Qt6\n  VERSION 6.7.0\n)\nproject(ucc LANGUAGES CXX)\n";
+        assert!(parse_cmake_version(missing).is_err());
+
+        let with_desc_parens_and_unquoted = concat!(
+            "project(ucc\n",
+            "  DESCRIPTION \"Uniwill Control Center (UCC)\"\n",
+            "  VERSION\n",
+            "    1.2.0\n",
+            "  LANGUAGES CXX\n",
+            ")\n",
+            "set(UCC_PRERELEASE rc-1)\n",
+        );
+        assert_eq!(
+            parse_cmake_version(with_desc_parens_and_unquoted).unwrap(),
+            "1.2.0rc1"
+        );
+    }
+
+    #[test]
+    fn parse_junit_xml_skips_cdata_comments_and_quoted_gt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("junit.xml");
+        fs::write(
+            &xml_path,
+            concat!(
+                "<testsuite>",
+                "<!-- <testcase name=\"commented_out\"><failure/></testcase> -->",
+                "<testcase name=\"a > b\" />",
+                "<testcase name=\"cdata_ok\"><system-out><![CDATA[<failure/> </testcase>]]></system-out></testcase>",
+                "<testcase name=\"comment_ok\"><!-- <error/> --></testcase>",
+                "<testcase name=\"real_fail\"><failure message=\"x > y\"/></testcase>",
+                "</testsuite>",
+            ),
+        )
+        .unwrap();
+        let summary = parse_junit_xml(&xml_path).unwrap();
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.failed_names, vec!["real_fail"]);
+    }
+
+    #[test]
+    fn extract_xml_attr_skips_quoted_values_and_handles_spaces_around_equals() {
+        let tag = r#"<testcase classname="suite name='test_gui_audit'" name="test_critical">"#;
+        assert_eq!(
+            extract_xml_attr(tag, "name").as_deref(),
+            Some("test_critical")
+        );
+        assert_eq!(
+            extract_xml_attr(tag, "classname").as_deref(),
+            Some("suite name='test_gui_audit'")
+        );
+
+        let spaced =
+            r#"<testcase classname = "suite name='test_gui_audit'" name = 'test_critical' />"#;
+        assert_eq!(
+            extract_xml_attr(spaced, "name").as_deref(),
+            Some("test_critical")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_transition_quiesce_and_activate_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("old-tcc");
+        let outside = tmp.path().join("outside");
+        let prefs = tmp.path().join("prefs.json");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(&prefs, "{}").unwrap();
+
+        // 1. Dangling symlink at desktop file path must be rejected by quiesce()
+        let home_dangling = tmp.path().join("home-dangling");
+        let autostart_dangling = home_dangling.join(".config/autostart");
+        fs::create_dir_all(&autostart_dangling).unwrap();
+        symlink(
+            outside.join("nonexistent.desktop"),
+            autostart_dangling.join("control-center.desktop"),
+        )
+        .unwrap();
+        let runner = MockRunner::default();
+        let transition_dangling =
+            DesktopTransition::new(&tmp.path().join("state-dangling"), &home_dangling, &runner);
+        let err = transition_dangling.quiesce(&source).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for dangling symlink in quiesce, got: {err}"
+        );
+
+        // 2. Symlinked parent directory under home must be rejected by quiesce()
+        let home_dirlink = tmp.path().join("home-dirlink");
+        fs::create_dir_all(home_dirlink.join(".config")).unwrap();
+        symlink(&outside, home_dirlink.join(".config/autostart")).unwrap();
+        let transition_dirlink =
+            DesktopTransition::new(&tmp.path().join("state-dirlink"), &home_dirlink, &runner);
+        let err = transition_dirlink.quiesce(&source).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for parent dir in quiesce, got: {err}"
+        );
+
+        // 3. Symlink introduced before activate() must be rejected without writing outside home
+        let home_act = tmp.path().join("home-act");
+        fs::create_dir_all(&home_act).unwrap();
+        let mut transition_act =
+            DesktopTransition::new(&tmp.path().join("state-act"), &home_act, &runner)
+                .without_user_unit_dir();
+        transition_act.poll_interval = Duration::ZERO;
+        transition_act.quiesce(&source).unwrap();
+
+        fs::create_dir_all(home_act.join(".config")).unwrap();
+        symlink(&outside, home_act.join(".config/autostart")).unwrap();
+        let err = transition_act.activate(&prefs).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection in activate, got: {err}"
+        );
+        assert!(!outside.join("control-center.desktop").exists());
+    }
+
+    #[test]
+    fn from_backup_enforces_deployments_containment_and_rollback_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sysroot");
+        let deployments = root.join("var/lib/ucc/deployments");
+        let valid_backup = deployments.join("20261206-1");
+        let outside_backup = tmp.path().join("outside-backup");
+        fs::create_dir_all(&valid_backup).unwrap();
+        fs::create_dir_all(&outside_backup).unwrap();
+
+        let state = DeploymentState {
+            phase: "installed".to_string(),
+            package: "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst".to_string(),
+            manifest: json!({}),
+            package_installed: true,
+            package_install_started: true,
+            services_touched: false,
+            units: BTreeMap::new(),
+        };
+        let state_json = serde_json::to_string_pretty(&state).unwrap();
+        fs::write(valid_backup.join("state.json"), &state_json).unwrap();
+        fs::write(outside_backup.join("state.json"), &state_json).unwrap();
+        fs::write(deployments.join("state.json"), &state_json).unwrap();
+
+        let runner = MockRunner::default();
+        let err_outside = DeploymentManager::from_backup(&outside_backup, &root, &runner)
+            .err()
+            .expect("outside backup must be rejected");
+        assert!(
+            err_outside.contains("Refusing backup outside"),
+            "unexpected error: {err_outside}"
+        );
+        assert!(DeploymentManager::from_backup(&deployments, &root, &runner).is_err());
+
+        let mut mgr = DeploymentManager::from_backup(&valid_backup, &root, &runner)
+            .expect("backup strictly inside deployments dir must succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_dir = tmp.path().join("secret");
+            fs::create_dir_all(&secret_dir).unwrap();
+            fs::write(secret_dir.join("leak"), b"sensitive").unwrap();
+            fs::create_dir_all(valid_backup.join("etc")).unwrap();
+            symlink(&secret_dir, valid_backup.join("etc/ucc")).unwrap();
+
+            let err_sym = mgr
+                .rollback()
+                .expect_err("rollback must reject symlinked backup/etc/ucc");
+            assert!(
+                err_sym.contains("symlink"),
+                "expected symlink rejection in rollback, got: {err_sym}"
+            );
+            assert!(!root.join("etc/ucc/leak").exists());
+        }
+        #[cfg(not(unix))]
+        let _ = &mut mgr;
+    }
+
+    #[test]
+    fn from_backup_rejects_nested_subdirectory_inside_backup_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sysroot");
+        let deployments = root.join("var/lib/ucc/deployments");
+        let valid_backup = deployments.join("20261206-1");
+        let nested_backup = valid_backup.join("inputs/nested");
+        fs::create_dir_all(&nested_backup).unwrap();
+
+        let state = DeploymentState {
+            phase: "installed".to_string(),
+            package: "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst".to_string(),
+            manifest: json!({}),
+            package_installed: true,
+            package_install_started: true,
+            services_touched: false,
+            units: BTreeMap::new(),
+        };
+        let state_json = serde_json::to_string_pretty(&state).unwrap();
+        fs::write(valid_backup.join("state.json"), &state_json).unwrap();
+        fs::write(nested_backup.join("state.json"), &state_json).unwrap();
+
+        let runner = MockRunner::default();
+        let err_nested = DeploymentManager::from_backup(&nested_backup, &root, &runner)
+            .err()
+            .expect("nested subdirectory inside backup dir must be rejected");
+        assert!(
+            err_nested.contains("Refusing backup outside"),
+            "unexpected error for nested backup subdir: {err_nested}"
+        );
+    }
+
+    #[test]
+    fn parse_pkgbuild_epoch_strips_comments_quotes_and_rejects_invalid() {
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nepoch=2 # comment\n").unwrap(),
+            "2"
+        );
+        assert_eq!(parse_pkgbuild_epoch("epoch=\"3\" # quoted\n").unwrap(), "3");
+        assert_eq!(parse_pkgbuild_epoch("epoch='0'\n").unwrap(), "0");
+        assert_eq!(parse_pkgbuild_epoch("epoch=00\n").unwrap(), "0");
+        assert_eq!(parse_pkgbuild_epoch("epoch=\"007\"\n").unwrap(), "7");
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nepoch=2\nbuild() {\n  epoch=0\n\tepoch=9\n}\n")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nbuild() {\n  epoch=5\n}\n").unwrap(),
+            "0"
+        );
+        assert_eq!(parse_pkgbuild_epoch("pkgname=ucc\n").unwrap(), "0");
+        assert!(parse_pkgbuild_epoch("epoch=-1\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=abc\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=\"1\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=\"\"\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_creates_deployments_root_with_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FirstInstallRunner;
+        impl CommandRunner for FirstInstallRunner {
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                _envs: &[(&str, &str)],
+            ) -> Result<CmdOutput, String> {
+                if program == "pacman" && args.first().map(String::as_str) == Some("-Q") {
+                    return Ok(CmdOutput {
+                        status: 1,
+                        stdout: String::new(),
+                        stderr: "error: package 'ucc-rusted' was not found".to_string(),
+                    });
+                }
+                Ok(CmdOutput::ok("inactive\n"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(&sysroot).unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let pkg_name = "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst";
+        let pkg_bytes = b"dummy-pkg";
+        let caps_bytes = b"{}";
+        fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(bundle.join("capabilities.json"), caps_bytes).unwrap();
+        fs::write(
+            bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": crate::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": crate::sha256_hex(caps_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let deployments_root = sysroot.join("var/lib/ucc/deployments");
+        assert!(!deployments_root.exists());
+
+        let runner = FirstInstallRunner;
+        let mut mgr = DeploymentManager::new(&bundle, &sysroot, &runner);
+        // `install()` creates `deployments_root` (0o700) and `backup` (0o700) before invoking
+        // package install steps; even if later post-install checks fail under the minimal runner,
+        // `deployments_root` must already exist with strict 0o700 permissions.
+        let _ = mgr.install();
+
+        let meta = fs::symlink_metadata(&deployments_root)
+            .expect("deployments_root must be created by install()");
+        assert!(meta.is_dir());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "deployments_root must have mode 0o700"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_rejects_symlinked_destination_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("top.txt"), b"top").unwrap();
+        fs::write(src.join("sub/nested.txt"), b"nested").unwrap();
+
+        // Top-level symlinked destination directory.
+        let target_top = tmp.path().join("target_top");
+        fs::create_dir_all(&target_top).unwrap();
+        let dst_symlink = tmp.path().join("dst_symlink");
+        symlink(&target_top, &dst_symlink).unwrap();
+
+        let err = copy_dir_recursive(&src, &dst_symlink)
+            .expect_err("symlinked destination directory must be rejected");
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection error, got: {err}"
+        );
+        assert!(!target_top.join("top.txt").exists());
+
+        // Nested symlinked destination subdirectory.
+        let target_nested = tmp.path().join("target_nested");
+        fs::create_dir_all(&target_nested).unwrap();
+        let dst_real = tmp.path().join("dst_real");
+        fs::create_dir_all(&dst_real).unwrap();
+        symlink(&target_nested, dst_real.join("sub")).unwrap();
+
+        let err_nested = copy_dir_recursive(&src, &dst_real)
+            .expect_err("nested symlinked destination directory must be rejected");
+        assert!(
+            err_nested.contains("symlink"),
+            "expected nested symlink rejection error, got: {err_nested}"
+        );
+        assert!(!target_nested.join("nested.txt").exists());
+    }
+
+    #[test]
+    fn verify_gallery_output_rejects_non_regular_png_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theme_dir = tmp.path().join("dark");
+        fs::create_dir_all(&theme_dir).unwrap();
+        for page in GALLERY_PAGES {
+            fs::write(theme_dir.join(format!("{page}.png")), b"png").unwrap();
+        }
+        assert_eq!(
+            verify_gallery_output(&theme_dir).unwrap().len(),
+            GALLERY_PAGES.len()
+        );
+
+        // Replace one PNG with a 0-byte regular file.
+        let first_png = theme_dir.join(format!("{}.png", GALLERY_PAGES[0]));
+        fs::write(&first_png, b"").unwrap();
+        let empty_err =
+            verify_gallery_output(&theme_dir).expect_err("0-byte *.png must be rejected");
+        assert!(
+            empty_err.contains("0 bytes"),
+            "unexpected error for 0-byte png entry: {empty_err}"
+        );
+
+        // Replace one PNG with a directory named `<page>.png`.
+        fs::remove_file(&first_png).unwrap();
+        fs::create_dir(&first_png).unwrap();
+        let dir_err =
+            verify_gallery_output(&theme_dir).expect_err("directory named *.png must be rejected");
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected error for directory entry: {dir_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_dir(&first_png).unwrap();
+            let outside = tmp.path().join("outside.png");
+            fs::write(&outside, b"png").unwrap();
+            symlink(&outside, &first_png).unwrap();
+            let symlink_err =
+                verify_gallery_output(&theme_dir).expect_err("symlinked *.png must be rejected");
+            assert!(
+                symlink_err.contains("regular file"),
+                "unexpected error for symlink entry: {symlink_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_trusted_root_dir_meta_rejects_nonzero_uid_and_write_bits() {
+        let p = Path::new("/var/lib/ucc/deployments");
+        assert!(check_trusted_root_dir_meta(p, 0, 0o700).is_ok());
+        assert!(check_trusted_root_dir_meta(p, 0, 0o755).is_ok());
+        assert!(check_trusted_root_dir_meta(p, 0, 0o040755).is_ok());
+
+        let uid_err =
+            check_trusted_root_dir_meta(p, 1000, 0o700).expect_err("non-zero UID must be rejected");
+        assert!(uid_err.contains("uid=1000"), "unexpected error: {uid_err}");
+
+        let group_write_err = check_trusted_root_dir_meta(p, 0, 0o720)
+            .expect_err("group-writable mode (0o020) must be rejected");
+        assert!(
+            group_write_err.contains("mode=0720"),
+            "unexpected error: {group_write_err}"
+        );
+
+        let other_write_err = check_trusted_root_dir_meta(p, 0, 0o702)
+            .expect_err("world-writable mode (0o002) must be rejected");
+        assert!(
+            other_write_err.contains("mode=0702"),
+            "unexpected error: {other_write_err}"
+        );
+
+        let both_write_err = check_trusted_root_dir_meta(p, 0, 0o777)
+            .expect_err("0o022 write bits must be rejected");
+        assert!(
+            both_write_err.contains("mode=0777"),
+            "unexpected error: {both_write_err}"
         );
     }
 }

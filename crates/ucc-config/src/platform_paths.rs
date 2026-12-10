@@ -36,19 +36,41 @@ pub struct PlatformPaths {
     pub sleep_state_file: PathBuf,
 }
 
+fn is_absolute_windows_path(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        if let Some(dev) = rest
+            .strip_prefix(r"?\")
+            .or_else(|| rest.strip_prefix(r".\"))
+        {
+            return !dev.is_empty();
+        }
+        let mut parts = rest.split(['\\', '/']);
+        return parts.next().is_some_and(|h| !h.is_empty())
+            && parts.next().is_some_and(|sh| !sh.is_empty());
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// Resolves platform paths using injected environment lookup (for deterministic testing on any OS).
 pub fn resolve_platform_paths<F>(platform: PathPlatform, get_env: F) -> PlatformPaths
 where
     F: Fn(&str) -> Option<String>,
 {
-    let non_empty = |key: &str| get_env(key).filter(|v| !v.trim().is_empty());
-
     match platform {
         PathPlatform::Unix => {
+            let abs_env = |key: &str| {
+                get_env(key)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| v.starts_with('/'))
+            };
             let system_config_dir = PathBuf::from("/etc/ucc");
-            let user_config_dir = non_empty("XDG_CONFIG_HOME")
+            let user_config_dir = abs_env("XDG_CONFIG_HOME")
                 .map(|p| PathBuf::from(p).join("ucc"))
-                .or_else(|| non_empty("HOME").map(|h| Path::new(&h).join(".config").join("ucc")))
+                .or_else(|| abs_env("HOME").map(|h| Path::new(&h).join(".config").join("ucc")))
                 .unwrap_or_else(|| PathBuf::from("/var/lib/ucc/user-config"));
             let runtime_dir = PathBuf::from("/run/ucc");
             PlatformPaths {
@@ -60,10 +82,18 @@ where
             }
         }
         PathPlatform::Windows => {
+            let abs_win_env = |key: &str| {
+                get_env(key)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| is_absolute_windows_path(v))
+            };
             let program_data =
-                non_empty("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".to_string());
-            let app_data = non_empty("APPDATA")
-                .or_else(|| non_empty("USERPROFILE").map(|p| format!(r"{p}\AppData\Roaming")))
+                abs_win_env("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".to_string());
+            let app_data = abs_win_env("APPDATA")
+                .or_else(|| {
+                    abs_win_env("USERPROFILE")
+                        .map(|p| format!(r"{}\AppData\Roaming", p.trim_end_matches(['\\', '/'])))
+                })
                 .unwrap_or_else(|| program_data.clone());
             let system_config_dir = Path::new(&program_data).join("ucc-rusted");
             let runtime_dir = system_config_dir.join("run");
@@ -78,7 +108,12 @@ where
     }
 }
 
-/// Returns the default system settings file path on the current host OS.
+/// Returns the default system settings file path on the current host OS
+/// (`/etc/ucc/settings.json` on Unix, `%ProgramData%\ucc-rusted\settings.json` on Windows).
+///
+/// On Unix, [`crate::ConfigManager`] and [`crate::system_config_path`] also recognize the
+/// legacy extensionless `/etc/ucc/settings` path first when present on disk and synchronize
+/// read/write fallback with this `.json` path.
 pub fn default_system_settings_path() -> PathBuf {
     resolve_platform_paths(PathPlatform::host(), |k| env::var(k).ok()).system_settings_file
 }
@@ -132,5 +167,28 @@ mod tests {
             .sleep_state_file
             .to_string_lossy()
             .contains("sleep-state.json"));
+    }
+
+    #[test]
+    fn unix_ignores_relative_and_windows_style_env_paths() {
+        let fallback_home = resolve_platform_paths(PathPlatform::Unix, |k| match k {
+            "XDG_CONFIG_HOME" => Some("relative/xdg".to_string()),
+            "HOME" => Some("  /home/alice  ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_home.user_config_dir,
+            PathBuf::from("/home/alice/.config/ucc")
+        );
+
+        let fallback_default = resolve_platform_paths(PathPlatform::Unix, |k| match k {
+            "XDG_CONFIG_HOME" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "HOME" => Some("relative/home".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_default.user_config_dir,
+            PathBuf::from("/var/lib/ucc/user-config")
+        );
     }
 }

@@ -8,6 +8,7 @@
 #include "FluentTheme.hpp"
 #include "version.h"
 #include <QDialog>
+#include <QPointer>
 #include <QDialogButtonBox>
 #include <QDesktopServices>
 #include <QFile>
@@ -59,16 +60,20 @@ void entry(QVBoxLayout *layout, const QString &name, const QString &description,
 void showDocument(QWidget *parent, const QString &title, const QString &path, bool markdown) {
   QFile file(path);
   if (!file.open(QIODevice::ReadOnly)) return;
-  QDialog dialog(parent);dialog.setObjectName("aboutLicenseDialog");dialog.setWindowTitle(title);dialog.resize(760,580);
-  auto *layout = new QVBoxLayout(&dialog);layout->setContentsMargins(20,20,20,20);layout->setSpacing(16);
+  QPointer<QDialog> dialog = new QDialog(parent);
+  dialog->setObjectName("aboutLicenseDialog");
+  dialog->setWindowTitle(title);
+  dialog->resize(760,580);
+  auto *layout = new QVBoxLayout(dialog);layout->setContentsMargins(20,20,20,20);layout->setSpacing(16);
   layout->addWidget(text(title,"sectionTitle"));
   auto *browser = new QTextBrowser;browser->setObjectName("aboutLicenseText");browser->setOpenExternalLinks(true);
   const QString document = QString::fromUtf8(file.readAll());
   if (markdown) browser->setMarkdown(document);else browser->setPlainText(document);
   layout->addWidget(browser,1);
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-  QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
-  dialog.exec();
+  QObject::connect(buttons,&QDialogButtonBox::rejected,dialog,&QDialog::reject);layout->addWidget(buttons);
+  dialog->exec();
+  if (dialog) delete dialog;
 }
 }
 QWidget *createAboutPage(QWidget *parent) {
@@ -88,7 +93,7 @@ QWidget *createAboutPage(QWidget *parent) {
   const char *names[] = {"aboutVersion","aboutCommit","aboutQtVersion","aboutArchitecture"};
   for (int i=0;i<4;++i) {
     auto *column = new QVBoxLayout;column->setSpacing(5);column->addWidget(text(labels[i],"muted"));
-    auto *value = text(values[i],"detailValue");value->setObjectName(names[i]);value->setProperty("aboutMetadata",true);column->addWidget(value);metadata->addLayout(column,1);
+    auto *value = text(values[i],names[i]);value->setProperty("aboutMetadata",true);column->addWidget(value);metadata->addLayout(column,1);
   }
   hero->addLayout(metadata);
   auto *actions = new QHBoxLayout;actions->setSpacing(8);
@@ -107,15 +112,16 @@ QWidget *createAboutPage(QWidget *parent) {
   entry(credits,"UCC Revorked","Qt/C++ interface, profiles, monitoring, cooling and Mechrevo integration by noteMASTER11.","GPL-3.0-or-later","https://github.com/noteMASTER11/UCC-Revorked");
   entry(credits,"Uniwill Control Center","Original UCC project by nanomatters; the foundation of this fork.","GPL-3.0-or-later","https://github.com/nanomatters/ucc");
   auto *divider = new QFrame;divider->setFrameShape(QFrame::HLine);credits->addWidget(divider);
-  entry(credits,"TUXEDO Control Center","TUXEDO IO hardware access layer. © 2019–2022 TUXEDO Computers GmbH.","GPL-3.0-or-later","https://github.com/tuxedocomputers/tuxedo-control-center");
-  entry(credits,"tuxedo-drivers","Separately installed kernel drivers used for hardware control.","GPL-2.0-or-later","https://github.com/tuxedocomputers/tuxedo-drivers");
+  entry(credits,"uwcc-rs (uwcc-dkms)","Native Rust-for-Linux kernel driver (/dev/uwcc) for Uniwill EC/WMI/hwmon and dead-man safety.","GPL-2.0-only","https://github.com/Frixlt/UCC");
+  entry(credits,"TUXEDO Control Center","Legacy TUXEDO IO UAPI header (tuxedo_io_ioctl.h). © 2019–2022 TUXEDO Computers GmbH.","GPL-3.0-or-later","https://github.com/tuxedocomputers/tuxedo-control-center");
+  entry(credits,"tuxedo-drivers","Optional separately installed legacy kernel drivers for hardware control.","GPL-2.0-or-later","https://github.com/tuxedocomputers/tuxedo-drivers");
 
   layout->addWidget(text("Architecture & open-source components","cardTitle"));
   auto *dependencies = card(layout);auto *components = qobject_cast<QVBoxLayout*>(dependencies->layout());
   entry(components,"Rust / Tokio / zbus","System daemon (uccd), D-Bus IPC, CLI, tray applet, and Wayland session agent.","MIT / Apache-2.0","https://www.rust-lang.org/");
-  entry(components,"BlueZ & btleplug","Bluetooth Low Energy water cooler control managed directly inside uccd.","GPL-2.0+ / MIT / Apache-2.0","https://github.com/bluez/bluez");
+  entry(components,"BlueZ (via zbus)","Bluetooth Low Energy water cooler control via system BlueZ D-Bus inside uccd.","GPL-2.0+ / LGPL-2.1+","https://github.com/bluez/bluez");
   entry(components,"Qt 6 & Qt Charts","Desktop interface (ucc-gui), live telemetry charts, and curve editors.","LGPL-3.0 / GPL-3.0","https://doc.qt.io/qt-6/qtcharts-index.html#licenses");
-  entry(components,"systemd / libudev","System service lifecycle, lid/sleep inhibition, and device discovery.","libudev: LGPL-2.1+","https://github.com/systemd/systemd");
+  entry(components,"systemd / udev","System service lifecycle, lid/sleep inhibition, and udev device rules.","LGPL-2.1-or-later","https://github.com/systemd/systemd");
   entry(components,"Polkit","Authorization between desktop clients and uccd.","LGPL-2.0-or-later","https://gitlab.freedesktop.org/polkit/polkit");
 #ifdef UCC_HAS_X11_BLUR
   entry(components,"XCB","X11 window integration and compositor blur request.","MIT / X11","https://xcb.freedesktop.org/");
@@ -137,7 +143,7 @@ QWidget *createAboutPage(QWidget *parent) {
   QObject::connect(saveLogs,&QCheckBox::toggled,diagnostics,[saveLogs,loggingStatus](bool enabled) {
     if(!AppLogging::setEnabled(enabled)) {
       const QSignalBlocker blocker(saveLogs);saveLogs->setChecked(AppLogging::isEnabled());
-      loggingStatus->setText("Could not enable logging: "+AppLogging::lastError());return;
+      loggingStatus->setText((enabled ? "Could not enable logging: " : "Could not disable logging: ")+AppLogging::lastError());return;
     }
     loggingStatus->setText(enabled ? "Logging enabled. Reproduce the issue and share the newest log file." : "Logging disabled. Existing files remain in the logs folder.");
   });

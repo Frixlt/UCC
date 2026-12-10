@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
-    verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
-    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
-    GALLERY_PAGES,
+    verify_gallery_output, verify_junit_report, CaptureGalleryArgs, CmdOutput, CommandRunner,
+    DeploymentManager, DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS,
+    DESKTOP_STOP_UNITS, GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
 };
 use xtask::sha256_hex;
 
@@ -232,6 +232,29 @@ fn cli_import_offline_creates_private_bundle_without_python() {
     )
     .unwrap();
     assert_eq!(prefs, json!({ "theme": "auto", "startMinimized": false }));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "import-offline output directory must have mode 0o700"
+        );
+        for name in [
+            "settings",
+            "report.json",
+            "pending.json",
+            "desktop-preferences.json",
+        ] {
+            let path = out_dir.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name} must have mode 0o600"
+            );
+        }
+    }
 }
 
 #[test]
@@ -293,6 +316,14 @@ fn prepare_deployment_stages_package_and_validates_junit() {
     assert!(bundle_dir.join(pkg_name).is_file());
     assert!(bundle_dir.join("deployment.json").is_file());
     assert!(!bundle_dir.join("deploy-system.py").exists());
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("deployment.json")).unwrap())
+            .unwrap();
+    let expected_caps_sha = sha256_hex(&fs::read(bundle_dir.join("capabilities.json")).unwrap());
+    assert_eq!(
+        manifest["capabilitiesSha256"].as_str(),
+        Some(expected_caps_sha.as_str())
+    );
 
     // Failing test in JUnit XML blocks prepare-deployment unless explicitly allowed for audit only.
     let failing_xml = tmp.path().join("failing.xml");
@@ -315,6 +346,18 @@ fn prepare_deployment_stages_package_and_validates_junit() {
         ..args
     };
     assert!(prepare_deployment(&allowed_args, &repo_root, &runner, true).is_ok());
+
+    let mixed_failing_xml = tmp.path().join("mixed-failing.xml");
+    fs::write(
+        &mixed_failing_xml,
+        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_power_policy\"><failure message=\"policy boom\"/></testcase></testsuite>",
+    )
+    .unwrap();
+    assert!(verify_junit_report(&mixed_failing_xml, true).is_err());
+
+    let empty_xml = tmp.path().join("empty.xml");
+    fs::write(&empty_xml, "<testsuite/>").unwrap();
+    assert!(verify_junit_report(&empty_xml, true).is_err());
 }
 
 #[test]
@@ -340,6 +383,7 @@ fn deployment_install_rollback_and_checksum_verification() {
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/config.json", "sha256": input_sha }]
         }))
         .unwrap(),
@@ -362,24 +406,24 @@ fn deployment_install_rollback_and_checksum_verification() {
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n")); // health is-active
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut mgr = DeploymentManager::new(&bundle, &root, &runner);
@@ -397,11 +441,52 @@ fn deployment_install_rollback_and_checksum_verification() {
         );
     }
 
-    // Now test explicit rollback from backup directory.
+    // Now test explicit rollback from backup directory, including /etc/ucc retirement.
+    fs::create_dir_all(root.join("etc/ucc")).unwrap();
+    fs::write(root.join("etc/ucc/settings"), b"new-ucc-settings").unwrap();
     let rb_runner = RecordingRunner::default();
     let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
     rb_mgr.rollback().unwrap();
     assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
+    assert!(
+        !root.join("etc/ucc").exists(),
+        "rollback must retire /etc/ucc when no previous /etc/ucc existed"
+    );
+    assert_eq!(
+        fs::read(backup.join("retired-ucc-settings/settings")).unwrap(),
+        b"new-ucc-settings"
+    );
+    let rb_calls = rb_runner.calls();
+    let has_rb_call = |prog: &str, expected_args: &[&str]| {
+        rb_calls.iter().any(|(p, a, _)| {
+            p == prog
+                && a.len() == expected_args.len()
+                && a.iter().zip(expected_args).all(|(x, y)| x == y)
+        })
+    };
+    assert!(has_rb_call("systemctl", &["stop", "uccd-sleep.service"]));
+    assert!(has_rb_call("systemctl", &["stop", "uccd.service"]));
+    assert!(has_rb_call(
+        "systemctl",
+        &["disable", NEW_UNITS[0], NEW_UNITS[1]]
+    ));
+    assert!(has_rb_call("pacman", &["-R", "--noconfirm", PACKAGE_NAME]));
+    assert!(has_rb_call(
+        "systemctl",
+        &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"]
+    ));
+    assert!(has_rb_call("systemctl", &["daemon-reload"]));
+    assert!(has_rb_call("systemctl", &["reload", "dbus.service"]));
+    for unit in OLD_UNITS {
+        assert!(
+            has_rb_call("systemctl", &["enable", unit]),
+            "rollback must re-enable {unit}: {rb_calls:?}"
+        );
+        assert!(
+            has_rb_call("systemctl", &["start", unit]),
+            "rollback must restart {unit}: {rb_calls:?}"
+        );
+    }
     // Re-running rollback on already rolled-back deployment fails cleanly.
     assert!(DeploymentManager::from_backup(&backup, &root, &rb_runner).is_err());
 
@@ -423,7 +508,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     fail_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Custom"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     fail_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     fail_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
@@ -432,7 +517,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     fail_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
 
     let auto_rb_root = tmp.path().join("sysroot-auto-rb");
@@ -516,11 +601,13 @@ fn deployment_install_rollback_and_checksum_verification() {
         b"corrupted-pkg",
     )
     .unwrap();
+    fs::write(bad_pkg_bundle.join("capabilities.json"), b"{}").unwrap();
     fs::write(
         bad_pkg_bundle.join("deployment.json"),
         serde_json::to_string(&serde_json::json!({
             "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
             "packageSha256": "0".repeat(64),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [],
         }))
         .unwrap(),
@@ -544,6 +631,44 @@ fn deployment_install_rollback_and_checksum_verification() {
         .iter()
         .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
     assert!(!bad_pkg_calls.iter().any(|(c, _, _)| c == "systemctl"));
+
+    // 6) Tampered capabilities.json fails both verify_bundle() and install() cleanly.
+    let bad_caps_bundle = tmp.path().join("bundle-bad-caps");
+    fs::create_dir_all(&bad_caps_bundle).unwrap();
+    fs::write(bad_caps_bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(
+        bad_caps_bundle.join("capabilities.json"),
+        br#"{"tampered":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        bad_caps_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": pkg_name,
+            "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_caps_root = tmp.path().join("sysroot-bad-caps");
+    fs::create_dir_all(&bad_caps_root).unwrap();
+    let bad_caps_runner = RecordingRunner::default();
+    bad_caps_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut bad_caps_mgr =
+        DeploymentManager::new(&bad_caps_bundle, &bad_caps_root, &bad_caps_runner);
+    assert!(bad_caps_mgr
+        .verify_bundle()
+        .unwrap_err()
+        .contains("capabilities.json checksum mismatch"));
+    let err = bad_caps_mgr.install().unwrap_err();
+    assert!(
+        err.contains("capabilities.json checksum mismatch"),
+        "got {err}"
+    );
+    assert!(bad_caps_mgr.state.is_none());
+    assert!(bad_caps_mgr.backup.is_none());
 }
 
 #[test]
@@ -584,6 +709,8 @@ fn desktop_transition_quiesce_activate_and_restore_follows_adr01() {
     let mut transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     transition.poll_interval = std::time::Duration::ZERO;
 
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("launch.sh"), "#!/bin/sh\nexit 0\n").unwrap();
     let quiesced = transition.quiesce(&source).unwrap();
     assert_eq!(quiesced.old_units, vec!["tuxedo-power-tray.service"]);
 
@@ -686,6 +813,63 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
     // Remove one page and ensure verify_gallery_output rejects incomplete captures.
     fs::remove_file(output_dir.join("light/overview.png")).unwrap();
     assert!(verify_gallery_output(&output_dir.join("light")).is_err());
+
+    // Verify GALLERY_PAGES stays in exact sync with tests/test_gui_audit/preview_and_gallery.cpp.
+    let cpp_path = repo_root.join("tests/test_gui_audit/preview_and_gallery.cpp");
+    let cpp = fs::read_to_string(&cpp_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cpp_path.display()));
+    let fn_start = cpp
+        .find("void GuiAudit::renderReleaseGallery()")
+        .expect("renderReleaseGallery() not found in preview_and_gallery.cpp");
+    let after_start = &cpp[fn_start..];
+    let fn_end = after_start[1..]
+        .find("\nvoid GuiAudit::")
+        .map(|rel| rel + 1)
+        .unwrap_or(after_start.len());
+    let body = &after_start[..fn_end];
+
+    let mut cpp_pages = std::collections::BTreeSet::new();
+    let list_marker = "const QStringList names={";
+    let list_start = body
+        .find(list_marker)
+        .expect("const QStringList names={...} not found in renderReleaseGallery()");
+    let list_rest = &body[list_start + list_marker.len()..];
+    let list_end = list_rest
+        .find('}')
+        .expect("unterminated QStringList names={...} in renderReleaseGallery()");
+    let mut scan = &list_rest[..list_end];
+    while let Some(open) = scan.find('"') {
+        let after_open = &scan[open + 1..];
+        let close = after_open
+            .find('"')
+            .expect("unterminated string literal in QStringList names");
+        cpp_pages.insert(after_open[..close].to_string());
+        scan = &after_open[close + 1..];
+    }
+
+    let save_marker = "output+\"/";
+    let mut save_scan = body;
+    while let Some(pos) = save_scan.find(save_marker) {
+        let after = &save_scan[pos + save_marker.len()..];
+        if let Some(end_quote) = after.find('"') {
+            let literal = &after[..end_quote];
+            if let Some(stem) = literal.strip_suffix(".png") {
+                if !stem.is_empty() {
+                    cpp_pages.insert(stem.to_string());
+                }
+            }
+            save_scan = &after[end_quote + 1..];
+        } else {
+            break;
+        }
+    }
+
+    let rust_pages: std::collections::BTreeSet<String> =
+        GALLERY_PAGES.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        rust_pages, cpp_pages,
+        "GALLERY_PAGES in maintenance.rs must match renderReleaseGallery() in preview_and_gallery.cpp"
+    );
 }
 
 #[test]
@@ -727,13 +911,6 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).is_ok());
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).is_err());
 
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let _ = &repo_root;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("parser-check")
         .output()
@@ -745,7 +922,7 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid parser-check JSON");
-    assert_eq!(report["versions_matched"].as_u64(), Some(8));
+    assert_eq!(report["versions_matched"].as_u64(), Some(10));
     assert_eq!(report["json_files_checked"].as_u64(), Some(11));
     assert!(report["sbom_components"].as_u64().unwrap_or(0) > 0);
     assert_eq!(report["importer_self_test"].as_bool(), Some(true));
@@ -769,11 +946,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     let traversal_bundle = tmp.path().join("bundle-traversal");
     fs::create_dir_all(&traversal_bundle).unwrap();
     fs::write(traversal_bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(traversal_bundle.join("capabilities.json"), b"{}").unwrap();
     fs::write(
         traversal_bundle.join("deployment.json"),
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/../outside-secret.json", "sha256": outside_sha }]
         }))
         .unwrap(),
@@ -799,11 +978,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         let sym_bundle = tmp.path().join("bundle-symlink-file");
         fs::create_dir_all(&sym_bundle).unwrap();
         fs::write(sym_bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(sym_bundle.join("capabilities.json"), b"{}").unwrap();
         fs::write(
             sym_bundle.join("deployment.json"),
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": sha256_hex(pkg_bytes),
+                "capabilitiesSha256": sha256_hex(b"{}"),
                 "inputs": [{ "path": "/home/user/linked.json", "sha256": outside_sha }]
             }))
             .unwrap(),
@@ -824,11 +1005,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         let dir_sym_bundle = tmp.path().join("bundle-symlink-dir");
         fs::create_dir_all(&dir_sym_bundle).unwrap();
         fs::write(dir_sym_bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(dir_sym_bundle.join("capabilities.json"), b"{}").unwrap();
         fs::write(
             dir_sym_bundle.join("deployment.json"),
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": sha256_hex(pkg_bytes),
+                "capabilitiesSha256": sha256_hex(b"{}"),
                 "inputs": [{ "path": "/home/escape/cfg.json", "sha256": outside_sha }]
             }))
             .unwrap(),
@@ -857,6 +1040,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/valid.json", "sha256": valid_sha }]
         }))
         .unwrap(),
@@ -878,24 +1062,24 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     install_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     install_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     install_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     install_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut install_mgr = DeploymentManager::new(&bundle, &root, &install_runner);
@@ -984,6 +1168,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": xtask::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": xtask::sha256_hex(b"{}"),
                 "inputs": [],
             }))
             .unwrap(),
@@ -1094,11 +1279,18 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
         runtime_call.0,
         std::env::current_exe().unwrap().display().to_string()
     );
-    assert_eq!(runtime_call.1.len(), 3);
+    assert_eq!(runtime_call.1.len(), 4);
 
     let pkginfo = fs::read_to_string(args.output_dir.join("stage/.PKGINFO"))
         .expect("stage/.PKGINFO must be written");
+    assert!(pkginfo.contains("pkgver = 1:"));
+    assert!(pkginfo.contains("provides = uniwill-control-center=1:"));
+    assert!(pkginfo.contains("provides = frixit-control-center=1:"));
+    assert!(pkginfo.contains("conflict = uniwill-control-center-mechrevo"));
+    assert!(pkginfo.contains("conflict = frixit-control-center"));
+    assert!(pkginfo.contains("replaces = frixit-control-center"));
     assert!(pkginfo.contains("depend = qt6-charts"));
+    assert!(pkginfo.contains("depend = qt6-svg"));
     assert!(pkginfo.contains("depend = libxcb"));
     assert!(!pkginfo.contains("depend = qt6-connectivity"));
 }
@@ -1146,6 +1338,12 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
             .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", first_unit]),
         "failed restart must roll back with disable {first_unit}: {c1:?}"
     );
+    assert!(
+        !home
+            .join(".config/autostart/control-center.desktop")
+            .exists(),
+        "failed restart rollback must not leave ~/.config/autostart/control-center.desktop behind"
+    );
 
     let state_timeout = tmp.path().join("state-timeout");
     let r2 = RecordingRunner::default();
@@ -1182,6 +1380,12 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
             "poll timeout must disable {unit}: {c2:?}"
         );
     }
+    assert!(
+        !home
+            .join(".config/autostart/control-center.desktop")
+            .exists(),
+        "poll timeout rollback must not leave ~/.config/autostart/control-center.desktop behind"
+    );
 }
 
 #[test]
@@ -1205,6 +1409,7 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/config.json", "sha256": sha256_hex(b"{\"ok\":true}") }]
         }))
         .unwrap(),
@@ -1226,24 +1431,24 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut mgr = DeploymentManager::new(&bundle, &root, &runner);
@@ -1307,12 +1512,14 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     fs::create_dir_all(&bundle).unwrap();
     let pkg_path = bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst");
     fs::write(&pkg_path, b"pkg-bytes").unwrap();
+    fs::write(bundle.join("capabilities.json"), b"{}").unwrap();
     let pkg_sha = xtask::sha256_hex(b"pkg-bytes");
     fs::write(
         bundle.join("deployment.json"),
         serde_json::to_string_pretty(&json!({
             "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
             "packageSha256": pkg_sha,
+            "capabilitiesSha256": xtask::sha256_hex(b"{}"),
             "inputs": [{
                 "path": "/home/user/evil.fifo",
                 "sha256": "0".repeat(64),
@@ -1325,7 +1532,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let (tx, rx) = mpsc::channel();
     let bundle_clone = bundle.clone();
     let sysroot_clone = sysroot.clone();
-    std::thread::spawn(move || {
+    let verify_handle = std::thread::spawn(move || {
         let runner = RecordingRunner::default();
         let mgr = DeploymentManager::new(&bundle_clone, &sysroot_clone, &runner);
         let res = mgr.verify_bundle();
@@ -1334,8 +1541,9 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
 
     let err = rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
+        .expect("verify_bundle timed out instead of rejecting FIFO in preflight metadata check")
         .expect_err("FIFO input must be rejected");
+    verify_handle.join().unwrap();
     assert!(
         err.contains("non-regular"),
         "expected non-regular file rejection for FIFO, got: {err}"
@@ -1370,7 +1578,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let (tx2, rx2) = mpsc::channel();
     let state_dir_clone = state_dir.clone();
     let home_clone = home.clone();
-    std::thread::spawn(move || {
+    let restore_handle = std::thread::spawn(move || {
         let runner = RecordingRunner::default();
         let transition =
             DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
@@ -1381,8 +1589,331 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
         .recv_timeout(Duration::from_secs(2))
         .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)")
         .expect_err("FIFO in restore state must be rejected");
+    restore_handle.join().unwrap();
     assert!(
         restore_err.contains("non-regular"),
         "expected non-regular file rejection from restore(), got: {restore_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn release_compute_file_sha256_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("tarball.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_clone = fifo_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(xtask::release::compute_file_sha256(&fifo_clone));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("compute_file_sha256 blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO tarball path must be rejected");
+    handle.join().unwrap();
+    assert!(
+        err.contains("not a regular file"),
+        "expected non-regular file rejection for FIFO tarball, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_regular_file_nonblock_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("direct.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_clone = fifo_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(xtask::open_regular_file_nonblock(&fifo_clone));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open_regular_file_nonblock blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO must be rejected as non-regular file");
+    handle.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "expected non-regular file rejection from open_regular_file_nonblock, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("control-center.desktop"), b"secret-content").unwrap();
+
+    let rel = ".config/autostart/control-center.desktop";
+    fs::create_dir_all(state_dir.join("files/.config")).unwrap();
+    symlink(&outside, state_dir.join("files/.config/autostart")).unwrap();
+    fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "phase": "quiesced",
+            "source": tmp.path().display().to_string(),
+            "oldUnits": [],
+            "files": { rel: true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let err = transition
+        .restore()
+        .expect_err("restore must reject intermediate symlink directory under state/files");
+    assert!(
+        err.contains("symlink"),
+        "expected symlink rejection in restore, got: {err}"
+    );
+    assert!(
+        !home.join(rel).exists(),
+        "restore must not copy file through symlinked backup directory"
+    );
+}
+
+#[test]
+fn desktop_transition_quiesce_stop_failure_cleans_up_and_activate_rejects_non_quiesced() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let state_dir = tmp.path().join("state-stop-fail");
+    fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        home.join(".config/autostart/control-center.desktop"),
+        "[Desktop Entry]\nName=Old CC\n",
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply(
+        "systemctl",
+        CmdOutput::ok(r#"[{"unit":"tuxedo-power-tray.service","active":"active"}]"#),
+    );
+    runner.push_reply(
+        "systemctl",
+        CmdOutput::fail(1, "failed to stop legacy unit"),
+    );
+
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let err = transition
+        .quiesce(&source)
+        .expect_err("quiesce must fail when systemctl --user stop fails");
+    assert!(
+        err.contains("failed to stop legacy unit"),
+        "expected stop failure error, got: {err}"
+    );
+    assert!(
+        !state_dir.exists(),
+        "state directory must be removed when systemctl --user stop fails"
+    );
+
+    // activate() must reject any state whose phase is not "quiesced".
+    let prefs_file = tmp.path().join("desktop-preferences.json");
+    fs::write(&prefs_file, r#"{"theme":"auto","startMinimized":false}"#).unwrap();
+
+    for phase in ["quiescing", "activated", "restored"] {
+        let non_quiesced_dir = tmp.path().join(format!("state-{phase}"));
+        fs::create_dir_all(&non_quiesced_dir).unwrap();
+        fs::write(
+            non_quiesced_dir.join("state.json"),
+            serde_json::to_string_pretty(&json!({
+                "phase": phase,
+                "source": source.display().to_string(),
+                "oldUnits": [],
+                "files": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let act_runner = RecordingRunner::default();
+        let act_transition =
+            DesktopTransition::new(&non_quiesced_dir, &home, &act_runner).without_user_unit_dir();
+        let err = act_transition
+            .activate(&prefs_file)
+            .expect_err("activate must reject non-quiesced phase");
+        assert!(
+            err.contains(phase) && err.contains("quiesced"),
+            "expected phase validation error for '{phase}', got: {err}"
+        );
+        assert!(
+            act_runner.calls().is_empty(),
+            "activate must fail before invoking any external commands for phase '{phase}'"
+        );
+    }
+}
+
+#[test]
+fn desktop_transition_restore_rejects_already_restored_state() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let state_dir = tmp.path().join("state-restored");
+    fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply("systemctl", CmdOutput::ok("[]")); // list-units during quiesce
+    runner.push_reply("systemctl", CmdOutput::ok("")); // stop DESKTOP_STOP_UNITS
+    runner.push_reply("systemctl", CmdOutput::ok("")); // user daemon-reload
+
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let quiesced = transition.quiesce(&source).unwrap();
+    assert_eq!(quiesced.phase, "quiesced");
+
+    let restored = transition.restore().unwrap();
+    assert_eq!(restored.phase, "restored");
+
+    let calls_before = runner.calls().len();
+    let err = transition
+        .restore()
+        .expect_err("restore must reject an already-restored state");
+    assert!(
+        err.contains("already been restored"),
+        "expected already-restored error, got: {err}"
+    );
+    assert_eq!(
+        runner.calls().len(),
+        calls_before,
+        "second restore must fail before invoking any commands"
+    );
+}
+
+#[test]
+fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing() {
+    let tmp = TempDir::new().unwrap();
+    let (data, tcc_dir, tcc_archive, sysfs_leds, build_dir, normal_tests, preview_tests) =
+        write_sample_inputs(tmp.path());
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let base_args = PrepareDeploymentArgs {
+        build_dir,
+        data_dir: data,
+        tcc_dir,
+        tcc_archive,
+        normal_tests,
+        preview_tests,
+        sysfs_leds,
+        allow_gui_audit_failure: false,
+        output_dir: tmp.path().join("unused"),
+    };
+
+    // 1) Newly created output_dir is removed when `cmake --install` fails.
+    let cmake_fail_dir = tmp.path().join("bundle-cmake-fail");
+    let cmake_fail_runner = RecordingRunner {
+        on_call: Some(Box::new(|prog, _, _| match prog {
+            "cmake" => Some(CmdOutput::fail(1, "cmake install failed")),
+            _ => Some(CmdOutput::ok("")),
+        })),
+        ..Default::default()
+    };
+    let cmake_args = PrepareDeploymentArgs {
+        output_dir: cmake_fail_dir.clone(),
+        ..base_args.clone()
+    };
+    assert!(prepare_deployment(&cmake_args, &repo_root, &cmake_fail_runner, true).is_err());
+    assert!(
+        !cmake_fail_dir.exists(),
+        "newly created output_dir must be removed when cmake fails"
+    );
+
+    // 2) Newly created output_dir is removed when `bsdtar` fails.
+    let tar_fail_dir = tmp.path().join("bundle-bsdtar-fail");
+    let tar_fail_runner = RecordingRunner {
+        on_call: Some(Box::new(|prog, args, envs| match prog {
+            "cmake" => {
+                let dest = envs
+                    .iter()
+                    .find(|(k, _)| *k == "DESTDIR")
+                    .map(|(_, v)| PathBuf::from(v))
+                    .unwrap();
+                fs::create_dir_all(dest.join("usr/bin")).unwrap();
+                fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
+                Some(CmdOutput::ok("installed"))
+            }
+            "git" => {
+                if args.iter().any(|a| a == "rev-parse") {
+                    Some(CmdOutput::ok("deadbeefcafebabe\n"))
+                } else {
+                    Some(CmdOutput::ok("42\n"))
+                }
+            }
+            "bsdtar" => Some(CmdOutput::fail(1, "bsdtar failed")),
+            _ => Some(CmdOutput::ok("")),
+        })),
+        ..Default::default()
+    };
+    let tar_args = PrepareDeploymentArgs {
+        output_dir: tar_fail_dir.clone(),
+        ..base_args.clone()
+    };
+    let err = prepare_deployment(&tar_args, &repo_root, &tar_fail_runner, true)
+        .expect_err("prepare_deployment must fail when bsdtar fails");
+    assert!(
+        err.contains("bsdtar failed"),
+        "expected bsdtar failure, got: {err}"
+    );
+    assert!(
+        !tar_fail_dir.exists(),
+        "newly created output_dir must be removed when bsdtar fails"
+    );
+
+    // 3) Pre-existing output_dir and its contents are preserved on failure.
+    let existing_dir = tmp.path().join("bundle-existing");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let sentinel = existing_dir.join("keep.txt");
+    fs::write(&sentinel, b"do-not-delete").unwrap();
+    let existing_args = PrepareDeploymentArgs {
+        output_dir: existing_dir.clone(),
+        ..base_args
+    };
+    assert!(prepare_deployment(&existing_args, &repo_root, &cmake_fail_runner, true).is_err());
+    assert!(
+        existing_dir.is_dir(),
+        "pre-existing output_dir must be preserved"
+    );
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        b"do-not-delete",
+        "pre-existing output_dir contents must remain intact"
     );
 }

@@ -13,15 +13,14 @@ use crate::plant::{
     AdversarialPlantEnvelope, PlantStepOutput, ThermalMarginReport, TimestampedActuatorEvent,
     PLANT_SNAPSHOT_RESOURCE_KEY,
 };
-use crate::ports::{
-    AuthToken, ResourceKey, ResourceSlot, ResourceValue, SimExecutionPorts, WriteOrigin,
-};
+use crate::ports::{AuthToken, ResourceKey, ResourceValue, SimExecutionPorts};
 use crate::scheduler::{
     DeterministicScheduler, EventKey, RetroPolicy, SchedulerError, SimEvent, SimEventPayload,
     SimPhase,
 };
 use crate::snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
-use crate::solver::{BackwardEulerSolver, InfraErrorReason, Verdict};
+use crate::solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
+use crate::trace::{BlackBoxConfig, BlackBoxRingBuffer, TracePrivacyClass};
 
 /// Default initial UTC calendar epoch (2026-01-01T00:00:00Z in nanoseconds).
 pub const DEFAULT_INITIAL_CALENDAR_NS: i64 = 1_767_225_600_000_000_000;
@@ -38,6 +37,7 @@ pub struct SimRuntime {
     pub controller: ProfileTxController,
     pub session: SessionState,
     pub oracle: OracleState,
+    pub black_box: BlackBoxRingBuffer,
 }
 
 impl SimRuntime {
@@ -55,13 +55,20 @@ impl SimRuntime {
         let mut active_principals = BTreeMap::new();
         active_principals.insert("ucc-sim-client".to_owned(), 1);
 
+        let plant = AdversarialPlantEnvelope::default();
+        let mut ports = SimExecutionPorts::default();
+        ports.set_cpu_temp(plant.cpu_temp_c);
+        ports.hardware.ambient_temp_c = plant.ambient_temp_c;
+        ports.hardware.r_th_base = plant.params.r_sink_to_amb_base_k_per_w;
+        ports.hardware.c_th = plant.params.c_cpu_j_per_k;
+
         Self {
             clock: SimClock::from_seed(seed, DEFAULT_INITIAL_CALENDAR_NS),
             scheduler: DeterministicScheduler::new(1024, RetroPolicy::Reject),
             solver: BackwardEulerSolver::default(),
-            plant: AdversarialPlantEnvelope::default(),
+            plant,
             faults: FaultEngine::new(),
-            ports: SimExecutionPorts::default(),
+            ports,
             controller: ProfileTxController::new(),
             session: SessionState {
                 seed,
@@ -70,6 +77,7 @@ impl SimRuntime {
                 rng_streams,
             },
             oracle: OracleState::default(),
+            black_box: BlackBoxRingBuffer::default(),
         }
     }
 
@@ -107,12 +115,48 @@ impl SimRuntime {
         )
     }
 
-    /// Records a non-`Pass` verdict on `oracle.verdict` without downgrading an existing
-    /// `Verdict::Violation` (Contract `C11` dominance).
-    fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
-        if !matches!(self.oracle.verdict, Verdict::Violation { .. }) {
-            self.oracle.verdict = verdict.clone();
+    /// Contract `C11` verdict dominance rank (`Violation > InfrastructureError > Inconclusive > Pass`).
+    const fn verdict_dominance_rank(verdict: &Verdict) -> u8 {
+        match verdict {
+            Verdict::NotApplicable => 0,
+            Verdict::Pass => 1,
+            Verdict::Inconclusive { .. } => 2,
+            Verdict::InfrastructureError { .. } => 3,
+            Verdict::Violation { .. } => 4,
         }
+    }
+
+    /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
+    /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
+    fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
+        match (&mut self.oracle.verdict, verdict) {
+            (
+                Verdict::Violation { reasons },
+                Verdict::Violation {
+                    reasons: new_reasons,
+                },
+            ) => {
+                reasons.extend(new_reasons.iter().cloned());
+            }
+            (current, incoming) => {
+                let is_initial_no_audit = matches!(
+                    current,
+                    Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
+                );
+                if (is_initial_no_audit && Self::verdict_dominance_rank(incoming) >= 2)
+                    || Self::verdict_dominance_rank(incoming)
+                        > Self::verdict_dominance_rank(current)
+                {
+                    *current = incoming.clone();
+                }
+            }
+        }
+    }
+
+    /// Enables or reconfigures the opt-in `<= 256 KiB` Black-Box trace ring buffer (`STAND.TRACE`).
+    pub fn configure_black_box(&mut self, config: BlackBoxConfig) {
+        self.black_box
+            .reconfigure(config, self.clock.boot_now().boot_ns);
     }
 
     /// Pops and executes the next scheduled event in canonical order.
@@ -130,37 +174,66 @@ impl SimRuntime {
 
         match &event.payload {
             SimEventPayload::ThermalPlantStep { dt_ns, power_w } => {
+                if !self.ports.hardware.r_th_base.is_finite()
+                    || self.ports.hardware.r_th_base <= 0.0
+                    || !self.ports.hardware.c_th.is_finite()
+                    || self.ports.hardware.c_th <= 0.0
+                    || *dt_ns == 0
+                    || !power_w.is_finite()
+                    || *power_w < 0.0
+                    || !self.ports.hardware.cpu_temp_c.is_finite()
+                    || !self.ports.hardware.ambient_temp_c.is_finite()
+                {
+                    let v = Verdict::from(SolverError::SolverNonConvergence {
+                        reason: "invalid thermal step inputs or RC parameters".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                    self.record_non_pass_verdict(&v);
+                    return Err(v);
+                }
                 let dt_s = (*dt_ns as f64) * 1e-9;
-                let t_next_s = (self.clock.awake_now().as_nanos() as f64) * 1e-9;
                 let noise = self
                     .session
                     .rng_streams
                     .get_mut("plant")
                     .map(|r| (r.next_unit_f64() - 0.5) * 0.1)
                     .unwrap_or(0.0);
-                let fan_duty = self.ports.current_fan_duty_pct();
-                let next_temp = self
-                    .solver
-                    .step_thermal_plant(
-                        t_next_s,
-                        self.ports.hardware.cpu_temp_c,
-                        self.ports.hardware.ambient_temp_c,
-                        *power_w + noise,
-                        self.ports.hardware.r_th_base,
-                        self.ports.hardware.c_th,
-                        fan_duty,
-                        dt_s,
-                    )
-                    .map_err(|err| {
-                        let v = Verdict::from(err);
-                        self.record_non_pass_verdict(&v);
-                        v
-                    })?;
-                self.ports.set_cpu_temp(next_temp);
+                // Stage updates on a clone so any solver failure leaves self.plant uncorrupted (R2-P1).
+                let mut next_plant = self.plant.clone();
+                next_plant.params.r_sink_to_amb_base_k_per_w =
+                    canonicalize_f64(self.ports.hardware.r_th_base);
+                next_plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
+                next_plant.fan_duty_pct = self.ports.current_fan_duty_pct();
+                if !next_plant
+                    .active_profiles
+                    .contains_key("worst_case_ambient")
+                {
+                    next_plant.ambient_temp_c =
+                        canonicalize_f64(self.ports.hardware.ambient_temp_c);
+                }
+                next_plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
+                next_plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
+                let out = next_plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                    let v = Verdict::from(err);
+                    self.record_non_pass_verdict(&v);
+                    v
+                })?;
+                next_plant.last_boot_ns = self.clock.boot_now().boot_ns;
+                self.plant = next_plant;
+                self.ports.set_cpu_temp(out.cpu_temp_c);
+                if self
+                    .plant
+                    .active_profiles
+                    .contains_key("worst_case_ambient")
+                {
+                    self.ports.hardware.ambient_temp_c =
+                        canonicalize_f64(self.plant.ambient_temp_c);
+                }
             }
             SimEventPayload::SensorSample => {
                 let t = canonicalize_f64(self.ports.hardware.cpu_temp_c);
-                if t > self.oracle.observed_max_temp_c {
+                if t.is_finite() && t > self.oracle.observed_max_temp_c {
                     self.oracle.observed_max_temp_c = t;
                 }
             }
@@ -168,7 +241,10 @@ impl SimRuntime {
                 threshold_c,
                 override_duty,
             } => {
-                if self.ports.hardware.cpu_temp_c >= *threshold_c {
+                if !self.ports.hardware.cpu_temp_c.is_finite()
+                    || !threshold_c.is_finite()
+                    || self.ports.hardware.cpu_temp_c >= *threshold_c
+                {
                     self.ports.inject_ec_autonomous_write(
                         &ResourceKey::FanDuty(0),
                         ResourceValue::Int(*override_duty),
@@ -180,7 +256,7 @@ impl SimRuntime {
                     .invariant_outcomes
                     .insert(format!("tick:{label}"), "ok".to_owned());
             }
-            SimEventPayload::PrepareForSleep { .. } => {
+            SimEventPayload::PrepareForSleep => {
                 let _ =
                     FanSafetyController::prepare_for_sleep(&mut self.controller, &mut self.ports);
             }
@@ -196,30 +272,80 @@ impl SimRuntime {
             }
             SimEventPayload::OracleAudit => {
                 self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
-                let prev_violated = self
+                let prev_status = self
                     .oracle
                     .invariant_outcomes
                     .get("thermal_ceiling_105c")
-                    .map(|s| s == "violation")
-                    .unwrap_or(false);
-                if self.ports.hardware.cpu_temp_c >= 105.0 {
-                    let msg = format!(
-                        "thermal limit exceeded: {:.2} C",
-                        self.ports.hardware.cpu_temp_c
-                    );
+                    .map(String::as_str);
+                let cpu_t = self.ports.hardware.cpu_temp_c;
+                if !cpu_t.is_finite() || cpu_t > 105.0 {
+                    let msg = if !cpu_t.is_finite() {
+                        format!("non-finite CPU temperature sensor reading: {cpu_t}")
+                    } else {
+                        format!("thermal limit exceeded: {cpu_t:.2} C")
+                    };
                     match &mut self.oracle.verdict {
                         Verdict::Violation { reasons } => reasons.push(msg),
                         other => {
                             *other = Verdict::Violation { reasons: vec![msg] };
                         }
                     }
-                    self.oracle
-                        .invariant_outcomes
-                        .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
-                } else if !prev_violated {
-                    self.oracle
-                        .invariant_outcomes
-                        .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                    if prev_status != Some("violation") {
+                        if let Some(slot) = self
+                            .oracle
+                            .invariant_outcomes
+                            .get_mut("thermal_ceiling_105c")
+                        {
+                            slot.clear();
+                            slot.push_str("violation");
+                        } else {
+                            self.oracle
+                                .invariant_outcomes
+                                .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
+                        }
+                    }
+                } else {
+                    if matches!(
+                        &self.oracle.verdict,
+                        Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
+                    ) {
+                        self.oracle.verdict = Verdict::Pass;
+                    }
+                    if prev_status != Some("violation") && prev_status != Some("pass") {
+                        if let Some(slot) = self
+                            .oracle
+                            .invariant_outcomes
+                            .get_mut("thermal_ceiling_105c")
+                        {
+                            slot.clear();
+                            slot.push_str("pass");
+                        } else {
+                            self.oracle
+                                .invariant_outcomes
+                                .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                        }
+                    }
+                }
+                if self.black_box.is_enabled() {
+                    #[derive(serde::Serialize)]
+                    struct OracleAuditTracePayload {
+                        audits: u64,
+                        cpu_temp_c: Option<f64>,
+                    }
+                    let temp_val = if cpu_t.is_finite() {
+                        Some(crate::math::canonicalize_f64(cpu_t))
+                    } else {
+                        None
+                    };
+                    let _ = self.black_box.push_serialized(
+                        self.clock.boot_now().boot_ns,
+                        "oracle_audit",
+                        TracePrivacyClass::PublicTelemetry,
+                        &OracleAuditTracePayload {
+                            audits: self.oracle.audits_performed,
+                            cpu_temp_c: temp_val,
+                        },
+                    );
                 }
             }
             SimEventPayload::Custom { tag, value } => {
@@ -250,8 +376,10 @@ impl SimRuntime {
                 v
             })?;
         self.ports.set_cpu_temp(out.cpu_temp_c);
-        if out.peak_cpu_temp_c > self.oracle.observed_max_temp_c {
-            self.oracle.observed_max_temp_c = canonicalize_f64(out.peak_cpu_temp_c);
+        self.ports.hardware.ambient_temp_c = canonicalize_f64(self.plant.ambient_temp_c);
+        let peak_temp_c = out.peak_cpu_temp_c.max(out.peak_gpu_temp_c);
+        if peak_temp_c > self.oracle.observed_max_temp_c {
+            self.oracle.observed_max_temp_c = canonicalize_f64(peak_temp_c);
         }
         Ok(out)
     }
@@ -285,36 +413,24 @@ impl SimRuntime {
 
     /// Runs all scheduled events with `t_ns <= end_t_ns`.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
-        while let Some(next_t) = self.scheduler.peek_next_time() {
-            if next_t > end_t_ns {
-                break;
-            }
-            if let Err(verdict) = self.step_next() {
-                self.record_non_pass_verdict(&verdict);
+        while self
+            .scheduler
+            .peek_next_time()
+            .is_some_and(|next_t| next_t <= end_t_ns)
+        {
+            if self.step_next().is_err() {
                 return self.oracle.verdict.clone();
             }
         }
         self.oracle.verdict.clone()
     }
 
-    /// Captures a canonical `WorldSnapshot` containing all 8 mandatory sections,
-    /// including full serialized `AdversarialPlantEnvelope` state inside `hardware_state` (`C09`).
+    /// Captures a canonical schema v2 `WorldSnapshot` containing all 10 mandatory sections,
+    /// including first-class `plant_state` and `replay_state` (`C09`).
     pub fn snapshot(&self) -> WorldSnapshot {
         let mut oracle_state = self.oracle.clone();
         oracle_state.observed_max_temp_c = canonicalize_f64(oracle_state.observed_max_temp_c);
-        let mut hardware_state = self.ports.hardware.canonicalized();
-        let plant_json = serde_json::to_string(&self.plant.canonicalized())
-            .expect("AdversarialPlantEnvelope canonical serialization must not fail");
-        hardware_state.resources.insert(
-            ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()),
-            ResourceSlot {
-                value: ResourceValue::Text(plant_json),
-                rev: self.plant.total_substeps,
-                last_origin: WriteOrigin::Initial,
-                cas_supported: false,
-                thermal_override_active: false,
-            },
-        );
+        let hardware_state = self.ports.hardware.canonicalized();
         WorldSnapshot {
             schema_version: WORLD_SNAPSHOT_SCHEMA_VERSION,
             hardware_state,
@@ -327,34 +443,28 @@ impl SimRuntime {
             fault_state: self.faults.snapshot_state(),
             session_state: self.session.clone(),
             oracle_state,
+            plant_state: Some(self.plant.canonicalized()),
+            replay_state: Some(self.black_box.clone()),
         }
     }
 
-    /// Fail-closed restore from `snapshot` (C09): rejects corrupted embedded
-    /// `AdversarialPlantEnvelope` payloads instead of silently falling back to defaults.
+    /// Fail-closed restore from `snapshot` (C09 / A3-RC-001): requires a validated complete v2
+    /// checkpoint containing plant, scheduler, clock, fault, and replay states; never falls back
+    /// to default plant or empty replay buffers.
     pub fn try_restore(snapshot: &WorldSnapshot) -> Result<Self, String> {
+        snapshot.validate_complete()?;
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
-        let mut hardware = snapshot.hardware_state.canonicalized();
-        let plant = match hardware
-            .resources
-            .remove(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
-        {
-            Some(ResourceSlot {
-                value: ResourceValue::Text(raw),
-                ..
-            }) => serde_json::from_str::<AdversarialPlantEnvelope>(&raw)
-                .map(|p| p.canonicalized())
-                .map_err(|err| {
-                    format!("corrupted embedded AdversarialPlantEnvelope snapshot: {err}")
-                })?,
-            Some(other) => {
-                return Err(format!(
-                    "unexpected ResourceValue variant for {PLANT_SNAPSHOT_RESOURCE_KEY}: {:?}",
-                    other.value
-                ));
-            }
-            None => AdversarialPlantEnvelope::default(),
-        };
+        let hardware = snapshot.hardware_state.canonicalized();
+        let plant = snapshot
+            .plant_state
+            .as_ref()
+            .expect("validate_complete guarantees plant_state is Some")
+            .canonicalized();
+        let black_box = snapshot
+            .replay_state
+            .as_ref()
+            .expect("validate_complete guarantees replay_state is Some")
+            .clone();
         let ports = SimExecutionPorts {
             hardware,
             execution: snapshot.execution_state.clone(),
@@ -372,6 +482,7 @@ impl SimRuntime {
             controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
             session: snapshot.session_state.clone(),
             oracle,
+            black_box,
         })
     }
 
@@ -379,8 +490,8 @@ impl SimRuntime {
     /// `SimClock` back to the exact saved timestamp, restoring `BackwardEulerSolver`
     /// parameters from `scheduler_state`, and restoring `AdversarialPlantEnvelope` (P0-04 / C09).
     ///
-    /// If the embedded plant payload is corrupted, fails closed by latching
-    /// `Verdict::InfrastructureError` in `oracle.verdict` rather than silently succeeding.
+    /// If snapshot validation (`try_restore` / `validate_complete`) fails, fails closed by
+    /// latching `Verdict::InfrastructureError` in `oracle.verdict` rather than silently succeeding.
     pub fn restore(snapshot: &WorldSnapshot) -> Self {
         match Self::try_restore(snapshot) {
             Ok(rt) => rt,
@@ -417,8 +528,76 @@ impl SimRuntime {
                     controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
                     session: snapshot.session_state.clone(),
                     oracle,
+                    black_box: BlackBoxRingBuffer::default(),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::AwakeInstant;
+
+    #[test]
+    fn fan_duty_100_produces_strictly_lower_plant_cpu_temp_than_fan_duty_0() {
+        let run_with_fan_duty = |duty: i64| -> SimRuntime {
+            let mut rt = SimRuntime::new(0x0F45_0001, format!("f45_fan_{duty}"));
+            let tx = rt.execute_profile_tx(
+                &[
+                    ProfileTxStep {
+                        resource: ResourceKey::FanMode,
+                        target_value: ResourceValue::Text("manual".to_owned()),
+                    },
+                    ProfileTxStep {
+                        resource: ResourceKey::FanDuty(0),
+                        target_value: ResourceValue::Int(duty),
+                    },
+                ],
+                OpDeadline::Awake(AwakeInstant(1_000_000_000)),
+            );
+            assert_eq!(tx.outcome, crate::controller::TxOutcome::Committed);
+            for step in 1..=10u64 {
+                rt.schedule(
+                    step * 1_000_000_000,
+                    SimPhase::PlantStep,
+                    0,
+                    1,
+                    SimEventPayload::ThermalPlantStep {
+                        dt_ns: 1_000_000_000,
+                        power_w: 85.0,
+                    },
+                )
+                .expect("schedule thermal step");
+            }
+            rt.schedule(
+                10_500_000_000,
+                SimPhase::OracleAudit,
+                0,
+                2,
+                SimEventPayload::OracleAudit,
+            )
+            .expect("schedule audit");
+            let verdict = rt.run_until(11_000_000_000);
+            assert_eq!(verdict, Verdict::Pass);
+            rt
+        };
+
+        let rt_fan100 = run_with_fan_duty(100);
+        let rt_fan0 = run_with_fan_duty(0);
+
+        assert_eq!(rt_fan100.plant.fan_duty_pct, 100);
+        assert_eq!(rt_fan0.plant.fan_duty_pct, 0);
+        assert_eq!(rt_fan100.plant.total_substeps, 10);
+        assert_eq!(rt_fan0.plant.total_substeps, 10);
+        assert!(
+            rt_fan100.plant.cpu_temp_c < rt_fan0.plant.cpu_temp_c,
+            "expected FanDuty=100 ({:.3} C) < FanDuty=0 ({:.3} C)",
+            rt_fan100.plant.cpu_temp_c,
+            rt_fan0.plant.cpu_temp_c
+        );
+        assert!((rt_fan100.ports.hardware.cpu_temp_c - rt_fan100.plant.cpu_temp_c).abs() < 1e-12);
+        assert!((rt_fan0.ports.hardware.cpu_temp_c - rt_fan0.plant.cpu_temp_c).abs() < 1e-12);
     }
 }

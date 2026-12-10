@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#![allow(unused_imports)]
-
-use std::path::Path;
-use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use ucc_hardware::{
-    decode_history_binary, dgpu_to_legacy_json, find_intel_gpu_rapl_path, igpu_to_legacy_json,
-    nvidia_telemetry_due, read_amd_gpu_hwmon, read_intel_igpu_sysfs, CpuTelemetryReader, GpuVendor,
-    HistoryCodecError, MetricId, MetricsHistoryStore, MockSysfs, NvidiaPowerGuard, NvmlWrapper,
-    RaplEnergyCounter, TelemetryCollector, TelemetryConfig, MAX_POINTS_PER_SERIES,
+    decode_history_binary, HistoryCodecError, MetricId, MetricsHistoryStore, MAX_POINTS_PER_SERIES,
 };
+#[cfg(target_os = "linux")]
+use ucc_hardware::{NvidiaPowerGuard, NvmlWrapper, TelemetryCollector, TelemetryConfig};
 
-#[allow(unused_imports)]
+#[cfg(target_os = "linux")]
 use super::common::*;
 
 #[test]
@@ -93,6 +90,7 @@ fn telemetry_history_store_tracks_all_10_series_and_rejects_corrupt_binary_paylo
     assert_eq!(decoded_cap[0].1.len(), MAX_POINTS_PER_SERIES);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn reading_the_cache_does_not_create_a_fresh_history_point() {
     let tmp = tempfile::tempdir().unwrap();

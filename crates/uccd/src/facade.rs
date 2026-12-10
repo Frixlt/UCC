@@ -1,0 +1,1588 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Thin M16 daemon facade (`UccdFacade`) delegating to `ucc-daemon-core` (`M16.5`).
+//!
+//! Strictly adheres to `xtask phase3-check` (`UCCD_FACADE_COMPLEXITY`):
+//! - `<= 12` fields (12 fields total)
+//! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::UNIX_EPOCH;
+
+use ucc_contracts::{
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionRequest,
+    AuthContext, CallerPrincipal, CapabilityAvailability, CapabilityConstraints,
+    CapabilityDescriptor, CapabilityDomain, CapabilityId, CapabilitySnapshot, CoreCommand,
+    ExecuteActionResponseDto, GetDiagnosticsResponseDto, LeaseResource, LeaseSpec, PrivilegeLevel,
+    SessionIdentity, SystemEvent, TrustZone, CONTRACT_VERSION,
+};
+use ucc_core::clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, DeterministicClock};
+use ucc_daemon_core::{
+    ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
+    HardwareArbiter, HardwareDomain, HardwareHealth, LeaseManager, LeaseQuotas,
+    LifecycleCoordinator, P0SafetyHardwarePort, ProfileTxEngine, StateSnapshot, StateStore,
+    TelemetrySampleInput, TelemetryStore, ThermalSafetyState, TransitionStatus, TxJournal,
+};
+use ucc_hardware::traits::Clock as HardwareClock;
+use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
+
+/// Synchronous hardware command dispatched from `ActionExecutor` (after admission, idempotency,
+/// revision, and lifecycle/ownership checks) back to `LiveUccdBackend` (`#61`).
+pub enum M16HardwareDispatchReq {
+    SetDisplayBrightness(u8),
+    SetWebcam(bool),
+    SetFnLockStatus(bool),
+    ApplyTempProfile(String),
+    ClearTempProfile,
+    PersistDeferredBaseProfile(String),
+    DomainCommand(Box<CoreCommand>),
+}
+
+/// Envelope passed over the scoped per-call channel from `ScopedLiveHardwarePort` to
+/// `LiveUccdBackend`.
+pub struct M16HardwareEnvelope {
+    pub req: M16HardwareDispatchReq,
+    pub reply: mpsc::SyncSender<Result<serde_json::Value, ActionError>>,
+}
+
+thread_local! {
+    static SCOPED_M16_DISPATCH_TX: RefCell<Option<mpsc::SyncSender<M16HardwareEnvelope>>> =
+        const { RefCell::new(None) };
+}
+
+/// Re-entrant RAII guard installing a scoped hardware dispatch channel on the current worker thread (`#61`).
+pub struct ScopedM16DispatchGuard {
+    prev: Option<mpsc::SyncSender<M16HardwareEnvelope>>,
+}
+
+impl ScopedM16DispatchGuard {
+    pub fn enter(tx: mpsc::SyncSender<M16HardwareEnvelope>) -> Self {
+        let prev = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow_mut().replace(tx));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedM16DispatchGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SCOPED_M16_DISPATCH_TX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// 100%-safe `ActionHardwarePort` that routes hardware commands invoked inside
+/// `ucc_daemon_core::ActionExecutor` to the active `LiveUccdBackend` scoped dispatcher (`#61`).
+struct ScopedLiveHardwarePort;
+
+impl ScopedLiveHardwarePort {
+    fn send_req(&self, req: M16HardwareDispatchReq) -> Result<serde_json::Value, ActionError> {
+        let tx_opt = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow().clone());
+        let Some(tx) = tx_opt else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "action requires live hardware controller binding",
+            ));
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(M16HardwareEnvelope {
+            req,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "hardware dispatch channel closed before execution",
+            )
+        })?;
+        reply_rx.recv().map_err(|_| {
+            ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "hardware dispatch worker dropped before replying",
+            )
+        })?
+    }
+}
+
+impl ActionHardwarePort for ScopedLiveHardwarePort {
+    fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetDisplayBrightness(percent))
+            .map(|_| ())
+    }
+
+    fn set_webcam(&self, enabled: bool) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetWebcam(enabled))
+            .map(|_| ())
+    }
+
+    fn set_fn_lock_status(&self, enabled: bool) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetFnLockStatus(enabled))
+            .map(|_| ())
+    }
+
+    fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::ApplyTempProfile(
+            profile_id.to_string(),
+        ))
+        .map(|_| ())
+    }
+
+    fn clear_temp_profile(&self) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::ClearTempProfile)
+            .map(|_| ())
+    }
+
+    fn persist_deferred_base_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::PersistDeferredBaseProfile(
+            profile_id.to_string(),
+        ))
+        .map(|_| ())
+    }
+
+    fn execute_domain_command(
+        &self,
+        cmd: &CoreCommand,
+        _auth: &AuthContext,
+        _session: Option<&SessionIdentity>,
+        _lease: Option<&LeaseSpec>,
+        _now_awake_ns: u64,
+    ) -> Result<serde_json::Value, ActionError> {
+        self.send_req(M16HardwareDispatchReq::DomainCommand(Box::new(cmd.clone())))
+    }
+}
+
+/// Adapts `ucc_hardware::Clock` (including `MockClock`) to `ucc_core::clock::DeterministicClock`
+/// without introducing any wall-clock `Instant::now()` calls (`CLOCK_HYGIENE`).
+struct HardwareClockBridge(Arc<dyn HardwareClock>);
+
+impl DeterministicClock for HardwareClockBridge {
+    fn awake_now(&self) -> AwakeInstant {
+        AwakeInstant::from_nanos(self.0.awake_now())
+    }
+
+    fn boot_now(&self) -> BootTimestamp {
+        BootTimestamp::new(self.0.boot_id(), self.0.boot_time_ns())
+    }
+
+    fn calendar_now(&self) -> CalendarTimestamp {
+        let now = self.0.system_time();
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(dur) => {
+                let ns = i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX);
+                CalendarTimestamp::from_nanos(ns)
+            }
+            Err(err) => {
+                let ns = i64::try_from(err.duration().as_nanos()).unwrap_or(i64::MAX);
+                CalendarTimestamp::from_nanos(ns.saturating_neg())
+            }
+        }
+    }
+}
+
+/// Real P0 safety hardware port bridging `LifecycleCoordinator` suspend/shutdown transitions to
+/// `PlatformBackend` (`#37`: PWUP -> mode-enable -> fans-auto).
+pub struct PlatformP0SafetyPort {
+    platform: Arc<dyn PlatformBackend>,
+    skip_hardware: bool,
+    ran_fans_auto: AtomicBool,
+    panicked: AtomicBool,
+}
+
+impl PlatformP0SafetyPort {
+    #[must_use]
+    pub fn new(platform: Arc<dyn PlatformBackend>, skip_hardware: bool) -> Self {
+        Self {
+            platform,
+            skip_hardware,
+            ran_fans_auto: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn ran_fans_auto(&self) -> bool {
+        self.ran_fans_auto.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+
+    fn run_guarded<F>(&self, f: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), PlatformError>,
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(Ok(())) | Ok(Err(PlatformError::Unsupported(_))) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                Err("platform P0 callback panicked".to_string())
+            }
+        }
+    }
+}
+
+impl P0SafetyHardwarePort for PlatformP0SafetyPort {
+    fn set_pwup(&self, enable: bool, level: u8) -> Result<(), String> {
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_pwup(enable, u32::from(level)))
+    }
+
+    fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_mode_enable(enable))
+    }
+
+    fn set_fans_auto(&self) -> Result<(), String> {
+        self.ran_fans_auto.store(true, Ordering::Release);
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_fans_auto())
+    }
+}
+
+/// Builds an initial `CapabilitySnapshot` from detected `PlatformCapabilities`.
+#[must_use]
+pub fn capability_snapshot_from_platform(caps: &PlatformCapabilities) -> CapabilitySnapshot {
+    let mut entries = BTreeMap::new();
+    let mut insert = |id: &str, domain: CapabilityDomain, supported: bool| {
+        entries.insert(
+            id.to_string(),
+            CapabilityDescriptor {
+                id: CapabilityId::new(id),
+                version: CONTRACT_VERSION,
+                domain,
+                supported,
+                availability: if supported {
+                    CapabilityAvailability::Available
+                } else {
+                    CapabilityAvailability::Unavailable
+                },
+                constraints: CapabilityConstraints::Bool,
+                read_only: false,
+            },
+        );
+    };
+    insert(
+        "core.cooling.fans",
+        CapabilityDomain::Cooling,
+        caps.device.fan_control,
+    );
+    insert(
+        "core.power.tdp",
+        CapabilityDomain::Power,
+        caps.device.tdp_control,
+    );
+    insert(
+        "core.power.charging",
+        CapabilityDomain::Power,
+        caps.device.charging_thresholds,
+    );
+    insert(
+        "core.display.webcam",
+        CapabilityDomain::Display,
+        caps.device.webcam_switch,
+    );
+    insert(
+        "core.gpu.ctgp",
+        CapabilityDomain::Gpu,
+        caps.device.ctgp_supported,
+    );
+    insert(
+        "core.cooling.water_cooler",
+        CapabilityDomain::Cooling,
+        caps.device.water_cooler_supported,
+    );
+    CapabilitySnapshot {
+        contract_version: CONTRACT_VERSION,
+        generation: 1,
+        entries,
+    }
+}
+
+struct FacadeAtomics {
+    next_correlation_id: AtomicU64,
+    session_epoch: AtomicU64,
+    journal_recovery_blocked: AtomicBool,
+    degraded_run_epoch: AtomicU64,
+    reconciled_epoch: AtomicU64,
+    pending_degraded_starts: std::sync::atomic::AtomicUsize,
+}
+
+/// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
+/// leases, diagnostics, capabilities, and lifecycle/transactions to `ucc-daemon-core`.
+pub struct UccdFacade {
+    state_store: Arc<StateStore>,
+    lease_manager: Arc<LeaseManager>,
+    arbiter: Arc<HardwareArbiter>,
+    capabilities: Arc<CapabilityRegistry>,
+    event_bus: Arc<EventBus>,
+    executor: Arc<ActionExecutor>,
+    lifecycle: Arc<LifecycleCoordinator>,
+    tx_engine: Arc<ProfileTxEngine>,
+    telemetry_store: Arc<TelemetryStore>,
+    display_controller: ucc_daemon_core::controllers::DisplayDeviceController,
+    clock: Arc<dyn DeterministicClock>,
+    atomics: FacadeAtomics,
+}
+
+impl UccdFacade {
+    /// Builds a new `UccdFacade` backed by `ucc-daemon-core` components.
+    #[must_use]
+    pub fn from_hardware_clock(
+        hw_clock: Arc<dyn HardwareClock>,
+        journal_path: PathBuf,
+        initial_capabilities: CapabilitySnapshot,
+        read_only_preview: bool,
+    ) -> Self {
+        let journal = Arc::new(TxJournal::new_with_boot_id(
+            journal_path,
+            hw_clock.boot_id(),
+        ));
+        Self::from_hardware_clock_with_journal(
+            hw_clock,
+            journal,
+            initial_capabilities,
+            read_only_preview,
+        )
+    }
+
+    /// Builds a new `UccdFacade` sharing an explicit `TxJournal` handle with the backend (`#57`).
+    #[must_use]
+    pub fn from_hardware_clock_with_journal(
+        hw_clock: Arc<dyn HardwareClock>,
+        journal: Arc<TxJournal>,
+        initial_capabilities: CapabilitySnapshot,
+        read_only_preview: bool,
+    ) -> Self {
+        let clock: Arc<dyn DeterministicClock> = Arc::new(HardwareClockBridge(hw_clock));
+        let state_store = Arc::new(StateStore::new(StateSnapshot::default()));
+        let lease_manager = Arc::new(LeaseManager::new(LeaseQuotas::default()));
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let capabilities = Arc::new(CapabilityRegistry::new(initial_capabilities));
+        let event_bus = Arc::new(EventBus::new());
+        let make_executor = || {
+            ActionExecutor::with_hardware_port(
+                Arc::clone(&state_store),
+                Arc::clone(&lease_manager),
+                Arc::clone(&arbiter),
+                Arc::clone(&capabilities),
+                Arc::clone(&event_bus),
+                Arc::clone(&clock),
+                read_only_preview,
+                Arc::new(ScopedLiveHardwarePort),
+            )
+        };
+        let sidecar_path = journal.path().with_file_name("idempotency_unresolved.json");
+        let executor = if !read_only_preview
+            && sidecar_path
+                .parent()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            match make_executor().with_idempotency_store(sidecar_path) {
+                Ok(exec) => Arc::new(exec),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "Failed to attach durable idempotency sidecar; falling back to in-memory cache"
+                    );
+                    Arc::new(make_executor())
+                }
+            }
+        } else {
+            Arc::new(make_executor())
+        };
+        let lifecycle = Arc::new(LifecycleCoordinator::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&state_store),
+            ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
+        ));
+        let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
+        let telemetry_store = Arc::new(TelemetryStore::new(Arc::clone(&state_store)));
+        let display_controller = ucc_daemon_core::controllers::DisplayDeviceController::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&state_store),
+        );
+        telemetry_store.arm_watchdog_boot(clock.awake_now().as_nanos(), clock.boot_now());
+        let post_replay = state_store.snapshot();
+        let blocked = post_replay.applied.durability_unknown
+            || (post_replay.applied.mode_reapply_pending
+                && post_replay.transition_status == TransitionStatus::Unknown);
+        Self {
+            state_store,
+            lease_manager,
+            arbiter,
+            capabilities,
+            event_bus,
+            executor,
+            lifecycle,
+            tx_engine,
+            telemetry_store,
+            display_controller,
+            clock,
+            atomics: FacadeAtomics {
+                next_correlation_id: AtomicU64::new(1),
+                session_epoch: AtomicU64::new(1),
+                journal_recovery_blocked: AtomicBool::new(blocked),
+                degraded_run_epoch: AtomicU64::new(0),
+                reconciled_epoch: AtomicU64::new(0),
+                pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
+            },
+        }
+    }
+
+    /// Lock-free `GetCapabilitiesJSON() -> s`.
+    #[must_use]
+    pub fn get_capabilities_json(&self) -> String {
+        let dto = self.executor.get_capabilities_dto();
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Lock-free `GetActiveLeasesJSON() -> s`, redacting cross-principal fields (`M16 §4.3`).
+    #[must_use]
+    pub fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let (generation, leases) = self.lease_manager.active_leases_dual(now_ns, now_boot);
+        let mut dto = ucc_contracts::GetActiveLeasesResponseDto {
+            contract_version: CONTRACT_VERSION,
+            generation,
+            leases,
+        };
+        if !dto.leases.is_empty() && viewer_uid != Some(0) {
+            let viewer_principal = build_caller_principal(viewer, viewer_uid);
+            for h in &mut dto.leases {
+                if h.principal != viewer_principal.quota_key {
+                    *h = h.redacted_for(&viewer_principal);
+                }
+            }
+        }
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Lock-free builder for `GetDiagnosticsResponseDto` (`#52`).
+    #[must_use]
+    pub fn get_diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
+        self.executor.get_diagnostics_dto()
+    }
+
+    /// Lock-free `GetDiagnosticsJSON() -> s` (0 EC/dGPU I/O, 0 D3cold wakeups).
+    #[must_use]
+    pub fn get_diagnostics_json(&self) -> String {
+        let dto = self.get_diagnostics_dto();
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
+    /// live durable journal commit fails (`W2-R2 P2-4`).
+    pub fn mark_journal_durability_unknown(&self) {
+        self.atomics
+            .journal_recovery_blocked
+            .store(true, Ordering::Release);
+        self.state_store.commit_transition(|st| {
+            st.applied.durability_unknown = true;
+            st.applied.mode_reapply_pending = true;
+            st.mark_unknown_outcome();
+        });
+    }
+
+    /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
+    /// unresolved transactions requiring recovery (`#57`, `C05`).
+    #[must_use]
+    pub fn is_profile_journal_blocked(&self) -> bool {
+        if self
+            .atomics
+            .journal_recovery_blocked
+            .load(Ordering::Acquire)
+        {
+            return true;
+        }
+        self.state_store.load().applied.durability_unknown
+    }
+
+    /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
+    #[must_use]
+    pub fn allows_mutation(&self) -> bool {
+        let snap = self.state_store.load();
+        !matches!(
+            snap.observed.lifecycle,
+            ucc_contracts::LifecycleState::Suspending
+                | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::Resuming
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        ) && !matches!(
+            self.arbiter.ownership(),
+            ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
+        )
+    }
+
+    /// Returns `true` when internal system-resume reconciliation may re-apply hardware state
+    /// (`allows_mutation()` or `LifecycleState::Resuming` while not fenced/revoking) (`W3-R2 P1-1`).
+    #[must_use]
+    pub fn allows_resume_reconcile(&self) -> bool {
+        let snap = self.state_store.load();
+        !matches!(
+            snap.observed.lifecycle,
+            ucc_contracts::LifecycleState::Suspending
+                | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        ) && !matches!(
+            self.arbiter.ownership(),
+            ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
+        )
+    }
+
+    /// Parses, authorizes, and wraps an `ExecuteActionJSON` request into an `ActionEnvelope`.
+    pub fn prepare_action_envelope(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: PrivilegeLevel,
+        is_named_pipe: bool,
+    ) -> Result<ActionEnvelope, ExecuteActionResponseDto> {
+        let correlation_id = self
+            .atomics
+            .next_correlation_id
+            .fetch_add(1, Ordering::Relaxed);
+        let read_only_preview = ucc_config::is_read_only_preview();
+        self.executor.set_read_only_preview(read_only_preview);
+        let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
+            ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(err),
+            }
+        })?;
+
+        let required = request.payload.required_privilege();
+        if granted < required {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::AuthDenied,
+                    format!("action requires {required:?} privilege (granted {granted:?})"),
+                )),
+            });
+        }
+        if read_only_preview && !request.payload.is_read_only_preview_exempt() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::ReadOnlyPreview,
+                    "daemon is running in read-only preview mode",
+                )),
+            });
+        }
+        if !self.allows_mutation() {
+            let lc = self.state_store.load().observed.lifecycle;
+            let err = match lc {
+                ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped => {
+                    ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                        "daemon lifecycle does not permit mutations (shutting down or stopped)",
+                    )
+                }
+                _ => ucc_contracts::ActionError::retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "daemon lifecycle temporarily blocks mutations (suspended, resuming, or fenced)",
+                ),
+            };
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(err),
+            });
+        }
+        if self.is_profile_journal_blocked() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "profile journal recovery blocks mutations until reconciled",
+                )),
+            });
+        }
+
+        let principal = build_caller_principal(caller, uid);
+        let origin = if is_named_pipe {
+            ActionOrigin::NamedPipe {
+                principal: caller.to_string(),
+                sid: principal.quota_key.clone(),
+            }
+        } else {
+            ActionOrigin::Dbus {
+                sender: caller.to_string(),
+                uid: uid.unwrap_or(u32::MAX),
+            }
+        };
+        let needs_session_bound_gen = ucc_dbus::interface::acquires_session_bound(&request);
+        let gen = if needs_session_bound_gen {
+            self.lease_manager
+                .active_leases_dual(self.clock.awake_now().as_nanos(), self.clock.boot_now())
+                .1
+                .into_iter()
+                .find_map(|h| {
+                    if h.scope != ucc_contracts::LeaseScope::SessionBound {
+                        return None;
+                    }
+                    h.session.as_ref().and_then(|s| {
+                        if s.connection_id == caller && s.principal == principal.quota_key {
+                            Some(s.generation)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| self.atomics.session_epoch.load(Ordering::Acquire))
+        } else {
+            self.atomics.session_epoch.load(Ordering::Acquire)
+        };
+        Ok(ActionEnvelope {
+            correlation_id,
+            origin,
+            auth: AuthContext {
+                principal: principal.clone(),
+                granted,
+                trust_zone: TrustZone::Zone3UserSession,
+            },
+            session: Some(SessionIdentity::new(caller, gen, principal.quota_key)),
+            request,
+        })
+    }
+
+    /// Executes a validated `ActionEnvelope` while enforcing an optional monotonic server-side
+    /// deadline (awake nanoseconds) BEFORE start (`#56`, `C06`).
+    #[must_use]
+    pub fn execute_envelope_with_deadline(
+        &self,
+        env: ActionEnvelope,
+        deadline_awake_ns: Option<u64>,
+    ) -> ExecuteActionResponseDto {
+        match deadline_awake_ns {
+            Some(deadline_ns) => {
+                if self.clock.awake_now().as_nanos() >= deadline_ns {
+                    return ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: env.correlation_id,
+                        outcome: ActionOutcome::CancelledBeforeExecution,
+                    };
+                }
+                self.executor.execute_before(env, Some(deadline_ns))
+            }
+            None => self.executor.execute(env),
+        }
+    }
+
+    /// Revokes all active non-`Safety` `TempProfile` leases (including `SessionBound` and
+    /// `TtlBounded`) whose `payload["profile_id"]` matches `profile_id` (trimmed, ASCII
+    /// case-insensitive) when that custom profile is deleted.
+    #[must_use]
+    pub fn revoke_temp_profile_leases_for(&self, profile_id: &str) -> usize {
+        self.revoke_temp_profile_leases_for_profile(profile_id, None)
+    }
+
+    /// Revokes all active non-`Safety` `TempProfile` leases (including `SessionBound` and
+    /// `TtlBounded`) whose `payload["profile_id"]` matches `profile_id` or `profile_name`
+    /// (trimmed, ASCII case-insensitive) when that custom profile is deleted.
+    #[must_use]
+    pub fn revoke_temp_profile_leases_for_profile(
+        &self,
+        profile_id: &str,
+        profile_name: Option<&str>,
+    ) -> usize {
+        let target_id = Some(profile_id.trim()).filter(|s| !s.is_empty());
+        let target_name = profile_name.map(str::trim).filter(|s| !s.is_empty());
+        if target_id.is_none() && target_name.is_none() {
+            return 0;
+        }
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let service_auth = AuthContext {
+            principal: CallerPrincipal::unix_uid(0, None),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone2Extension,
+        };
+        self.lease_manager
+            .revoke_matching_dual(&service_auth, now_ns, now_boot, |h| {
+                if h.resource != LeaseResource::TempProfile
+                    || h.priority == ucc_contracts::LeasePriority::Safety
+                {
+                    return false;
+                }
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|raw| {
+                        target_id.is_some_and(|id| raw.eq_ignore_ascii_case(id))
+                            || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
+                    })
+            })
+    }
+
+    /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
+    /// lease, or `None` if no temporary-profile lease is active (`#55`).
+    #[must_use]
+    pub fn active_temp_profile_lease_target(&self) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.lease_manager
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    }
+
+    /// Expires due leases and computes the target profile ID if `StateStore` differs from the
+    /// effective lease/base profile, WITHOUT committing `StateStore` or emitting `ProfileApplied`
+    /// until hardware rollback succeeds (`#55`).
+    #[must_use]
+    pub fn pending_expired_temp_profile_target(&self, base_profile_id: &str) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
+    }
+
+    /// Lazily resolves `base_profile_id` only when an active state transition or reconciliation is
+    /// actually needed, avoiding sysfs/policy reads on idle ticks (`#55`).
+    #[must_use]
+    pub fn pending_expired_temp_profile_target_lazy(
+        &self,
+        lease_expired_cleanup: bool,
+        base_profile_id_fn: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        // `effective_lease_dual` prunes expired Awake and Boot leases in-place under a single mutex acquisition.
+        let active_lease_target = self
+            .lease_manager
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let snap = self.state_store.load();
+        let cur = &snap.desired.active_profile_id;
+        if cur.is_empty() && active_lease_target.is_none() && !lease_expired_cleanup {
+            return None;
+        }
+        let converged_without_reapply =
+            !snap.applied.mode_reapply_pending || self.is_profile_journal_blocked();
+        if let Some(lease_target) = active_lease_target {
+            if *cur == lease_target && converged_without_reapply {
+                return None;
+            }
+            let base_id = base_profile_id_fn();
+            return Some((lease_target, base_id));
+        }
+        let base_id = base_profile_id_fn();
+        if !lease_expired_cleanup
+            && *cur == base_id
+            && (base_id.is_empty() || snap.desired.base_profile_id == base_id)
+            && converged_without_reapply
+        {
+            return None;
+        }
+        Some((base_id.clone(), base_id))
+    }
+
+    /// Revokes power-state-bound leases and computes the target profile ID WITHOUT committing
+    /// `StateStore` or emitting `ProfileApplied` until hardware rollback succeeds (`#55`).
+    #[must_use]
+    pub fn pending_power_change_temp_profile_target(
+        &self,
+        base_profile_id: &str,
+    ) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let _removed = self
+            .lease_manager
+            .revoke_power_state_bound_dual(now_ns, now_boot);
+        self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
+    }
+
+    fn compute_pending_temp_profile_target(
+        &self,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+        base_profile_id: &str,
+    ) -> Option<String> {
+        let active_lease_target = self
+            .lease_manager
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let snap = self.state_store.load();
+        let cur = &snap.desired.active_profile_id;
+        if cur.is_empty() && active_lease_target.is_none() {
+            return None;
+        }
+        let target_ref = active_lease_target.as_deref().unwrap_or(base_profile_id);
+        if cur == target_ref
+            && (!snap.applied.mode_reapply_pending || self.is_profile_journal_blocked())
+        {
+            return None;
+        }
+        Some(active_lease_target.unwrap_or_else(|| base_profile_id.to_string()))
+    }
+
+    /// Commits a previously applied temp-profile rollback to `StateStore` and emits
+    /// `SystemEvent::ProfileApplied` ONLY after hardware application succeeded (`#55`).
+    pub fn commit_reconciled_temp_profile(&self, target_id: &str, base_profile_id: &str) -> bool {
+        self.commit_reconciled_temp_profile_with_pending(target_id, base_profile_id, false)
+    }
+
+    pub fn commit_reconciled_temp_profile_with_pending(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_with_pending_at_epoch(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            None,
+        )
+    }
+
+    /// Epoch-guarded variant of `commit_reconciled_temp_profile_with_pending` (`#70`): rejects
+    /// stale delayed publications whose originating `profile_commit_epoch` has been superseded.
+    pub fn commit_reconciled_temp_profile_with_pending_at_epoch(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+            if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                return false;
+            }
+        }
+        let expected_committed = (!target_id.is_empty()).then_some(target_id);
+        let snap = self.state_store.load();
+        let base_stale =
+            !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
+        let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
+        let snap_can_converge = !mode_reapply_pending
+            && matches!(
+                snap.transition_status,
+                TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+            )
+            && !(snap.transition_status == TransitionStatus::Unknown
+                && snap.unknown_outcome_epoch > 0)
+            && self.can_converge_status_preconditions(
+                snap.observed.lifecycle,
+                snap.observed.thermal_safety,
+                snap.applied.durability_unknown,
+                &snap.observed.domain_health,
+            );
+        let snap_needs_degrade = mode_reapply_pending
+            && snap.transition_status != TransitionStatus::Unknown
+            && snap.transition_status != TransitionStatus::PartialDegraded;
+        if snap.desired.active_profile_id == target_id
+            && snap.applied.mode_reapply_pending == mode_reapply_pending
+            && !base_stale
+            && !committed_stale
+            && !snap_can_converge
+            && !snap_needs_degrade
+        {
+            return false;
+        }
+        drop(snap);
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+                if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                    return Err(());
+                }
+            }
+            let active_changed = st.desired.active_profile_id != target_id
+                || st.applied.mode_reapply_pending != mode_reapply_pending;
+            let base_changed =
+                !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
+            let committed_changed =
+                st.applied.committed_profile_id.as_deref() != expected_committed;
+            let can_converge_status = !mode_reapply_pending
+                && matches!(
+                    *st.transition_status,
+                    TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+                )
+                && !st.has_latched_unknown()
+                && self.can_converge_status_preconditions(
+                    st.observed.lifecycle,
+                    st.observed.thermal_safety,
+                    st.applied.durability_unknown,
+                    &st.observed.domain_health,
+                );
+            let needs_degrade_status = mode_reapply_pending
+                && *st.transition_status != TransitionStatus::Unknown
+                && *st.transition_status != TransitionStatus::PartialDegraded;
+            let status_changed = can_converge_status || needs_degrade_status;
+            if !active_changed && !base_changed && !committed_changed && !status_changed {
+                return Err(());
+            }
+            let active_lease_target = self
+                .lease_manager
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                });
+            let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
+            if expected != target_id {
+                return Err(());
+            }
+            if base_changed {
+                st.desired.base_profile_id = base_profile_id.to_string();
+            }
+            if committed_changed {
+                st.applied.committed_profile_id = expected_committed.map(str::to_owned);
+            }
+            if !active_changed {
+                if status_changed {
+                    if mode_reapply_pending {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    } else if can_converge_status {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                }
+                return Ok(None);
+            }
+            st.desired.active_profile_id = target_id.to_string();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            st.applied.mode_reapply_pending = mode_reapply_pending;
+            if mode_reapply_pending {
+                if *st.transition_status != TransitionStatus::Unknown {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if can_converge_status {
+                *st.transition_status = TransitionStatus::Converged;
+            }
+            Ok(Some(target_id.to_string()))
+        });
+        if let Ok((rev, _, Some(profile_id))) = commit_res {
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id,
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Synchronizes `StateStore` (`desired.base_profile_id` and `desired.active_profile_id` when
+    /// no active `TempProfile` lease overrides it) after a committed base profile transaction so
+    /// subsequent `reconcile_expired_temp_profile_leases()` ticks do not re-apply the same
+    /// profile or emit a duplicate `ProfileChanged` signal (`#67`).
+    pub fn sync_committed_base_profile(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+    ) {
+        let _ = self.sync_committed_base_profile_at_epoch(
+            profile_id,
+            revoke_profile_bound_leases,
+            mode_reapply_pending,
+            None,
+        );
+    }
+
+    /// Epoch-guarded variant of `sync_committed_base_profile` (`#70`): rejects stale delayed
+    /// publications whose originating hardware `profile_commit_epoch` has already been superseded.
+    pub fn sync_committed_base_profile_at_epoch(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.sync_committed_base_profile_at_epoch_with_emission(
+            profile_id,
+            revoke_profile_bound_leases,
+            mode_reapply_pending,
+            commit_epoch_guard,
+        )
+        .0
+    }
+
+    /// Epoch-guarded variant returning `(not_rejected_stale_epoch, emitted_profile_applied)`
+    /// directly from the `StateStore` commit result to eliminate external TOCTOU checks (`R4-W6-1`).
+    pub fn sync_committed_base_profile_at_epoch_with_emission(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> (bool, bool) {
+        if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+            if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                return (false, false);
+            }
+        }
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let mut rejected_stale_epoch = false;
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+                if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                    rejected_stale_epoch = true;
+                    return Err(());
+                }
+            }
+            if revoke_profile_bound_leases {
+                let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                    &LeaseResource::TempProfile,
+                    now_ns,
+                    now_boot,
+                );
+            }
+            let active_lease_target = self
+                .lease_manager
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                });
+            let expected_committed = (!profile_id.is_empty()).then_some(profile_id);
+            let base_changed = st.desired.base_profile_id != profile_id;
+            let active_changed =
+                active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
+            let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
+            let pending_changed = st.applied.mode_reapply_pending != effective_pending;
+            let can_converge_status = !mode_reapply_pending
+                && active_lease_target.is_none()
+                && matches!(
+                    *st.transition_status,
+                    TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+                )
+                && !st.has_latched_unknown()
+                && self.can_converge_status_preconditions(
+                    st.observed.lifecycle,
+                    st.observed.thermal_safety,
+                    st.applied.durability_unknown,
+                    &st.observed.domain_health,
+                );
+            let status_changed = ((active_lease_target.is_some() || mode_reapply_pending)
+                && *st.transition_status != TransitionStatus::Unknown
+                && *st.transition_status != TransitionStatus::PartialDegraded)
+                || can_converge_status;
+            let committed_changed = active_lease_target.is_none()
+                && st.applied.committed_profile_id.as_deref() != expected_committed;
+            if !base_changed
+                && !active_changed
+                && !pending_changed
+                && !status_changed
+                && !committed_changed
+            {
+                return Err(());
+            }
+            st.desired.base_profile_id = profile_id.to_string();
+            if active_lease_target.is_none() {
+                st.desired.active_profile_id = profile_id.to_string();
+                st.applied.committed_profile_id = expected_committed.map(str::to_owned);
+                st.applied.mode_reapply_pending = mode_reapply_pending;
+                if mode_reapply_pending {
+                    if *st.transition_status != TransitionStatus::Unknown {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                } else if can_converge_status {
+                    *st.transition_status = TransitionStatus::Converged;
+                }
+            } else {
+                st.applied.mode_reapply_pending = true;
+                if *st.transition_status != TransitionStatus::Unknown {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            }
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            Ok(active_changed.then(|| profile_id.to_string()))
+        });
+        let emitted = if let Ok((rev, _, Some(applied_profile_id))) = commit_res {
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id: applied_profile_id,
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+            true
+        } else {
+            false
+        };
+        (!rejected_stale_epoch, emitted)
+    }
+
+    /// Commits a state revision bump after a production hardware controller confirms execution.
+    #[must_use]
+    pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {
+        let rev = self
+            .state_store
+            .try_commit_transition_result(None, |st| {
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+                Ok::<_, ()>(())
+            })
+            .map(|(rev, _, _)| rev)
+            .unwrap_or_else(|_| self.state_store.load().published_revision);
+        ExecuteActionResponseDto {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            outcome: ActionOutcome::Applied {
+                generation: rev,
+                data: serde_json::Value::Null,
+            },
+        }
+    }
+
+    /// Unified `ExecuteActionJSON(s) -> s` delegating to `ucc_daemon_core::ActionExecutor`.
+    #[must_use]
+    pub fn execute_action_json(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: PrivilegeLevel,
+        is_named_pipe: bool,
+    ) -> String {
+        let entry_awake_ns = self.clock.awake_now().as_nanos();
+        let dto =
+            match self.prepare_action_envelope(request_json, caller, uid, granted, is_named_pipe) {
+                Ok(env) => {
+                    let deadline_awake_ns = env
+                        .request
+                        .deadline_ms
+                        .map(|ms| entry_awake_ns.saturating_add(ms.saturating_mul(1_000_000)));
+                    self.execute_envelope_with_deadline(env, deadline_awake_ns)
+                }
+                Err(err_dto) => err_dto,
+            };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Automatically revokes all `SessionBound` leases owned by a disconnected D-Bus unique name
+    /// (`NameOwnerChanged`) or Windows Named Pipe EOF session using a monotonic generation
+    /// watermark so reconnecting clients with a reused connection ID are never locked out.
+    #[must_use]
+    pub fn revoke_session_leases(&self, session_key: &str) -> usize {
+        if session_key.is_empty() {
+            return 0;
+        }
+        let rev_gen = self.atomics.session_epoch.fetch_add(1, Ordering::AcqRel);
+        let session = SessionIdentity::new(session_key, rev_gen, session_key);
+        // #55: Revoke session-bound leases in LeaseManager without prematurely committing
+        // StateStore or emitting ProfileApplied; callers (on_dbus_client_disconnected) run
+        // reconcile_expired_temp_profile_leases() so hardware rollback succeeds first.
+        self.lease_manager.revoke_session(&session).len()
+    }
+
+    /// Marks the core lifecycle as running after startup hardware activation or resume.
+    pub fn mark_running(&self, degraded: bool) {
+        let _ = self.try_mark_running(degraded);
+    }
+
+    /// Returns `true` when the latest `Running` transition entered degraded mode and has not
+    /// yet been superseded by explicit reconciliation or a subsequent non-degraded `Running`
+    /// transition (`R2-W5-1`, `R2-W5-2`).
+    #[inline]
+    fn is_started_degraded(&self) -> bool {
+        // Check `pending_degraded_starts` BEFORE reading `degraded_run_epoch` and
+        // `reconciled_epoch` (`R2-W7-1`) so observing `pending_degraded_starts == 0`
+        // (after `PendingDegradedGuard::drop` runs `fetch_sub(1, SeqCst)`) guarantees
+        // happens-before visibility of `degraded_run_epoch.fetch_max(...)`.
+        if self.atomics.pending_degraded_starts.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        // Load `degraded_run_epoch` before `reconciled_epoch` with `SeqCst` so any concurrent
+        // `mark_reconciled()` that sequenced `reconciled_epoch.fetch_max(epoch)` before a
+        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here (`R2-W6-2`).
+        let deg = self.atomics.degraded_run_epoch.load(Ordering::SeqCst);
+        let rec = self.atomics.reconciled_epoch.load(Ordering::SeqCst);
+        deg > rec
+    }
+
+    /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
+    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`).
+    pub fn try_mark_running(&self, degraded: bool) -> bool {
+        self.try_mark_running_with(degraded, "mark_running", || {
+            self.lifecycle.mark_running(degraded)
+        })
+    }
+
+    /// Attempts to transition `Resuming -> Running` via strict C02 `mark_running_from_resume`
+    /// precondition validation (`R13-CC-02`, `F-13`).
+    pub fn try_mark_running_from_resume(
+        &self,
+        degraded: bool,
+        safety_check: ucc_daemon_core::lifecycle::ResumeSafetyCheck,
+        boot_leases_expired: bool,
+    ) -> bool {
+        let awake_now = self.clock.awake_now();
+        let boot_now = self.clock.boot_now();
+        if boot_leases_expired {
+            let _ = self
+                .lease_manager
+                .expire_due_dual(awake_now.as_nanos(), boot_now);
+        }
+        let pre = ucc_daemon_core::lifecycle::ResumePreconditions {
+            safety_check,
+            boot_leases_expired,
+            awake_now,
+            boot_now,
+        };
+        self.try_mark_running_with(degraded, "mark_running_from_resume", || {
+            self.lifecycle.mark_running_from_resume(degraded, pre)
+        })
+    }
+
+    fn try_mark_running_with(
+        &self,
+        degraded: bool,
+        label: &str,
+        transition: impl FnOnce() -> Result<u64, ucc_daemon_core::lifecycle::LifecycleError>,
+    ) -> bool {
+        struct PendingDegradedGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for PendingDegradedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        self.telemetry_store
+            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        let _pending_guard = if degraded {
+            self.atomics
+                .pending_degraded_starts
+                .fetch_add(1, Ordering::SeqCst);
+            Some(PendingDegradedGuard(&self.atomics.pending_degraded_starts))
+        } else {
+            None
+        };
+        match transition() {
+            Ok(epoch) => {
+                let marker = epoch.max(1);
+                if degraded {
+                    self.atomics
+                        .degraded_run_epoch
+                        .fetch_max(marker, Ordering::SeqCst);
+                } else {
+                    self.atomics
+                        .reconciled_epoch
+                        .fetch_max(marker, Ordering::SeqCst);
+                }
+                true
+            }
+            Err(err) => {
+                if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
+                    tracing::warn!("UccdFacade::{label} blocked by EC poisoned latch: {err}");
+                } else if matches!(
+                    err,
+                    ucc_daemon_core::lifecycle::LifecycleError::ResumePreconditionFailed { .. }
+                ) {
+                    tracing::warn!("UccdFacade::{label} blocked by resume precondition: {err}");
+                } else {
+                    tracing::debug!("UccdFacade::{label} transition skipped: {err}");
+                }
+                false
+            }
+        }
+    }
+
+    /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
+    pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
+        // Capture `pre_epoch` BEFORE `lifecycle.mark_reconciled()` (`R2-W6-1`) so a delayed
+        // reconciliation from an older epoch can never advance `reconciled_epoch` past a newer
+        // degraded `Running` epoch claimed concurrently after `lifecycle.mark_reconciled()`.
+        let pre_epoch = self.state_store.load().observed.arbiter_epoch;
+        let res = self.lifecycle.mark_reconciled();
+        if res.is_ok() && pre_epoch > 0 {
+            self.atomics
+                .reconciled_epoch
+                .fetch_max(pre_epoch, Ordering::SeqCst);
+        }
+        res
+    }
+
+    /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
+    ///
+    /// Returns `(lifecycle_result, ran_p0_triad)` so callers can execute a single safe fallback
+    /// handoff when suspend arrives before `LifecycleCoordinator` has reached `Running`.
+    pub fn suspend_with_platform(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+    ) -> (
+        Result<
+            ucc_daemon_core::lifecycle::P0TriadReport,
+            ucc_daemon_core::lifecycle::LifecycleError,
+        >,
+        bool,
+    ) {
+        self.lifecycle
+            .record_suspend_clock(self.clock.awake_now(), self.clock.boot_now());
+        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let res = self.lifecycle.suspend(Arc::clone(&port));
+        let ran_p0_triad = port.ran_fans_auto();
+        match &res {
+            Ok(report) if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) => {
+                tracing::warn!(
+                    pwup_ok = report.pwup_ok,
+                    mode_enable_ok = report.mode_enable_ok,
+                    fans_auto_ok = report.fans_auto_ok,
+                    ec_poisoned = report.ec_poisoned,
+                    "P0 suspend handoff completed in degraded state"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ran_p0_triad,
+                    "UccdFacade::suspend_with_platform rejected by lifecycle coordinator: {err}"
+                );
+            }
+            Ok(_) => {}
+        }
+        (res, ran_p0_triad)
+    }
+
+    /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
+    pub fn mark_resuming(&self) {
+        self.telemetry_store
+            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        if let Err(err) = self.lifecycle.begin_resume() {
+            tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
+        }
+    }
+
+    /// Transitions the core lifecycle to `ShuttingDown` / `Stopped` via the real
+    /// `PlatformP0SafetyPort` (`#37`) so late M16 mutations reject and real EC handoff status is
+    /// propagated into `StateStore`.
+    pub fn shutdown_with_platform(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+    ) -> (ucc_daemon_core::lifecycle::P0TriadReport, bool, bool) {
+        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let report = self.lifecycle.shutdown(Arc::clone(&port));
+        let ran_fans_auto = port.ran_fans_auto();
+        let panicked = port.panicked();
+        if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) {
+            tracing::warn!(
+                pwup_ok = report.pwup_ok,
+                mode_enable_ok = report.mode_enable_ok,
+                fans_auto_ok = report.fans_auto_ok,
+                ec_poisoned = report.ec_poisoned,
+                "P0 shutdown handoff completed in degraded state"
+            );
+        }
+        (report, ran_fans_auto, panicked)
+    }
+
+    /// Returns a reference to the underlying `StateStore`.
+    #[must_use]
+    pub fn state_store(&self) -> &Arc<StateStore> {
+        &self.state_store
+    }
+
+    /// Returns a reference to the underlying `LeaseManager`.
+    #[must_use]
+    pub fn lease_manager(&self) -> &Arc<LeaseManager> {
+        &self.lease_manager
+    }
+
+    /// Returns a reference to the underlying `HardwareArbiter`.
+    #[must_use]
+    pub fn arbiter(&self) -> &Arc<HardwareArbiter> {
+        &self.arbiter
+    }
+
+    /// Returns a reference to the underlying `CapabilityRegistry`.
+    #[must_use]
+    pub fn capabilities(&self) -> &Arc<CapabilityRegistry> {
+        &self.capabilities
+    }
+
+    /// Returns a reference to the underlying `EventBus`.
+    #[must_use]
+    pub fn event_bus(&self) -> &Arc<EventBus> {
+        &self.event_bus
+    }
+
+    /// Returns a reference to the underlying `ProfileTxEngine`.
+    #[must_use]
+    pub fn tx_engine(&self) -> &Arc<ProfileTxEngine> {
+        &self.tx_engine
+    }
+
+    /// Returns a reference to the underlying `TelemetryStore`.
+    #[must_use]
+    pub fn telemetry_store(&self) -> &Arc<TelemetryStore> {
+        &self.telemetry_store
+    }
+
+    /// Records fresh CPU/GPU thermal sensor readings into `TelemetryStore` (`HA09-2`, `F-05`).
+    pub fn record_thermal_sample(&self, cpu_temp_c: Option<f64>, gpu_temp_c: Option<f64>) {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        let sampled_committed_gen = self.state_store.load().applied.committed_gen;
+        let _ = self.telemetry_store.publish_sample_with_boot(
+            TelemetrySampleInput {
+                sample_started_at_ns: now_ns,
+                sampled_committed_gen,
+                cancelled: false,
+                cpu_temp_c,
+                gpu_temp_c,
+                ..TelemetrySampleInput::default()
+            },
+            now_boot,
+        );
+    }
+
+    /// Evaluates the 3-second thermal sensor watchdog across both awake and boot clocks,
+    /// invoking `on_escalate` once on transition into `ThermalSafetyState::SensorInvalid` (`HA09-2`, `F-05`).
+    pub fn evaluate_sensor_watchdog_with<F: FnOnce()>(&self, on_escalate: F) -> ThermalSafetyState {
+        self.telemetry_store.evaluate_sensor_watchdog_dual_with(
+            self.clock.awake_now().as_nanos(),
+            self.clock.boot_now(),
+            on_escalate,
+        )
+    }
+
+    /// Returns the current `ThermalSafetyState` from `StateStore` (`HA09-2`).
+    #[must_use]
+    pub fn thermal_safety_state(&self) -> ThermalSafetyState {
+        self.state_store.load().observed.thermal_safety
+    }
+
+    /// Returns `true` when manual thermal/cooling overrides are blocked by thermal safety
+    /// (`ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid`) (`HA09-2`).
+    #[must_use]
+    pub fn is_manual_thermal_override_blocked(&self) -> bool {
+        matches!(
+            self.thermal_safety_state(),
+            ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
+        )
+    }
+
+    pub(crate) fn can_converge_status_preconditions(
+        &self,
+        lifecycle: ucc_contracts::LifecycleState,
+        thermal_safety: ThermalSafetyState,
+        durability_unknown: bool,
+        observed_domain_health: &BTreeMap<std::borrow::Cow<'static, str>, HardwareHealth>,
+    ) -> bool {
+        lifecycle == ucc_contracts::LifecycleState::Running
+            && !self.is_started_degraded()
+            && !matches!(
+                thermal_safety,
+                ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+            )
+            && !durability_unknown
+            && HardwareDomain::ALL.iter().all(|&d| {
+                !matches!(
+                    self.arbiter.domain_health(d),
+                    HardwareHealth::Poisoned | HardwareHealth::Degraded
+                )
+            })
+            && !observed_domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded))
+    }
+
+    /// Returns a reference to the `DisplayDeviceController` for display and lid state synchronization.
+    #[must_use]
+    pub fn display_controller(&self) -> &ucc_daemon_core::controllers::DisplayDeviceController {
+        &self.display_controller
+    }
+
+    /// Executes a profile transaction via `ProfileTxEngine` with durable intent logging,
+    /// readback verification, conditional compensation, and `StateStore` commit.
+    #[must_use]
+    pub fn execute_profile_tx<FP>(
+        &self,
+        req: ucc_daemon_core::TxRequest,
+        persist_fn: FP,
+    ) -> ucc_daemon_core::TxExecutionReport
+    where
+        FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
+    {
+        self.tx_engine.execute(req, persist_fn)
+    }
+
+    /// Returns a reference to the underlying `DeterministicClock`.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn DeterministicClock> {
+        &self.clock
+    }
+}
+
+/// Extracts the stable principal quota key from a transport caller string.
+///
+/// Windows Named Pipe principals carry per-connection suffixes
+/// (`{role}:sid:{sid}:pid:{pid}:conn:{id}` or `{role}:pid:{pid}:conn:{id}`) so
+/// `SessionBound` EOF revocation remains scoped to a single connection. Stripping
+/// the ephemeral `:pid:`/`:conn:` suffix for `quota_key` ensures per-principal
+/// lease quotas and `ExplicitOrProfileBound` lease ownership persist across
+/// reconnects from the same user SID.
+fn stable_quota_key(caller: &str) -> &str {
+    let base = caller
+        .split_once(":pid:")
+        .map_or(caller, |(prefix, _)| prefix);
+    base.split_once(":conn:").map_or(base, |(prefix, _)| prefix)
+}
+
+fn build_caller_principal(caller: &str, uid: Option<u32>) -> CallerPrincipal {
+    match uid {
+        Some(u) => CallerPrincipal::unix_uid(u, Some(caller.to_string())),
+        None => CallerPrincipal {
+            quota_key: stable_quota_key(caller).to_string(),
+            uid: None,
+            pid: None,
+            transport_id: Some(caller.to_string()),
+        },
+    }
+}

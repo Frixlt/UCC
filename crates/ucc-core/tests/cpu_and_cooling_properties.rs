@@ -487,10 +487,10 @@ fn prop_fan_curve_interpolation_rounding_and_clamping() {
                     .windows(2)
                     .find(|w| (w[0].temp..=w[1].temp).contains(&t))
                     .expect("segment covers t");
-                let frac = f64::from(t - seg[0].temp) / f64::from(seg[1].temp - seg[0].temp);
-                let expected = (f64::from(seg[0].speed)
-                    + frac * f64::from(seg[1].speed - seg[0].speed))
-                .round() as i32;
+                let dx = i64::from(seg[1].temp) - i64::from(seg[0].temp);
+                let dy = i64::from(seg[1].speed) - i64::from(seg[0].speed);
+                let num = i64::from(seg[0].speed) * dx + i64::from(t - seg[0].temp) * dy;
+                let expected = ((num * 2 + dx) / (2 * dx)) as i32;
                 assert_eq!(out, expected);
             }
         }
@@ -585,12 +585,12 @@ fn prop_pump_step_selection_and_forbidden_v12_rejection() {
         Err(ValidationError::InvalidPumpVoltage(1))
     );
 
-    // Speed index <-> PumpVoltage bijection on 0..=4 and rejection of 5..=255.
-    for idx in 0u8..=4 {
+    // Speed index <-> PumpVoltage bijection on 0..=3 and rejection of 4 (V12) and 5..=255.
+    for idx in 0u8..=3 {
         let voltage = pump_speed_to_voltage(idx).expect("valid pump speed index");
         assert_eq!(voltage_to_pump_speed(voltage), idx);
     }
-    for idx in 5u8..=255 {
+    for idx in 4u8..=255 {
         assert_eq!(
             pump_speed_to_voltage(idx),
             Err(ValidationError::InvalidPumpSpeedLevel(idx))
@@ -636,9 +636,10 @@ fn prop_pump_step_selection_and_forbidden_v12_rejection() {
             assert_eq!(v_sorted, v_shuffled, "pump lookup must ignore input order");
 
             // Hardware safety invariant: get_pump_speed_for_temp NEVER returns forbidden V12.
+            #[allow(deprecated)]
+            let forbidden_v12 = PumpVoltage::V12;
             assert_ne!(
-                v_sorted,
-                PumpVoltage::V12,
+                v_sorted, forbidden_v12,
                 "legacy speed level 4 must be clamped to V11"
             );
 
@@ -732,7 +733,7 @@ fn prop_cooling_controller_hw_limits_filtering_and_critical_override() {
             } else if filtered >= FanControlLogic::CRITICAL_TEMPERATURE_C {
                 assert!(
                     spd >= 80,
-                    "critical temp (>= 85C) must force at least 80% fan speed, got {spd}"
+                    "critical temp (>= 80C) must force at least 80% fan speed, got {spd}"
                 );
             }
         }
@@ -816,7 +817,7 @@ fn temperature_filter_alpha_extremes_and_pump_duplicate_temps() {
     assert_eq!(fast_fall.filtered_value(), 35);
 
     // 5. get_pump_speed_for_temp determinism with duplicate temperatures.
-    //    Because sort_by_key is stable, the last matching entry at a duplicated temperature wins.
+    //    The single-pass O(n) scan uses `entry.temp >= best.temp`, so the last matching entry at a duplicated temperature wins.
     let dup_table = [
         PumpPoint::new(50, 1), // V7
         PumpPoint::new(50, 3), // V11 (last at 50C)
@@ -831,7 +832,7 @@ fn temperature_filter_alpha_extremes_and_pump_duplicate_temps() {
         assert_eq!(get_pump_speed_for_temp(&dup_table, 95), PumpVoltage::V7);
     }
 
-    // Unsorted table with duplicate temperatures still resolves deterministically via stable sort,
+    // Unsorted table with duplicate temperatures still resolves deterministically (last equal temp wins),
     // and legacy speed level 4 (V12) is still clamped to V11.
     let unsorted_dup = [
         PumpPoint::new(70, 2),

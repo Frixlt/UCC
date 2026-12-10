@@ -3,12 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::RwLock;
 use zbus::zvariant::OwnedValue;
 
-static DEFAULT_BRIGHTNESS: AtomicI32 = AtomicI32::new(100);
-static ACTIVE_PROFILE_JSON: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-/// Backend trait covering all 122 baseline D-Bus methods.
+/// Backend trait covering all 135 D-Bus methods.
 pub trait UccdBackend: Send + Sync + 'static {
     fn get_device_name(&self) -> String {
         "ucc-rusted Laptop".to_string()
@@ -123,6 +121,13 @@ pub trait UccdBackend: Send + Sync + 'static {
     }
     fn trigger_lightbar_animation(&self, _force: bool) -> bool {
         true
+    }
+    fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
+        if dnd_active {
+            false
+        } else {
+            self.trigger_lightbar_animation(false)
+        }
     }
     fn set_manual_power_mode(&self, _mode_val: &str) -> bool {
         true
@@ -308,11 +313,15 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn set_fn_lock_status(&self, _status: bool) -> Result<(), String> {
         Ok(())
     }
-    fn set_sensor_data_collection_status(&self, _status: bool) {}
+    fn set_sensor_data_collection_status(&self, _status: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn get_sensor_data_collection_status(&self) -> bool {
         false
     }
-    fn set_dgpu_d0_metrics(&self, _status: bool) {}
+    fn set_dgpu_d0_metrics(&self, _status: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
         0
     }
@@ -397,7 +406,9 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn get_monitor_data_since(&self, _since_timestamp_ms: i64) -> Vec<u8> {
         Vec::new()
     }
-    fn set_monitor_history_horizon(&self, _seconds: i32) {}
+    fn set_monitor_history_horizon(&self, _seconds: i32) -> Result<(), String> {
+        Ok(())
+    }
     fn get_monitor_history_horizon(&self) -> i32 {
         60
     }
@@ -419,22 +430,160 @@ pub trait UccdBackend: Send + Sync + 'static {
         false
     }
     fn on_client_disconnected(&self, _sender: &str) {}
+
+    /// Lock-only fast eviction of in-memory session leases and power requests for a departed
+    /// caller, without synchronous hardware reconciliation (safe to call directly from D-Bus
+    /// async handlers without saturating offload lanes or Tokio's blocking pool).
+    fn revoke_disconnected_client_fast(&self, sender: &str) {
+        self.on_client_disconnected(sender);
+    }
+
+    /// Additive M16 method (`GetCapabilitiesJSON`): lock-free capability snapshot DTO.
+    fn get_capabilities_json(&self) -> String {
+        let dto = ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(
+            ucc_contracts::CapabilitySnapshot::default(),
+        );
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`ExecuteActionJSON`): unified typed action execution DTO.
+    fn execute_action_json(
+        &self,
+        _request_json: &str,
+        _caller: &str,
+        _uid: Option<u32>,
+        _granted: ucc_contracts::PrivilegeLevel,
+        _is_named_pipe: bool,
+    ) -> String {
+        let dto = ucc_contracts::ExecuteActionResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            correlation_id: 0,
+            outcome: ucc_contracts::ActionOutcome::Rejected(
+                ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                    "ExecuteActionJSON requires a live M16 daemon backend",
+                ),
+            ),
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`ExecuteActionJSON`) with remaining monotonic server-side budget
+    /// propagated from transport ingress (`#56`, `C06`).
+    fn execute_action_json_with_remaining_budget(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+            let dto = ucc_contracts::ExecuteActionResponseDto {
+                contract_version: ucc_contracts::CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+        self.execute_action_json(request_json, caller, uid, granted, is_named_pipe)
+    }
+
+    /// Variant of [`Self::execute_action_json`] that propagates BOTH the absolute ingress
+    /// monotonic `deadline` (`Instant`) and the remaining budget (`Duration`) so the backend
+    /// enforces the exact single ingress deadline through admission and hardware dispatch without
+    /// re-anchoring to a fresh clock reading (`#56`).
+    ///
+    /// Callers using an independent mock clock epoch from the backend should pass
+    /// `deadline: None, remaining_budget: Some(rem)`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_action_json_with_deadline(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        deadline: Option<std::time::Instant>,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        let effective_remaining = remaining_budget.or_else(|| {
+            let now = crate::clock::MonotonicClock::now(&crate::clock::RealDbusClock);
+            deadline.map(|dl| dl.saturating_duration_since(now))
+        });
+        self.execute_action_json_with_remaining_budget(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            effective_remaining,
+        )
+    }
+
+    /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO redacted for `viewer`.
+    fn get_active_leases_json(&self, _viewer: &str, _viewer_uid: Option<u32>) -> String {
+        let dto = ucc_contracts::GetActiveLeasesResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            generation: 0,
+            leases: Vec::new(),
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`GetDiagnosticsJSON`): lock-free diagnostics DTO (0 dGPU wakeups).
+    fn get_diagnostics_json(&self) -> String {
+        let dto = ucc_contracts::GetDiagnosticsResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            lifecycle: ucc_contracts::LifecycleState::Running,
+            ownership: ucc_contracts::OwnershipState::Free,
+            thermal_safety: "normal".to_string(),
+            transition_status: "converged".to_string(),
+            arbiter_epoch: 0,
+            published_revision: 0,
+            domain_health: std::collections::BTreeMap::new(),
+            active_lease_count: 0,
+            freshness: ucc_contracts::DiagnosticsFreshnessDto::default(),
+            mode_reapply_pending: false,
+            durability_unknown: false,
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
 }
 
 /// Default mock/in-memory backend for UccdInterface.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultUccdBackend;
+#[derive(Debug)]
+pub struct DefaultUccdBackend {
+    brightness: AtomicI32,
+    active_profile_json: RwLock<Option<String>>,
+}
+
+impl DefaultUccdBackend {
+    pub fn new() -> Self {
+        Self {
+            brightness: AtomicI32::new(100),
+            active_profile_json: RwLock::new(None),
+        }
+    }
+}
+
+impl Default for DefaultUccdBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl UccdBackend for DefaultUccdBackend {
     fn get_display_brightness(&self) -> i32 {
-        DEFAULT_BRIGHTNESS.load(Ordering::SeqCst)
+        self.brightness.load(Ordering::SeqCst)
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
         if !(0..=100).contains(&brightness) {
             return false;
         }
-        DEFAULT_BRIGHTNESS.store(brightness, Ordering::SeqCst);
+        self.brightness.store(brightness, Ordering::SeqCst);
         true
     }
 
@@ -446,14 +595,14 @@ impl UccdBackend for DefaultUccdBackend {
         if profile.validate().is_err() {
             return false;
         }
-        match ACTIVE_PROFILE_JSON.write() {
+        match self.active_profile_json.write() {
             Ok(mut lock) => {
                 *lock = Some(profile_json.to_string());
                 true
             }
             Err(e) => {
                 tracing::warn!(
-                    "ACTIVE_PROFILE_JSON lock poisoned in DefaultUccdBackend::apply_profile: {e}"
+                    "active_profile_json lock poisoned in DefaultUccdBackend::apply_profile: {e}"
                 );
                 false
             }
@@ -461,7 +610,7 @@ impl UccdBackend for DefaultUccdBackend {
     }
 
     fn get_active_profile_json(&self) -> String {
-        if let Ok(lock) = ACTIVE_PROFILE_JSON.read() {
+        if let Ok(lock) = self.active_profile_json.read() {
             if let Some(ref p) = *lock {
                 return p.clone();
             }

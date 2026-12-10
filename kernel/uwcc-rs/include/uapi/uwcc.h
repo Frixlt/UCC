@@ -44,7 +44,10 @@
 #define UWCC_FLAG_HAS_PWDB       (1U << 6)
 #define UWCC_FLAG_HAS_MUX        (1U << 7)
 #define UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1U << 8)
-#define UWCC_FLAG_HAS_DEADMAN    (1U << 9)
+/* Legacy write-only (_IOW) caller-generation dead-man flag (superseded by C03). */
+#define UWCC_FLAG_HAS_DEADMAN       (1U << 9)
+/* C03 read/write (_IOWR) kernel-issued monotonic token dead-man capability. */
+#define UWCC_FLAG_HAS_DEADMAN_TOKEN (1U << 10)
 
 /* Operations for UWCC_IOC_GPU_POWER (NVIDIA NPCF PWBT / PWDB) */
 #define UWCC_GPU_POWER_OP_BASE_TGP      1U
@@ -149,7 +152,9 @@ struct uwcc_mux_state {
 /**
  * struct uwcc_heartbeat - Kernel dead-man switch claim/heartbeat payload.
  * @seq:              Strictly increasing per-owner heartbeat sequence number.
- * @owner_generation: Strictly monotonic daemon ownership generation (>= 1).
+ * @owner_generation: Kernel-issued monotonic lease token (>= 1). Caller MUST pass 0
+ *                    on UWCC_HB_CLAIM (populated by kernel via _IOWR) and echo the
+ *                    issued token on subsequent regular HEARTBEATs.
  * @timeout_ms:       Watchdog timeout in ms (0 = default 15000, else 5000..=30000).
  * @flags:            Bitmask of UWCC_HB_* flags (UWCC_HB_CLAIM to claim/reset trip).
  */
@@ -164,6 +169,6 @@ struct uwcc_heartbeat {
 #define UWCC_IOC_GPU_POWER _IOW(UWCC_IOCTL_MAGIC, 0x06, struct uwcc_gpu_power)
 #define UWCC_IOC_MUX_GET   _IOR(UWCC_IOCTL_MAGIC, 0x07, struct uwcc_mux_state)
 #define UWCC_IOC_MUX_SET   _IOW(UWCC_IOCTL_MAGIC, 0x08, struct uwcc_mux_state)
-#define UWCC_IOC_HEARTBEAT _IOW(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)
+#define UWCC_IOC_HEARTBEAT _IOWR(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)
 
 #endif /* _UAPI_UWCC_H */

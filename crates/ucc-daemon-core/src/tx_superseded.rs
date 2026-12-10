@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! StateStore commit helpers and reconciliation of transactions superseded by a newer profile
+//! generation or cancelled by P0 safety fencing / external cancellation (`F-09`, `F-10`).
+
+use super::*;
+
+impl ProfileTxEngine {
+    pub(super) fn clear_resolved_resources(&self, entries: &[JournalEntry]) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        for e in entries {
+            if e.state == WriteState::ConfirmedApplied && e.resource.0 != "__tx_persisted__" {
+                guard.remove(&e.resource.0);
+            }
+        }
+    }
+
+    /// Records unresolved resources with fail-closed barrier tracking when journal durability
+    /// degraded or a transaction with hardware steps failed without leaving a non-terminal entry
+    /// in memory (`W9-02`, `W10-03`, `W11-02`).
+    pub(super) fn record_unresolved_resources_checked(
+        &self,
+        tx_id: u64,
+        entries: &[JournalEntry],
+        has_hw_steps: bool,
+        journal_write_degraded: bool,
+    ) {
+        let mut guard = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut inserted_any = false;
+        for e in entries {
+            if e.resource.0 != "__tx_persisted__"
+                && (journal_write_degraded
+                    || !matches!(
+                        e.state,
+                        WriteState::ConfirmedNotApplied | WriteState::Compensated
+                    ))
+            {
+                guard.insert(e.resource.0.clone());
+                inserted_any = true;
+            }
+        }
+        if has_hw_steps && !inserted_any {
+            guard.insert(format!("__tx_barrier_unclosed__:{tx_id}"));
+        }
+    }
+
+    fn can_claim_unknown_ownership(
+        &self,
+        st: &crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) -> bool {
+        let cur_owned = self.owned_unknown_epoch.load(Ordering::Acquire);
+        let has_preexisting_unknown = st.has_latched_unknown() || prev_durability_unknown;
+        !has_preexisting_unknown || (cur_owned > 0 && st.unknown_outcome_epoch() == cur_owned)
+    }
+
+    pub(super) fn mark_tx_unknown_outcome(
+        &self,
+        st: &mut crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) {
+        let claim = self.can_claim_unknown_ownership(st, prev_durability_unknown);
+        st.mark_unknown_outcome();
+        if claim {
+            self.owned_unknown_epoch.store(
+                st.unknown_outcome_epoch().saturating_add(1),
+                Ordering::Release,
+            );
+        } else {
+            self.owned_unknown_epoch.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn claim_durability_unknown_if_latched(
+        &self,
+        st: &crate::state::StateTransition<'_>,
+        prev_durability_unknown: bool,
+    ) {
+        if !prev_durability_unknown && st.applied.durability_unknown {
+            // StateStore::commit_transition will advance unknown_outcome_epoch by +1 on false->true.
+            let claim = self.can_claim_unknown_ownership(st, prev_durability_unknown);
+            if claim {
+                self.owned_unknown_epoch.store(
+                    st.unknown_outcome_epoch().saturating_add(1),
+                    Ordering::Release,
+                );
+            } else {
+                self.owned_unknown_epoch.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    pub(super) fn commit_persist_state(
+        &self,
+        req: &TxRequest,
+        any_hw_applied: bool,
+        degraded: bool,
+        force_durability_unknown: bool,
+    ) -> (bool, bool) {
+        let all_unresolved_cleared = self
+            .unresolved_resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let mut pending = false;
+        let mut dur_unknown = degraded || force_durability_unknown;
+        self.state_store.commit_transition(|st| {
+            let lg = self.latest_profile_gen.load(Ordering::Acquire);
+            let is_newest_desired = req.generation >= st.desired.revisions.profile_gen.max(lg);
+            let is_newest_committed = req.generation >= st.applied.committed_profile_gen.max(lg);
+            if is_newest_desired {
+                st.desired.base_profile_id = req.target_profile_id.clone();
+                st.desired.active_profile_id = req.target_profile_id.clone();
+            }
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.max(req.generation);
+            if is_newest_committed {
+                st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+            }
+            st.applied.committed_profile_gen = st.applied.committed_profile_gen.max(req.generation);
+            st.applied.committed_gen = st
+                .applied
+                .committed_gen
+                .saturating_add(1)
+                .max(req.generation);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
+            if any_hw_applied {
+                st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
+                st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+            }
+            if !is_newest_desired || !is_newest_committed {
+                st.applied.mode_reapply_pending = true;
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if any_hw_applied && all_unresolved_cleared {
+                st.applied.mode_reapply_pending = false;
+            }
+            let tx_owned_epoch = self.owned_unknown_epoch.load(Ordering::Acquire);
+            let own_unknown_reconciled = all_unresolved_cleared
+                && any_hw_applied
+                && tx_owned_epoch > 0
+                && st.unknown_outcome_epoch() == tx_owned_epoch;
+            let prev_durability_unknown = st.applied.durability_unknown;
+            if force_durability_unknown {
+                st.applied.durability_unknown = true;
+                self.mark_tx_unknown_outcome(st, prev_durability_unknown);
+            } else if any_hw_applied
+                && is_newest_desired
+                && is_newest_committed
+                && all_unresolved_cleared
+                && (!prev_durability_unknown || own_unknown_reconciled)
+            {
+                st.applied.durability_unknown = degraded;
+                self.claim_durability_unknown_if_latched(st, prev_durability_unknown);
+            } else {
+                st.applied.durability_unknown |= degraded;
+                self.claim_durability_unknown_if_latched(st, prev_durability_unknown);
+            }
+            pending = st.applied.mode_reapply_pending;
+            dur_unknown = st.applied.durability_unknown;
+            let thermal_unhealthy = matches!(
+                st.observed.thermal_safety,
+                crate::state::ThermalSafetyState::SensorInvalid
+                    | crate::state::ThermalSafetyState::Emergency
+            );
+            let domain_unhealthy = st
+                .observed
+                .domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded));
+            if !force_durability_unknown && (dur_unknown || thermal_unhealthy || domain_unhealthy) {
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if !force_durability_unknown
+                && !pending
+                && (!st.has_latched_unknown() || own_unknown_reconciled)
+                && (any_hw_applied
+                    || matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ))
+            {
+                *st.transition_status = TransitionStatus::Converged;
+                if own_unknown_reconciled {
+                    self.owned_unknown_epoch.store(0, Ordering::Release);
+                }
+            }
+        });
+        (pending, dur_unknown)
+    }
+
+    /// Halts an in-flight transaction immediately when `p0_latch` or cancellation fires (`F-10`)
+    /// without dispatching any further hardware mutations or compensation writes.
+    pub(super) fn reconcile_cancelled(
+        &self,
+        tx_id: u64,
+        mut entries: Vec<JournalEntry>,
+        mut journal_write_degraded: bool,
+        prior_degraded_domains: &[HardwareDomain],
+        prior_unknown_domains: &[HardwareDomain],
+    ) -> TxExecutionReport {
+        let any_comp_unknown = !prior_unknown_domains.is_empty()
+            || entries
+                .iter()
+                .any(|e| e.state == WriteState::CompensationUnknown);
+        let has_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
+        let has_uncompensated_superseded =
+            has_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
+        let any_mutated = has_uncompensated_superseded
+            || entries.iter().any(|e| {
+                matches!(
+                    e.state,
+                    WriteState::ConfirmedApplied
+                        | WriteState::OutcomeUnknown
+                        | WriteState::CompensationPending
+                        | WriteState::CompensationFailed
+                        | WriteState::CompensationConflict
+                        | WriteState::CompensationUnknown
+                )
+            });
+        let mut cancel_batch: Vec<JournalEntry> = Vec::new();
+        let mut cancel_indices: Vec<usize> = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.state == WriteState::NotStarted {
+                let mut candidate = entry.clone();
+                candidate.state = WriteState::ConfirmedNotApplied;
+                cancel_indices.push(idx);
+                cancel_batch.push(candidate);
+            }
+        }
+        if !journal_write_degraded && !cancel_batch.is_empty() {
+            if self
+                .journal
+                .append_durable_batch(tx_id, &cancel_batch)
+                .is_err()
+            {
+                journal_write_degraded = true;
+            } else {
+                for &idx in &cancel_indices {
+                    entries[idx].state = WriteState::ConfirmedNotApplied;
+                }
+            }
+        }
+        let outcome = if journal_write_degraded || any_comp_unknown {
+            TxOutcome::Unknown
+        } else if any_mutated {
+            TxOutcome::PartiallyApplied
+        } else {
+            TxOutcome::RolledBack
+        };
+        if !entries.is_empty() && !journal_write_degraded {
+            let barrier_state = match outcome {
+                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                _ => WriteState::OutcomeUnknown,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                journal_write_degraded = true;
+            }
+        }
+        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+            TxOutcome::Unknown
+        } else {
+            outcome
+        };
+        let mode_reapply_pending = any_mutated || any_comp_unknown || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !entries.is_empty(),
+                journal_write_degraded,
+            );
+        }
+        let mut effective_dur_unknown = journal_write_degraded;
+        let mut effective_pending = mode_reapply_pending;
+        if mode_reapply_pending
+            || journal_write_degraded
+            || !prior_degraded_domains.is_empty()
+            || !prior_unknown_domains.is_empty()
+        {
+            self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
+                st.applied.durability_unknown |= journal_write_degraded;
+                if mode_reapply_pending {
+                    st.applied.mode_reapply_pending = true;
+                }
+                for dom in prior_degraded_domains {
+                    st.observed.set_domain_health_preserving_poison(
+                        dom.as_str(),
+                        HardwareHealth::Degraded,
+                    );
+                }
+                for dom in prior_unknown_domains {
+                    st.observed
+                        .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
+                }
+                if outcome == TxOutcome::Unknown {
+                    self.mark_tx_unknown_outcome(st, prev_dur);
+                } else {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
+                    if any_mutated
+                        && matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        )
+                    {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                }
+                effective_dur_unknown = st.applied.durability_unknown;
+                effective_pending = st.applied.mode_reapply_pending;
+            });
+        } else {
+            let snap = self.state_store.load();
+            effective_dur_unknown = snap.applied.durability_unknown;
+            effective_pending = snap.applied.mode_reapply_pending;
+        }
+        TxExecutionReport {
+            tx_id,
+            outcome,
+            superseded: has_superseded,
+            durability_unknown: effective_dur_unknown,
+            mode_reapply_pending: effective_pending,
+            entries,
+            detail: "cancelled mid-transaction (p0_latch / cancellation)".to_string(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconcile_superseded(
+        &self,
+        tx_id: u64,
+        steps: &[&dyn TxStep],
+        mut entries: Vec<JournalEntry>,
+        mut journal_write_degraded: bool,
+        prior_comp_failure: bool,
+        prior_degraded_domains: &[HardwareDomain],
+        prior_unknown_domains: &[HardwareDomain],
+    ) -> TxExecutionReport {
+        let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
+        let prior_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
+        let prior_uncompensated_superseded =
+            prior_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
+        let mut repair_failed = false;
+        let mut failed_domains: Vec<HardwareDomain> = Vec::new();
+        let mut reconcile_indices: Vec<usize> = Vec::new();
+        let mut superseded_indices: Vec<usize> = Vec::new();
+        let mut superseded_batch: Vec<JournalEntry> = Vec::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            if matches!(
+                entry.state,
+                WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+            ) {
+                reconcile_indices.push(idx);
+            }
+            if entry.state.can_transition_to(WriteState::Superseded) {
+                let mut candidate = entry.clone();
+                candidate.state = WriteState::Superseded;
+                superseded_indices.push(idx);
+                superseded_batch.push(candidate);
+            }
+        }
+
+        // C04/C05: persist Superseded intent durably BEFORE any hardware reconciliation.
+        let mut journal_blocked = journal_write_degraded;
+        if !journal_blocked && !superseded_batch.is_empty() {
+            if self
+                .journal
+                .append_durable_batch(tx_id, &superseded_batch)
+                .is_err()
+            {
+                journal_write_degraded = true;
+                journal_blocked = true;
+            } else {
+                for &idx in &superseded_indices {
+                    entries[idx].state = WriteState::Superseded;
+                }
+            }
+        }
+
+        let has_reconcile_work = !reconcile_indices.is_empty();
+        if journal_blocked && has_reconcile_work {
+            repair_failed = true;
+            for &idx in &reconcile_indices {
+                failed_domains.push(steps[idx].domain());
+            }
+        } else {
+            for &idx in &reconcile_indices {
+                if steps[idx]
+                    .reconcile_with_winner(winner_gen, &entries[idx].baseline_value)
+                    .is_err()
+                {
+                    repair_failed = true;
+                    failed_domains.push(steps[idx].domain());
+                }
+            }
+        }
+
+        let outcome = if repair_failed || !prior_unknown_domains.is_empty() {
+            TxOutcome::Unknown
+        } else if has_reconcile_work || prior_uncompensated_superseded {
+            TxOutcome::PartiallyApplied
+        } else if entries.is_empty() || (!prior_comp_failure && !journal_write_degraded) {
+            TxOutcome::RolledBack
+        } else {
+            compute_tx_outcome(&entries)
+        };
+        if !entries.is_empty() && !journal_blocked {
+            let barrier_state = match outcome {
+                TxOutcome::RolledBack if prior_superseded && !prior_comp_failure => {
+                    WriteState::Superseded
+                }
+                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                TxOutcome::Unknown => WriteState::OutcomeUnknown,
+                _ => WriteState::Superseded,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                journal_write_degraded = true;
+            }
+        }
+        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+            TxOutcome::Unknown
+        } else {
+            outcome
+        };
+
+        let mode_reapply_pending = repair_failed
+            || prior_comp_failure
+            || has_reconcile_work
+            || prior_uncompensated_superseded
+            || outcome == TxOutcome::Unknown;
+        if mode_reapply_pending || journal_write_degraded {
+            self.record_unresolved_resources_checked(
+                tx_id,
+                &entries,
+                !steps.is_empty(),
+                journal_write_degraded,
+            );
+        }
+        let mut effective_dur_unknown = journal_write_degraded;
+        let mut effective_pending = mode_reapply_pending;
+        if mode_reapply_pending
+            || journal_write_degraded
+            || !prior_degraded_domains.is_empty()
+            || !prior_unknown_domains.is_empty()
+        {
+            self.state_store.commit_transition(|st| {
+                let prev_dur = st.applied.durability_unknown;
+                st.applied.durability_unknown |= journal_write_degraded;
+                if mode_reapply_pending {
+                    st.applied.mode_reapply_pending = true;
+                }
+                for dom in prior_degraded_domains {
+                    st.observed.set_domain_health_preserving_poison(
+                        dom.as_str(),
+                        HardwareHealth::Degraded,
+                    );
+                }
+                for dom in prior_unknown_domains {
+                    st.observed
+                        .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
+                }
+                if repair_failed || outcome == TxOutcome::Unknown {
+                    for dom in &failed_domains {
+                        st.observed.set_domain_health_preserving_poison(
+                            dom.as_str(),
+                            HardwareHealth::Unknown,
+                        );
+                    }
+                    self.mark_tx_unknown_outcome(st, prev_dur);
+                } else {
+                    self.claim_durability_unknown_if_latched(st, prev_dur);
+                    if (prior_comp_failure || has_reconcile_work || prior_uncompensated_superseded)
+                        && matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        )
+                    {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                }
+                effective_dur_unknown = st.applied.durability_unknown;
+                effective_pending = st.applied.mode_reapply_pending;
+            });
+        } else {
+            let snap = self.state_store.load();
+            effective_dur_unknown = snap.applied.durability_unknown;
+            effective_pending = snap.applied.mode_reapply_pending;
+        }
+
+        TxExecutionReport {
+            tx_id,
+            outcome,
+            superseded: true,
+            durability_unknown: effective_dur_unknown,
+            mode_reapply_pending: effective_pending,
+            entries,
+            detail: format!("superseded by profile generation {winner_gen}"),
+        }
+    }
+}

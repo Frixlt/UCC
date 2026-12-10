@@ -23,6 +23,10 @@ fn restore_does_not_write_in_preview() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "subprocess preview test did not execute expected test: {out:?}"
+        );
         return;
     }
     assert!(ucc_config::is_read_only_preview());

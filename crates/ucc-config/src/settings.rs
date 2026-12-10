@@ -92,21 +92,30 @@ where
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                if k.trim().is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "customFanProfiles object key cannot be empty",
+                    ));
+                }
                 let entry = parse_entry(Some(&k), v).map_err(serde::de::Error::custom)?;
-                let key = if entry.id.is_empty() {
-                    k
-                } else {
-                    entry.id.clone()
-                };
-                out.insert(key, entry);
+                if !entry.id.is_empty() && entry.id != k {
+                    return Err(serde::de::Error::custom(format!(
+                        "customFanProfiles entry id '{}' does not match object key '{}'",
+                        entry.id, k
+                    )));
+                }
+                out.insert(k, entry);
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr {
                 let entry = parse_entry(None, v).map_err(serde::de::Error::custom)?;
-                if !entry.id.is_empty() {
-                    out.insert(entry.id.clone(), entry);
+                if entry.id.trim().is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "customFanProfiles array entry must have a non-empty id",
+                    ));
                 }
+                out.insert(entry.id.clone(), entry);
             }
         }
         other => {
@@ -442,10 +451,23 @@ impl UccSettings {
 
         let trimmed = id_or_name.trim();
 
-        // Exact ID or Name match (case-insensitive, zero-alloc)
-        if let Some(p) = self.profiles.values().find(|p| {
-            Self::eq_ignore_case(&p.id, trimmed) || Self::eq_ignore_case(&p.name, trimmed)
-        }) {
+        // First pass: exact ID match (case-insensitive, deterministic tie-breaking by map key)
+        if let Some((_, p)) = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| Self::eq_ignore_case(&p.id, trimmed))
+            .min_by_key(|(k, _)| k.as_str())
+        {
+            return Some(p);
+        }
+
+        // Second pass: exact Name match (case-insensitive, deterministic tie-breaking by map key)
+        if let Some((_, p)) = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| Self::eq_ignore_case(&p.name, trimmed))
+            .min_by_key(|(k, _)| k.as_str())
+        {
             return Some(p);
         }
 

@@ -6,11 +6,44 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn filter_hash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn filter_systemd_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with('#') && !trimmed.starts_with(';')
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn filter_slash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_tilde_version(semver: &str) -> String {
+    match semver.split_once('-') {
+        Some((base, pre)) => format!("{base}~{}", pre.replace('-', ".")),
+        None => semver.to_string(),
+    }
+}
+
 #[test]
 fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
     let root = repo_root();
-    let toolchain = std::fs::read_to_string(root.join("rust-toolchain.toml"))
-        .expect("rust-toolchain.toml must exist");
+    let toolchain = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("rust-toolchain.toml"))
+            .expect("rust-toolchain.toml must exist"),
+    );
     assert!(
         !toolchain.contains("channel = \"stable\""),
         "rust-toolchain.toml must pin an exact Rust version rather than floating 'stable':\n{toolchain}"
@@ -20,7 +53,9 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         "rust-toolchain.toml should use profile = \"minimal\" to skip downloading rust-docs"
     );
 
-    let xtask_src = std::fs::read_to_string(root.join("crates/xtask/src/main.rs")).unwrap();
+    let xtask_src = filter_slash_comment_lines(
+        &std::fs::read_to_string(root.join("crates/xtask/src/main.rs")).unwrap(),
+    );
     assert!(
         xtask_src.contains("\"dist\""),
         "xtask must expose a 'dist' subcommand for packaging staging"
@@ -39,9 +74,14 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
 #[test]
 fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
     let root = repo_root();
-    let top_cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
-    let gui_cmake = std::fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).unwrap();
-    let dbus_cmake = std::fs::read_to_string(root.join("libucc-dbus/CMakeLists.txt")).unwrap();
+    let top_cmake =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap());
+    let gui_cmake = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc-gui/CMakeLists.txt")).unwrap(),
+    );
+    let dbus_cmake = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("libucc-dbus/CMakeLists.txt")).unwrap(),
+    );
 
     assert!(
         !root.join("ucc-gui/qml").exists(),
@@ -60,7 +100,9 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         "ADR-01: libucc-dbus should build as STATIC internal helper library without SO ABI split"
     );
 
-    let win_act = std::fs::read_to_string(root.join("include/WindowActivation.hpp")).unwrap();
+    let win_act = filter_slash_comment_lines(
+        &std::fs::read_to_string(root.join("include/WindowActivation.hpp")).unwrap(),
+    );
     assert!(
         win_act.contains("XDG_ACTIVATION_TOKEN"),
         "WindowActivation.hpp must forward XDG_ACTIVATION_TOKEN even when KF6::WindowSystem is absent"
@@ -70,7 +112,8 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
 #[test]
 fn t_pkg_04_packaging_manifests_consistent() {
     let root = repo_root();
-    let deb_rules = std::fs::read_to_string(root.join("debian/rules")).unwrap();
+    let deb_rules =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("debian/rules")).unwrap());
     assert!(
         !deb_rules.contains("obj-x86_64-linux-gnu"),
         "debian/rules must not hardcode obj-x86_64-linux-gnu on Architecture: any"
@@ -84,7 +127,7 @@ fn t_pkg_04_packaging_manifests_consistent() {
         "debian/rules must pass unit filenames (uccd.service) rather than --name=uccd"
     );
 
-    let spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
+    let spec = filter_hash_comment_lines(&std::fs::read_to_string(root.join("ucc.spec")).unwrap());
     assert!(
         spec.contains("cargo") && spec.contains("ucc-hardware") && spec.contains("ucc-sleep"),
         "ucc.spec must build Rust components and package ucc-hardware/ucc-sleep helpers"
@@ -93,14 +136,18 @@ fn t_pkg_04_packaging_manifests_consistent() {
         spec.contains("if [ -d /run/systemd/system ]; then") && !spec.contains("systemctl daemon-reload"),
         "ucc.spec %post must guard dbus reload on /run/systemd/system and omit redundant manual daemon-reload"
     );
-    let arch_install = std::fs::read_to_string(root.join("ucc.install")).unwrap();
+    let arch_install =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("ucc.install")).unwrap());
     assert!(
         arch_install.contains("systemctl disable --no-reload"),
         "ucc.install must pass --no-reload on intermediate systemctl disable calls"
     );
 
-    let nix = std::fs::read_to_string(root.join("package.nix")).unwrap();
-    let sleep_svc = std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap();
+    let nix =
+        filter_hash_comment_lines(&std::fs::read_to_string(root.join("package.nix")).unwrap());
+    let sleep_svc = filter_systemd_comment_lines(
+        &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
+    );
     if !sleep_svc.contains("/usr/bin/systemctl") {
         assert!(
             !nix.contains("for svc in uccd-pre-sleep.service uccd-sleep.service; do")
@@ -128,7 +175,9 @@ fn t_pkg_04_packaging_manifests_consistent() {
         );
     }
 
-    let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
+    let nixos_mod = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
+    );
     assert!(
         nixos_mod.contains("ExecStopPost") && nixos_mod.contains("--fan-auto"),
         "nix/nixos-module.nix must mirror ExecStopPost --fan-auto safety restore"
@@ -138,7 +187,9 @@ fn t_pkg_04_packaging_manifests_consistent() {
 #[test]
 fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
     let root = repo_root();
-    let uccd_svc = std::fs::read_to_string(root.join("uccd/uccd.service")).unwrap();
+    let uccd_svc = filter_systemd_comment_lines(
+        &std::fs::read_to_string(root.join("uccd/uccd.service")).unwrap(),
+    );
     assert!(
         uccd_svc.contains("ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto"),
         "uccd.service ExecStopPost must use '-' prefix so unsupported laptops don't mark unit failed"
@@ -149,11 +200,21 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT on minimal kernels"
     );
     assert!(
+        uccd_svc.contains("ReadOnlyPaths=-/usr/lib/modules"),
+        "uccd.service must expose /usr/lib/modules read-only so GetDriverHealthJSON can run modinfo for #50"
+    );
+    assert!(
+        uccd_svc.contains("systemd-suspend.service"),
+        "uccd.service must order After= sleep units to avoid racing resume restore"
+    );
+    assert!(
         uccd_svc.contains("RestrictAddressFamilies=AF_UNIX AF_NETLINK"),
         "uccd.service must restrict address families to AF_UNIX AF_NETLINK"
     );
 
-    let sleep_svc = std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap();
+    let sleep_svc = filter_systemd_comment_lines(
+        &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
+    );
     assert!(
         sleep_svc.contains("After=dbus.service"),
         "uccd-sleep.service must order After=dbus.service"
@@ -167,7 +228,9 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd-sleep.service must restrict address families to AF_UNIX"
     );
 
-    let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
+    let nixos_mod = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
+    );
     let uccd_idx = nixos_mod
         .find("systemd.services.uccd = {")
         .expect("nix/nixos-module.nix missing systemd.services.uccd");
@@ -182,6 +245,8 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "\"-/proc/sys\"",
         "\"-/proc/sysrq-trigger\"",
         "\"-/sys/firmware\"",
+        "\"-/usr/lib/modules\"",
+        "\"systemd-suspend.service\"",
         "\"AF_UNIX\"",
         "\"AF_NETLINK\"",
     ] {
@@ -227,8 +292,9 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         !root.join("uccd/src/hardware-helper.cpp").exists(),
         "legacy C++ uccd/src/hardware-helper.cpp should be removed in M13.7"
     );
-    let hw_helper =
-        std::fs::read_to_string(root.join("crates/uccd/src/bin/ucc-hardware.rs")).unwrap();
+    let hw_helper = filter_slash_comment_lines(
+        &std::fs::read_to_string(root.join("crates/uccd/src/bin/ucc-hardware.rs")).unwrap(),
+    );
     assert!(
         !hw_helper.contains("YAOSHI Series-X6AR55xY"),
         "Rust ucc-hardware must not hardcode one personal laptop DMI board_name blocking fan auto restore everywhere else"
@@ -275,13 +341,17 @@ fn t_client_09_gnome_extension_contract() {
         "ucc-gnome/metadata.json must not reference nonexistent settings-schema"
     );
 
-    let client_js = std::fs::read_to_string(root.join("ucc-gnome/uccdClient.js")).unwrap();
+    let client_js = filter_slash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc-gnome/uccdClient.js")).unwrap(),
+    );
     assert!(
         !client_js.contains("GetKeyboardBacklightControlEnabled"),
         "uccdClient.js must not call removed GetKeyboardBacklightControlEnabled"
     );
 
-    let ext_js = std::fs::read_to_string(root.join("ucc-gnome/extension.js")).unwrap();
+    let ext_js = filter_slash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc-gnome/extension.js")).unwrap(),
+    );
     assert!(
         ext_js.contains("getWaterCoolerConnected")
             || ext_js.contains("GetWaterCoolerConnected"),
@@ -295,10 +365,93 @@ fn t_client_09_gnome_extension_contract() {
 
 #[test]
 fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
-    let root = repo_root();
-    let cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
+    use std::collections::BTreeSet;
 
-    for method in [
+    fn extract_first_string_arg(after_open_paren: &str) -> Option<&str> {
+        let mut rest = after_open_paren.trim_start();
+        if let Some(after_qsl) = rest.strip_prefix("QStringLiteral") {
+            let after_ws = after_qsl.trim_start();
+            if let Some(inner) = after_ws.strip_prefix('(') {
+                rest = inner.trim_start();
+            }
+        }
+        let after_quote = rest.strip_prefix('"')?;
+        let end_quote = after_quote.find('"')?;
+        Some(&after_quote[..end_quote])
+    }
+
+    fn strip_cpp_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        let mut seg_start = 0;
+        let mut in_string = false;
+        let mut in_char = false;
+        let mut escaped = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+            } else if b == b'\'' && !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+                in_char = true;
+                i += 1;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push_str(&src[seg_start..i]);
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                seg_start = i;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                out.push_str(&src[seg_start..i]);
+                out.push(' ');
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        out.push_str(&src[seg_start..]);
+        out
+    }
+
+    let root = repo_root();
+    let raw_cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
+    let cpp = strip_cpp_comments(&raw_cpp);
+
+    const BOOL_METHODS: [&str; 14] = [
         "SetStateMap",
         "SetBatchStateMap",
         "SetActiveProfile",
@@ -313,11 +466,95 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         "SetChargeEndThreshold",
         "SetChargeType",
         "SetNVIDIAPowerOffset",
-    ] {
-        let bad = format!("callVoidMethod( \"{method}\"");
+    ];
+
+    // 1. Inspect every callVoidMethod(...) call site (including whitespace before `(`),
+    //    normalizing optional QStringLiteral(...), forbidding non-literal method names and
+    //    any of the 14 bool-returning D-Bus methods.
+    for (idx, _) in cpp.match_indices("callVoidMethod") {
+        let prev_char = cpp[..idx].chars().next_back();
+        if prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if cpp[..idx].trim_end().ends_with("::") {
+            continue;
+        }
+        let after_ident = &cpp[idx + "callVoidMethod".len()..];
+        let Some(after_paren) = after_ident.trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let method = extract_first_string_arg(after_paren).unwrap_or_else(|| {
+            let snippet: String = after_paren.chars().take(60).collect();
+            panic!(
+                "UccdClient.cpp calls callVoidMethod with a non-literal first argument (cannot audit bool-returning methods): {snippet:?}"
+            );
+        });
         assert!(
-            !cpp.contains(&bad),
+            !BOOL_METHODS.contains(&method),
             "UccdClient.cpp discards bool return value of {method} via callVoidMethod"
+        );
+    }
+
+    // 2. Collect all callMethod<bool, ...>(...) and callBoolAsync[Impl](...) call sites.
+    let mut sync_bool_methods = BTreeSet::new();
+    for (idx, _) in cpp.match_indices("callMethod<") {
+        let after_lt = &cpp[idx + "callMethod<".len()..];
+        let Some(gt_rel) = after_lt.find('>') else {
+            continue;
+        };
+        let first_tparam = after_lt[..gt_rel].split(',').next().unwrap_or("").trim();
+        if first_tparam != "bool" {
+            continue;
+        }
+        let after_gt = after_lt[gt_rel + 1..].trim_start();
+        if let Some(after_paren) = after_gt.strip_prefix('(') {
+            if let Some(method) = extract_first_string_arg(after_paren) {
+                sync_bool_methods.insert(method);
+            }
+        }
+    }
+
+    let mut async_bool_methods = BTreeSet::new();
+    for marker in ["callBoolAsync(", "callBoolAsyncImpl("] {
+        for (idx, _) in cpp.match_indices(marker) {
+            if cpp[..idx].ends_with("::") {
+                continue;
+            }
+            let after_paren = &cpp[idx + marker.len()..];
+            if let Some(method) = extract_first_string_arg(after_paren) {
+                async_bool_methods.insert(method);
+            }
+        }
+    }
+
+    // Sync bool methods in UccdClient.cpp must explicitly use callMethod<bool>(...).
+    for method in [
+        "SetBatchStateMap",
+        "SetActiveProfile",
+        "ApplyProfile",
+        "SaveCustomProfile",
+        "DeleteCustomProfile",
+        "SetWebcam",
+    ] {
+        assert!(
+            sync_bool_methods.contains(method),
+            "UccdClient.cpp must invoke {method} via callMethod<bool>(...)"
+        );
+    }
+
+    // Async-only bool methods in UccdClient.cpp must explicitly use callBoolAsync(...).
+    // (SetStateMap, SetDisplayRefreshRate, SetNVIDIAPowerOffset are listed in kPolkitMethods
+    // and remain forbidden from callVoidMethod above, with no direct wrapper in UccdClient.cpp.)
+    for method in [
+        "SetChargingProfile",
+        "SetChargingPriority",
+        "SetChargeStartThreshold",
+        "SetChargeEndThreshold",
+        "SetChargeType",
+    ] {
+        assert!(
+            async_bool_methods.contains(method) || sync_bool_methods.contains(method),
+            "UccdClient.cpp must invoke {method} via callBoolAsync(...) or callMethod<bool>(...)"
         );
     }
 }
@@ -404,7 +641,8 @@ fn t_m11_6_shell_adapter_boundary_no_cpp_backend_and_no_plasma_tray() {
     let root = repo_root();
 
     for manifest in ["PKGBUILD", "ucc.spec", "package.nix", "debian/rules"] {
-        let text = std::fs::read_to_string(root.join(manifest)).unwrap();
+        let text =
+            filter_hash_comment_lines(&std::fs::read_to_string(root.join(manifest)).unwrap());
         assert!(
             text.contains("-DBUILD_TRAY=OFF"),
             "{manifest} must disable legacy C++/QML Plasma tray with -DBUILD_TRAY=OFF"
@@ -415,7 +653,9 @@ fn t_m11_6_shell_adapter_boundary_no_cpp_backend_and_no_plasma_tray() {
         );
     }
 
-    let deb_install = std::fs::read_to_string(root.join("debian/ucc.install")).unwrap();
+    let deb_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/ucc.install")).unwrap(),
+    );
     for gjs_file in [
         "usr/share/gnome-shell/extensions/ucc@uniwill.com/metadata.json",
         "usr/share/gnome-shell/extensions/ucc@uniwill.com/extension.js",
@@ -463,13 +703,19 @@ fn t_m11_8_research_probes_excluded_from_runtime_and_attribution_preserved() {
 
     for packaging_file in [
         "CMakeLists.txt",
+        "libucc-dbus/CMakeLists.txt",
         "PKGBUILD",
         "ucc.spec",
         "package.nix",
         "debian/ucc.install",
         "crates/xtask/src/main.rs",
     ] {
-        let text = std::fs::read_to_string(root.join(packaging_file)).unwrap();
+        let raw = std::fs::read_to_string(root.join(packaging_file)).unwrap();
+        let text = if packaging_file.ends_with(".rs") {
+            filter_slash_comment_lines(&raw)
+        } else {
+            filter_hash_comment_lines(&raw)
+        };
         assert!(
             !text.contains("nvidia_findings"),
             "{packaging_file} must never package or install research probes from nvidia_findings"
@@ -531,8 +777,10 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
         "scripts/check_gui_ldd.sh must forbid dynamic libucc-dbus.so linkage in ucc-gui"
     );
 
-    let build_yml = std::fs::read_to_string(root.join(".github/workflows/build.yml"))
-        .expect(".github/workflows/build.yml must exist");
+    let build_yml = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join(".github/workflows/build.yml"))
+            .expect(".github/workflows/build.yml must exist"),
+    );
     assert!(
         build_yml.contains("scripts/check_gui_ldd.sh"),
         ".github/workflows/build.yml must invoke scripts/check_gui_ldd.sh in CI"
@@ -544,29 +792,25 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
 
     #[cfg(unix)]
     {
-        use std::process::Command;
-        let ok = Command::new("bash")
-            .arg(&script_path)
-            .env(
-                "UCC_LDD_OUTPUT",
-                "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
-            )
-            .output()
-            .expect("run check_gui_ldd.sh clean");
-        assert!(ok.status.success(), "clean ldd output must exit 0");
+        use std::process::{Command, Stdio};
 
-        let empty = Command::new("bash")
-            .arg(&script_path)
-            .env("UCC_LDD_OUTPUT", "   \n\t  ")
-            .output()
-            .expect("run check_gui_ldd.sh empty");
-        assert_eq!(
-            empty.status.code(),
-            Some(1),
-            "whitespace-only ldd output must exit 1"
+        let spawn_case = |ldd_output: &str, label: &str| {
+            Command::new("bash")
+                .arg(&script_path)
+                .env("UCC_LDD_OUTPUT", ldd_output)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|e| panic!("run check_gui_ldd.sh {label}: {e}"))
+        };
+
+        let mut ok_child = spawn_case(
+            "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
+            "clean",
         );
+        let mut empty_child = spawn_case("   \n\t  ", "empty");
 
-        for bad_line in [
+        let bad_children: Vec<_> = [
             "\tlibfoo.so.1 => not found",
             "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
             "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
@@ -574,17 +818,32 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
             "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
             "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
             "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
-        ] {
-            let bad = Command::new("bash")
-                .arg(&script_path)
-                .env(
-                    "UCC_LDD_OUTPUT",
-                    format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n"),
-                )
-                .output()
-                .expect("run check_gui_ldd.sh bad");
+        ]
+        .into_iter()
+        .map(|bad_line| {
+            let ldd_output = format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n");
+            (bad_line, spawn_case(&ldd_output, "bad"))
+        })
+        .collect();
+
+        let ok_status = ok_child.wait().expect("wait check_gui_ldd.sh clean");
+        let empty_status = empty_child.wait().expect("wait check_gui_ldd.sh empty");
+        let bad_statuses: Vec<_> = bad_children
+            .into_iter()
+            .map(|(bad_line, mut child)| {
+                (bad_line, child.wait().expect("wait check_gui_ldd.sh bad"))
+            })
+            .collect();
+
+        assert!(ok_status.success(), "clean ldd output must exit 0");
+        assert_eq!(
+            empty_status.code(),
+            Some(1),
+            "whitespace-only ldd output must exit 1"
+        );
+        for (bad_line, status) in bad_statuses {
             assert_eq!(
-                bad.status.code(),
+                status.code(),
                 Some(1),
                 "forbidden ldd line must exit 1: {bad_line}"
             );
@@ -618,9 +877,12 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "Cargo.toml workspace version must not be empty"
     );
 
+    let expected_tilde = format_tilde_version(workspace_version);
     for manifest in [
         "Cargo.toml",
+        "tools/Cargo.toml",
         "CMakeLists.txt",
+        "libucc-dbus/CMakeLists.txt",
         "PKGBUILD",
         "ucc.spec",
         "package.nix",
@@ -628,20 +890,33 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "kernel/uwcc-rs/dkms.conf",
         "kernel/uwcc-rs/packaging/arch/PKGBUILD",
     ] {
-        let expected_line = format!("{manifest}: {workspace_version}");
+        let prefix = format!("{manifest}: ");
+        let reported = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .map(str::trim);
+        let matches = match reported {
+            Some(ver) if manifest == "debian/changelog" => {
+                ver == workspace_version || format_tilde_version(ver) == expected_tilde
+            }
+            Some(ver) => ver == workspace_version,
+            None => false,
+        };
         assert!(
-            stdout.lines().any(|line| line.trim() == expected_line),
-            "check-versions output missing '{expected_line}':\n{stdout}"
+            matches,
+            "check-versions output missing matching '{manifest}: {workspace_version}' (got {reported:?}):\n{stdout}"
         );
     }
-    let summary = format!("All 8 versioned manifests match {workspace_version}");
+    let summary = format!("All 10 versioned manifests match {workspace_version}");
     assert!(
         stdout.contains(&summary),
         "check-versions summary missing '{summary}':\n{stdout}"
     );
 
-    let dkms_conf = std::fs::read_to_string(root.join("kernel/uwcc-rs/dkms.conf"))
-        .expect("kernel/uwcc-rs/dkms.conf must exist");
+    let dkms_conf = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/dkms.conf"))
+            .expect("kernel/uwcc-rs/dkms.conf must exist"),
+    );
     assert!(
         dkms_conf.contains("PACKAGE_NAME=\"uwcc-rs\""),
         "kernel/uwcc-rs/dkms.conf must set PACKAGE_NAME=\"uwcc-rs\""
@@ -660,9 +935,10 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "kernel/uwcc-rs/dkms.conf must set AUTOINSTALL=\"yes\""
     );
 
-    let kernel_pkgbuild =
-        std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"))
-            .expect("kernel/uwcc-rs/packaging/arch/PKGBUILD must exist");
+    let kernel_pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"))
+            .expect("kernel/uwcc-rs/packaging/arch/PKGBUILD must exist"),
+    );
     assert!(
         kernel_pkgbuild.contains("pkgname=uwcc-dkms"),
         "kernel PKGBUILD must define pkgname=uwcc-dkms"
@@ -713,6 +989,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "src/uwcc_rs.rs",
         "src/ring_buffer.rs",
         "src/validation.rs",
+        "src/validation_gen.rs",
         "udev/99-uwcc.rules",
         "modprobe/uwcc-blacklist-tuxedo.conf",
     ] {
@@ -815,5 +1092,356 @@ fn integration_tests_must_not_use_real_sysfs() {
         violations.is_empty(),
         "Integration tests under crates/*/tests/ must use ScopedSysfs or MockSysfs instead of RealSysfs (which blocks temp paths in --release builds):\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn uwcc_dkms_uapi_v1_minimum_version_floor_consistent_across_packaging() {
+    let root = repo_root();
+
+    let pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("PKGBUILD")).expect("PKGBUILD must exist"),
+    );
+    let pkgbuild_floor = pkgbuild
+        .split("uwcc-dkms>=")
+        .nth(1)
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '~')
+                .next()
+                .unwrap_or("")
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .expect("PKGBUILD optdepends must declare uwcc-dkms>=<version>");
+
+    let spec = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.spec")).expect("ucc.spec must exist"),
+    );
+    let spec_floor = spec
+        .lines()
+        .find_map(|line| {
+            let after = line.split_once("uwcc-dkms")?.1.trim_start();
+            let ver_rest = after.strip_prefix(">=")?.trim_start();
+            let ver = ver_rest
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '~')
+                .next()
+                .unwrap_or("")
+                .trim();
+            (!ver.is_empty()).then_some(ver)
+        })
+        .expect("ucc.spec must declare uwcc-dkms >= <version>");
+
+    let control = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/control")).expect("debian/control must exist"),
+    );
+    let control_floor = control
+        .lines()
+        .find_map(|line| {
+            let after = line.split_once("uwcc-dkms")?.1.trim_start();
+            let inside = after.strip_prefix('(')?.trim_start();
+            let ver_rest = inside.strip_prefix(">=")?.trim_start();
+            let ver = ver_rest.split(')').next()?.trim();
+            (!ver.is_empty()).then_some(ver)
+        })
+        .expect("debian/control must declare uwcc-dkms (>= <version>)");
+
+    assert_eq!(
+        pkgbuild_floor, spec_floor,
+        "uwcc-dkms minimum version floor mismatch between PKGBUILD ({pkgbuild_floor}) and ucc.spec ({spec_floor})"
+    );
+    assert_eq!(
+        pkgbuild_floor, control_floor,
+        "uwcc-dkms minimum version floor mismatch between PKGBUILD ({pkgbuild_floor}) and debian/control ({control_floor})"
+    );
+
+    let parse_triple = |v: &str| -> (u64, u64, u64) {
+        let base = v.split(['-', '~', '+']).next().unwrap_or(v);
+        let mut parts = base.split('.');
+        let major = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid major version");
+        let minor = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid minor version");
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid patch version");
+        (major, minor, patch)
+    };
+    assert!(
+        parse_triple(pkgbuild_floor) >= (1, 1, 3),
+        "uwcc-dkms UAPI v1 minimum version floor must be >= 1.1.3 across PKGBUILD, ucc.spec, and debian/control (got {pkgbuild_floor})"
+    );
+}
+
+#[test]
+fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
+    let root = repo_root();
+
+    // 1. Arch Linux package (PKGBUILD + ucc.install)
+    let arch_pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("PKGBUILD")).expect("PKGBUILD must exist"),
+    );
+    assert!(
+        arch_pkgbuild.contains("install=ucc.install"),
+        "PKGBUILD must declare install=ucc.install lifecycle script"
+    );
+    assert!(
+        arch_pkgbuild.contains("backup=(")
+            && arch_pkgbuild.contains("etc/xdg/autostart/ucc-desktop-tray.desktop")
+            && arch_pkgbuild.contains("etc/xdg/autostart/ucc-session-agent.desktop"),
+        "PKGBUILD must mark autostart desktop files in backup=(...) to preserve user overrides"
+    );
+
+    let arch_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.install")).expect("ucc.install must exist"),
+    );
+    for hook in [
+        "post_install()",
+        "pre_upgrade()",
+        "post_upgrade()",
+        "pre_remove()",
+        "post_remove()",
+    ] {
+        assert!(
+            arch_install.contains(hook),
+            "ucc.install must define lifecycle hook {hook}"
+        );
+    }
+    for preservation_marker in [
+        "ucc_preserve_settings",
+        "ucc_restore_settings",
+        "ucc_recover_pacsave_configs",
+        "ucc_migrate_sleep_hook",
+        "systemctl is-active --quiet uccd.service",
+    ] {
+        assert!(
+            arch_install.contains(preservation_marker),
+            "ucc.install missing settings/state preservation guard: {preservation_marker}"
+        );
+    }
+    assert!(
+        !arch_install.contains("rm -rf /etc/ucc")
+            && !arch_install.contains(r#"rm -rf "$package_root/etc/ucc""#),
+        "ucc.install must never wipe /etc/ucc user settings during remove or rollback"
+    );
+
+    // 2. RPM package (ucc.spec)
+    let spec = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.spec")).expect("ucc.spec must exist"),
+    );
+    for req in [
+        "Requires(post): systemd",
+        "Requires(preun): systemd",
+        "Requires(postun): systemd",
+        "%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop",
+        "%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop",
+        "%dir %{_sysconfdir}/ucc",
+    ] {
+        assert!(
+            spec.contains(req),
+            "ucc.spec missing lifecycle/config-preservation directive: {req}"
+        );
+    }
+    let post_idx = spec.find("\n%post\n").expect("ucc.spec must define %post");
+    let preun_idx = spec
+        .find("\n%preun\n")
+        .expect("ucc.spec must define %preun");
+    let postun_idx = spec
+        .find("\n%postun\n")
+        .expect("ucc.spec must define %postun");
+    let files_idx = spec
+        .find("\n%files\n")
+        .expect("ucc.spec must define %files");
+    assert!(
+        post_idx < preun_idx && preun_idx < postun_idx && postun_idx < files_idx,
+        "ucc.spec lifecycle sections must appear in order: %post < %preun < %postun < %files"
+    );
+    let spec_post = &spec[post_idx..preun_idx];
+    let spec_preun = &spec[preun_idx..postun_idx];
+    let spec_postun = &spec[postun_idx..files_idx];
+
+    for marker in [
+        r#"if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then"#,
+        "masked|masked-runtime",
+        "%systemd_post uccd.service uccd-sleep.service",
+        "%systemd_user_post ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_post.contains(marker),
+            "ucc.spec %post missing install/upgrade guard: {marker}"
+        );
+    }
+    for marker in [
+        "%systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service",
+        "%systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_preun.contains(marker),
+            "ucc.spec %preun missing upgrade-safe systemd preun macro: {marker}"
+        );
+    }
+    for marker in [
+        r#"if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then"#,
+        "%systemd_postun_with_restart uccd.service",
+        "%systemd_postun uccd-sleep.service",
+        "%systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_postun.contains(marker),
+            "ucc.spec %postun missing uninstall/upgrade rollback handling: {marker}"
+        );
+    }
+    assert!(
+        !spec_preun.contains("rm -rf") && !spec_postun.contains("rm -rf"),
+        "ucc.spec %preun/%postun must not delete /etc/ucc user settings"
+    );
+
+    // 3. Debian package (debian/ucc.postinst, debian/ucc.postrm, debian/rules)
+    let deb_postinst_raw = std::fs::read_to_string(root.join("debian/ucc.postinst"))
+        .expect("debian/ucc.postinst must exist");
+    let deb_postrm_raw = std::fs::read_to_string(root.join("debian/ucc.postrm"))
+        .expect("debian/ucc.postrm must exist");
+    let deb_rules = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/rules")).expect("debian/rules must exist"),
+    );
+
+    assert!(
+        deb_postinst_raw.contains("#DEBHELPER#"),
+        "debian/ucc.postinst must include #DEBHELPER# for debhelper install/upgrade/abort-upgrade hooks"
+    );
+    assert!(
+        deb_postrm_raw.contains("#DEBHELPER#"),
+        "debian/ucc.postrm must include #DEBHELPER# for debhelper remove/purge/abort-upgrade hooks"
+    );
+    let deb_postinst = filter_hash_comment_lines(&deb_postinst_raw);
+    let deb_postrm = filter_hash_comment_lines(&deb_postrm_raw);
+
+    for marker in [
+        "set -e",
+        r#"if [ "$1" = "configure" ]; then"#,
+        r#"if [ -n "$2" ]; then"#,
+        "masked|masked-runtime",
+        "_ucc_keep_sleep_not_persistent",
+        "_ucc_restore_sleep_runtime",
+        "systemctl reload dbus.service",
+    ] {
+        assert!(
+            deb_postinst.contains(marker),
+            "debian/ucc.postinst missing configure/upgrade guard: {marker}"
+        );
+    }
+    assert!(
+        !deb_postinst.contains("rm -rf /etc/ucc"),
+        "debian/ucc.postinst must never wipe /etc/ucc"
+    );
+
+    for marker in [
+        "set -e",
+        r#"if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then"#,
+        r#"if [ "$1" = "purge" ]; then"#,
+        "systemctl reload dbus.service",
+    ] {
+        assert!(
+            deb_postrm.contains(marker),
+            "debian/ucc.postrm missing remove/purge lifecycle branch: {marker}"
+        );
+    }
+    let purge_idx = deb_postrm
+        .find(r#"if [ "$1" = "purge" ]; then"#)
+        .expect("debian/ucc.postrm must isolate purge cleanup");
+    let before_purge = &deb_postrm[..purge_idx];
+    assert!(
+        !before_purge.contains("rm -rf /etc/ucc") && !before_purge.contains("/etc/ucc"),
+        "debian/ucc.postrm must only delete /etc/ucc inside the explicit purge branch, preserving settings on remove/abort-upgrade"
+    );
+
+    for marker in [
+        "override_dh_installsystemd:",
+        "dh_installsystemd uccd.service",
+        "dh_installsystemd --no-start uccd-sleep.service",
+        "dh_installsystemd --no-enable --no-start uccd-pre-sleep.service",
+        "override_dh_installsystemduser:",
+        "dh_installsystemduser --no-enable --no-start",
+    ] {
+        assert!(
+            deb_rules.contains(marker),
+            "debian/rules missing debhelper systemd prerm/postinst/postrm wiring: {marker}"
+        );
+    }
+
+    // 4. Kernel DKMS package (kernel/uwcc-rs/packaging/arch/PKGBUILD + uwcc-dkms.install)
+    let dkms_pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"))
+            .expect("kernel/uwcc-rs/packaging/arch/PKGBUILD must exist"),
+    );
+    assert!(
+        dkms_pkgbuild.contains("install=uwcc-dkms.install"),
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD must declare install=uwcc-dkms.install"
+    );
+    let dkms_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/uwcc-dkms.install"))
+            .expect("kernel/uwcc-rs/packaging/arch/uwcc-dkms.install must exist"),
+    );
+    for hook in [
+        "_reload_udev()",
+        "post_install()",
+        "post_upgrade()",
+        "post_remove()",
+        "[ -d /run/systemd/system ] && command -v udevadm",
+        "[ -d /sys/module/uwcc_rs ]",
+    ] {
+        assert!(
+            dkms_install.contains(hook),
+            "kernel/uwcc-rs/packaging/arch/uwcc-dkms.install missing lifecycle hook/guard: {hook}"
+        );
+    }
+    assert!(
+        !dkms_install.contains("rmmod")
+            && !dkms_install.contains("modprobe -r")
+            && !dkms_install.contains("/etc/ucc"),
+        "uwcc-dkms.install must not forcefully unload active kernel module or touch /etc/ucc"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+
+        for (shell, rel) in [
+            ("bash", "ucc.install"),
+            ("bash", "kernel/uwcc-rs/packaging/arch/uwcc-dkms.install"),
+            ("sh", "debian/ucc.postinst"),
+            ("sh", "debian/ucc.postrm"),
+        ] {
+            let status = Command::new(shell)
+                .arg("-n")
+                .arg(root.join(rel))
+                .status()
+                .unwrap_or_else(|e| panic!("failed to syntax-check {rel} with {shell} -n: {e}"));
+            assert!(status.success(), "{shell} -n syntax check failed for {rel}");
+        }
+    }
+}
+
+#[test]
+fn t_pkg_installed_version_marker_is_packaged() {
+    let root = repo_root();
+    let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("installed_version") && cmake.contains("DESTINATION share/ucc"),
+        "CMakeLists.txt must generate and install share/ucc/installed_version"
+    );
+    let deb_install = std::fs::read_to_string(root.join("debian/ucc.install")).unwrap();
+    assert!(
+        deb_install.contains("usr/share/ucc/installed_version"),
+        "debian/ucc.install must package usr/share/ucc/installed_version"
+    );
+    let rpm_spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
+    assert!(
+        rpm_spec.contains("%{_datadir}/ucc/installed_version"),
+        "ucc.spec must package %{{_datadir}}/ucc/installed_version"
     );
 }

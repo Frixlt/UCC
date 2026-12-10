@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration manager orchestrating path resolution, loading, and persistence.
 //!
-//! Supports system-wide (`/etc/ucc/settings.json`) and per-user
-//! (`~/.config/ucc/settings.json`) configuration paths.
+//! Supports system-wide (`/etc/ucc/settings`, with `/etc/ucc/settings.json` alternate) and per-user
+//! (`~/.config/ucc/settings`, with `~/.config/ucc/settings.json` alternate) configuration paths.
 
 use crate::error::ConfigError;
-use crate::persistence::{append_suffix, is_read_only_preview, write_atomic, write_atomic_restore};
+use crate::persistence::{
+    append_suffix, is_read_only_preview, is_reparse_point, write_atomic_restore,
+    write_atomic_with_gate_nofollow,
+};
 use crate::settings::{create_default_settings, UccSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,8 +25,12 @@ pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 /// Alternate relative path under user config directory.
 pub const USER_CONFIG_JSON_REL_PATH: &str = "ucc/settings.json";
 
-/// Returns the standard system configuration path (`/etc/ucc/settings` on Unix,
-/// `%ProgramData%\ucc-rusted\settings.json` on Windows).
+/// Returns the standard system configuration path (`/etc/ucc/settings` on Unix for
+/// legacy compatibility, `%ProgramData%\ucc-rusted\settings.json` on Windows).
+///
+/// On Unix, [`crate::platform_paths::default_system_settings_path`] returns the canonical
+/// `.json` path (`/etc/ucc/settings.json`); [`ConfigManager`] checks and synchronizes both
+/// `/etc/ucc/settings` and `default_system_settings_path()` during read/write resolution.
 pub fn system_config_path() -> PathBuf {
     #[cfg(windows)]
     {
@@ -35,15 +42,54 @@ pub fn system_config_path() -> PathBuf {
     }
 }
 
+/// Returns the canonical JSON system configuration path from [`crate::platform_paths::default_system_settings_path`]
+/// (`/etc/ucc/settings.json` on Unix, `%ProgramData%\ucc-rusted\settings.json` on Windows).
 fn system_config_json_path() -> PathBuf {
-    #[cfg(windows)]
+    crate::platform_paths::default_system_settings_path()
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_system_profile_path(raw: &str) -> bool {
+    let normalized = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    normalized.contains(r"\system32\config\systemprofile")
+        || normalized.contains(r"\syswow64\config\systemprofile")
+        || normalized.contains(r"\serviceprofiles\localservice")
+        || normalized.contains(r"\serviceprofiles\networkservice")
+}
+
+/// Returns `true` when Windows environment variables indicate a system service context
+/// (missing/empty `APPDATA`, or `APPDATA` / `USERPROFILE` pointing into a built-in service
+/// profile such as `\System32\config\systemprofile`, `LocalService`, or `NetworkService`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_system_service_env<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let appdata = get_env("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let userprofile = get_env("USERPROFILE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if appdata
+        .as_deref()
+        .is_some_and(is_windows_system_profile_path)
     {
-        crate::platform_paths::default_system_settings_path()
+        return true;
     }
-    #[cfg(not(windows))]
+    if userprofile
+        .as_deref()
+        .is_some_and(is_windows_system_profile_path)
     {
-        PathBuf::from(SYSTEM_CONFIG_JSON_PATH)
+        return true;
     }
+    appdata.is_none()
+}
+
+#[cfg(windows)]
+fn is_windows_system_service() -> bool {
+    is_windows_system_service_env(|k| std::env::var(k).ok())
 }
 
 /// Returns `true` if a filesystem entry exists at `p` without following symlinks,
@@ -83,6 +129,9 @@ fn resolve_user_config_in_base(base: &Path) -> PathBuf {
 pub fn user_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        if is_windows_system_service() {
+            return None;
+        }
         let user_dir = crate::platform_paths::default_user_config_dir();
         let json_path = user_dir.join("settings.json");
         if entry_exists(&json_path) {
@@ -110,14 +159,16 @@ pub fn user_config_path() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return Some(resolve_user_config_in_base(Path::new(&xdg)));
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                return Some(resolve_user_config_in_base(Path::new(trimmed)));
             }
         }
 
         if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                let base = PathBuf::from(home).join(".config");
+            let trimmed = home.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                let base = PathBuf::from(trimmed).join(".config");
                 return Some(resolve_user_config_in_base(&base));
             }
         }
@@ -139,6 +190,42 @@ pub fn is_valid_settings_content(content: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigManager {
     custom_path: Option<PathBuf>,
+}
+
+fn validate_charging_thresholds(
+    start: Option<u8>,
+    end: Option<u8>,
+    context: &str,
+) -> Result<(), ConfigError> {
+    if let Some(start) = start {
+        if !(ucc_core::CHARGE_START_THRESHOLD_MIN..=ucc_core::CHARGE_START_THRESHOLD_MAX)
+            .contains(&start)
+        {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge start threshold: {start} not in {}..={}",
+                ucc_core::CHARGE_START_THRESHOLD_MIN,
+                ucc_core::CHARGE_START_THRESHOLD_MAX
+            )));
+        }
+    }
+    if let Some(end) = end {
+        if !(ucc_core::CHARGE_END_THRESHOLD_MIN..=ucc_core::CHARGE_END_THRESHOLD_MAX).contains(&end)
+        {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge end threshold: {end} not in {}..={}",
+                ucc_core::CHARGE_END_THRESHOLD_MIN,
+                ucc_core::CHARGE_END_THRESHOLD_MAX
+            )));
+        }
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        if start >= end {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge thresholds: start ({start}) >= end ({end})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl ConfigManager {
@@ -185,6 +272,21 @@ impl ConfigManager {
     /// 3. System config path (`/etc/ucc/settings`, falling back to `/etc/ucc/settings.json`).
     /// 4. None (indicating default settings should be generated).
     pub fn resolve_read_path(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        let euid = nix::unistd::geteuid().as_raw();
+        #[cfg(windows)]
+        let euid = if is_windows_system_service() { 0 } else { 1000 };
+        #[cfg(not(any(unix, windows)))]
+        let euid = 1000;
+
+        self.resolve_read_path_for_euid(euid)
+    }
+
+    /// Determines the active file path to read from for an explicit effective UID (`euid`).
+    ///
+    /// When `euid == 0`, per-user config paths are skipped so a root process never reads an
+    /// unprivileged user's configuration.
+    pub fn resolve_read_path_for_euid(&self, euid: u32) -> Option<PathBuf> {
         if let Some(ref p) = self.custom_path {
             if entry_exists(p) || Self::backup_paths(p).iter().any(|b| entry_exists(b)) {
                 return Some(p.clone());
@@ -192,12 +294,7 @@ impl ConfigManager {
             return None;
         }
 
-        #[cfg(unix)]
-        let is_root = nix::unistd::geteuid().is_root();
-        #[cfg(not(unix))]
-        let is_root = false;
-
-        if !is_root {
+        if euid != 0 {
             if let Some(user_path) = user_config_path() {
                 if entry_exists(&user_path)
                     || Self::backup_paths(&user_path)
@@ -252,6 +349,11 @@ impl ConfigManager {
             return Self::resolve_system_write_path(&sys_path, &sys_json);
         }
 
+        #[cfg(windows)]
+        if is_windows_system_service() {
+            return Self::resolve_system_write_path(&sys_path, &sys_json);
+        }
+
         user_config_path().unwrap_or_else(|| Self::resolve_system_write_path(&sys_path, &sys_json))
     }
 
@@ -270,8 +372,13 @@ impl ConfigManager {
     /// Validates unified configuration invariants including global charging thresholds and profile structures.
     pub fn validate_settings(settings: &UccSettings) -> Result<(), ConfigError> {
         Self::validate_global_settings(settings)?;
-        for profile in settings.profiles.values() {
+        for (key, profile) in &settings.profiles {
             profile.validate()?;
+            validate_charging_thresholds(
+                profile.charging.start_threshold,
+                profile.charging.end_threshold,
+                &format!("profile '{key}'"),
+            )?;
         }
         Ok(())
     }
@@ -286,7 +393,17 @@ impl ConfigManager {
         let total_profiles = settings.profiles.len();
         let mut invalid_unreferenced = Vec::new();
         for (key, profile) in &settings.profiles {
-            if let Err(err) = profile.validate() {
+            let validation_res = profile
+                .validate()
+                .map_err(ConfigError::from)
+                .and_then(|()| {
+                    validate_charging_thresholds(
+                        profile.charging.start_threshold,
+                        profile.charging.end_threshold,
+                        &format!("profile '{key}'"),
+                    )
+                });
+            if let Err(err) = validation_res {
                 let is_referenced = settings.state_map.values().any(|v| {
                     v == key
                         || (!profile.id.is_empty() && v == &profile.id)
@@ -295,7 +412,7 @@ impl ConfigManager {
                             .is_some_and(|resolved| std::ptr::eq(resolved, profile))
                 });
                 if is_referenced {
-                    return Err(err.into());
+                    return Err(err);
                 }
                 invalid_unreferenced.push((key.clone(), err));
             }
@@ -304,7 +421,7 @@ impl ConfigManager {
         // remains in the catalog; otherwise fail so backup recovery / schema checks trigger.
         if !invalid_unreferenced.is_empty() && invalid_unreferenced.len() == total_profiles {
             if let Some((_, first_err)) = invalid_unreferenced.into_iter().next() {
-                return Err(first_err.into());
+                return Err(first_err);
             }
         } else {
             for (key, err) in invalid_unreferenced {
@@ -320,36 +437,26 @@ impl ConfigManager {
     }
 
     fn validate_global_settings(settings: &UccSettings) -> Result<(), ConfigError> {
-        if let Some(start) = settings.charge_start_threshold {
-            if !(0..=100).contains(&start) {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid charge start threshold: {start} not in 0..=100"
-                )));
-            }
-        }
-        if let Some(end) = settings.charge_end_threshold {
-            if !(0..=100).contains(&end) {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid charge end threshold: {end} not in 0..=100"
-                )));
-            }
-        }
-        if let (Some(start), Some(end)) = (
+        validate_charging_thresholds(
             settings.charge_start_threshold,
             settings.charge_end_threshold,
-        ) {
-            if start >= end {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid global charge thresholds: start ({start}) >= end ({end})"
-                )));
-            }
-        }
+            "global",
+        )?;
         if let Some(ref ct) = settings.charge_type {
-            if !ct.is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
+            if !ct.trim().is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
                 return Err(ConfigError::Validation(format!(
                     "Invalid global chargeType: {ct:?}"
                 )));
             }
+        }
+        crate::migration::detect_settings_schema_version(settings)
+            .map_err(|err| ConfigError::Validation(format!("Invalid schemaVersion: {err}")))?;
+        crate::migration::validate_settings_revocation_floor(settings)
+            .map_err(|err| ConfigError::Validation(format!("Invalid revocationFloor: {err}")))?;
+        if let Some(meta) = settings.extra.get(crate::migration::CONFIG_V1_2_META_KEY) {
+            crate::migration::validate_v1_2_migration_meta(meta).map_err(|err| {
+                ConfigError::Validation(format!("Invalid v12MigrationMeta: {err}"))
+            })?;
         }
         if let Some(ref backend) = settings.platform_backend {
             if !matches!(
@@ -459,6 +566,202 @@ impl ConfigManager {
                 )));
             }
         }
+        if let Some(custom_fans) = &settings.custom_fan_profiles {
+            for (fan_id, fan_profile) in custom_fans {
+                if fan_id.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "customFanProfiles key cannot be empty".to_string(),
+                    ));
+                }
+                if !fan_profile.id.is_empty() && fan_profile.id != *fan_id {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles entry id '{}' does not match key '{}'",
+                        fan_profile.id, fan_id
+                    )));
+                }
+                Self::validate_custom_fan_profile_value(fan_id, &fan_profile.json)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_custom_fan_profile_value(
+        fan_id: &str,
+        raw: &serde_json::Value,
+    ) -> Result<(), ConfigError> {
+        let owned_parsed;
+        let obj = match raw {
+            serde_json::Value::Object(map) => map,
+            serde_json::Value::String(s) => {
+                owned_parsed = serde_json::from_str::<serde_json::Value>(s).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.json string: {e}"
+                    ))
+                })?;
+                owned_parsed.as_object().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                    ))
+                })?
+            }
+            _ => {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                )));
+            }
+        };
+        if let Some(v) = obj.get("manualPumpVoltage").filter(|v| !v.is_null()) {
+            let code = v.as_i64().ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualPumpVoltage"
+                ))
+            })?;
+            if !matches!(code, -1 | 0 | 2 | 3 | 4) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid or forbidden customFanProfiles.{fan_id}.manualPumpVoltage={code} (V12=1 is forbidden)"
+                )));
+            }
+        }
+        if let Some(v) = obj.get("manualFanSpeed").filter(|v| !v.is_null()) {
+            let speed = v.as_i64().ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualFanSpeed"
+                ))
+            })?;
+            if speed != -1 && !(0..=100).contains(&speed) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualFanSpeed={speed} (expected -1 or 0..=100)"
+                )));
+            }
+        }
+        fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
+            v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+                    .map(|f| f.round() as i64)
+            })
+        }
+        for pump_key in ["tablePump", "pump"] {
+            if let Some(v) = obj.get(pump_key).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.{pump_key}: expected array"
+                    ))
+                })?;
+                let mut prev_temp: Option<i64> = None;
+                let mut prev_speed: Option<i64> = None;
+                for point in arr {
+                    let pt = point.as_object().ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{pump_key} point"
+                        ))
+                    })?;
+                    let temp = pt.get("temp").and_then(parse_curve_coord).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{pump_key} temp"
+                        ))
+                    })?;
+                    if !(0..=120).contains(&temp) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{pump_key} temp {temp} out of range 0..=120"
+                        )));
+                    }
+                    if let Some(ptemp) = prev_temp {
+                        if temp <= ptemp {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{pump_key} temps must be strictly increasing"
+                            )));
+                        }
+                    }
+                    prev_temp = Some(temp);
+                    let speed = pt
+                        .get("speed")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles.{fan_id}.{pump_key} speed"
+                            ))
+                        })?;
+                    if !(0..=3).contains(&speed) {
+                        return Err(ConfigError::Validation(format!(
+                            "Invalid or forbidden customFanProfiles.{fan_id}.{pump_key} speed={speed} (expected 0..=3; V12 is forbidden)"
+                        )));
+                    }
+                    if let Some(pspd) = prev_speed {
+                        if speed < pspd {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{pump_key} speeds must be non-decreasing"
+                            )));
+                        }
+                    }
+                    prev_speed = Some(speed);
+                }
+            }
+        }
+        for fan_key in [
+            "tableCPU",
+            "cpu",
+            "tableGPU",
+            "gpu",
+            "tableWaterCoolerFan",
+            "waterCoolerFan",
+        ] {
+            if let Some(v) = obj.get(fan_key).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.{fan_key}: expected array"
+                    ))
+                })?;
+                let mut prev_temp: Option<i64> = None;
+                let mut prev_speed: Option<i64> = None;
+                for point in arr {
+                    let pt = point.as_object().ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{fan_key} point"
+                        ))
+                    })?;
+                    let temp = pt.get("temp").and_then(parse_curve_coord).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{fan_key} temp"
+                        ))
+                    })?;
+                    if !(0..=120).contains(&temp) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{fan_key} temp {temp} out of range 0..=120"
+                        )));
+                    }
+                    if let Some(ptemp) = prev_temp {
+                        if temp <= ptemp {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{fan_key} temps must be strictly increasing"
+                            )));
+                        }
+                    }
+                    prev_temp = Some(temp);
+                    let speed = pt
+                        .get("speed")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles.{fan_id}.{fan_key} speed"
+                            ))
+                        })?;
+                    if !(0..=100).contains(&speed) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{fan_key} speed {speed} out of range 0..=100"
+                        )));
+                    }
+                    if let Some(pspd) = prev_speed {
+                        if speed < pspd {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{fan_key} speeds must be non-decreasing"
+                            )));
+                        }
+                    }
+                    prev_speed = Some(speed);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -508,29 +811,41 @@ impl ConfigManager {
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() {
+                if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) {
                     return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to restore backup inside symlink parent directory {}",
+                        "Refusing to restore backup inside symlink/reparse-point parent directory {}",
                         parent.display()
                     )));
                 }
             }
         }
         if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup over symlink target {}",
+                    "Refusing to restore backup over symlink/reparse-point target {}",
                     path.display()
                 )));
             }
         }
 
+        let mut permission_err: Option<ConfigError> = None;
         for bak_path in Self::backup_paths(path) {
-            if let Ok((settings, fallback_mode)) = Self::load_from_path_with_mode(&bak_path) {
-                let json = settings.to_json_pretty()?;
-                write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
-                return Ok(settings);
+            match Self::load_from_path_with_mode(&bak_path) {
+                Ok((settings, fallback_mode)) => {
+                    let json = settings.to_json_pretty()?;
+                    write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
+                    return Ok(settings);
+                }
+                Err(err @ ConfigError::PermissionDenied(_)) => {
+                    if permission_err.is_none() {
+                        permission_err = Some(err);
+                    }
+                }
+                Err(_) => {}
             }
+        }
+        if let Some(err) = permission_err {
+            return Err(err);
         }
         Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -553,8 +868,38 @@ impl ConfigManager {
         Ok(target_path)
     }
 
+    /// Saves settings using `write_atomic_with_gate`, aborting cleanly without replacing the
+    /// target file if `commit_gate()` returns `false`.
+    pub fn save_with_gate(
+        &self,
+        settings: &UccSettings,
+        commit_gate: impl FnOnce() -> bool,
+    ) -> Result<Option<PathBuf>, ConfigError> {
+        if is_read_only_preview() {
+            return Err(ConfigError::ReadOnlyPreview);
+        }
+
+        let target_path = self.resolve_write_path();
+        if self.save_to_with_gate(&target_path, settings, commit_gate)? {
+            Ok(Some(target_path))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Saves settings directly to an explicit target path using atomic persistence.
     pub fn save_to(&self, path: &Path, settings: &UccSettings) -> Result<(), ConfigError> {
+        let _ = self.save_to_with_gate(path, settings, || true)?;
+        Ok(())
+    }
+
+    /// Saves settings directly to an explicit target path using `write_atomic_with_gate`.
+    pub fn save_to_with_gate(
+        &self,
+        path: &Path,
+        settings: &UccSettings,
+        commit_gate: impl FnOnce() -> bool,
+    ) -> Result<bool, ConfigError> {
         if is_read_only_preview() {
             return Err(ConfigError::ReadOnlyPreview);
         }
@@ -562,7 +907,7 @@ impl ConfigManager {
         Self::validate_settings(settings)?;
 
         let json = settings.to_json_pretty()?;
-        write_atomic(path, json.as_bytes())
+        write_atomic_with_gate_nofollow(path, json.as_bytes(), commit_gate)
     }
 }
 
@@ -675,6 +1020,64 @@ mod tests {
         assert!(
             ConfigManager::validate_or_quarantine_settings(&mut settings).is_err(),
             "Invalid profile referenced via alias must fail validation instead of being quarantined"
+        );
+    }
+
+    #[test]
+    fn windows_system_service_env_detection() {
+        assert!(is_windows_system_service_env(|_| None));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some("   ".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\Alice".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" =>
+                Some(r"C:\Windows\System32\config\systemprofile\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Windows\System32\config\systemprofile".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Windows\system32\config\systemprofile".to_string()),
+            _ => None,
+        }));
+        assert!(is_windows_system_service_env(|k| match k {
+            "APPDATA" =>
+                Some(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming".to_string()),
+            _ => None,
+        }));
+        assert!(!is_windows_system_service_env(|k| match k {
+            "APPDATA" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\Alice".to_string()),
+            _ => None,
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_load_symmetrically_reject_in_dir_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let _env_guard = crate::persistence::tests::TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_file = dir.path().join("real-settings.json");
+        let link_file = dir.path().join("settings.json");
+        let settings = create_default_settings();
+        fs::write(&real_file, settings.to_json_pretty().unwrap()).unwrap();
+        symlink(&real_file, &link_file).unwrap();
+
+        let mgr = ConfigManager::with_custom_path(&link_file);
+        assert!(
+            matches!(mgr.load(), Err(ConfigError::PermissionDenied(_))),
+            "ConfigManager::load must reject in-directory symlink"
+        );
+        assert!(
+            matches!(mgr.save(&settings), Err(ConfigError::PermissionDenied(_))),
+            "ConfigManager::save must reject in-directory symlink symmetrically with load"
         );
     }
 }

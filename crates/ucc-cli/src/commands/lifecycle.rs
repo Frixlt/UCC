@@ -1,0 +1,1189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Phase 3 (`M16.CLI`) lifecycle commands:
+//! - `ucc-cli run` (Steam `%command%` wrapper with profile activation and restore on exit)
+//! - `ucc-cli export` / `ucc-cli import` (Linux & Windows 11 portable configuration bundles)
+//! - `ucc-cli reset --safe` (revert manual fan curves and switch to canonical safe/balanced profile)
+
+use crate::cli::{ExportArgs, ExportPlatformArg, ImportArgs, ResetArgs, RunArgs};
+use crate::client::CliClient;
+use crate::format::{err_json, print_json, write_stdout_line};
+use crate::outln;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use ucc_config::{
+    downgrade_settings_v1_2_to_v1_0, upgrade_settings_v1_0_to_v1_2, ConfigManager,
+    ConfigSchemaVersion, MigrationGuardState, UccSettings, PROFILE_ID_OFFICE,
+};
+
+/// Bundle format tag for portable Linux/Windows 11 configuration export & import.
+pub const PORTABLE_BUNDLE_FORMAT: &str = "ucc-portable-bundle";
+
+fn current_platform_label() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn resolve_target_platform(arg: ExportPlatformArg) -> &'static str {
+    match arg {
+        ExportPlatformArg::Auto => current_platform_label(),
+        ExportPlatformArg::Linux => "linux",
+        ExportPlatformArg::Windows => "windows",
+    }
+}
+
+fn resolve_config_manager(custom_path: Option<&PathBuf>) -> ConfigManager {
+    match custom_path {
+        Some(path) => ConfigManager::with_custom_path(path.clone()),
+        None => ConfigManager::new(),
+    }
+}
+
+/// Executes `ucc-cli export` without requiring a live D-Bus connection.
+pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
+    if let Some(custom_path) = args.config.as_ref() {
+        if !custom_path.exists() {
+            return Err(err_json(
+                &format!("Configuration file not found: {}", custom_path.display()),
+                json_mode,
+                1,
+            ));
+        }
+    }
+    let mgr = resolve_config_manager(args.config.as_ref());
+    let settings = match mgr.load() {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(err_json(
+                &format!("Failed to load configuration for export: {err}"),
+                json_mode,
+                1,
+            ));
+        }
+    };
+
+    let target_schema = match ConfigSchemaVersion::parse(&args.schema) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(err_json(&err.to_string(), json_mode, 1));
+        }
+    };
+
+    let normalized = match target_schema {
+        ConfigSchemaVersion::V1_2 => match upgrade_settings_v1_0_to_v1_2(&settings) {
+            Ok((upgraded, _)) => upgraded,
+            Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+        },
+        ConfigSchemaVersion::V1_0 => {
+            match downgrade_settings_v1_2_to_v1_0(&settings, &MigrationGuardState::clean(0)) {
+                Ok((downgraded, _)) => downgraded,
+                Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+            }
+        }
+    };
+
+    let source_platform = resolve_target_platform(args.platform);
+    let settings_val = match serde_json::to_value(&normalized) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(err_json(
+                &format!("Failed to encode settings for export: {err}"),
+                json_mode,
+                1,
+            ));
+        }
+    };
+    let bundle = json!({
+        "format": PORTABLE_BUNDLE_FORMAT,
+        "schemaVersion": target_schema.as_str(),
+        "sourcePlatform": source_platform,
+        "settings": settings_val,
+    });
+
+    let serialized = match serde_json::to_string_pretty(&bundle) {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(err_json(
+                &format!("Failed to serialize export bundle: {err}"),
+                json_mode,
+                1,
+            ));
+        }
+    };
+
+    if let Some(output_path) = &args.output {
+        if let Err(err) =
+            ucc_config::write_atomic(output_path, format!("{serialized}\n").as_bytes())
+        {
+            return Err(err_json(
+                &format!(
+                    "Failed to write export bundle to '{}': {err}",
+                    output_path.display()
+                ),
+                json_mode,
+                1,
+            ));
+        }
+        if json_mode {
+            print_json(&json!({
+                "ok": true,
+                "output": output_path.display().to_string(),
+                "schemaVersion": target_schema.as_str(),
+                "sourcePlatform": source_platform,
+            }))
+        } else {
+            outln!(
+                "Exported {} configuration (schema v{}) to {}",
+                source_platform,
+                target_schema.as_str(),
+                output_path.display()
+            )
+        }
+    } else {
+        write_stdout_line(&serialized)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliJournalRecordLine {
+    schema_version: u16,
+    tx_id: u64,
+    checksum_fnv64: u64,
+    #[serde(default)]
+    boot_id: Option<String>,
+    entry: ucc_contracts::JournalEntry,
+}
+
+const MAX_JOURNAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const EXPECTED_TX_JOURNAL_SCHEMA_VERSION: u16 = 1;
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_boot_id_hex(s: &str) -> Option<[u8; 16]> {
+    let raw = s.as_bytes();
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = decode_hex_nibble(raw[i * 2])?;
+        let lo = decode_hex_nibble(raw[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+struct Fnv1a64Writer(u64);
+
+impl Fnv1a64Writer {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::io::Write for Fnv1a64Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hasher = Fnv1a64Writer::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
+    let boot_id_bytes = match rec.boot_id.as_deref() {
+        Some(hex) => match parse_boot_id_hex(hex) {
+            Some(bytes) => Some(bytes),
+            None => return false,
+        },
+        None => None,
+    };
+    let mut hasher = Fnv1a64Writer::new();
+    hasher.update(&rec.schema_version.to_le_bytes());
+    hasher.update(&rec.tx_id.to_le_bytes());
+    if let Some(ref bid) = boot_id_bytes {
+        hasher.update(bid);
+    }
+    if serde_json::to_writer(&mut hasher, &rec.entry).is_err() {
+        return false;
+    }
+    hasher.finish() == rec.checksum_fnv64
+}
+
+#[cfg(unix)]
+const fn unix_read_nofollow_flags() -> i32 {
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
+}
+
+fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(unix_read_nofollow_flags());
+            opts.open(path)?
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to read non-regular file '{}'", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum JournalCheckOutcome {
+    Clean,
+    Torn(String),
+    Unreadable(String),
+}
+
+fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        suffix.push(name.to_os_string());
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in suffix.into_iter().rev() {
+                if seg == "." {
+                    continue;
+                } else if seg == ".." {
+                    out.pop();
+                } else {
+                    out.push(seg);
+                }
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
+    let target = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let norm_target = normalize_abs_path(&target);
+    #[cfg(unix)]
+    {
+        let etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
+        let var_ucc = normalize_abs_path(std::path::Path::new("/var/lib/ucc"));
+        if norm_target.starts_with(&etc_ucc) || norm_target.starts_with(&var_ucc) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let norm_win = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or_else(|| s.into_owned());
+            stripped.replace('/', r"\").to_ascii_lowercase()
+        };
+        let target_s = norm_win(&norm_target);
+        let norm_sys = normalize_abs_path(&ucc_config::default_system_settings_path());
+        let sys_s = norm_win(&norm_sys);
+        if target_s == sys_s {
+            return true;
+        }
+        if let Some(dir) = norm_sys.parent() {
+            let mut dir_s = norm_win(dir);
+            if !dir_s.ends_with('\\') {
+                dir_s.push('\\');
+            }
+            if target_s.starts_with(&dir_s) || target_s == dir_s.trim_end_matches('\\') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
+    for path in candidates {
+        let bytes = match read_file_bounded(path, MAX_JOURNAL_SCAN_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' exceeds maximum journal size",
+                    path.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return JournalCheckOutcome::Unreadable(format!(
+                    "cannot inspect '{}': {err}",
+                    path.display()
+                ));
+            }
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            return JournalCheckOutcome::Torn(format!("'{}' is not valid UTF-8", path.display()));
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(st) = val.get("state").and_then(Value::as_str) {
+                let committed =
+                    st.eq_ignore_ascii_case("committed") || st.eq_ignore_ascii_case("rolled_back");
+                if !committed {
+                    return JournalCheckOutcome::Torn(format!(
+                        "'{}' has unresolved state '{st}'",
+                        path.display()
+                    ));
+                }
+                continue;
+            }
+        }
+        // Append-only TxJournal JSONL records must terminate with '\n'; an unterminated
+        // final line indicates a torn tail.
+        if !raw.ends_with('\n') {
+            return JournalCheckOutcome::Torn(format!(
+                "'{}' has an unterminated trailing record",
+                path.display()
+            ));
+        }
+        let mut by_tx: std::collections::BTreeMap<
+            u64,
+            std::collections::BTreeMap<u64, (ucc_contracts::JournalEntry, bool)>,
+        > = std::collections::BTreeMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<CliJournalRecordLine>(trimmed) else {
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' contains a malformed JSONL record",
+                    path.display()
+                ));
+            };
+            if rec.schema_version != EXPECTED_TX_JOURNAL_SCHEMA_VERSION
+                || !verify_journal_checksum(&rec)
+            {
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' has unsupported schema_version or checksum mismatch",
+                    path.display()
+                ));
+            }
+            let ops = by_tx.entry(rec.tx_id).or_default();
+            let prev_mutated = ops.get(&rec.entry.op_id.0).is_some_and(|(_, m)| *m);
+            let had_hw_mutation = prev_mutated
+                || matches!(
+                    rec.entry.state,
+                    ucc_contracts::WriteState::ConfirmedApplied
+                        | ucc_contracts::WriteState::OutcomeUnknown
+                );
+            ops.insert(rec.entry.op_id.0, (rec.entry, had_hw_mutation));
+        }
+        let mut unresolved_resources: std::collections::BTreeMap<
+            u64,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for (tx_id, latest_ops) in by_tx {
+            let mut has_uncompensated_superseded = false;
+            let latest_entries: Vec<ucc_contracts::JournalEntry> = latest_ops
+                .into_values()
+                .map(|(mut entry, mutated)| {
+                    if entry.state == ucc_contracts::WriteState::Superseded {
+                        if mutated {
+                            has_uncompensated_superseded = true;
+                        } else {
+                            entry.state = ucc_contracts::WriteState::ConfirmedNotApplied;
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            let outcome = ucc_contracts::compute_tx_outcome(&latest_entries);
+            if has_uncompensated_superseded
+                || matches!(
+                    outcome,
+                    ucc_contracts::TxOutcome::Unknown | ucc_contracts::TxOutcome::PartiallyApplied
+                )
+            {
+                let res_set: std::collections::BTreeSet<String> = latest_entries
+                    .iter()
+                    .filter(|e| {
+                        e.resource.0 != "__tx_persisted__"
+                            && !matches!(
+                                e.state,
+                                ucc_contracts::WriteState::ConfirmedNotApplied
+                                    | ucc_contracts::WriteState::Compensated
+                            )
+                    })
+                    .map(|e| e.resource.0.clone())
+                    .collect();
+                unresolved_resources.insert(tx_id, res_set);
+            } else if matches!(outcome, ucc_contracts::TxOutcome::Committed) {
+                let covered: std::collections::BTreeSet<&str> = latest_entries
+                    .iter()
+                    .filter(|e| {
+                        e.state == ucc_contracts::WriteState::ConfirmedApplied
+                            && e.resource.0 != "__tx_persisted__"
+                    })
+                    .map(|e| e.resource.0.as_str())
+                    .collect();
+                unresolved_resources.retain(|_, res_set| {
+                    if res_set.is_empty() {
+                        return true;
+                    }
+                    res_set.retain(|r| !covered.contains(r.as_str()));
+                    !res_set.is_empty()
+                });
+            }
+        }
+        if !unresolved_resources.is_empty() {
+            return JournalCheckOutcome::Torn(format!(
+                "'{}' contains an unresolved transaction",
+                path.display()
+            ));
+        }
+    }
+    JournalCheckOutcome::Clean
+}
+
+fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> JournalCheckOutcome {
+    let mut candidates = Vec::new();
+    let cfg_path = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    if let Some(parent) = cfg_path.parent() {
+        candidates.push(parent.join("tx_journal.json"));
+    }
+    // #49: Only inspect system-wide daemon journals when downgrading the live system config;
+    // offline portable imports to an independent `--config` path must not fail on root-only `/run/ucc`.
+    if live_target {
+        #[cfg(unix)]
+        let sys_paths = [
+            PathBuf::from("/var/lib/ucc/tx_journal.json"),
+            PathBuf::from("/run/ucc/tx_journal.json"),
+        ];
+        #[cfg(windows)]
+        let sys_paths = {
+            let sys_dir = ucc_config::default_system_settings_path()
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\ucc-rusted"));
+            [
+                sys_dir.join("tx_journal.json"),
+                sys_dir.join("run").join("tx_journal.json"),
+            ]
+        };
+        for sys_path in sys_paths {
+            if !candidates.contains(&sys_path) {
+                candidates.push(sys_path);
+            }
+        }
+    }
+    inspect_journal_paths(&candidates)
+}
+
+fn resolve_downgrade_guard(
+    custom_config: Option<&PathBuf>,
+    parsed_bundle: &Value,
+    imported_settings: &UccSettings,
+) -> Result<MigrationGuardState, ucc_config::ConfigMigrationError> {
+    let live_target = is_live_system_config_target(custom_config);
+    match check_scoped_journal(custom_config, live_target) {
+        JournalCheckOutcome::Clean => {}
+        JournalCheckOutcome::Torn(_) => {
+            return Err(ucc_config::ConfigMigrationError::DowngradeBlockedTornJournal);
+        }
+        JournalCheckOutcome::Unreadable(reason) => {
+            return Err(
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnreadableJournal(reason),
+            );
+        }
+    }
+
+    let cfg_path = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let mut floor_candidates = Vec::new();
+    if let Some(parent) = cfg_path.parent() {
+        floor_candidates.push(parent.join(ucc_config::REVOCATION_FLOOR_FILENAME));
+    }
+    if live_target {
+        #[cfg(unix)]
+        let sys_floor = PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME);
+        #[cfg(windows)]
+        let sys_floor = ucc_config::default_system_settings_path()
+            .parent()
+            .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\ProgramData\ucc-rusted")
+                    .join(ucc_config::REVOCATION_FLOOR_FILENAME)
+            });
+        if !floor_candidates.contains(&sys_floor) {
+            floor_candidates.push(sys_floor);
+        }
+    }
+
+    let mut durable_floor: Option<u64> = None;
+    for candidate in &floor_candidates {
+        if let Some(floor) = ucc_config::read_durable_revocation_floor(candidate)? {
+            durable_floor = Some(durable_floor.map_or(floor, |cur| cur.max(floor)));
+        }
+    }
+
+    // #54: Live in-place downgrade MUST establish the authoritative durable revocation floor;
+    // fail closed if no persisted trust-floor evidence is available for a live target.
+    let effective_durable_floor = match durable_floor {
+        Some(floor) => floor,
+        None if live_target => {
+            return Err(
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
+                    "no durable revocation_floor.json found for live system configuration"
+                        .to_string(),
+                ),
+            );
+        }
+        None => 0,
+    };
+
+    let parse_opt_u64_field = |key: &str| -> Result<Option<u64>, ucc_config::ConfigMigrationError> {
+        match parsed_bundle.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+                    "invalid non-integer or negative '{key}' field in import bundle"
+                ))
+            }),
+        }
+    };
+    let target_floor = match parse_opt_u64_field("targetRevocationFloor")? {
+        Some(n) => n,
+        None => match parse_opt_u64_field(ucc_config::REVOCATION_FLOOR_KEY)? {
+            Some(n) => n,
+            None => ucc_config::extract_settings_revocation_floor(imported_settings).unwrap_or(0),
+        },
+    };
+
+    Ok(MigrationGuardState {
+        has_torn_journal: false,
+        durable_revocation_floor: effective_durable_floor,
+        target_revocation_floor: target_floor,
+    })
+}
+
+/// Executes `ucc-cli import` without requiring a live D-Bus connection.
+pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
+    let raw = match read_file_bounded(&args.input, ucc_config::MAX_CONFIG_FILE_BYTES) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(err_json(
+                    &format!(
+                        "Import file '{}' is not valid UTF-8: {err}",
+                        args.input.display()
+                    ),
+                    json_mode,
+                    1,
+                ));
+            }
+        },
+        Ok(None) => {
+            return Err(err_json(
+                &format!(
+                    "Import file '{}' exceeds maximum allowed size of {} bytes",
+                    args.input.display(),
+                    ucc_config::MAX_CONFIG_FILE_BYTES
+                ),
+                json_mode,
+                1,
+            ));
+        }
+        Err(err) => {
+            return Err(err_json(
+                &format!(
+                    "Failed to read import file '{}': {err}",
+                    args.input.display()
+                ),
+                json_mode,
+                1,
+            ));
+        }
+    };
+
+    let parsed_val: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(err_json(
+                &format!("Invalid JSON in import file: {err}"),
+                json_mode,
+                1,
+            ));
+        }
+    };
+
+    let (source_platform, imported_settings) = match parsed_val.get("format") {
+        Some(Value::String(fmt)) if fmt == PORTABLE_BUNDLE_FORMAT => {
+            match parsed_val.get("schemaVersion") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(schema_str)) => {
+                    if let Err(err) = ConfigSchemaVersion::parse(schema_str) {
+                        return Err(err_json(&err.to_string(), json_mode, 1));
+                    }
+                }
+                Some(other) => {
+                    return Err(err_json(
+                        &format!("Unsupported configuration schema version '{other}'"),
+                        json_mode,
+                        1,
+                    ));
+                }
+            }
+            let platform = parsed_val
+                .get("sourcePlatform")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let Some(settings_val) = parsed_val.get("settings").cloned() else {
+                return Err(err_json(
+                    "Portable configuration bundle is missing required 'settings' object",
+                    json_mode,
+                    1,
+                ));
+            };
+            let settings: UccSettings = match serde_json::from_value(settings_val) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(err_json(
+                        &format!("Invalid settings inside portable bundle: {err}"),
+                        json_mode,
+                        1,
+                    ));
+                }
+            };
+            (platform, settings)
+        }
+        Some(other) => {
+            return Err(err_json(
+                &format!("Unsupported bundle format {other} (expected '{PORTABLE_BUNDLE_FORMAT}')"),
+                json_mode,
+                1,
+            ));
+        }
+        None => {
+            let settings: UccSettings = match serde_json::from_value(parsed_val.clone()) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(err_json(
+                        &format!("Invalid UCC settings JSON: {err}"),
+                        json_mode,
+                        1,
+                    ));
+                }
+            };
+            ("raw".to_string(), settings)
+        }
+    };
+
+    let final_settings = if args.downgrade_to_v1_0 {
+        let guard =
+            match resolve_downgrade_guard(args.config.as_ref(), &parsed_val, &imported_settings) {
+                Ok(g) => g,
+                Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+            };
+        match downgrade_settings_v1_2_to_v1_0(&imported_settings, &guard) {
+            Ok((s, _)) => s,
+            Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+        }
+    } else {
+        match upgrade_settings_v1_0_to_v1_2(&imported_settings) {
+            Ok((s, _)) => s,
+            Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+        }
+    };
+
+    if let Err(err) = ConfigManager::validate_settings(&final_settings) {
+        return Err(err_json(
+            &format!("Imported configuration failed validation: {err}"),
+            json_mode,
+            1,
+        ));
+    }
+
+    let target_schema = if args.downgrade_to_v1_0 { "1.0" } else { "1.2" };
+
+    if !args.dry_run {
+        let mgr = resolve_config_manager(args.config.as_ref());
+        if let Err(err) = mgr.save(&final_settings) {
+            return Err(err_json(
+                &format!("Failed to save imported configuration: {err}"),
+                json_mode,
+                1,
+            ));
+        }
+    }
+
+    if json_mode {
+        print_json(&json!({
+            "ok": true,
+            "dryRun": args.dry_run,
+            "sourcePlatform": source_platform,
+            "targetPlatform": current_platform_label(),
+            "schemaVersion": target_schema,
+        }))
+    } else if args.dry_run {
+        outln!(
+            "Validated {} bundle for {} (schema v{}, dry-run: no changes written)",
+            source_platform,
+            current_platform_label(),
+            target_schema
+        )
+    } else {
+        outln!(
+            "Imported {} configuration into {} (schema v{})",
+            source_platform,
+            current_platform_label(),
+            target_schema
+        )
+    }
+}
+
+/// Executes `ucc-cli run` (Steam `%command%` launcher wrapper).
+///
+/// When `--profile <ID>` is provided, activates that profile before launching the child command
+/// and restores the previously active profile when the child exits, propagating its exit code.
+pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
+    if args.command.is_empty() {
+        return err_json(
+            "No command provided to 'ucc-cli run' (usage: ucc-cli run [--profile <ID>] -- <CMD> [ARGS...])",
+            json_mode,
+            1,
+        );
+    }
+
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    let mut active_client: Option<(CliClient, crate::client::TempProfileLeaseHandle, String)> =
+        None;
+
+    if let Some(target_profile) = args.profile.as_deref() {
+        if target_profile.trim().is_empty() {
+            return err_json(
+                "Profile ID cannot be empty for temporary profile activation",
+                json_mode,
+                1,
+            );
+        }
+        let client = match CliClient::connect_with_json(json_mode).await {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let lease_handle = match client
+            .acquire_temp_profile_lease(target_profile, None, json_mode)
+            .await
+        {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        active_client = Some((client, lease_handle, target_profile.to_string()));
+    }
+
+    #[cfg(unix)]
+    {
+        let pending_sig_code = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(130),
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(143),
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(129),
+            _ = std::future::ready(()) => None,
+        };
+        if let Some(sig_code) = pending_sig_code {
+            if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+                if let Err((_, msg)) = client
+                    .release_temp_profile_lease(lease_handle, profile_id)
+                    .await
+                {
+                    crate::format::write_stderr_line(&format!("Warning: {msg}"));
+                }
+            }
+            return sig_code;
+        }
+    }
+
+    let mut child = match tokio::process::Command::new(&args.command[0])
+        .args(&args.command[1..])
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+                if let Err((_, msg)) = client
+                    .release_temp_profile_lease(lease_handle, profile_id)
+                    .await
+                {
+                    crate::format::write_stderr_line(&format!("Warning: {msg}"));
+                }
+            }
+            return err_json(
+                &format!("Failed to spawn '{}': {err}", args.command[0]),
+                json_mode,
+                127,
+            );
+        }
+    };
+
+    #[cfg(unix)]
+    async fn forward_signal_and_wait(
+        child: &mut tokio::process::Child,
+        sig_name: &str,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let forwarded = if let Some(pid) = child.id() {
+            let kill_bin = if std::path::Path::new("/bin/kill").exists() {
+                "/bin/kill"
+            } else if std::path::Path::new("/usr/bin/kill").exists() {
+                "/usr/bin/kill"
+            } else {
+                "kill"
+            };
+            matches!(
+                tokio::process::Command::new(kill_bin)
+                    .args(["-s", sig_name, &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await,
+                Ok(status) if status.success()
+            )
+        } else {
+            false
+        };
+        if !forwarded {
+            let _ = child.start_kill();
+            return child.wait().await;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let (status, interrupted_code) = {
+        tokio::select! {
+            res = child.wait() => (res, None),
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                (forward_signal_and_wait(&mut child, "INT").await, Some(130))
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                (forward_signal_and_wait(&mut child, "TERM").await, Some(143))
+            }
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                (forward_signal_and_wait(&mut child, "HUP").await, Some(129))
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let (status, interrupted_code) = tokio::select! {
+        res = child.wait() => (res, None),
+        _ = tokio::signal::ctrl_c() => {
+            let _ = child.start_kill();
+            (child.wait().await, Some(130))
+        }
+    };
+
+    let mut restore_failure: Option<(i32, String)> = None;
+    if let Some((client, lease_handle, profile_id)) = active_client.as_ref() {
+        if let Err(err) = client
+            .release_temp_profile_lease(lease_handle, profile_id)
+            .await
+        {
+            restore_failure = Some(err);
+        }
+    }
+
+    if let Some(sig_code) = interrupted_code {
+        if let Some((_, msg)) = restore_failure {
+            crate::format::write_stderr_line(&format!("Warning: {msg}"));
+        }
+        return sig_code;
+    }
+
+    let child_code = match status {
+        Ok(exit) => exit_status_code(exit),
+        Err(err) => err_json(
+            &format!("Failed waiting on '{}': {err}", args.command[0]),
+            json_mode,
+            1,
+        ),
+    };
+    if let Some((restore_code, msg)) = restore_failure {
+        if child_code == 0 {
+            return err_json(&msg, json_mode, restore_code);
+        }
+        crate::format::write_stderr_line(&format!("Warning: {msg}"));
+    }
+    child_code
+}
+
+/// Executes `ucc-cli reset --safe`: reverts manual fan overrides and restores the canonical
+/// safe/balanced profile (`__ucc_default_office__`).
+pub async fn run_reset(client: &CliClient, args: &ResetArgs, json_mode: bool) -> Result<(), i32> {
+    if !args.safe {
+        return Err(err_json(
+            "Pass --safe to confirm reverting manual fan overrides and restoring the balanced safe profile",
+            json_mode,
+            1,
+        ));
+    }
+
+    client.ensure_writable(json_mode)?;
+
+    client
+        .run_write_rpc_quiet(client.proxy().revert_fan_profiles(), json_mode)
+        .await?;
+
+    client
+        .run_write_rpc_quiet(
+            client.proxy().set_active_profile(PROFILE_ID_OFFICE),
+            json_mode,
+        )
+        .await?;
+
+    if json_mode {
+        print_json(&json!({
+            "ok": true,
+            "mode": "safe",
+            "fanProfilesReverted": true,
+            "activeProfileId": PROFILE_ID_OFFICE,
+        }))
+    } else {
+        outln!(
+            "Safe reset complete: manual fan overrides reverted and profile '{}' activated.",
+            PROFILE_ID_OFFICE
+        )
+    }
+}
+
+#[cfg(unix)]
+fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    exit.code()
+        .unwrap_or_else(|| exit.signal().map_or(1, |sig| 128 + sig))
+}
+
+#[cfg(not(unix))]
+fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
+    exit.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_live_system_config_target_classification() {
+        #[cfg(unix)]
+        {
+            assert!(is_live_system_config_target(Some(&PathBuf::from(
+                "/etc/ucc/settings.json"
+            ))));
+            assert!(is_live_system_config_target(Some(&PathBuf::from(
+                "/var/lib/ucc/settings.json"
+            ))));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                "/etc/ucc-other/settings.json"
+            ))));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                "/tmp/ucc-user-settings.json"
+            ))));
+        }
+        #[cfg(windows)]
+        {
+            let sys_path = ucc_config::default_system_settings_path();
+            assert!(is_live_system_config_target(Some(&sys_path)));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                r"C:\Users\test\AppData\Local\ucc\settings.json"
+            ))));
+        }
+
+        // `None` must classify identically to passing `ConfigManager::new().resolve_write_path()`.
+        let resolved = ConfigManager::new().resolve_write_path();
+        assert_eq!(
+            is_live_system_config_target(None),
+            is_live_system_config_target(Some(&resolved))
+        );
+    }
+
+    #[test]
+    fn test_journal_checksum_with_and_without_boot_id() {
+        let entry = ucc_contracts::JournalEntry {
+            op_id: ucc_contracts::OpId(1),
+            resource: ucc_contracts::ResourceKey::new("fan:0"),
+            expected_resource_rev: 0,
+            baseline_value: ucc_contracts::ResourceValue::U64(0),
+            target_value: ucc_contracts::ResourceValue::U64(50),
+            state: ucc_contracts::WriteState::ConfirmedApplied,
+        };
+        let entry_json = serde_json::to_vec(&entry).unwrap();
+        let entry_str = std::str::from_utf8(&entry_json).unwrap();
+        let schema_version: u16 = EXPECTED_TX_JOURNAL_SCHEMA_VERSION;
+        let tx_id: u64 = 42;
+
+        // Legacy record without boot_id.
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&schema_version.to_le_bytes());
+        legacy_payload.extend_from_slice(&tx_id.to_le_bytes());
+        legacy_payload.extend_from_slice(&entry_json);
+        let legacy_csum = journal_fnv1a_64(&legacy_payload);
+        let legacy_line = format!(
+            "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{legacy_csum},\"entry\":{entry_str}}}"
+        );
+        let legacy_rec: CliJournalRecordLine = serde_json::from_str(&legacy_line).unwrap();
+        assert!(legacy_rec.boot_id.is_none());
+        assert!(verify_journal_checksum(&legacy_rec));
+
+        // New record with 32-char hex boot_id matching daemon journal_io.rs byte order.
+        let boot_bytes: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let boot_hex = "0123456789abcdeffedcba9876543210";
+        let mut boot_payload = Vec::new();
+        boot_payload.extend_from_slice(&schema_version.to_le_bytes());
+        boot_payload.extend_from_slice(&tx_id.to_le_bytes());
+        boot_payload.extend_from_slice(&boot_bytes);
+        boot_payload.extend_from_slice(&entry_json);
+        let boot_csum = journal_fnv1a_64(&boot_payload);
+        let boot_line = format!(
+            "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{boot_csum},\"boot_id\":\"{boot_hex}\",\"entry\":{entry_str}}}"
+        );
+        let boot_rec: CliJournalRecordLine = serde_json::from_str(&boot_line).unwrap();
+        assert_eq!(boot_rec.boot_id.as_deref(), Some(boot_hex));
+        assert!(verify_journal_checksum(&boot_rec));
+
+        // Invalid boot_id hex length or non-hex digits must fail verification.
+        let mut bad_len = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        bad_len.boot_id = Some("0123".to_string());
+        assert!(!verify_journal_checksum(&bad_len));
+
+        let mut bad_hex = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        bad_hex.boot_id = Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string());
+        assert!(!verify_journal_checksum(&bad_hex));
+
+        // Tampered boot_id with valid hex must fail checksum verification.
+        let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        tampered.boot_id = Some("00000000000000000000000000000000".to_string());
+        assert!(!verify_journal_checksum(&tampered));
+    }
+}

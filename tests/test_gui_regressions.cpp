@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -45,6 +46,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "AsyncOpSlot.hpp"
+#include "AsyncRead.hpp"
+#include "DashboardTab.hpp"
 #include "FanControlTab.hpp"
 #include "FanCurveEditorWidget.hpp"
 #include "FluentTheme.hpp"
@@ -55,6 +59,7 @@
 #include "SysfsNode.hpp"
 #include "HardwareTab.hpp"
 #include "KeyboardVisualizerWidget.hpp"
+#include "LightbarTab.hpp"
 #include "MonitorTab.hpp"
 #include "SystemMonitor.hpp"
 #include "UccdClient.hpp"
@@ -66,6 +71,7 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   QString m_customProfiles;
   QString m_defaultProfiles;
   QString m_activeProfile;
+  QString m_powerState;
   QString m_settingsJson;
   QString m_keyboardInfoJson;
   QString m_customKeyboardProfilesJson;
@@ -80,10 +86,21 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_capabilityDelayMs = 0;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerAvailable = false;
+  bool m_wcTelemetryActive = false;
+  bool m_waterCoolerConnected = false;
+  int m_waterCoolerPumpLevel = 0;
+  int m_waterCoolerFanSpeed = 0;
+  int m_wcPollDelayMs = 0;
+  int m_wcWriteDelayMs = 0;
+  int m_wcPollCount = 0;
   QString m_hotkeyActionsJson;
   QString m_lastHotkeySetKey;
   QString m_lastHotkeySetAction;
   bool m_visualFixture = false;
+  int m_readDelayMs = 0;
+  int m_currentConcurrentReads = 0;
+  int m_maxConcurrentReads = 0;
+  bool m_failGovEpp = false;
 
   QString currentSettingsJson() const {
     if (!m_settingsJson.isEmpty()) {
@@ -114,6 +131,7 @@ public:
       m_customProfiles.clear();
       m_defaultProfiles.clear();
       m_activeProfile.clear();
+      m_powerState.clear();
       m_settingsJson.clear();
       m_keyboardInfoJson.clear();
       m_customKeyboardProfilesJson.clear();
@@ -128,10 +146,21 @@ public:
       m_capabilityDelayMs = 0;
       m_waterCoolerSupported = false;
       m_waterCoolerAvailable = false;
+      m_wcTelemetryActive = false;
+      m_waterCoolerConnected = false;
+      m_waterCoolerPumpLevel = 0;
+      m_waterCoolerFanSpeed = 0;
+      m_wcPollDelayMs = 0;
+      m_wcWriteDelayMs = 0;
+      m_wcPollCount = 0;
       m_hotkeyActionsJson.clear();
       m_lastHotkeySetKey.clear();
       m_lastHotkeySetAction.clear();
       m_visualFixture = false;
+      m_readDelayMs = 0;
+      m_currentConcurrentReads = 0;
+      m_maxConcurrentReads = 0;
+      m_failGovEpp = false;
       bus.send(msg.createReply(true));
       return true;
     }
@@ -157,6 +186,22 @@ public:
     }
     if (method == QStringLiteral("TestActiveProfile")) {
       m_activeProfile = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestPowerState")) {
+      m_powerState = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestEmitPowerStateChanged")) {
+      const QString state = msg.arguments().value(0).toString();
+      QDBusMessage sig = QDBusMessage::createSignal(
+          QStringLiteral("/com/uniwill/uccd"),
+          QStringLiteral("com.uniwill.uccd"),
+          QStringLiteral("PowerStateChanged"));
+      sig << state;
+      bus.send(sig);
       bus.send(msg.createReply(true));
       return true;
     }
@@ -201,8 +246,30 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("TestWaterCoolerTelemetry")) {
+      m_wcTelemetryActive = true;
+      m_waterCoolerConnected = msg.arguments().value(0).toBool();
+      m_waterCoolerPumpLevel = msg.arguments().value(1).toInt();
+      m_waterCoolerFanSpeed = msg.arguments().value(2).toInt();
+      m_wcPollDelayMs = msg.arguments().value(3).toInt();
+      m_wcWriteDelayMs = msg.arguments().value(4).toInt();
+      bus.send(msg.createReply(true));
+      return true;
+    }
     if (method == QStringLiteral("TestHotkeyActionsJson")) {
       m_hotkeyActionsJson = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestReadDelayMs")) {
+      m_readDelayMs = msg.arguments().value(0).toInt();
+      m_currentConcurrentReads = 0;
+      m_maxConcurrentReads = 0;
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestFailGovernorEpp")) {
+      m_failGovEpp = msg.arguments().value(0).toBool();
       bus.send(msg.createReply(true));
       return true;
     }
@@ -215,8 +282,35 @@ public:
           {"stateMap", m_stateMap},
           {"lastHotkeySetKey", m_lastHotkeySetKey},
           {"lastHotkeySetAction", m_lastHotkeySetAction},
+          {"wcPollCount", m_wcPollCount},
+          {"maxConcurrentReads", m_maxConcurrentReads},
       };
       bus.send(msg.createReply(QString::fromUtf8(QJsonDocument(stats).toJson(QJsonDocument::Compact))));
+      return true;
+    }
+
+    if (method == QStringLiteral("GetAvailableGovernors") ||
+        method == QStringLiteral("GetAvailableEPPs")) {
+      if (m_failGovEpp) {
+        bus.send(msg.createErrorReply(QDBusError::AccessDenied, QStringLiteral("concurrent Read limit exceeded")));
+        return true;
+      }
+      const QString payload = (method == QStringLiteral("GetAvailableGovernors"))
+          ? QStringLiteral(R"(["performance","powersave"])")
+          : QStringLiteral(R"(["default","performance","balance_performance","power"])");
+      if (m_readDelayMs > 0) {
+        ++m_currentConcurrentReads;
+        if (m_currentConcurrentReads > m_maxConcurrentReads)
+          m_maxConcurrentReads = m_currentConcurrentReads;
+        msg.setDelayedReply(true);
+        QTimer::singleShot(m_readDelayMs, [this, bus, msg, payload]() {
+          if (m_currentConcurrentReads > 0)
+            --m_currentConcurrentReads;
+          bus.send(msg.createReply(payload));
+        });
+      } else {
+        bus.send(msg.createReply(payload));
+      }
       return true;
     }
 
@@ -293,6 +387,59 @@ public:
         bus.send(msg.createReply(false));
       });
       return true;
+    }
+
+    if (m_wcTelemetryActive) {
+      if (method == QStringLiteral("GetWaterCoolerConnected")) {
+        ++m_wcPollCount;
+        bus.send(msg.createReply(m_waterCoolerConnected));
+        return true;
+      }
+      if (method == QStringLiteral("GetWaterCoolerPumpLevel")) {
+        const int val = m_waterCoolerPumpLevel;
+        if (m_wcPollDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+            bus.send(msg.createReply(val));
+          });
+        } else {
+          bus.send(msg.createReply(val));
+        }
+        return true;
+      }
+      if (method == QStringLiteral("GetWaterCoolerFanSpeed")) {
+        const int val = m_waterCoolerFanSpeed;
+        if (m_wcPollDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+            bus.send(msg.createReply(val));
+          });
+        } else {
+          bus.send(msg.createReply(val));
+        }
+        return true;
+      }
+      if (method == QStringLiteral("SetWaterCoolerPumpVoltage") ||
+          method == QStringLiteral("SetWaterCoolerFanSpeed")) {
+        if (m_failControl) {
+          bus.send(msg.createReply(false));
+          return true;
+        }
+        m_writes.append(method);
+        if (method == QStringLiteral("SetWaterCoolerPumpVoltage"))
+          m_waterCoolerPumpLevel = msg.arguments().value(0).toInt();
+        else
+          m_waterCoolerFanSpeed = msg.arguments().value(0).toInt();
+        if (m_wcWriteDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcWriteDelayMs, [bus, msg]() {
+            bus.send(msg.createReply(true));
+          });
+        } else {
+          bus.send(msg.createReply(true));
+        }
+        return true;
+      }
     }
 
     if (m_visualFixture) {
@@ -383,7 +530,11 @@ public:
       bus.send(msg.createReply(QStringLiteral("[]")));
       return true;
     }
-    if (method.startsWith(QStringLiteral("GetCurrent")) || method == QStringLiteral("GetPowerState")) {
+    if (method == QStringLiteral("GetPowerState")) {
+      bus.send(msg.createReply(m_powerState));
+      return true;
+    }
+    if (method.startsWith(QStringLiteral("GetCurrent"))) {
       bus.send(msg.createReply(QString()));
       return true;
     }
@@ -519,18 +670,21 @@ private slots:
     window.resize(1280, 960);
     window.show();
 
-    // Single-zone keyboard intentionally has no KeyboardVisualizerWidget.
-    QVERIFY(window.findChild<ucc::KeyboardVisualizerWidget *>() == nullptr);
-
     auto *lightingTabs = window.findChild<QTabWidget *>(QStringLiteral("lightingTabs"));
     QVERIFY(lightingTabs != nullptr);
     QSlider *brightnessSlider = nullptr;
-    for (auto *slider : lightingTabs->findChildren<QSlider *>()) {
-      if (slider->maximum() == 50) {
-        brightnessSlider = slider;
-        break;
+    auto findBrightnessSlider = [&]() -> bool {
+      for (auto *slider : lightingTabs->findChildren<QSlider *>()) {
+        if (slider->maximum() == 50) {
+          brightnessSlider = slider;
+          return true;
+        }
       }
-    }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(findBrightnessSlider(), 3000);
+    // Single-zone keyboard intentionally has no KeyboardVisualizerWidget.
+    QVERIFY(window.findChild<ucc::KeyboardVisualizerWidget *>() == nullptr);
     QVERIFY2(brightnessSlider != nullptr, "Expected single-zone keyboard brightness slider (max=50)");
 
     brightnessSlider->setValue(25);
@@ -563,12 +717,15 @@ private slots:
     auto *lightingTabs = window.findChild<QTabWidget *>(QStringLiteral("lightingTabs"));
     QVERIFY(lightingTabs != nullptr);
     QComboBox *kbCombo = nullptr;
-    for (auto *combo : lightingTabs->findChildren<QComboBox *>()) {
-      if (combo->findData(QStringLiteral("kb-legacy")) >= 0) {
-        kbCombo = combo;
-        break;
+    QTRY_VERIFY_WITH_TIMEOUT([&]() {
+      for (auto *combo : lightingTabs->findChildren<QComboBox *>()) {
+        if (combo->findData(QStringLiteral("kb-legacy")) >= 0) {
+          kbCombo = combo;
+          return true;
+        }
       }
-    }
+      return false;
+    }(), 3000);
     QVERIFY2(kbCombo != nullptr, "Expected keyboard profile QComboBox containing kb-legacy");
 
     const int legacyIdx = kbCombo->findData(QStringLiteral("kb-legacy"));
@@ -617,6 +774,7 @@ private slots:
 
     auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
     QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-bat")) >= 0, 3000);
     const int idx = profileCombo->findData(QStringLiteral("custom-bat"));
     QVERIFY(idx >= 0);
     profileCombo->setCurrentIndex(idx);
@@ -656,6 +814,7 @@ private slots:
 
     auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
     QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-err")) >= 0, 3000);
     const int idx = profileCombo->findData(QStringLiteral("custom-err"));
     QVERIFY(idx >= 0);
     profileCombo->setCurrentIndex(idx);
@@ -777,8 +936,18 @@ private slots:
   // N28: SysfsNode::isAvailable() is declared noexcept; calling it on an
   // unreadable path (EACCES) must return false without calling std::terminate.
   void n28_sysfs_node_is_available_does_not_terminate_on_eacces() {
-    if (::geteuid() == 0)
-      QSKIP("EACCES probe requires non-root UID");
+    if (::geteuid() == 0) {
+      const auto isCiEnv = [](const char *name) {
+        const QString v = qEnvironmentVariable(name).trimmed();
+        return !v.isEmpty() && v != QLatin1String("0")
+               && v.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0;
+      };
+      if (qEnvironmentVariable("UCC_REQUIRE_NON_ROOT_TESTS") == QLatin1String("1")
+          || isCiEnv("CI") || isCiEnv("GITHUB_ACTIONS")) {
+        QFAIL("EACCES probe requires non-root UID (required under CI / GITHUB_ACTIONS / UCC_REQUIRE_NON_ROOT_TESTS=1)");
+      }
+      QSKIP("EACCES probe requires non-root UID (local skip; set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)");
+    }
 
     QTemporaryDir tmpDir;
     QVERIFY(tmpDir.isValid());
@@ -947,30 +1116,38 @@ private slots:
       const QString scriptPath = fakeBinDir.path() + QLatin1Char('/') + tool;
       QFile script(scriptPath);
       QVERIFY(script.open(QIODevice::WriteOnly));
-      script.write("#!/bin/sh\nsleep 1\nexit 1\n");
+      script.write("#!/bin/sh\nexec /bin/sleep 1\n");
       script.close();
       QVERIFY(::chmod(scriptPath.toLocal8Bit().constData(), 0755) == 0);
     }
 
-    const QByteArray origPath = qgetenv("PATH");
-    const bool hadDesktop = qEnvironmentVariableIsSet("XDG_CURRENT_DESKTOP");
-    const QByteArray origDesktop = qgetenv("XDG_CURRENT_DESKTOP");
-    const auto restoreEnv = qScopeGuard([&] {
-      qputenv("PATH", origPath);
-      if (hadDesktop)
-        qputenv("XDG_CURRENT_DESKTOP", origDesktop);
-      else
-        qunsetenv("XDG_CURRENT_DESKTOP");
-    });
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("PATH"), fakeBinDir.path() + QStringLiteral(":/usr/bin:/bin"));
+    env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("KDE"));
+    env.remove(QStringLiteral("XKB_DEFAULT_LAYOUT"));
 
-    qputenv("PATH", (fakeBinDir.path() + QStringLiteral(":/usr/bin:/bin")).toLocal8Bit());
-    qputenv("XDG_CURRENT_DESKTOP", "KDE");
+    QProcess probe;
+    probe.setProcessEnvironment(env);
+    probe.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--probe-n13-keyboard-visualizer")});
+    QVERIFY(probe.waitForStarted());
+    QVERIFY(probe.waitForFinished(5000));
 
-    QElapsedTimer timer;
-    timer.start();
-    ucc::KeyboardVisualizerWidget visualizer(4, 50, nullptr, false);
-    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY2(probe.exitStatus() == QProcess::NormalExit,
+             "N13: KeyboardVisualizerWidget probe terminated abnormally");
+    QCOMPARE(probe.exitCode(), 0);
 
+    const QString out = QString::fromUtf8(probe.readAllStandardOutput());
+    qint64 elapsedMs = -1;
+    bool ok = false;
+    for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+      if (line.startsWith(QStringLiteral("ELAPSED_MS="))) {
+        elapsedMs = line.mid(11).trimmed().toLongLong(&ok);
+        break;
+      }
+    }
+    QVERIFY2(ok,
+             qPrintable(QString("N13: Failed to parse elapsed ms from probe output: %1").arg(out)));
     QVERIFY2(elapsedMs < 400,
              qPrintable(QString("N13: KeyboardVisualizerWidget ctor blocked UI thread for %1 ms "
                                 "in synchronous DetectLayout/waitForFinished")
@@ -986,7 +1163,18 @@ private slots:
     tab.resize(1280, 900);
     tab.show();
     tab.setMonitoringActive(true);
-    QTest::qWait(150);
+    auto hasChartData = [&]() -> bool {
+      for (auto *view : tab.findChildren<QChartView *>()) {
+        if (view->chart()) {
+          for (auto *series : view->chart()->series()) {
+            if (auto *line = qobject_cast<QLineSeries *>(series); line && line->count() > 0)
+              return true;
+          }
+        }
+      }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(hasChartData(), 3000);
 
     QCheckBox *unifiedCheck = nullptr;
     for (auto *cb : tab.findChildren<QCheckBox *>()) {
@@ -997,16 +1185,23 @@ private slots:
     }
     QVERIFY2(unifiedCheck != nullptr, "Expected 'Unified Graph' checkbox in MonitorTab");
     unifiedCheck->setChecked(true);
-    QCoreApplication::processEvents();
-    QTest::qWait(100);
 
     QChartView *unifiedView = nullptr;
-    for (auto *view : tab.findChildren<QChartView *>()) {
-      if (view->isVisible() && view->chart() && view->scene()) {
-        unifiedView = view;
-        break;
+    auto findReadyUnifiedView = [&]() -> bool {
+      for (auto *view : tab.findChildren<QChartView *>()) {
+        if (view->isVisible() && view->chart() && view->scene() &&
+            !view->chart()->plotArea().isEmpty()) {
+          for (auto *series : view->chart()->series()) {
+            if (auto *line = qobject_cast<QLineSeries *>(series); line && line->count() > 0) {
+              unifiedView = view;
+              return true;
+            }
+          }
+        }
       }
-    }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(findReadyUnifiedView(), 3000);
     QVERIFY2(unifiedView != nullptr, "Expected visible unified QChartView in MonitorTab");
 
     QWidget *vp = unifiedView->viewport();
@@ -1127,6 +1322,499 @@ private slots:
     QCOMPARE(key.value(QStringLiteral("blue")).toInt(), 220);
     QCOMPARE(key.value(QStringLiteral("brightness")).toInt(), 255);
   }
+
+  void asyncOpSlotDisconnectAndDirtyInvariants() {
+    // 1. Verify AsyncOpSlot state machine semantics (write vs read generations, busy, reset, and connEpoch).
+    ucc::AsyncOpSlot slot;
+    QVERIFY(!slot.busy);
+
+    // beginRead() on an idle slot must leave busy == false.
+    const quint64 r0 = slot.beginRead();
+    QVERIFY(!slot.busy);
+    QVERIFY(slot.isCurrentRead(r0));
+
+    // begin() starts a write, marks busy == true, and fences prior reads.
+    const quint64 w1 = slot.begin();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r0));
+
+    // beginRead() while busy == true must NOT invalidate the in-flight write's gen or strand busy == true.
+    const quint64 r1 = slot.beginRead();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(slot.isCurrentRead(r1));
+    const quint64 r2 = slot.beginRead();
+    QVERIFY(slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r1));
+    QVERIFY(slot.isCurrentRead(r2));
+    slot.finish(w1);
+    QVERIFY(!slot.busy);
+
+    // Stale write finish must not clear busy of a newer write; new write fences prior reads.
+    const quint64 w2 = slot.begin();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w2));
+    QVERIFY(!slot.isCurrent(w1));
+    QVERIFY(!slot.isCurrentRead(r2));
+    slot.finish(w1);
+    QVERIFY(slot.busy);
+    slot.finish(w2);
+    QVERIFY(!slot.busy);
+
+    // Disconnect reset invalidates both in-flight writes and reads and clears busy.
+    const quint64 w3 = slot.begin();
+    const quint64 r3 = slot.beginRead();
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(w3));
+    QVERIFY(slot.isCurrentRead(r3));
+    slot.reset();
+    QVERIFY(!slot.busy);
+    QVERIFY(!slot.isCurrent(w3));
+    QVERIFY(!slot.isCurrentRead(r3));
+    slot.finish(w3);
+    QVERIFY(!slot.busy);
+
+    // Verify connEpoch overloads: begin(epoch), beginRead(epoch), isCurrent(g, epoch),
+    // isCurrentRead(g, epoch), finish(g, epoch), and reset(epoch).
+    ucc::AsyncOpSlot epochSlot;
+    const quint64 ew1 = epochSlot.begin(10);
+    QVERIFY(epochSlot.busy);
+    QVERIFY(epochSlot.isCurrent(ew1, 10));
+    QVERIFY(!epochSlot.isCurrent(ew1, 9));
+    QVERIFY(!epochSlot.isCurrent(ew1, 11));
+
+    const quint64 er1 = epochSlot.beginRead(10);
+    QVERIFY(epochSlot.busy);
+    QVERIFY(epochSlot.isCurrent(ew1, 10));
+    QVERIFY(epochSlot.isCurrentRead(er1, 10));
+    QVERIFY(!epochSlot.isCurrentRead(er1, 11));
+
+    // Wrong epoch finish must not clear busy; matching epoch finish clears busy.
+    epochSlot.finish(ew1, 9);
+    QVERIFY(epochSlot.busy);
+    epochSlot.finish(ew1, 10);
+    QVERIFY(!epochSlot.busy);
+
+    // beginRead(epoch) on an idle slot keeps busy == false and tracks the new epoch.
+    const quint64 er2 = epochSlot.beginRead(11);
+    QVERIFY(!epochSlot.busy);
+    QVERIFY(epochSlot.isCurrentRead(er2, 11));
+    QVERIFY(!epochSlot.isCurrentRead(er2, 10));
+
+    // reset(newEpoch) invalidates in-flight write and read across old and new epochs.
+    const quint64 ew2 = epochSlot.begin(11);
+    const quint64 er3 = epochSlot.beginRead(11);
+    QVERIFY(epochSlot.busy);
+    epochSlot.reset(12);
+    QVERIFY(!epochSlot.busy);
+    QVERIFY(!epochSlot.isCurrent(ew2, 11));
+    QVERIFY(!epochSlot.isCurrent(ew2, 12));
+    QVERIFY(!epochSlot.isCurrentRead(er3, 11));
+    QVERIFY(!epochSlot.isCurrentRead(er3, 12));
+    epochSlot.finish(ew2, 11);
+    QVERIFY(!epochSlot.busy);
+
+    // 2. Verify MainWindow disconnect resets all async op slots/flags while preserving dirty user edits.
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([{"id":"custom-dirty","name":"Custom Dirty","description":"Initial","fan":{"fanProfile":"fan-balanced"}}])")});
+
+    ucc::MainWindow window;
+    window.resize(1280, 960);
+    window.show();
+
+    auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
+    QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-dirty")) >= 0, 3000);
+    const int idx = profileCombo->findData(QStringLiteral("custom-dirty"));
+    QVERIFY(idx >= 0);
+    profileCombo->setCurrentIndex(idx);
+    QCoreApplication::processEvents();
+
+    QVERIFY(window.m_descriptionEdit != nullptr);
+    window.m_descriptionEdit->setPlainText(QStringLiteral("Unsaved dirty edit"));
+    window.m_keyboardProfileDirty = true;
+    QVERIFY(window.m_profileChanged);
+
+    // Simulate in-flight async operations across MainWindow slots and legacy flags.
+    const quint64 applyGen = window.m_applyOp.begin();
+    const quint64 fanApplyGen = window.m_fanApplyOp.begin();
+    const quint64 fanMutGen = window.m_fanMutationOp.begin();
+    const quint64 fanLoadGen = window.m_fanProfileLoadOp.beginRead();
+    const quint64 powerGen = window.m_powerModeOp.begin();
+    const quint64 muxGen = window.m_muxOp.begin();
+    const quint64 modeBtnGen = window.m_modeButtonOp.begin();
+    const quint64 saveGen = window.m_saveOp.begin();
+    const quint64 kbMutGen = window.m_keyboardMutationOp.begin();
+    window.m_capabilitiesInFlight = true;
+    const quint64 capGen = ++window.m_capabilitiesGen;
+
+    // Trigger disconnect.
+    window.onUccdConnectionChanged(false);
+
+    QVERIFY(!window.m_applyOp.busy && !window.m_applyOp.isCurrent(applyGen));
+    QVERIFY(!window.m_fanApplyOp.busy && !window.m_fanApplyOp.isCurrent(fanApplyGen));
+    QVERIFY(!window.m_fanMutationOp.busy && !window.m_fanMutationOp.isCurrent(fanMutGen));
+    QVERIFY(!window.m_fanProfileLoadOp.isCurrentRead(fanLoadGen));
+    QVERIFY(!window.m_powerModeOp.busy && !window.m_powerModeOp.isCurrent(powerGen));
+    QVERIFY(!window.m_muxOp.busy && !window.m_muxOp.isCurrent(muxGen));
+    QVERIFY(!window.m_modeButtonOp.busy && !window.m_modeButtonOp.isCurrent(modeBtnGen));
+    QVERIFY(!window.m_saveOp.busy && !window.m_saveOp.isCurrent(saveGen));
+    QVERIFY(!window.m_keyboardMutationOp.busy && !window.m_keyboardMutationOp.isCurrent(kbMutGen));
+    QVERIFY(!window.m_capabilitiesInFlight && window.m_capabilitiesGen != capGen);
+    QVERIFY(window.m_pendingApplyWatcher.isNull());
+    QVERIFY(window.m_pendingFanApplyWatcher.isNull());
+
+    // Dirty edits must survive disconnect and subsequent reconnect (including completed async reconnect reads).
+    QVERIFY(window.m_profileChanged);
+    QVERIFY(window.m_keyboardProfileDirty);
+    QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
+
+    window.onUccdConnectionChanged(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.m_capabilitiesInFlight && window.m_systemInfoLoaded, 3000);
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    QVERIFY(window.m_profileChanged);
+    QVERIFY(window.m_keyboardProfileDirty);
+    QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
+
+    // 3. Verify FanControlTab and LightbarTab disconnect / owner-change reconnect resets via public API/signals.
+    QVERIFY(window.m_fanControlTab != nullptr);
+    window.m_fanControlTab->setMutationBusy(true);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(false);
+    QCoreApplication::processEvents();
+    QVERIFY(!window.m_fanControlTab->isRenameBusy());
+    window.m_fanControlTab->updateButtonStates(false);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.m_capabilitiesInFlight && window.m_systemInfoLoaded, 3000);
+    if (!ucc::readOnlyPreview)
+      QTRY_VERIFY_WITH_TIMEOUT(window.m_fanControlTab->copyButton()->isEnabled(), 2000);
+
+    // Direct disconnect/owner-change reset clears mutation-busy state cleanly.
+    window.m_fanControlTab->setMutationBusy(true);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(!window.m_fanControlTab->copyButton()->isEnabled());
+    window.m_fanControlTab->resetAllAsyncOpsOnDisconnect();
+    window.m_fanControlTab->updateButtonStates(true);
+    QVERIFY(!window.m_fanControlTab->isRenameBusy());
+    if (!ucc::readOnlyPreview)
+      QVERIFY(window.m_fanControlTab->copyButton()->isEnabled());
+
+    // LightbarTab disconnect and direct owner-change reconnect reload cleanly.
+    ucc::LightbarTab lightbar(window.m_UccdClient.get());
+    auto *lbSave = lightbar.findChild<QPushButton *>(QStringLiteral("saveLightbar"));
+    auto *lbStatus = lightbar.findChild<QLabel *>(QStringLiteral("lightbarStatus"));
+    auto *lbUsb = lightbar.findChild<QSpinBox *>(QStringLiteral("lightbarBrightness_type_c"));
+    QVERIFY(lbSave != nullptr && lbStatus != nullptr && lbUsb != nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+
+    lbUsb->setValue(77);
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(false);
+    QCoreApplication::processEvents();
+    QVERIFY(!lbSave->isEnabled());
+    QCOMPARE(lbStatus->text(), QStringLiteral("Lightbar status unavailable"));
+
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(lbSave->isEnabled());
+
+    // Owner-change reconnect (connectionStatusChanged(true) without prior false) also resets and reloads.
+    lbUsb->setValue(88);
+    Q_EMIT window.m_UccdClient->connectionStatusChanged(true);
+    QTRY_COMPARE_WITH_TIMEOUT(lbUsb->value(), 148, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
+    if (!ucc::readOnlyPreview)
+      QVERIFY(lbSave->isEnabled());
+  }
+
+  // R7-W4-1: FanControlTab must fence in-flight pollWaterCoolerStatus() replies
+  // when manual pump/fan writes start, and skip starting new polls while writes are busy.
+  void r7_w4_1_fan_control_tab_fences_stale_water_cooler_poll_race() {
+    if (ucc::readOnlyPreview)
+      QSKIP("Manual water cooler writes are disabled in read-only preview mode");
+
+    const int v7 = static_cast<int>(ucc::PumpVoltage::V7);
+    const int v11 = static_cast<int>(ucc::PumpVoltage::V11);
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v7, 20, 0, 0});
+
+    ucc::FanControlTab tab(m_client.get(), m_profiles.get(), true);
+    tab.setWaterCoolerEnabled(true);
+    tab.setWaterCoolerAutoControl(false);
+    auto *coolingPages = tab.findChild<QTabWidget *>(QStringLiteral("coolingPages"));
+    QVERIFY(coolingPages != nullptr);
+    coolingPages->setCurrentIndex(1);
+    tab.resize(1000, 700);
+    tab.show();
+
+    QComboBox *pumpCombo = nullptr;
+    for (auto *combo : coolingPages->widget(1)->findChildren<QComboBox *>()) {
+      if (combo->findText(QStringLiteral("11V")) >= 0) {
+        pumpCombo = combo;
+        break;
+      }
+    }
+    QSlider *fanSlider = nullptr;
+    for (auto *slider : coolingPages->widget(1)->findChildren<QSlider *>()) {
+      if (slider->maximum() == 100) {
+        fanSlider = slider;
+        break;
+      }
+    }
+    QVERIFY(pumpCombo != nullptr);
+    QVERIFY(fanSlider != nullptr);
+
+    // Wait for initial poll to hydrate connected state and enable manual controls.
+    QTRY_VERIFY_WITH_TIMEOUT(pumpCombo->isEnabled() && fanSlider->isEnabled(), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(pumpCombo->currentData().toInt(), v7, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(fanSlider->value(), 20, 3000);
+    pumpCombo->clearFocus();
+    fanSlider->clearFocus();
+
+    // Launch a delayed poll that captures stale (v7, 20%) values in flight.
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v7, 20, 300, 0});
+    coolingPages->setCurrentIndex(0);
+    coolingPages->setCurrentIndex(1);
+    QTest::qWait(40);
+
+    // Issue manual pump and fan writes while the stale poll is still in flight.
+    const int v11Idx = pumpCombo->findData(v11);
+    QVERIFY(v11Idx >= 0);
+    pumpCombo->setCurrentIndex(v11Idx);
+    fanSlider->setValue(80);
+    pumpCombo->clearFocus();
+    fanSlider->clearFocus();
+
+    QTRY_VERIFY_WITH_TIMEOUT(pumpCombo->isEnabled() && fanSlider->isEnabled(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats()["writes"].toArray().contains(QStringLiteral("SetWaterCoolerPumpVoltage")) &&
+            stats()["writes"].toArray().contains(QStringLiteral("SetWaterCoolerFanSpeed")),
+        3000);
+
+    // Let the delayed stale poll reply arrive; it must not overwrite the user's selections.
+    QTest::qWait(450);
+    QCOMPARE(pumpCombo->currentData().toInt(), v11);
+    QCOMPARE(fanSlider->value(), 80);
+
+    // While a manual write is busy, pollWaterCoolerStatus() must skip launching a new poll.
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v11, 80, 0, 300});
+    const int pollsBefore = stats()["wcPollCount"].toInt();
+    fanSlider->setValue(60);
+    QVERIFY(!fanSlider->isEnabled());
+    coolingPages->setCurrentIndex(0);
+    coolingPages->setCurrentIndex(1);
+    QTest::qWait(60);
+    QCOMPARE(stats()["wcPollCount"].toInt(), pollsBefore);
+
+    QTRY_VERIFY_WITH_TIMEOUT(fanSlider->isEnabled(), 3000);
+    QCOMPARE(fanSlider->value(), 60);
+  }
+
+  void testGlobalAsyncReadConcurrencyCapAndConsumerCleanup() {
+    control(QStringLiteral("TestReadDelayMs"), {40});
+
+    int completedDirect = 0;
+    int validJsonReplies = 0;
+    constexpr int kDirectCalls = 18;
+    for (int i = 0; i < kDirectCalls; ++i) {
+      const QString method = (i % 2 == 0)
+          ? QStringLiteral("GetAvailableGovernors")
+          : QStringLiteral("GetAvailableEPPs");
+      ucc::readUccdAsync(this, method, {}, [&completedDirect, &validJsonReplies](std::optional<QVariant> val) {
+        ++completedDirect;
+        if (val && QJsonDocument::fromJson(val->toString().toUtf8()).isArray())
+          ++validJsonReplies;
+      });
+    }
+
+    int completedBatches = 0;
+    for (int b = 0; b < 2; ++b) {
+      ucc::readUccdBatch(
+          this,
+          {QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs"),
+           QStringLiteral("GetAvailableGovernors"), QStringLiteral("GetAvailableEPPs")},
+          [&completedBatches](const QVariantMap &values) {
+            if (values.size() >= 2)
+              ++completedBatches;
+          });
+    }
+
+    // Queue reads on a short-lived consumer and delete it immediately to ensure
+    // mid-flight and queued slot releases never stall the global scheduler.
+    auto *ephemeral = new QObject(this);
+    for (int j = 0; j < 4; ++j) {
+      ucc::readUccdAsync(ephemeral, QStringLiteral("GetAvailableGovernors"), {}, [](std::optional<QVariant>) {});
+    }
+    delete ephemeral;
+
+    // Issue one more read after ephemeral deletion to prove slots were cleanly freed.
+    bool trailingDone = false;
+    ucc::readUccdAsync(this, QStringLiteral("GetAvailableEPPs"), {}, [&trailingDone](std::optional<QVariant> val) {
+      trailingDone = val.has_value();
+    });
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        completedDirect == kDirectCalls && completedBatches == 2 && trailingDone, 5000);
+    QCOMPARE(validJsonReplies, kDirectCalls);
+    const int maxConcurrent = stats()["maxConcurrentReads"].toInt();
+    QVERIFY2(maxConcurrent > 0 && maxConcurrent <= ucc::detail::kMaxGlobalAsyncReadsInFlight,
+             qPrintable(QStringLiteral("Expected 1 <= maxConcurrentReads <= %1, got %2")
+                            .arg(ucc::detail::kMaxGlobalAsyncReadsInFlight)
+                            .arg(maxConcurrent)));
+  }
+
+  void testEmptyGovernorAndEppCombosRecoverOnProfileLoad() {
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([
+              {"id":"prof-a","name":"Profile A","cpu":{"governor":"performance","energyPerformancePreference":"balance_performance"}},
+              {"id":"prof-b","name":"Profile B","cpu":{"governor":"powersave","energyPerformancePreference":"power"}}
+            ])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"prof-a","name":"Profile A"})")});
+    control(QStringLiteral("TestFailGovernorEpp"), {true});
+
+    ucc::MainWindow window;
+    window.resize(1280, 960);
+    window.show();
+
+    auto *nav = window.findChild<QListWidget *>(QStringLiteral("navigation"));
+    QVERIFY(nav != nullptr);
+    nav->setCurrentRow(1);
+
+    auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
+    QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("prof-b")) >= 0, 3000);
+
+    auto *govCombo = window.findChild<QComboBox *>(QStringLiteral("cpuGovernor"));
+    auto *eppCombo = window.findChild<QComboBox *>(QStringLiteral("cpuEpp"));
+    QVERIFY(govCombo != nullptr);
+    QVERIFY(eppCombo != nullptr);
+    QTest::qWait(150);
+    QCOMPARE(govCombo->count(), 0);
+    QCOMPARE(eppCombo->count(), 0);
+
+    // Clear simulated Polkit Read-limit failure and switch profile: loadProfileDetails()
+    // must automatically recover both empty dropdowns and select Profile B's values.
+    control(QStringLiteral("TestFailGovernorEpp"), {false});
+    const int idxB = profileCombo->findData(QStringLiteral("prof-b"));
+    QVERIFY(idxB >= 0);
+    profileCombo->setCurrentIndex(idxB);
+
+    QTRY_VERIFY_WITH_TIMEOUT(govCombo->count() >= 2 && eppCombo->count() >= 4, 3000);
+    QCOMPARE(govCombo->currentData().toString(), QStringLiteral("powersave"));
+    QCOMPARE(eppCombo->currentData().toString(), QStringLiteral("power"));
+  }
+
+  void testR7_1ActiveProfileJsonOverridesStateMap() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([
+              {"id":"powersave","name":"Power Save"},
+              {"id":"prof-b","name":"Profile B"}
+            ])")});
+    control(QStringLiteral("TestStateMap"),
+            {QStringLiteral(R"({"power_bat":"powersave","power_ac":"powersave"})")});
+    control(QStringLiteral("TestPowerState"), {QStringLiteral("power_bat")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"json({"id":"unapplied","name":"Hardware Baseline (Unapplied)"})json")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    QSignalSpy refreshSpy(&pm, &ucc::ProfileManager::refreshCompleted);
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    // Live GetActiveProfileJSON ("unapplied") must take precedence over stateMap ("powersave").
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("unapplied")).has_value());
+    QVERIFY(!pm.activeProfileSnapshot(QStringLiteral("powersave")).has_value());
+
+    // Synchronous refresh() must also preserve live GetActiveProfileJSON over stateMap.
+    pm.refresh(true);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("unapplied")).has_value());
+
+    // PowerStateChanged without ProfileChanged must NOT overwrite activeProfileId from stateMap.
+    control(QStringLiteral("TestEmitPowerStateChanged"), {QStringLiteral("power_bat")});
+    QTest::qWait(150);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("unapplied"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Hardware Baseline (Unapplied)"));
+
+    // Separate case: GetActiveProfileJSON returns another profile B while stateMap still points to powersave.
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"prof-b","name":"Profile B"})")});
+    refreshSpy.clear();
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("prof-b"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Profile B"));
+    QVERIFY(pm.activeProfileSnapshot(QStringLiteral("prof-b")).has_value());
+
+    control(QStringLiteral("TestEmitPowerStateChanged"), {QStringLiteral("power_bat")});
+    QTest::qWait(150);
+    QCOMPARE(pm.activeProfileId(), QStringLiteral("prof-b"));
+    QCOMPARE(pm.activeProfileName(), QStringLiteral("Profile B"));
+  }
+
+  void testR7_3DashboardActiveProfileLabelLifecycle() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([{"id":"powersave","name":"Power Save"}])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"json({"id":"unapplied","name":"Hardware Baseline (Unapplied)"})json")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    ucc::DashboardTab tab(nullptr, &pm, false);
+
+    auto *label = tab.findChild<QLabel *>(QStringLiteral("sectionTitle"));
+    QVERIFY(label != nullptr);
+
+    // At startup with deferInitialLoad=true (empty active profile), show em-dash instead of blank text.
+    QCOMPARE(label->text(), QStringLiteral("—"));
+
+    // Loading an unknown/unapplied profile leaves activeProfileIndex == -1, so DashboardTab
+    // must update via ProfileManager::activeProfileChanged.
+    pm.refreshAsync(true);
+    QTRY_COMPARE_WITH_TIMEOUT(label->text(), QStringLiteral("Hardware Baseline (Unapplied)"), 3000);
+
+    // On daemon disconnect, revert label to em-dash.
+    emit m_client->connectionStatusChanged(false);
+    QCOMPARE(label->text(), QStringLiteral("—"));
+
+    // On reconnect, ProfileManager reloads and DashboardTab restores the active profile name.
+    emit m_client->connectionStatusChanged(true);
+    QTRY_COMPARE_WITH_TIMEOUT(label->text(), QStringLiteral("Hardware Baseline (Unapplied)"), 3000);
+  }
+
+  void testR10_1SetActiveCustomProfileUsesSetActiveProfile() {
+    control(QStringLiteral("TestDefaultProfiles"),
+            {QStringLiteral(R"([{"id":"powersave","name":"Power Save"}])")});
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([{"id":"custom-gaming","name":"Custom Gaming"}])")});
+    control(QStringLiteral("TestActiveProfile"),
+            {QStringLiteral(R"({"id":"powersave","name":"Power Save"})")});
+
+    ucc::ProfileManager pm(m_client.get(), nullptr, /*deferInitialLoad=*/true);
+    QSignalSpy refreshSpy(&pm, &ucc::ProfileManager::refreshCompleted);
+    pm.refreshAsync(true);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshSpy.count() >= 1, 3000);
+
+    pm.setActiveProfile(QStringLiteral("custom-gaming"));
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value(QStringLiteral("writes")).toArray().contains(QStringLiteral("SetActiveProfile")),
+        3000);
+    const QJsonArray writes = stats().value(QStringLiteral("writes")).toArray();
+    QVERIFY(writes.contains(QStringLiteral("SetActiveProfile")));
+    QVERIFY(!writes.contains(QStringLiteral("ApplyProfile")));
+  }
 };
 
 int main(int argc, char **argv) {
@@ -1143,6 +1831,15 @@ int main(int argc, char **argv) {
     ucc::SystemMonitor monitor;
     ucc::HardwareTab tab(&monitor, nullptr);
     Q_UNUSED(tab);
+    return 0;
+  }
+  if (app.arguments().contains(QStringLiteral("--probe-n13-keyboard-visualizer"))) {
+    QElapsedTimer timer;
+    timer.start();
+    ucc::KeyboardVisualizerWidget visualizer(126, 50, nullptr, false);
+    const qint64 elapsedMs = timer.elapsed();
+    Q_UNUSED(visualizer);
+    QTextStream(stdout) << "ELAPSED_MS=" << elapsedMs << '\n' << Qt::flush;
     return 0;
   }
   if (app.arguments().contains(QStringLiteral("--serve"))) {

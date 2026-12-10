@@ -217,7 +217,7 @@ fn fan_profile_water_cooler_fan_speed_fallback_and_empty_tables() {
 #[test]
 fn fan_control_logic_empty_curve_critical_temp_and_profile_hot_swap() {
     // 1. Empty curve at 95C (above OVERHEAT_TEMPERATURE_C): checked API returns None,
-    //    unchecked returns 0, while the temperature filter still tracks 95C.
+    //    unchecked enforces 100%, while the temperature filter still tracks 95C.
     let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
     assert_eq!(logic.report_temperature_checked(95), None);
     assert_eq!(logic.filtered_temperature(), 95);
@@ -233,7 +233,7 @@ fn fan_control_logic_empty_curve_critical_temp_and_profile_hot_swap() {
     assert_eq!(logic.report_temperature_checked(95), Some(100));
     assert_eq!(logic.speed_percent(), 100);
 
-    // 2. Step response 40C -> 95C: crosses CRITICAL_TEMPERATURE_C (85C -> >=80%)
+    // 2. Step response 40C -> 95C: crosses CRITICAL_TEMPERATURE_C (80C -> >=80%)
     //    and OVERHEAT_TEMPERATURE_C (90C -> 100%) despite curve cap at 40%.
     let mut step_logic = FanControlLogic::new(low_curve, FanLogicType::Cpu);
     let at_40 = step_logic
@@ -256,14 +256,14 @@ fn fan_control_logic_empty_curve_critical_temp_and_profile_hot_swap() {
         } else if filtered >= FanControlLogic::CRITICAL_TEMPERATURE_C {
             assert!(
                 spd >= 80,
-                "critical temp (>=85C) must force >=80%, got {spd}"
+                "critical temp (>=80C) must force >=80%, got {spd}"
             );
             reached_critical = true;
         }
     }
     assert!(
         reached_critical,
-        "40C -> 95C step should pass through critical band [85C, 90C)"
+        "40C -> 95C step should pass through critical band [80C, 90C)"
     );
     assert!(
         reached_overheat,

@@ -32,7 +32,7 @@ async fn test_dbus_server_and_client_proxies_live() {
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
 
     // Register both com.uniwill.uccd and de.uniwill.uccd
@@ -129,7 +129,7 @@ async fn test_dbus_server_authorization_rejection() {
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(DenyAllAuthorizer);
 
     register_uccd_service(&server_conn, backend, authorizer)
@@ -181,7 +181,7 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
 
     register_uccd_service(&server_conn, backend, authorizer)
@@ -271,13 +271,18 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "SetModeButtonAction",
         "SetMuxBootMode",
         "SetWebcam",
+        "GetCapabilitiesJSON",
+        "ExecuteActionJSON",
+        "GetActiveLeasesJSON",
+        "GetDiagnosticsJSON",
+        "TriggerLightbarNotification",
     ] {
         expected_methods.insert(extra.to_string());
     }
     assert_eq!(
         expected_methods.len(),
-        130,
-        "expected exactly 130 D-Bus methods"
+        135,
+        "expected exactly 135 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND)"
     );
 
     for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
@@ -310,7 +315,7 @@ async fn test_dbus_legacy_path_introspection_and_method_call() {
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
     register_uccd_service(&server_conn, backend, authorizer)
         .await

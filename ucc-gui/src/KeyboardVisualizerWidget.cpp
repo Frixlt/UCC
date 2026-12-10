@@ -38,7 +38,7 @@ namespace ucc
 KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness, QWidget *parent,
                                                     bool calibratedLayout, const QJsonArray &ledIds )
   : QWidget( parent )
-  , m_zones( zones )
+  , m_zones( std::max( 0, zones ) )
   , m_maxBrightness( maxBrightness )
   , m_calibratedLayout( calibratedLayout )
   , m_ledIds( ledIds )
@@ -52,6 +52,8 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
 
   // Initialize m_keys with default entries for all zones
   m_keys.resize( m_zones );
+  m_keyButtons.reserve( m_zones );
+  m_zoneToButton.reserve( m_zones );
   for ( int i = 0; i < m_zones; ++i )
   {
     m_keys[i].zoneId = i;
@@ -119,8 +121,8 @@ KeyboardVisualizerWidget::~KeyboardVisualizerWidget()
     QThread *thread = m_layoutThread.data();
     thread->disconnect( this );
     thread->requestInterruption();
-    if ( thread->wait( 300 ) )
-      delete thread;
+    thread->wait();
+    delete thread;
     m_layoutThread = nullptr;
   }
 }
@@ -145,50 +147,72 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
   {
     QFile file(":/keyboard/frixit-layout.json");
     if (file.open(QIODevice::ReadOnly)) {
-      const auto keys = QJsonDocument::fromJson(file.readAll()).object()["keys"].toArray();
-      QHash<int, int> ledToZone;
-      if (!m_ledIds.isEmpty()) {
-        ledToZone.reserve(m_ledIds.size());
-        for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
-          const int id = m_ledIds[i].toInt(-1);
-          if (id >= 0 && !ledToZone.contains(id))
-            ledToZone.insert(id, static_cast<int>(i));
+      QJsonParseError parseErr;
+      const auto doc = QJsonDocument::fromJson(file.readAll(), &parseErr);
+      const auto keys = (parseErr.error == QJsonParseError::NoError && doc.isObject())
+        ? doc.object()["keys"].toArray()
+        : QJsonArray();
+      if (!keys.isEmpty()) {
+        QHash<int, int> ledToZone;
+        if (!m_ledIds.isEmpty()) {
+          ledToZone.reserve(m_ledIds.size());
+          for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
+            const int id = m_ledIds[i].toInt(-1);
+            if (id >= 0 && !ledToZone.contains(id))
+              ledToZone.insert(id, static_cast<int>(i));
+          }
+        }
+        int added = 0;
+        for (const auto &value : keys) {
+          const auto key = value.toObject();
+          const int led = key["led"].toInt(-1);
+          if (led < 0) continue;
+          const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
+          if (zone < 0 || zone >= m_zones) continue;
+          const auto label = key["label"].toString();
+          m_zoneMappings[zone] = label;
+          const int row = qMax(0, qRound(key["y"].toDouble()*4));
+          const int col = qMax(0, qRound(key["x"].toDouble()*4));
+          createKeyButton(zone, label, row, col,
+                          qMax(1,qRound(key["width"].toDouble()*4)),
+                          qMax(1,qRound(key["height"].toDouble()*4)));
+          if (auto *item = (m_layout->count() > 0) ? m_layout->itemAt(m_layout->count()-1) : nullptr) {
+            if (auto *button = qobject_cast<QPushButton *>(item->widget())) {
+              button->setProperty("ledId", led);
+              button->setProperty("physicalLabel", key["tooltip"].toString(label));
+              button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label)));
+            }
+          }
+          ++added;
+        }
+        if (added > 0) {
+          for (int column = 0; column < m_layout->columnCount(); ++column)
+            m_layout->setColumnStretch(column, 1);
+          m_scrollArea->setWidget(m_keyboardWidget);
+          mainLayout->addWidget(m_scrollArea);
+          auto *instructions = new QLabel("Click a key to choose its color. Hold Shift and drag to select several keys; Ctrl-click also selects multiple keys.");
+          instructions->setObjectName("muted");
+          instructions->setWordWrap(true);
+          mainLayout->addWidget(instructions);
+          return;
         }
       }
-      for (const auto &value : keys) {
-        const auto key = value.toObject();
-        const int led = key["led"].toInt(-1);
-        if (led < 0) continue;
-        const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
-        if (zone < 0 || zone >= m_zones) continue;
-        const auto label = key["label"].toString();
-        m_zoneMappings[zone] = label;
-        createKeyButton(zone, label, qRound(key["y"].toDouble()*4),
-                        qRound(key["x"].toDouble()*4), qMax(1,qRound(key["width"].toDouble()*4)),
-                        qMax(1,qRound(key["height"].toDouble()*4)));
-        auto *button = qobject_cast<QPushButton *>(m_layout->itemAt(m_layout->count()-1)->widget());
-        button->setProperty("ledId", led);
-        button->setProperty("physicalLabel", key["tooltip"].toString(label));
-        button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label)));
-      }
-      for (int column = 0; column < m_layout->columnCount(); ++column)
-        m_layout->setColumnStretch(column, 1);
-      m_scrollArea->setWidget(m_keyboardWidget);
-      mainLayout->addWidget(m_scrollArea);
-      auto *instructions = new QLabel("Click a key to choose its color. Hold Shift and drag to select several keys; Ctrl-click also selects multiple keys.");
-      instructions->setObjectName("muted");
-      instructions->setWordWrap(true);
-      mainLayout->addWidget(instructions);
-      return;
     }
   }
 
   // Multi-zone keyboards (e.g. 3/4-zone): build a clean grid of m_zones buttons with valid zone IDs
-  if ( !m_calibratedLayout && m_zones < 126 )
+  if ( m_zones < 126 )
   {
     const int cols = ( m_zones <= 4 ) ? qMax( 1, m_zones ) : ( m_zones <= 12 ? 4 : 8 );
     for ( int i = 0; i < m_zones; ++i )
     {
+      if ( m_calibratedLayout )
+      {
+        const QString zoneLabel = QString( "Zone %1" ).arg( i + 1 );
+        m_zoneMappings[i] = zoneLabel;
+        if ( i < static_cast< int >( m_keys.size() ) )
+          m_keys[i].label = zoneLabel;
+      }
       const int row = i / cols;
       const int col = i % cols;
       createKeyButton( i, getKeyLabel( i ), row, col );
@@ -505,7 +529,7 @@ void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, const QColor &color, int brightness )
 {
   QColor adjustedColor = applyBrightness( color, brightness );
-  const auto c=FluentTheme::colors();
+  const auto &c = FluentTheme::colors();
   const double ratio = ( m_maxBrightness > 0 )
       ? std::clamp( static_cast<double>( brightness ) / static_cast<double>( m_maxBrightness ), 0.0, 1.0 )
       : 1.0;
@@ -530,12 +554,16 @@ void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, co
     edge = FluentTheme::isDark() ? fill.lighter( 130 ) : fill.darker( 125 );
     hoverFill = ( luma > 148.0 ) ? fill.darker( 108 ) : fill.lighter( 116 );
   }
-  const QString border=m_selectedButtons.contains(button) ? "2px solid "+c.accent.name() : "1px solid "+edge.name();
-  const QString style=QString("QPushButton {background-color: %1; color: %2; border: %3; border-radius: 4px; padding: 2px;} QPushButton:hover {background-color: %4;}").arg(fill.name(),textColor.name(),border,hoverFill.name());
-  const QString tooltip = button->property("ledId").isValid()
-      ? QString("LED #%1 — %2 · %3").arg(button->property("ledId").toInt())
+  const QString border = m_selectedButtons.contains(button)
+      ? QStringLiteral("2px solid ") + c.accent.name()
+      : QStringLiteral("1px solid ") + edge.name();
+  const QString style = QStringLiteral("QPushButton {background-color: %1; color: %2; border: %3; border-radius: 4px; padding: 2px;} QPushButton:hover {background-color: %4;}")
+      .arg(fill.name(), textColor.name(), border, hoverFill.name());
+  const QVariant ledProp = button->property("ledId");
+  const QString tooltip = ledProp.isValid()
+      ? QStringLiteral("LED #%1 — %2 · %3").arg(ledProp.toInt())
           .arg(button->property("physicalLabel").toString(), adjustedColor.name())
-      : QString("%1 · %2").arg(button->text(), adjustedColor.name());
+      : QStringLiteral("%1 · %2").arg(button->text(), adjustedColor.name());
   if ( button->toolTip() != tooltip )
     button->setToolTip( tooltip );
   if ( button->styleSheet() != style )
@@ -544,12 +572,13 @@ void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, co
 
 QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int brightness ) const
 {
-  // Scale brightness relative to hardware max
-  double factor = ( m_maxBrightness > 0 ) ? static_cast< double >( brightness ) / m_maxBrightness : 1.0;
+  // Scale brightness relative to hardware max (clamped to [0, m_maxBrightness])
+  const int clampedBrightness = ( m_maxBrightness > 0 ) ? qBound( 0, brightness, m_maxBrightness ) : 0;
+  const double factor = ( m_maxBrightness > 0 ) ? static_cast< double >( clampedBrightness ) / m_maxBrightness : 1.0;
 
-  int r = qMin( 255, static_cast< int >( color.red() * factor ) );
-  int g = qMin( 255, static_cast< int >( color.green() * factor ) );
-  int b = qMin( 255, static_cast< int >( color.blue() * factor ) );
+  int r = std::clamp( static_cast< int >( color.red() * factor ), 0, 255 );
+  int g = std::clamp( static_cast< int >( color.green() * factor ), 0, 255 );
+  int b = std::clamp( static_cast< int >( color.blue() * factor ), 0, 255 );
 
   return QColor( r, g, b );
 }
@@ -557,13 +586,20 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
 void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, int overrideBrightness )
 {
   const int limit = qMin( static_cast< int >( states.size() ), static_cast< int >( m_keys.size() ) );
+  const int maxBrightness = std::max( 0, m_maxBrightness );
+  const int clampedOverride = ( overrideBrightness >= 0 ) ? std::clamp( overrideBrightness, 0, maxBrightness ) : -1;
   QVector< bool > changed( static_cast< int >( m_keys.size() ), false );
   bool anyChanged = false;
   for ( int i = 0; i < limit; ++i )
   {
     const QJsonObject state = states[i].toObject();
-    const QColor color( state["red"].toInt(), state["green"].toInt(), state["blue"].toInt() );
-    const int brightness = ( overrideBrightness >= 0 ) ? overrideBrightness : state["brightness"].toInt();
+    const int r = std::clamp( state["red"].toInt(), 0, 255 );
+    const int g = std::clamp( state["green"].toInt(), 0, 255 );
+    const int b = std::clamp( state["blue"].toInt(), 0, 255 );
+    const QColor color( r, g, b );
+    const int brightness = ( clampedOverride >= 0 )
+        ? clampedOverride
+        : std::clamp( state["brightness"].toInt(), 0, maxBrightness );
     if ( m_keys[i].color != color || m_keys[i].brightness != brightness )
     {
       m_keys[i].color = color;
@@ -572,13 +608,13 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
       anyChanged = true;
     }
   }
-  if ( overrideBrightness >= 0 )
+  if ( clampedOverride >= 0 )
   {
     for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )
     {
-      if ( m_keys[i].brightness != overrideBrightness )
+      if ( m_keys[i].brightness != clampedOverride )
       {
-        m_keys[i].brightness = overrideBrightness;
+        m_keys[i].brightness = clampedOverride;
         changed[i] = true;
         anyChanged = true;
       }
@@ -630,12 +666,13 @@ std::optional<QColor> ucc::KeyboardVisualizerWidget::uniformColor() const
 
 void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
 {
+  const int clamped = ( m_maxBrightness > 0 ) ? qBound( 0, brightness, m_maxBrightness ) : qMax( 0, brightness );
   bool anyChanged = false;
   for ( auto &key : m_keys )
   {
-    if ( key.brightness != brightness )
+    if ( key.brightness != clamped )
     {
-      key.brightness = brightness;
+      key.brightness = clamped;
       anyChanged = true;
     }
   }
@@ -647,7 +684,7 @@ void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
       if ( !button ) continue;
       const int zoneId = button->property( "zoneId" ).toInt();
       if ( zoneId >= 0 && zoneId < static_cast< int >( m_keys.size() ) )
-        updateKeyAppearance( button, m_keys[zoneId].color, brightness );
+        updateKeyAppearance( button, m_keys[zoneId].color, clamped );
     }
     setUpdatesEnabled( true );
   }

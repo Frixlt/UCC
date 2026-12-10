@@ -17,7 +17,7 @@ FluentEntrance::FluentEntrance(QWidget *content) : QWidget(content), m_animation
   m_animation.setStartValue(0.0);m_animation.setEndValue(220.0);
   connect(&m_animation,&QVariantAnimation::valueChanged,this,[this]{update();});
   connect(&m_animation,&QVariantAnimation::finished,this,[this]{cancel();});
-  content->installEventFilter(this);
+  if (content) content->installEventFilter(this);
   hide();
 }
 void FluentEntrance::cancel() {
@@ -26,14 +26,16 @@ void FluentEntrance::cancel() {
 void FluentEntrance::play() {
   cancel();
   auto *content=parentWidget();
-  if (!content->isVisible() || content->window()->isMinimized() ||
+  if (!content || !content->isVisible() ||
+      (content->window() && content->window()->isMinimized()) ||
       qEnvironmentVariableIntValue("UCC_REDUCED_MOTION") ||
+      !content->style() ||
       !content->style()->styleHint(QStyle::SH_Widget_Animate)) return;
   const auto generation=m_generation;
   // Wait for Qt to finish layout after changing the selected page/profile.
   QTimer::singleShot(0,this,[this,generation]{
     auto *content=parentWidget();
-    if (generation!=m_generation || !content->isVisible()) return;
+    if (generation!=m_generation || !content || !content->isVisible()) return;
     setGeometry(content->rect());
     m_frame=content->grab();
     const auto ratio=m_frame.devicePixelRatio();

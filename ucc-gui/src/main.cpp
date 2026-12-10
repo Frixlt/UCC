@@ -111,7 +111,7 @@ int main( int argc, char *argv[] )
 #ifdef UCC_PACKAGE_RUST_RUNTIME
   if (minimizedRequested)
     return 0;
-  const bool startMinimized = false;
+  const bool startMinimized = !showRequested && ucc::startMinimizedPreference();
 #else
   const bool startMinimized = minimizedRequested ||
       (!showRequested && ucc::startMinimizedPreference());

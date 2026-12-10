@@ -260,8 +260,34 @@ impl ProcessTerminator {
 mod tests {
     use super::*;
 
+    use crate::ENV_LOCK;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_stale_or_nonexistent_pid_without_signaling() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let _preview_guard = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
         let terminator = ProcessTerminator::new(SessionPaths::default())
             .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
         let report = terminator

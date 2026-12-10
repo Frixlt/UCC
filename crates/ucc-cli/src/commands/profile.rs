@@ -5,18 +5,12 @@ use crate::cli::ProfileAction;
 use crate::client::{
     emit_rpc_error, pick_primary_rpc_error, rpc_read_json, CliClient, LocalAssignments,
 };
+use crate::client::{is_access_denied, is_transport_error};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-
-fn into_json_array(val: Value) -> Vec<Value> {
-    match val {
-        Value::Array(arr) => arr,
-        _ => Vec::new(),
-    }
-}
 
 fn profile_dedup_key(p: &Value) -> &str {
     let id = profile_id(p);
@@ -46,7 +40,11 @@ fn resolve_profile_lookup(
                         return Ok(item);
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    parse_err = Some(format!(
+                        "Invalid {label} JSON from daemon: expected JSON array"
+                    ));
+                }
                 Err(err) => {
                     parse_err = Some(format!("Invalid {label} JSON from daemon: {err}"));
                 }
@@ -94,19 +92,34 @@ fn print_profile_list_rows(rows: &[Value], assignments: &LocalAssignments) -> Re
     Ok(())
 }
 
+fn expect_json_array(val: Value, context: &str, json_mode: bool) -> Result<Vec<Value>, i32> {
+    match val {
+        Value::Array(arr) => Ok(arr),
+        _ => Err(err_json(
+            &format!("Invalid {context} JSON from daemon: expected JSON array"),
+            json_mode,
+            1,
+        )),
+    }
+}
+
 fn print_profile_collection(
-    raw: &str,
     val: &Value,
+    context: &str,
     heading: &str,
     empty_msg: Option<&str>,
     json_mode: bool,
 ) -> Result<(), i32> {
+    let Some(arr) = val.as_array() else {
+        return Err(err_json(
+            &format!("Invalid {context} JSON from daemon: expected JSON array"),
+            json_mode,
+            1,
+        ));
+    };
     if json_mode {
         return print_json(val);
     }
-    let Some(arr) = val.as_array() else {
-        return outln!("{raw}");
-    };
     if arr.is_empty() {
         if let Some(msg) = empty_msg {
             return outln!("{msg}");
@@ -155,20 +168,45 @@ pub async fn run_profile(
                 ));
             }
 
-            let defaults_arr = match defaults_res {
-                Ok(s) => {
-                    into_json_array(parse_daemon_json_mode(&s, "default profiles", json_mode)?)
+            let mut partial_errs = Vec::new();
+            for res in [&defaults_res, &customs_res, &all_res] {
+                if let Err(e) = res {
+                    if is_access_denied(e) || is_transport_error(e) {
+                        partial_errs.push(e);
+                    }
                 }
+            }
+            if let Some(primary) = pick_primary_rpc_error(&partial_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve profiles",
+                    json_mode,
+                ));
+            }
+
+            let defaults_arr = match defaults_res {
+                Ok(s) => expect_json_array(
+                    parse_daemon_json_mode(&s, "default profiles", json_mode)?,
+                    "default profiles",
+                    json_mode,
+                )?,
                 Err(_) => Vec::new(),
             };
             let mut customs_arr = match customs_res {
-                Ok(s) => into_json_array(parse_daemon_json_mode(&s, "custom profiles", json_mode)?),
+                Ok(s) => expect_json_array(
+                    parse_daemon_json_mode(&s, "custom profiles", json_mode)?,
+                    "custom profiles",
+                    json_mode,
+                )?,
                 Err(_) => Vec::new(),
             };
 
             if let Ok(all_raw) = all_res {
-                let all_arr =
-                    into_json_array(parse_daemon_json_mode(&all_raw, "profiles", json_mode)?);
+                let all_arr = expect_json_array(
+                    parse_daemon_json_mode(&all_raw, "profiles", json_mode)?,
+                    "profiles",
+                    json_mode,
+                )?;
                 if !all_arr.is_empty() {
                     let mut seen: HashSet<String> = defaults_arr
                         .iter()
@@ -240,30 +278,128 @@ pub async fn run_profile(
                 print_profile_summary(&prof, true)
             }
         }
-        ProfileAction::Set { id } => {
-            client
-                .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
-                .await
+        ProfileAction::Set { id, duration } => {
+            if let Some(dur) = duration {
+                if id.trim().is_empty() {
+                    return Err(err_json(
+                        "Profile ID cannot be empty for temporary profile activation",
+                        json_mode,
+                        1,
+                    ));
+                }
+
+                #[cfg(unix)]
+                let mut sigint =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+                #[cfg(unix)]
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                #[cfg(unix)]
+                let mut sighup =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+                let lease_handle = client
+                    .acquire_temp_profile_lease(id, Some(*dur), json_mode)
+                    .await?;
+
+                #[cfg(unix)]
+                let interrupted_code = {
+                    tokio::select! {
+                        _ = tokio::time::sleep(*dur) => None,
+                        _ = async {
+                            if let Some(ref mut s) = sigint {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Some(130),
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Some(143),
+                        _ = async {
+                            if let Some(ref mut s) = sighup {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Some(129),
+                    }
+                };
+                #[cfg(not(unix))]
+                let interrupted_code = tokio::select! {
+                    _ = tokio::time::sleep(*dur) => None,
+                    _ = tokio::signal::ctrl_c() => Some(130),
+                };
+
+                // Release our specific SessionBound TempProfile lease (or clear legacy temp profile)
+                // so the daemon reconciles back without mutating persistent `stateMap`.
+                if let Err((rpc_code, msg)) =
+                    client.release_temp_profile_lease(&lease_handle, id).await
+                {
+                    return Err(err_json(
+                        &msg,
+                        json_mode,
+                        interrupted_code.unwrap_or(rpc_code),
+                    ));
+                }
+                if let Some(sig_code) = interrupted_code {
+                    return Err(err_json(
+                        &format!("Interrupted while holding temporary profile '{id}'"),
+                        json_mode,
+                        sig_code,
+                    ));
+                }
+                if json_mode {
+                    let restored_id = client.get_active_profile_json().await.and_then(|val| {
+                        val.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "profileId": id,
+                        "temporary": true,
+                        "restoredProfileId": restored_id,
+                    }))
+                } else {
+                    outln!("OK")
+                }
+            } else {
+                client
+                    .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
+                    .await
+            }
         }
         ProfileAction::Defaults => {
-            let (raw, val) = rpc_read_json(
+            let (_raw, val) = rpc_read_json(
                 client.proxy().get_default_profiles_json(),
                 "default profiles",
                 json_mode,
             )
             .await?;
-            print_profile_collection(&raw, &val, "Built-in profiles", None, json_mode)
+            print_profile_collection(
+                &val,
+                "default profiles",
+                "Built-in profiles",
+                None,
+                json_mode,
+            )
         }
         ProfileAction::Customs => {
-            let (raw, val) = rpc_read_json(
+            let (_raw, val) = rpc_read_json(
                 client.proxy().get_custom_profiles_json(),
                 "custom profiles",
                 json_mode,
             )
             .await?;
             print_profile_collection(
-                &raw,
                 &val,
+                "custom profiles",
                 "Custom profiles",
                 Some("No custom profiles."),
                 json_mode,
@@ -353,14 +489,24 @@ pub fn print_profile_summary(obj: &Value, show_header: bool) -> Result<(), i32> 
                 }
                 let _ = write!(vals, "{n}W");
             }
-            outln!("  {:<24} {}", "Power limits (PL1/2/4):", vals)?;
+            if !vals.is_empty() {
+                outln!("  {:<24} {}", "Power limits (PL1/2/4):", vals)?;
+            }
         }
     }
 
-    if let Some(kp) = obj.get("selectedKeyboardProfile").and_then(Value::as_str) {
-        if !kp.is_empty() {
-            outln!("  {:<24} {}", "Keyboard profile:", kp)?;
-        }
+    if let Some(kp) = obj
+        .get("selectedKeyboardProfile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("keyboard")
+                .and_then(|k| k.get("keyboardProfileId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        outln!("  {:<24} {}", "Keyboard profile:", kp)?;
     }
 
     Ok(())

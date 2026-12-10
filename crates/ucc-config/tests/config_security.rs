@@ -208,24 +208,60 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
-    let src = include_str!("../src/manager.rs");
-    let fn_start = src.find("pub fn resolve_read_path").unwrap();
-    let fn_end = src[fn_start..]
-        .find("pub fn resolve_write_path")
-        .map(|off| fn_start + off)
-        .unwrap();
-    let resolve_read_body = &src[fn_start..fn_end];
-    let user_pos = resolve_read_body
-        .find("user_config_path()")
-        .expect("resolve_read_path references user_config_path");
-    let euid_pos = resolve_read_body
-        .find("geteuid")
-        .expect("resolve_read_path must guard user_config_path with geteuid() == 0");
-    assert!(
-        euid_pos < user_pos,
-        "resolve_read_path must check geteuid() before reading user_config_path"
+    const CHILD_ENV: &str = "UCC_TEST_SEC02_XDG_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = unique_temp_dir("resolve_read_euid");
+        let user_settings = dir.join("ucc").join("settings");
+        fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        fs::write(&user_settings, "{}\n").unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "t_sec_02_resolve_read_path_checks_euid_before_user_config",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("XDG_CONFIG_HOME", &dir)
+            .output()
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            out.status.success(),
+            "subprocess XDG_CONFIG_HOME test failed: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "subprocess XDG_CONFIG_HOME test did not execute expected test: {out:?}"
+        );
+        return;
+    }
+
+    let dir = PathBuf::from(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .expect("XDG_CONFIG_HOME must be set in child subprocess"),
+    );
+    let user_settings = dir.join("ucc").join("settings");
+
+    let mgr = ConfigManager::new();
+    let non_root_path = mgr.resolve_read_path_for_euid(1000);
+    assert_eq!(
+        non_root_path.as_deref(),
+        Some(user_settings.as_path()),
+        "non-root euid (1000) must resolve to the user config file"
+    );
+
+    let root_path = mgr.resolve_read_path_for_euid(0);
+    assert_ne!(
+        root_path.as_deref(),
+        Some(user_settings.as_path()),
+        "root euid (0) must never resolve to an unprivileged user's config file"
     );
 }
 
@@ -270,6 +306,317 @@ fn t_sec_08_dangling_symlink_parent_and_target_return_permission_denied() {
     assert!(
         matches!(load_err, ConfigError::PermissionDenied(_)),
         "expected PermissionDenied for dangling symlink target, got {load_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn rca_ssot_symlink_rejection_across_persistence_and_import() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{
+        read_tcc_fan_presets, write_offline_import_bundle, ConfigError, OfflineImportOutput,
+    };
+
+    let dir = unique_temp_dir("rca_ssot_symlink");
+    let real_dir = dir.join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+
+    let symlink_dir = dir.join("symlink_dir");
+    symlink(&real_dir, &symlink_dir).unwrap();
+
+    let settings = ucc_config::create_default_settings();
+    let settings_json = serde_json::to_string_pretty(&settings).unwrap();
+
+    let real_config = real_dir.join("settings.json");
+    fs::write(&real_config, &settings_json).unwrap();
+    let symlink_config = dir.join("settings_link.json");
+    symlink(&real_config, &symlink_config).unwrap();
+
+    let real_archive = real_dir.join("app.asar");
+    fs::write(&real_archive, b"dummy-asar-bytes").unwrap();
+    let symlink_archive = dir.join("archive_link.asar");
+    symlink(&real_archive, &symlink_archive).unwrap();
+
+    let real_bundle_target = real_dir.join("bundle_target");
+    fs::create_dir_all(&real_bundle_target).unwrap();
+    let symlink_bundle = dir.join("bundle_link");
+    symlink(&real_bundle_target, &symlink_bundle).unwrap();
+
+    let import_output = OfflineImportOutput {
+        settings: serde_json::to_value(&settings).unwrap(),
+        report: json!({}),
+        pending: json!({}),
+    };
+    let prefs = json!({});
+
+    // 1. Persistence: symlink target file (read & write)
+    let persist_read_target_err = ConfigManager::load_from_path(&symlink_config)
+        .expect_err("persistence load must reject symlink target file");
+    assert!(
+        matches!(persist_read_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence read of symlink target, got {persist_read_target_err:?}"
+    );
+
+    let persist_save_target_err = ConfigManager::with_custom_path(&symlink_config)
+        .save(&settings)
+        .expect_err("persistence save must reject symlink target file");
+    assert!(
+        matches!(persist_save_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence save of symlink target, got {persist_save_target_err:?}"
+    );
+
+    let persist_write_escape_err = write_atomic(&symlink_config, settings_json.as_bytes())
+        .expect_err("write_atomic must reject escaping symlink target file");
+    assert!(
+        matches!(persist_write_escape_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_atomic on escaping symlink target, got {persist_write_escape_err:?}"
+    );
+
+    // 2. Persistence: symlink parent directory (read & write)
+    let persist_read_parent_err = ConfigManager::load_from_path(&symlink_dir.join("settings.json"))
+        .expect_err("persistence load must reject symlink parent directory");
+    assert!(
+        matches!(persist_read_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence read via symlink parent, got {persist_read_parent_err:?}"
+    );
+
+    let persist_save_parent_err =
+        ConfigManager::with_custom_path(symlink_dir.join("settings.json"))
+            .save(&settings)
+            .expect_err("persistence save must reject symlink parent directory");
+    assert!(
+        matches!(persist_save_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence save via symlink parent, got {persist_save_parent_err:?}"
+    );
+
+    let persist_write_parent_err = write_atomic(
+        symlink_dir.join("new_settings.json"),
+        settings_json.as_bytes(),
+    )
+    .expect_err("write_atomic must reject symlink parent directory");
+    assert!(
+        matches!(persist_write_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_atomic via symlink parent, got {persist_write_parent_err:?}"
+    );
+
+    // 3. Import: read_tcc_fan_presets (symlink target & symlink parent)
+    let import_read_target_err = read_tcc_fan_presets(&symlink_archive)
+        .expect_err("read_tcc_fan_presets must reject symlink archive target");
+    assert!(
+        matches!(import_read_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for read_tcc_fan_presets on symlink target, got {import_read_target_err:?}"
+    );
+
+    let import_read_parent_err = read_tcc_fan_presets(&symlink_dir.join("app.asar"))
+        .expect_err("read_tcc_fan_presets must reject symlink parent directory");
+    assert!(
+        matches!(import_read_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for read_tcc_fan_presets via symlink parent, got {import_read_parent_err:?}"
+    );
+
+    // 4. Import: write_offline_import_bundle (symlink target & symlink parent)
+    let import_write_target_err =
+        write_offline_import_bundle(&symlink_bundle, &import_output, &prefs)
+            .expect_err("write_offline_import_bundle must reject symlink target");
+    assert!(
+        matches!(import_write_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_offline_import_bundle on symlink target, got {import_write_target_err:?}"
+    );
+
+    let import_write_parent_err =
+        write_offline_import_bundle(&symlink_dir.join("bundle_out"), &import_output, &prefs)
+            .expect_err("write_offline_import_bundle must reject symlink parent directory");
+    assert!(
+        matches!(import_write_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_offline_import_bundle via symlink parent, got {import_write_parent_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r5_1_profile_charging_thresholds_enforce_20_95_and_20_100_bounds() {
+    use ucc_config::ConfigError;
+
+    let cases: &[(Option<u8>, Option<u8>, &str)] = &[
+        (Some(5), Some(15), "start < 20 and end < 20"),
+        (Some(19), Some(80), "start == 19 (< 20)"),
+        (Some(98), Some(100), "start == 98 (> 95)"),
+        (Some(20), Some(19), "end == 19 (< 20)"),
+        (Some(80), Some(80), "start == end"),
+        (Some(90), Some(70), "start > end"),
+    ];
+
+    for &(start, end, label) in cases {
+        let mut settings = ucc_config::create_default_settings();
+        let active_key = settings
+            .state_map
+            .values()
+            .next()
+            .cloned()
+            .expect("default settings have at least one active profile");
+        let prof = settings
+            .profiles
+            .get_mut(&active_key)
+            .expect("active profile exists");
+        prof.charging.start_threshold = start;
+        prof.charging.end_threshold = end;
+
+        let err = ConfigManager::validate_settings(&settings)
+            .expect_err(&format!("validate_settings must reject {label}"));
+        assert!(
+            matches!(
+                err,
+                ConfigError::Validation(_) | ConfigError::CoreValidation(_)
+            ),
+            "expected Validation/CoreValidation error for {label}, got {err:?}"
+        );
+
+        let dir = unique_temp_dir("prof_charge_bounds");
+        let path = dir.join("settings.json");
+        let raw = serde_json::to_string_pretty(&settings).unwrap();
+        fs::write(&path, raw).unwrap();
+
+        let load_err = ConfigManager::load_from_path(&path).expect_err(&format!(
+            "load_from_path must reject referenced profile with {label}"
+        ));
+        assert!(
+            matches!(
+                load_err,
+                ConfigError::Validation(_) | ConfigError::CoreValidation(_)
+            ),
+            "expected Validation/CoreValidation error on load for {label}, got {load_err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Unreferenced profile with out-of-range charging thresholds is quarantined during load
+    // when healthy profiles remain, while validate_settings still rejects it.
+    let dir = unique_temp_dir("prof_charge_quarantine");
+    let path = dir.join("settings.json");
+    let mut base = serde_json::to_value(ucc_config::create_default_settings()).unwrap();
+    base["profiles"]["bad-charge-unreferenced"] = json!({
+        "id": "bad-charge-unreferenced",
+        "name": "Bad Charge Unreferenced",
+        "cpu": { "governor": "powersave" },
+        "fan": { "useControl": true },
+        "chargeStartThreshold": 5,
+        "chargeEndThreshold": 15
+    });
+    fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+
+    let loaded = ConfigManager::load_from_path(&path).expect(
+        "load_from_path should quarantine unreferenced profile with out-of-range thresholds",
+    );
+    assert!(
+        !loaded.profiles.contains_key("bad-charge-unreferenced"),
+        "unreferenced invalid-charging profile must be quarantined"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r5_4_legacy_settings_manager_enforces_charging_threshold_bounds() {
+    use ucc_config::{ConfigError, SettingsManager, TccSettings};
+
+    let dir = unique_temp_dir("legacy_charge_bounds");
+    let primary = dir.join("settings");
+    let backup = dir.join("settings.bak");
+    let mgr = SettingsManager::new(&primary);
+
+    // Invalid thresholds return None from parse_settings_json
+    for bad_json in [
+        r#"{"chargeStartThreshold": 5, "chargeEndThreshold": 80}"#,
+        r#"{"chargeStartThreshold": 98, "chargeEndThreshold": 100}"#,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 15}"#,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 105}"#,
+        r#"{"chargeStartThreshold": 80, "chargeEndThreshold": 80}"#,
+        r#"{"chargeStartThreshold": 90, "chargeEndThreshold": 60}"#,
+    ] {
+        assert!(
+            mgr.parse_settings_json(bad_json).is_none(),
+            "parse_settings_json must return None for {bad_json}"
+        );
+    }
+
+    // Invalid primary triggers backup recovery in read_settings
+    fs::write(
+        &primary,
+        r#"{"chargeStartThreshold": 5, "chargeEndThreshold": 15}"#,
+    )
+    .unwrap();
+    fs::write(
+        &backup,
+        r#"{"chargeStartThreshold": 40, "chargeEndThreshold": 80}"#,
+    )
+    .unwrap();
+    let recovered = mgr
+        .read_settings()
+        .expect("read_settings should recover from backup when primary has invalid thresholds");
+    assert_eq!(recovered.charge_start_threshold, Some(40));
+    assert_eq!(recovered.charge_end_threshold, Some(80));
+
+    // settings_to_json and write_settings return Err(ConfigError::Validation(_))
+    for (start, end) in [
+        (Some(5), Some(80)),
+        (Some(96), Some(100)),
+        (Some(20), Some(19)),
+        (Some(20), Some(101)),
+        (Some(80), Some(80)),
+        (Some(85), Some(70)),
+    ] {
+        let s = TccSettings {
+            charge_start_threshold: start,
+            charge_end_threshold: end,
+            ..Default::default()
+        };
+        let json_err = mgr
+            .settings_to_json(&s)
+            .expect_err("settings_to_json must reject out-of-range thresholds");
+        assert!(
+            matches!(json_err, ConfigError::Validation(_)),
+            "expected Validation error from settings_to_json, got {json_err:?}"
+        );
+        let write_err = mgr
+            .write_settings(&s)
+            .expect_err("write_settings must reject out-of-range thresholds");
+        assert!(
+            matches!(write_err, ConfigError::Validation(_)),
+            "expected Validation error from write_settings, got {write_err:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{ConfigError, SettingsManager, TccSettings};
+
+    let dir = unique_temp_dir("legacy_write_symlink");
+    let real_target = dir.join("real-settings.json");
+    let link_path = dir.join("settings.json");
+
+    fs::write(&real_target, "{}\n").unwrap();
+    symlink(&real_target, &link_path).unwrap();
+
+    let mgr = SettingsManager::new(&link_path);
+    let settings = TccSettings::default();
+    let err = mgr
+        .write_settings(&settings)
+        .expect_err("SettingsManager::write_settings must reject in-dir symlink");
+    assert!(
+        matches!(err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for SettingsManager::write_settings on in-dir symlink, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&real_target).unwrap(),
+        "{}\n",
+        "symlink target file must remain unmodified"
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -13,7 +13,7 @@ ifeq ($(VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# If VERSION is still empty, use 1.0.0 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
+# Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
 ifeq ($(VERSION),)
   VERSION := 1.0.0
 endif
@@ -25,8 +25,8 @@ GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
 # RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
-RPM_VERSION := $(subst -,~,$(VERSION))
-DEB_VERSION := $(subst -,~,$(VERSION))
+RPM_VERSION := $(shell printf '%s' "$(VERSION)" | sed -E 's/-/~/; s/-/./g')
+DEB_VERSION := $(RPM_VERSION)
 
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
 DISTNAME := ucc-$(VERSION)
@@ -70,8 +70,7 @@ check-gui-ldd:
 clean:
 	@echo "Cleaning build artifacts..."
 	@rm -rf build dist
-	@find . -name "CMakeCache.txt" -delete
-	@find . -name "CMakeFiles" -type d -exec rm -rf {} + 2>/dev/null || true
+	@find . \( -name .git -o -name target \) -prune -o -name "CMakeCache.txt" -type f -exec rm -f {} + -o -name "CMakeFiles" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "Clean complete"
 
 distclean: clean
@@ -85,11 +84,11 @@ dist:
 	@mkdir -p dist
 	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
 	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
-	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(DIST_TMPDIR)/source.tar HEAD
-	@tar xf $(DIST_TMPDIR)/source.tar -C $(DIST_TMPDIR)
+	@bash -euo pipefail -c 'git archive --format=tar --prefix="ucc-$(VERSION)/" HEAD | tar xf - -C "$(DIST_TMPDIR)"'
 	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
 	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
-	@tar czf dist/$(ARCHIVE) -C $(DIST_TMPDIR) ucc-$(VERSION)
+	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)" \
+	  bash -euo pipefail -c 'tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - -C "$(DIST_TMPDIR)" "ucc-$(VERSION)" | gzip -n > "dist/$(ARCHIVE)"'
 	@rm -rf $(DIST_TMPDIR)
 	@echo "Created dist/$(ARCHIVE)"
 	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256
@@ -106,7 +105,7 @@ rpm: dist
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
-	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
+	     -e 's/^Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
 	@rpmbuild -ba \
 		--define "_topdir $$(pwd)/dist/rpmbuild" \
@@ -125,7 +124,7 @@ srpm: dist
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
-	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
+	     -e 's/^Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
 	@rpmbuild -bs \
 		--define "_topdir $$(pwd)/dist/rpmbuild" \
@@ -138,10 +137,11 @@ srpm: dist
 deb: dist
 	@echo "Building Debian packages..."
 	@mkdir -p dist/deb
+	@rm -rf dist/deb/ucc-$(VERSION)
 	@cd dist/deb && tar xzf ../$(ARCHIVE)
 	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(DEB_VERSION)+$(RELEASE_TS))/' dist/deb/ucc-$(VERSION)/debian/changelog
 	@cd dist/deb/ucc-$(VERSION) && debuild -uc -us
-	@echo "Debian packages created in dist/"
+	@echo "Debian packages created in dist/deb/"
 
 arch:
 	@echo "Building Arch Linux package..."

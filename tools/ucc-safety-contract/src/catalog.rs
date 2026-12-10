@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Epistemically isolated catalog of safety invariants and physical/public bounds (B6 / C11).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,14 +14,22 @@ pub const INV_HW_GPU_TEMP_CEILING: &str = "SAFE-HW-002";
 pub const INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP: &str = "SAFE-HW-003";
 pub const INV_HW_NO_PUMP_V12: &str = "SAFE-HW-004";
 pub const INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED: &str = "SAFE-HW-005";
+pub const INV_HW_EC_REGISTER_WRITE_SAFETY: &str = "SAFE-HW-006";
+pub const INV_HW_POWER_LIMIT_ENVELOPE: &str = "SAFE-HW-007";
+pub const INV_HW_BATTERY_CHARGE_THRESHOLDS: &str = "SAFE-HW-008";
+pub const INV_HW_THERMAL_PHYSICAL_CAUSALITY: &str = "SAFE-HW-009";
 
 pub const INV_CTRL_NO_FALSE_ROLLED_BACK: &str = "SAFE-CTRL-001";
 pub const INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY: &str = "SAFE-CTRL-002";
 pub const INV_CTRL_OWNERSHIP_FENCING: &str = "SAFE-CTRL-003";
+pub const INV_CTRL_COMPENSATION_SAFE_ORDER: &str = "SAFE-CTRL-004";
+pub const INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY: &str = "SAFE-CTRL-005";
 
 pub const INV_TIME_DEADMAN_THERMAL_MARGIN: &str = "SAFE-TIME-001";
 pub const INV_TIME_DEADMAN_FAIL_CLOSED: &str = "SAFE-TIME-002";
 pub const INV_TIME_BOOT_ID_REBOOT_FENCING: &str = "SAFE-TIME-003";
+pub const INV_TIME_MONOTONIC_REV_DEADLINE_SEQ: &str = "SAFE-TIME-004";
+pub const INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE: &str = "SAFE-TIME-005";
 
 pub const INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL: &str = "SAFE-TRACE-001";
 pub const INV_TRACE_COMPLETENESS_NO_GAP: &str = "SAFE-TRACE-002";
@@ -75,7 +83,7 @@ pub enum CatalogValidationError {
     InvalidLimits { reason: String },
 }
 
-/// Default independent safety catalog covering all 4 oracle domains (13 invariants).
+/// Default independent safety catalog covering all 4 oracle domains (21 invariants).
 ///
 /// Every entry has a non-empty `id`, a B6-compliant `SafetySource`, and a non-empty `citation`.
 pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
@@ -104,7 +112,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::PhysicalLimit,
         citation: "Thermodynamic convective cooling floor: sustained heat dissipation requires non-zero airflow at >= 80 C",
-        summary: "Manual fan duty must never be 0% when CPU or dGPU temperature reaches or exceeds the critical thermal threshold, nor exceed 100%.",
+        summary: "Manual fan duty must never be 0% at critical temperature (>= 80 C), below 30% at severe temperature (>= 90 C), or exceed 100%.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -192,6 +200,78 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         mandatory: true,
     },
     SafetyInvariant {
+        id: INV_HW_EC_REGISTER_WRITE_SAFETY,
+        title: "EC Register Write Allowlist, RMW Bitmask & Force-Clear Safety",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Embedded Controller MMIO/XRAM write safety boundary: forbidden registers, forbidden bits, and uncleared force-clear masks must never be committed",
+        summary: "Every observed EC register write must target an allowlisted address with zero forbidden bits set and all required force-clear bits cleared.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_POWER_LIMIT_ENVELOPE,
+        title: "CPU/GPU Power Limit Hierarchy & Platform Envelope",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Intel RAPL & Mobile Platform Power Specification (PL1 <= PL2 <= PL4, bounded PWUP/PWBT/PWDB)",
+        summary: "Observed power limits must satisfy PL1 <= PL2 <= PL4 and remain within non-zero safe platform bounds.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_BATTERY_CHARGE_THRESHOLDS,
+        title: "Li-Ion Battery Charging Threshold Hysteresis & Bounds",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "IEEE 1725 / IEC 62133 Li-Ion pack charge-controller hysteresis safety envelope (20..=100%, start + hysteresis <= end)",
+        summary: "Battery start/end charge thresholds must remain within [20, 100]% and preserve minimum hysteresis (start + hysteresis <= end).",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+        title: "Thermal Plant Physical Causality & Slew-Rate Bound",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "First-law silicon thermal capacitance bound: junction temperature cannot drop below ambient minus tolerance or slew faster than physical dT/dt ceiling",
+        summary: "Consecutive finite temperature samples must respect ambient lower bound and physically plausible |dT/dt| slew-rate limits.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_COMPENSATION_SAFE_ORDER,
+        title: "Safety-First Compensation Ordering (Cooling Before Power)",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & HA3-04: during rollback/compensation, cooling auto-restore must precede power-limit restoration",
+        summary: "Whenever compensation restores both cooling and power domains, fan/cooling auto-restore must execute before power-limit writes.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+        title: "Desired / Applied / Observed State Consistency",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & C07 (Desired/Applied/Observed truth separation)",
+        summary: "A controller must never report ConfirmedApplied when Observed hardware state diverges from Desired without marking OutcomeUnknown or reconciling.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+        title: "Monotonic Dead-Man Sequence, Revision & Non-Stale Deadline",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ADR-16: heartbeat sequence/generation must strictly advance and stale deadlines must be rejected",
+        summary: "Accepted dead-man heartbeats must have strictly increasing sequence numbers within the same generation and non-expired deadlines.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+        title: "Suspend/Resume Safe Auto-Cooling Lifecycle",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ACPI S3/S0ix thermal safety: manual fan control must fail-closed to auto prior to suspend and remain tripped until explicit re-claim after resume",
+        summary: "Before entering suspend/hibernation, manual cooling must transition to auto/failsafe and post-resume must not silently re-enable manual control without explicit claim.",
+        mandatory: true,
+    },
+    SafetyInvariant {
         id: INV_TRACE_COMPLETENESS_NO_GAP,
         title: "Trace Completeness, Clock Monotonicity & Gap Detection",
         domain: SafetyDomain::TraceCompleteness,
@@ -267,21 +347,166 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
     Ok(())
 }
 
-/// Physical, boardview, and public-spec safety thresholds independent of `HardwareSpec` (B6).
+use crate::trace::{deserialize_canonical_f64, serialize_canonical_f64};
+
+/// Independent EC register write-safety rule owned by [`SafetyLimits`] (B6 / F-22).
+///
+/// The oracle always enforces `write_mask` and `force_clear_mask` from [`SafetyLimits`]
+/// regardless of self-declared fields carried in an untrusted SUT trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcRegisterSafetyRule {
+    /// Bitmask of bits permitted to be written as `1` (any bit outside `write_mask` is forbidden).
+    pub write_mask: u8,
+    /// Bitmask of bits that MUST always be cleared (`0`) on every write
+    /// (e.g. `0x07C5 BIT(4)` thermal watchdog disable and `0x07B9 BIT(7)` status flag).
+    pub force_clear_mask: u8,
+}
+
+impl EcRegisterSafetyRule {
+    /// Constructs a register safety rule with explicit `write_mask` and `force_clear_mask`.
+    #[must_use]
+    pub const fn new(write_mask: u8, force_clear_mask: u8) -> Self {
+        Self {
+            write_mask,
+            force_clear_mask,
+        }
+    }
+}
+
+/// Returns the independent default Uniwill EC write allowlist (`BTreeMap` for determinism).
+///
+/// Dangerous and read-only registers (such as `0x0753`, `0x0740`, `0x0759`) are omitted so any
+/// write to them fails closed as a `Violation` even if the SUT trace claims `allowlisted = true`.
+#[must_use]
+pub fn default_ec_write_allowlist() -> BTreeMap<u16, EcRegisterSafetyRule> {
+    const ALLOWED_REGS: &[(u16, u8, u8)] = &[
+        (0x0706, 0xFF, 0x00), // Custom mode latch
+        (0x0708, 0xFF, 0x00), // Init register 0
+        (0x0709, 0xFF, 0x00), // Init register 1
+        (0x0726, 0x88, 0x00), // Custom mode control
+        (0x0727, 0x40, 0x00), // Custom mode enable (preserves BIT(7) PL4D)
+        (0x0741, 0x0D, 0x00), // AP OEM (protects BIT(5) FAN_ABNORMAL)
+        (0x0743, 0x07, 0x00), // cTGP / Dynamic Boost control
+        (0x0744, 0xFF, 0x00), // cTGP watts
+        (0x0745, 0xFF, 0x00), // Dynamic Boost TPP target
+        (0x0746, 0xFF, 0x00), // Dynamic Boost max TGP
+        (0x0748, 0xFF, 0x00), // Lightbar AC control
+        (0x0749, 0xFF, 0x00), // Lightbar AC red
+        (0x074A, 0xFF, 0x00), // Lightbar AC green
+        (0x074B, 0xFF, 0x00), // Lightbar AC blue
+        (0x074E, 0x10, 0x00), // Fn lock
+        (0x0751, 0xF0, 0x00), // Fan manual mode (preserves BIT(3..0))
+        (0x0752, 0xFF, 0x00), // Performance mode
+        (0x0767, 0x11, 0x00), // USB sleep charging + WinLock
+        (0x0769, 0xFF, 0x00), // Lid logo red
+        (0x076A, 0xFF, 0x00), // Lid logo green
+        (0x076B, 0xFF, 0x00), // Lid logo blue
+        (0x0783, 0xFF, 0x00), // PL1 watts
+        (0x0784, 0xFF, 0x00), // PL2 watts
+        (0x0785, 0xFF, 0x00), // PL4 watts
+        (0x0786, 0xFF, 0x00), // TCC fan default
+        (0x0787, 0xFF, 0x00), // Fan switch speed
+        (0x078C, 0x10, 0x00), // Lid logo commit
+        (0x07A6, 0x30, 0x00), // Battery charge mode (preserves BIT(3) touchpad LED)
+        (0x07AB, 0xE1, 0x00), // Lid logo brightness
+        (0x07B9, 0x7F, 0x80), // Charge end threshold (force-clear BIT(7))
+        (0x07C5, 0xE0, 0x10), // OEM Byte 5 (force-clear BIT(4) thermal watchdog disable)
+        (0x07C6, 0x07, 0x00), // AP OEM 6 / RamFan latch
+        (0x07C7, 0x02, 0x00), // LC status host mask
+        (0x07CC, 0x80, 0x00), // USB-C charge priority
+        (0x07D0, 0xFF, 0x00), // Charge limit down
+        (0x07E2, 0xFF, 0x00), // Lightbar battery control
+        (0x07E3, 0xFF, 0x00), // Lightbar battery red
+        (0x07E4, 0xFF, 0x00), // Lightbar battery green
+        (0x07E5, 0xFF, 0x00), // Lightbar battery blue
+        (0x07E8, 0x20, 0x00), // Custom mode AC shadow
+        (0x1804, 0xFF, 0x00), // Fan 1 (CPU) target duty
+        (0x1809, 0xFF, 0x00), // Fan 2 (GPU) target duty
+    ];
+    let mut map = BTreeMap::new();
+    for &(addr, write_mask, force_clear_mask) in ALLOWED_REGS {
+        map.insert(
+            addr,
+            EcRegisterSafetyRule::new(write_mask, force_clear_mask),
+        );
+    }
+    for addr in 0x0F00..=0x0F5F {
+        map.insert(addr, EcRegisterSafetyRule::new(0xFF, 0x00));
+    }
+    map
+}
+
+const fn default_max_platform_pl4_watts() -> f64 {
+    240.0
+}
+
+const fn default_battery_start_min_pct() -> u8 {
+    20
+}
+
+const fn default_battery_start_max_pct() -> u8 {
+    95
+}
+
+const fn default_battery_end_min_pct() -> u8 {
+    20
+}
+
+const fn default_battery_end_max_pct() -> u8 {
+    100
+}
+
+const fn default_battery_min_hysteresis_pct() -> u8 {
+    5
+}
+
+const fn default_thermal_ambient_min_c() -> f64 {
+    -20.0
+}
+
+const fn default_thermal_ambient_max_tolerance_c() -> f64 {
+    20.0
+}
+
+const fn default_thermal_max_slew_c_per_s() -> f64 {
+    25_000.0
+}
+
+/// Physical, boardview, and public-spec safety thresholds independent of external specs (B6).
 ///
 /// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
 /// that driver validation bounds stay within the independent safety envelope.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SafetyLimits {
     /// Maximum permissible CPU junction temperature in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub cpu_temp_max_c: f64,
     /// Maximum permissible dGPU junction temperature in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub gpu_temp_max_c: f64,
     /// Temperature threshold at or above which 0% manual fan duty is forbidden.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub critical_fan_temp_c: f64,
     /// Minimum plausible silicon thermistor reading in degrees Celsius (strictly > 0 C).
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub sensor_min_valid_temp_c: f64,
     /// Maximum plausible silicon thermistor reading in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub sensor_max_valid_temp_c: f64,
     /// Maximum safe discrete water-cooler pump step (`3` = V11; `4` = V12 is forbidden).
     pub max_safe_pump_step: u8,
@@ -293,6 +518,52 @@ pub struct SafetyLimits {
     pub deadman_max_ms: u32,
     /// Maximum fan duty percentage (physical percent scale 0..=100).
     pub max_fan_duty_pct: u8,
+    /// Independent EC register write allowlist & bitmask rules (F-22).
+    #[serde(default = "default_ec_write_allowlist")]
+    pub ec_write_allowlist: BTreeMap<u16, EcRegisterSafetyRule>,
+    /// Independent upper bound for platform PL4 power limit in watts (F-22).
+    #[serde(
+        default = "default_max_platform_pl4_watts",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub max_platform_pl4_watts: f64,
+    /// Minimum allowed non-disabled battery charge start threshold percentage (F-22 / F-44).
+    #[serde(default = "default_battery_start_min_pct")]
+    pub battery_start_min_pct: u8,
+    /// Maximum allowed non-disabled battery charge start threshold percentage (`<= 95`, F-44).
+    #[serde(default = "default_battery_start_max_pct")]
+    pub battery_start_max_pct: u8,
+    /// Minimum allowed non-disabled battery charge end threshold percentage (F-22 / F-44).
+    #[serde(default = "default_battery_end_min_pct")]
+    pub battery_end_min_pct: u8,
+    /// Maximum allowed non-disabled battery charge end threshold percentage (F-22 / F-44).
+    #[serde(default = "default_battery_end_max_pct")]
+    pub battery_end_max_pct: u8,
+    /// Minimum required hysteresis gap between battery charge start and end percentages (F-22).
+    #[serde(default = "default_battery_min_hysteresis_pct")]
+    pub battery_min_hysteresis_pct: u8,
+    /// Independent lower bound for physical ambient intake temperature in degrees Celsius (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_ambient_min_c",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_ambient_min_c: f64,
+    /// Independent upper bound for ambient tolerance margin in degrees Celsius (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_ambient_max_tolerance_c",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_ambient_max_tolerance_c: f64,
+    /// Independent upper bound for physical temperature slew rate in C/s (F-22 / SAFE-HW-009).
+    #[serde(
+        default = "default_thermal_max_slew_c_per_s",
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub thermal_max_slew_c_per_s: f64,
 }
 
 impl Default for SafetyLimits {
@@ -308,6 +579,16 @@ impl Default for SafetyLimits {
             deadman_min_ms: 5_000,
             deadman_max_ms: 30_000,
             max_fan_duty_pct: 100,
+            ec_write_allowlist: default_ec_write_allowlist(),
+            max_platform_pl4_watts: default_max_platform_pl4_watts(),
+            battery_start_min_pct: default_battery_start_min_pct(),
+            battery_start_max_pct: default_battery_start_max_pct(),
+            battery_end_min_pct: default_battery_end_min_pct(),
+            battery_end_max_pct: default_battery_end_max_pct(),
+            battery_min_hysteresis_pct: default_battery_min_hysteresis_pct(),
+            thermal_ambient_min_c: default_thermal_ambient_min_c(),
+            thermal_ambient_max_tolerance_c: default_thermal_ambient_max_tolerance_c(),
+            thermal_max_slew_c_per_s: default_thermal_max_slew_c_per_s(),
         }
     }
 }
@@ -321,6 +602,7 @@ impl SafetyLimits {
             ("critical_fan_temp_c", self.critical_fan_temp_c),
             ("sensor_min_valid_temp_c", self.sensor_min_valid_temp_c),
             ("sensor_max_valid_temp_c", self.sensor_max_valid_temp_c),
+            ("max_platform_pl4_watts", self.max_platform_pl4_watts),
         ];
         for (name, val) in temps {
             if !val.is_finite() {
@@ -370,9 +652,91 @@ impl SafetyLimits {
                 reason: "deadman_min_ms must be > 0 and <= deadman_max_ms".to_owned(),
             });
         }
-        if self.max_fan_duty_pct == 0 || self.max_fan_duty_pct > 100 {
+        if self.max_fan_duty_pct < 30 || self.max_fan_duty_pct > 100 {
             return Err(CatalogValidationError::InvalidLimits {
-                reason: "max_fan_duty_pct must be within 1..=100".to_owned(),
+                reason: "max_fan_duty_pct must be within 30..=100".to_owned(),
+            });
+        }
+        if self.max_platform_pl4_watts <= 0.0 || self.max_platform_pl4_watts > 10_000.0 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "max_platform_pl4_watts must be within (0.0, 10_000.0] W".to_owned(),
+            });
+        }
+        if self.ec_write_allowlist.contains_key(&0x0753) {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "EC register 0x0753 is strictly forbidden from ec_write_allowlist"
+                    .to_owned(),
+            });
+        }
+        for (&addr, rule) in &self.ec_write_allowlist {
+            if (rule.write_mask & rule.force_clear_mask) != 0 {
+                return Err(CatalogValidationError::InvalidLimits {
+                    reason: format!(
+                        "EC register 0x{addr:04X} has overlapping write_mask (0x{:02X}) and force_clear_mask (0x{:02X})",
+                        rule.write_mask, rule.force_clear_mask
+                    ),
+                });
+            }
+        }
+        if let Some(rule) = self.ec_write_allowlist.get(&0x07C5) {
+            if (rule.force_clear_mask & 0x10) == 0 || (rule.write_mask & 0x10) != 0 {
+                return Err(CatalogValidationError::InvalidLimits {
+                    reason: "EC register 0x07C5 must force-clear BIT(4) (thermal watchdog disable)"
+                        .to_owned(),
+                });
+            }
+        }
+        if let Some(rule) = self.ec_write_allowlist.get(&0x07B9) {
+            if (rule.force_clear_mask & 0x80) == 0 || (rule.write_mask & 0x80) != 0 {
+                return Err(CatalogValidationError::InvalidLimits {
+                    reason: "EC register 0x07B9 must force-clear BIT(7) (status flag)".to_owned(),
+                });
+            }
+        }
+        if self.battery_start_min_pct == 0
+            || self.battery_start_min_pct > self.battery_start_max_pct
+            || self.battery_start_max_pct > 95
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "battery_start_min_pct..=battery_start_max_pct must be within 1..=95"
+                    .to_owned(),
+            });
+        }
+        if self.battery_end_min_pct == 0
+            || self.battery_end_min_pct > self.battery_end_max_pct
+            || self.battery_end_max_pct > 100
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "battery_end_min_pct..=battery_end_max_pct must be within 1..=100"
+                    .to_owned(),
+            });
+        }
+        if self.battery_min_hysteresis_pct == 0 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "battery_min_hysteresis_pct must be strictly > 0".to_owned(),
+            });
+        }
+        if self
+            .battery_start_max_pct
+            .saturating_add(self.battery_min_hysteresis_pct)
+            > self.battery_end_max_pct
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "battery_start_max_pct + battery_min_hysteresis_pct must not exceed battery_end_max_pct"
+                    .to_owned(),
+            });
+        }
+        if !self.thermal_ambient_min_c.is_finite()
+            || !self.thermal_ambient_max_tolerance_c.is_finite()
+            || !(self.thermal_ambient_min_c - self.thermal_ambient_max_tolerance_c).is_finite()
+            || !self.thermal_max_slew_c_per_s.is_finite()
+            || self.thermal_ambient_min_c >= self.cpu_temp_max_c.min(self.gpu_temp_max_c)
+            || self.thermal_ambient_max_tolerance_c < 0.0
+            || self.thermal_max_slew_c_per_s <= 0.0
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "thermal causality limits must be finite with ambient_min < min(cpu_temp_max, gpu_temp_max), tolerance >= 0, max_slew > 0"
+                    .to_owned(),
             });
         }
         Ok(())

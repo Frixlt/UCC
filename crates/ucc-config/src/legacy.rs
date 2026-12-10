@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration management, persistence, and legacy DTO mapping for UCC.
 //!
-//! Handles `/etc/ucc/settings.json`, atomic writing with backup/recovery,
+//! Handles `/etc/ucc/settings` (with `/etc/ucc/settings.json` alternate), atomic writing with backup/recovery,
 //! startup profile resolution, and round-trip parsing compatible with legacy C++ UCC.
 
 use std::collections::BTreeMap;
@@ -136,6 +136,7 @@ impl SettingsManager {
         // profiles
         if let Some(profiles) = parsed.get("profiles").and_then(|v| v.as_object()) {
             for (k, v) in profiles {
+                validate_legacy_profile_pump_safety(k, v).ok()?;
                 settings.profiles.insert(k.clone(), v.to_string());
             }
         }
@@ -155,6 +156,7 @@ impl SettingsManager {
         // customFanProfiles
         if let Some(fps) = parsed.get("customFanProfiles").and_then(|v| v.as_object()) {
             for (k, v) in fps {
+                validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
                 settings
                     .custom_fan_profiles
                     .insert(k.clone(), v.to_string());
@@ -205,19 +207,23 @@ impl SettingsManager {
         if let Some(s) = parsed.get("chargeType").and_then(|v| v.as_str()) {
             settings.charge_type = Some(s.to_string());
         }
-        if let Some(i) = parsed
-            .get("chargeStartThreshold")
-            .and_then(|v| v.as_i64())
-            .and_then(|v| i32::try_from(v).ok())
+        settings.charge_start_threshold =
+            match parse_optional_i32_field(&parsed, "chargeStartThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
+        settings.charge_end_threshold =
+            match parse_optional_i32_field(&parsed, "chargeEndThreshold").ok()? {
+                Some(-1) => None,
+                other => other,
+            };
+        if validate_legacy_charging_thresholds(
+            settings.charge_start_threshold,
+            settings.charge_end_threshold,
+        )
+        .is_err()
         {
-            settings.charge_start_threshold = Some(i);
-        }
-        if let Some(i) = parsed
-            .get("chargeEndThreshold")
-            .and_then(|v| v.as_i64())
-            .and_then(|v| i32::try_from(v).ok())
-        {
-            settings.charge_end_threshold = Some(i);
+            return None;
         }
 
         // Parse ycbcr420Workaround array matching C++ structure
@@ -257,18 +263,25 @@ impl SettingsManager {
             serde_json::json!(settings.keyboard_layout),
         );
 
-        let lightbar: serde_json::Value = serde_json::from_str(&settings.lightbar_settings)
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let lightbar: serde_json::Value = if settings.lightbar_settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&settings.lightbar_settings)?
+        };
         map.insert("lightbar".to_string(), lightbar);
 
-        let power_devices: serde_json::Value =
-            serde_json::from_str(&settings.power_device_settings)
-                .unwrap_or_else(|_| serde_json::json!({}));
+        let power_devices: serde_json::Value = if settings.power_device_settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&settings.power_device_settings)?
+        };
         map.insert("powerDevices".to_string(), power_devices);
 
-        let kb_states: serde_json::Value =
-            serde_json::from_str(&settings.keyboard_backlight_states)
-                .unwrap_or_else(|_| serde_json::json!([]));
+        let kb_states: serde_json::Value = if settings.keyboard_backlight_states.trim().is_empty() {
+            serde_json::json!([])
+        } else {
+            serde_json::from_str(&settings.keyboard_backlight_states)?
+        };
         map.insert("keyboardBacklightStates".to_string(), kb_states);
 
         map.insert(
@@ -287,8 +300,8 @@ impl SettingsManager {
 
         let mut profiles_json = serde_json::Map::new();
         for (k, v) in &settings.profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
+            validate_legacy_profile_pump_safety(k, &val)?;
             profiles_json.insert(k.clone(), val);
         }
         map.insert(
@@ -298,8 +311,7 @@ impl SettingsManager {
 
         let mut kbp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_keyboard_profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
             kbp_json.insert(k.clone(), val);
         }
         map.insert(
@@ -309,8 +321,8 @@ impl SettingsManager {
 
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
+            validate_legacy_fan_profile_pump_safety(k, &val, 0)?;
             fanp_json.insert(k.clone(), val);
         }
         map.insert(
@@ -360,6 +372,10 @@ impl SettingsManager {
         if let Some(ref ct) = settings.charge_type {
             map.insert("chargeType".to_string(), serde_json::json!(ct));
         }
+        validate_legacy_charging_thresholds(
+            settings.charge_start_threshold,
+            settings.charge_end_threshold,
+        )?;
         if let Some(st) = settings.charge_start_threshold {
             map.insert("chargeStartThreshold".to_string(), serde_json::json!(st));
         }
@@ -374,12 +390,18 @@ impl SettingsManager {
     /// Atomically writes settings to disk with automatic backup retention and preview protection.
     pub fn write_settings(&self, settings: &TccSettings) -> Result<(), ConfigError> {
         let json = self.settings_to_json(settings)?;
-        crate::persistence::write_atomic(&self.settings_file, json.as_bytes())
+        crate::persistence::write_atomic_with_gate_nofollow(
+            &self.settings_file,
+            json.as_bytes(),
+            || true,
+        )
+        .map(|_| ())
     }
 
     /// Reads settings from disk (bounded to 8 MiB), falling back to `.bak`/`.backup`
     /// if the primary file is missing, corrupted, or oversized.
     pub fn read_settings(&self) -> Result<TccSettings, ConfigError> {
+        let mut primary_io_err: Option<std::io::Error> = None;
         match crate::persistence::read_bounded_nofollow(&self.settings_file) {
             Ok((buf, _)) => {
                 if let Ok(content) = String::from_utf8(buf) {
@@ -389,16 +411,24 @@ impl SettingsManager {
                 }
             }
             Err(err @ ConfigError::PermissionDenied(_)) => return Err(err),
+            Err(ConfigError::Io(io_err)) if io_err.kind() != std::io::ErrorKind::InvalidData => {
+                primary_io_err = Some(io_err);
+            }
             Err(_) => {}
         }
 
-        // Fallback to .bak or .backup
-        let candidate_backups = [
+        // Fallback to .bak or .backup (deduplicated while preserving priority order)
+        let mut candidate_backups = Vec::with_capacity(4);
+        for candidate in [
             append_suffix(&self.settings_file, ".bak"),
             append_suffix(&self.settings_file, ".backup"),
             self.settings_file.with_extension("json.backup"),
             self.settings_file.with_extension("bak"),
-        ];
+        ] {
+            if !candidate_backups.contains(&candidate) {
+                candidate_backups.push(candidate);
+            }
+        }
 
         for backup_file in &candidate_backups {
             if let Ok(content) = read_bounded_to_string(backup_file) {
@@ -406,6 +436,10 @@ impl SettingsManager {
                     return Ok(settings);
                 }
             }
+        }
+
+        if let Some(io_err) = primary_io_err {
+            return Err(ConfigError::Io(io_err));
         }
 
         Err(ConfigError::ParseError)
@@ -440,5 +474,185 @@ impl SettingsManager {
         }
 
         UccProfile::new("", "")
+    }
+}
+
+fn validate_legacy_charging_thresholds(
+    start: Option<i32>,
+    end: Option<i32>,
+) -> Result<(), ConfigError> {
+    if let Some(st) = start {
+        if !(i32::from(ucc_core::CHARGE_START_THRESHOLD_MIN)
+            ..=i32::from(ucc_core::CHARGE_START_THRESHOLD_MAX))
+            .contains(&st)
+        {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge start threshold: {st} not in {}..={}",
+                ucc_core::CHARGE_START_THRESHOLD_MIN,
+                ucc_core::CHARGE_START_THRESHOLD_MAX
+            )));
+        }
+    }
+    if let Some(et) = end {
+        if !(i32::from(ucc_core::CHARGE_END_THRESHOLD_MIN)
+            ..=i32::from(ucc_core::CHARGE_END_THRESHOLD_MAX))
+            .contains(&et)
+        {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge end threshold: {et} not in {}..={}",
+                ucc_core::CHARGE_END_THRESHOLD_MIN,
+                ucc_core::CHARGE_END_THRESHOLD_MAX
+            )));
+        }
+    }
+    if let (Some(st), Some(et)) = (start, end) {
+        if st >= et {
+            return Err(ConfigError::Validation(format!(
+                "Invalid legacy charge thresholds: start ({st}) >= end ({et})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const MAX_LEGACY_PUMP_VALIDATION_DEPTH: usize = 32;
+const MAX_SAFE_LEGACY_PUMP_TABLE_SPEED: i64 = 3;
+
+fn parse_optional_i32_field(obj: &serde_json::Value, key: &str) -> Result<Option<i32>, ()> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+fn validate_legacy_manual_pump_voltage(
+    context: &str,
+    v: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Number(n) => {
+            let Some(code) = n.as_i64() else {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid {context}.manualPumpVoltage: expected integer code"
+                )));
+            };
+            if matches!(code, -1 | 0 | 2 | 3 | 4) {
+                Ok(())
+            } else {
+                Err(ConfigError::Validation(format!(
+                    "Invalid or forbidden {context}.manualPumpVoltage={code} (V12=1 is forbidden; valid codes are -1, 0, 2, 3, 4)"
+                )))
+            }
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context}.manualPumpVoltage: expected integer or null"
+        ))),
+    }
+}
+
+fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<(), ConfigError> {
+    match v {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Array(arr) => {
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} pump curve entry: expected JSON object"
+                    )));
+                };
+                let Some(speed_val) = obj.get("speed") else {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {context} pump curve entry: missing speed in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}"
+                    )));
+                };
+                let speed_ok = speed_val
+                    .as_i64()
+                    .is_some_and(|i| (0..=MAX_SAFE_LEGACY_PUMP_TABLE_SPEED).contains(&i));
+                if !speed_ok {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid or forbidden {context} pump curve speed (must be integer in 0..={MAX_SAFE_LEGACY_PUMP_TABLE_SPEED}; V12 speed > 3 is forbidden)"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ConfigError::Validation(format!(
+            "Invalid {context} pump curve: expected JSON array or null"
+        ))),
+    }
+}
+
+fn validate_legacy_profile_pump_safety(
+    profile_id: &str,
+    val: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    let Some(fan) = val.get("fan") else {
+        return Ok(());
+    };
+    if fan.is_null() {
+        return Ok(());
+    }
+    if !fan.is_object() {
+        return Err(ConfigError::Validation(format!(
+            "Invalid profiles.{profile_id}.fan: expected JSON object or null"
+        )));
+    }
+    validate_legacy_fan_profile_pump_safety(&format!("profiles.{profile_id}.fan"), fan, 0)
+}
+
+fn validate_legacy_fan_profile_pump_safety(
+    context: &str,
+    val: &serde_json::Value,
+    depth: usize,
+) -> Result<(), ConfigError> {
+    if depth > MAX_LEGACY_PUMP_VALIDATION_DEPTH {
+        return Err(ConfigError::Validation(format!(
+            "Fan profile JSON nesting exceeds {MAX_LEGACY_PUMP_VALIDATION_DEPTH} in {context}"
+        )));
+    }
+    match val {
+        serde_json::Value::Object(obj) => {
+            if let Some(mv) = obj.get("manualPumpVoltage") {
+                validate_legacy_manual_pump_voltage(context, mv)?;
+            }
+            for key in ["tablePump", "pump"] {
+                if let Some(tbl) = obj.get(key) {
+                    validate_legacy_pump_table(&format!("{context}.{key}"), tbl)?;
+                }
+            }
+            if let Some(serde_json::Value::String(nested_json)) = obj.get("json") {
+                let parsed_nested: serde_json::Value =
+                    serde_json::from_str(nested_json).map_err(|e| {
+                        ConfigError::Validation(format!("Invalid {context}.json string: {e}"))
+                    })?;
+                validate_legacy_fan_profile_pump_safety(
+                    &format!("{context}.json"),
+                    &parsed_nested,
+                    depth + 1,
+                )?;
+            }
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
+                    && (v.is_object() || v.is_array())
+                {
+                    validate_legacy_fan_profile_pump_safety(context, v, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    validate_legacy_fan_profile_pump_safety(context, item, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

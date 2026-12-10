@@ -7,6 +7,8 @@ pub mod cli;
 pub mod client;
 pub mod commands;
 pub mod format;
+#[cfg(windows)]
+pub mod win_ipc;
 
 use crate::cli::{Cli, Commands};
 use crate::client::CliClient;
@@ -85,7 +87,11 @@ fn is_write_command(command: &Commands) -> bool {
                     | cli::CpuAction::Frequency { .. }
             )
         ),
-        Commands::Status
+        Commands::Run(r) => r.profile.is_some(),
+        Commands::Import(i) => !i.dry_run,
+        Commands::Reset(_) => true,
+        Commands::Export(_)
+        | Commands::Status
         | Commands::Monitor(_)
         | Commands::Gpu
         | Commands::PowerLimits
@@ -105,22 +111,64 @@ where
     T: Into<OsString> + Clone,
 {
     let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let json_requested = args_vec.iter().skip(1).take_while(|a| *a != "--").any(|a| {
-        a.to_str().is_some_and(|s| {
-            s == "--json"
-                || (s.starts_with('-')
+    let json_requested = {
+        let mut found = false;
+        let mut skip_next = false;
+        for a in args_vec.iter().skip(1).take_while(|a| *a != "--") {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if let Some(s) = a.to_str() {
+                if s == "--json" {
+                    found = true;
+                    break;
+                }
+                if matches!(
+                    s,
+                    "-n" | "-i"
+                        | "-p"
+                        | "-o"
+                        | "--count"
+                        | "--interval"
+                        | "--platform"
+                        | "--schema"
+                        | "--profile"
+                        | "--output"
+                        | "--config"
+                        | "--for"
+                ) {
+                    skip_next = true;
+                    continue;
+                }
+                if s.starts_with('-')
                     && !s.starts_with("--")
                     && s[1..]
                         .bytes()
-                        .take_while(|b| !matches!(b, b'n' | b'i'))
-                        .any(|b| b == b'j'))
-        })
-    });
+                        .take_while(|b| !matches!(b, b'n' | b'i' | b'p' | b'o'))
+                        .any(|b| b == b'j')
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
 
     let cli = match Cli::try_parse_from(&args_vec) {
         Ok(c) => c,
         Err(err) => {
             let rendered = err.to_string();
+            if err.kind() == ErrorKind::DisplayVersion && json_requested {
+                return format::write_stdout_line(concat!(
+                    r#"{"version":""#,
+                    env!("CARGO_PKG_VERSION"),
+                    r#""}"#
+                ))
+                .err()
+                .unwrap_or(0);
+            }
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
                 return format::write_stdout_str(&rendered).err().unwrap_or(0);
             }
@@ -166,18 +214,57 @@ where
             };
             return format::write_stdout_line(line).err().unwrap_or(0);
         }
+        Commands::Export(args) => {
+            return commands::lifecycle::run_export(args, cli.json)
+                .err()
+                .unwrap_or(0);
+        }
+        Commands::Import(args) => {
+            if !args.dry_run {
+                if let Err(code) = client::ensure_writable(cli.json) {
+                    return code;
+                }
+            }
+            return commands::lifecycle::run_import(args, cli.json)
+                .err()
+                .unwrap_or(0);
+        }
+        Commands::Run(args) => {
+            if args.profile.is_some() {
+                if let Err(code) = client::ensure_writable(cli.json) {
+                    return code;
+                }
+            }
+            return commands::lifecycle::run_wrapped_command(args, cli.json).await;
+        }
         _ => {}
     }
 
     // Validate cross-argument invariants locally before touching D-Bus.
+    if let Commands::Reset(args) = &command {
+        if !args.safe {
+            return format::err_json(
+                "Pass --safe to confirm reverting manual fan overrides and restoring the balanced safe profile",
+                cli.json,
+                1,
+            );
+        }
+    }
     if let Commands::Charging {
         action: Some(cli::ChargingAction::SetThresholds { start, end }),
     } = &command
     {
-        if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
+        if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(start)
+            || !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(end)
+            || *start >= *end
+        {
             return format::err_json(
                 &format!(
-                    "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                    "invalid charging thresholds ({start}, {end}): expected start ({}..={}) and end ({}..={}) with start < end",
+                    ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start(),
+                    ucc_dbus::CHARGE_START_THRESHOLD_RANGE.end(),
+                    ucc_dbus::CHARGE_END_THRESHOLD_RANGE.start(),
+                    ucc_dbus::CHARGE_END_THRESHOLD_RANGE.end(),
                 ),
                 cli.json,
                 1,
@@ -185,10 +272,75 @@ where
         }
     }
 
+    if let Commands::Hotkeys {
+        action: cli::HotkeysAction::Set { key, action },
+    } = &command
+    {
+        if *action == cli::HotkeyActionArg::Firmware && *key != cli::HotkeyKeyArg::ModeButton {
+            return format::err_json(
+                &format!(
+                    "Action 'firmware' is only valid for 'mode_button' (use 'default' for '{}').",
+                    key.as_str()
+                ),
+                cli.json,
+                1,
+            );
+        }
+    }
+
+    match &command {
+        Commands::Profile {
+            action: Some(cli::ProfileAction::Apply { json } | cli::ProfileAction::Save { json }),
+        } => {
+            let val = match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                }
+            };
+            if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
+                return format::err_json(&err.message, cli.json, 1);
+            }
+        }
+        Commands::Fan {
+            action: Some(cli::FanAction::Apply { json }),
+        } => {
+            let val = match serde_json::from_str::<serde_json::Value>(json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                }
+            };
+            if let Err(err) = ucc_contracts::validate_fan_profile_pump_safety(&val, 0) {
+                return format::err_json(&err.message, cli.json, 1);
+            }
+        }
+        _ => {}
+    }
+
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.
     if is_write_command(&command) {
         if let Err(code) = client::ensure_writable(cli.json) {
             return code;
+        }
+    }
+
+    if let Commands::Cpu { action } = &command {
+        if let Some(kind) = match action {
+            Some(cli::CpuAction::Governor { name: Some(_) }) => Some("governor"),
+            Some(cli::CpuAction::Epp {
+                preference: Some(_),
+            }) => Some("EPP"),
+            Some(cli::CpuAction::Frequency { .. }) => Some("frequency"),
+            _ => None,
+        } {
+            return format::err_json(
+                &format!(
+                    "Setting CPU {kind} directly via D-Bus is unsupported; configure via profile"
+                ),
+                cli.json,
+                1,
+            );
         }
     }
 
@@ -244,7 +396,13 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
         Commands::Devices { action } => commands::devices::run_devices(&client, action, json).await,
         Commands::Power { action } => commands::power::run_power(&client, action, json).await,
         Commands::Hotkeys { action } => commands::hotkeys::run_hotkeys(&client, action, json).await,
-        Commands::Completions { .. } | Commands::Man | Commands::Version => unreachable!(),
+        Commands::Reset(args) => commands::lifecycle::run_reset(&client, args, json).await,
+        Commands::Run(_)
+        | Commands::Export(_)
+        | Commands::Import(_)
+        | Commands::Completions { .. }
+        | Commands::Man
+        | Commands::Version => unreachable!(),
     };
 
     result.err().unwrap_or(0)

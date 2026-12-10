@@ -40,6 +40,19 @@ pub const NORDIC_UART_RX_CHAR_GUID: WinRtGuid = WinRtGuid {
     data4: [0xe0, 0xa9, 0xe5, 0x0e, 0x24, 0xdc, 0xca, 0x9e],
 };
 
+/// Fail-closed capability message returned when live Windows WinRT BLE GATT transport
+/// is unavailable / unsupported (F-33: avoids unexpected runtime `E_NOTIMPL` HRESULTs).
+pub const WINRT_BLE_UNSUPPORTED_MSG: &str =
+    "Windows WinRT BLE GATT water-cooler transport is unsupported until G-WIN-VM verification completes";
+
+/// Returns `true` when the live Windows WinRT BLE GATT backend is supported on this build.
+///
+/// Fails closed (`false`) until live WinRT NUS GATT (`IAsyncOperation` / `GattCharacteristic`)
+/// completes `G-WIN-VM` verification (F-33).
+pub const fn live_winrt_ble_supported() -> bool {
+    false
+}
+
 /// Errors produced by the WinRT BLE GATT transport seam.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum WinRtBleError {
@@ -55,6 +68,8 @@ pub enum WinRtBleError {
     CharacteristicNotFound { characteristic: String },
     #[error("WinRT BLE operation failed (HRESULT 0x{hresult:08x}): {message}")]
     WinRtFailure { hresult: u32, message: String },
+    #[error("WinRT BLE transport unsupported: {0}")]
+    Unsupported(&'static str),
     #[error("WinRT BLE device is not connected")]
     NotConnected,
 }
@@ -68,6 +83,7 @@ impl From<WinRtBleError> for CoolerError {
 /// Parses a colon- or hyphen-separated BLE MAC address (`"AA:BB:CC:DD:EE:FF"`) into the 48-bit
 /// `u64` representation expected by WinRT `BluetoothLEDevice::FromBluetoothAddressAsync`.
 pub fn parse_ble_address_u64(mac: &str) -> Result<u64, WinRtBleError> {
+    let mac = mac.trim();
     let sep = if mac.contains(':') {
         ':'
     } else if mac.contains('-') {
@@ -217,6 +233,14 @@ pub struct WinRtGattHandles {
 
 /// Portable WinRT Bluetooth LE GATT bridge replacing BlueZ D-Bus on Windows (`M15.4`).
 pub trait WinRtGattBridge: Send + Sync {
+    /// Returns `true` if this bridge supports live/mock WinRT BLE GATT operations.
+    ///
+    /// Returns `false` for fail-closed preview / unsupported builds so callers can inspect
+    /// capability cleanly before attempting runtime GATT calls (F-33).
+    fn is_supported(&self) -> bool {
+        true
+    }
+
     /// Discovers paired or advertising BLE devices visible to the Windows Bluetooth stack.
     fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError>;
 
@@ -482,6 +506,54 @@ pub struct WinRtCoolerTransport {
     lifecycle_lock: std::sync::RwLock<()>,
 }
 
+/// Fail-closed [`WinRtGattBridge`] representing an unsupported WinRT BLE transport (F-33).
+///
+/// Reports [`WinRtGattBridge::is_supported`] as `false` and returns
+/// [`WinRtBleError::Unsupported`] cleanly instead of an unexpected runtime `E_NOTIMPL` HRESULT.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedWinRtGattBridge;
+
+impl WinRtGattBridge for UnsupportedWinRtGattBridge {
+    fn is_supported(&self) -> bool {
+        false
+    }
+
+    fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
+        Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG))
+    }
+
+    fn connect(&self, _bluetooth_address: u64) -> Result<(), WinRtBleError> {
+        Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG))
+    }
+
+    fn resolve_gatt_service(
+        &self,
+        _bluetooth_address: u64,
+        _service_uuid: WinRtGuid,
+        _tx_char_uuid: WinRtGuid,
+        _rx_char_uuid: WinRtGuid,
+    ) -> Result<WinRtGattHandles, WinRtBleError> {
+        Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG))
+    }
+
+    fn write_characteristic(
+        &self,
+        _bluetooth_address: u64,
+        _char_handle: u32,
+        _data: &[u8],
+    ) -> Result<(), WinRtBleError> {
+        Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG))
+    }
+
+    fn disconnect(&self, _bluetooth_address: u64) -> Result<(), WinRtBleError> {
+        Ok(())
+    }
+
+    fn is_connected(&self, _bluetooth_address: u64) -> bool {
+        false
+    }
+}
+
 impl WinRtCoolerTransport {
     pub fn new(bridge: Arc<dyn WinRtGattBridge>) -> Self {
         Self {
@@ -491,8 +563,21 @@ impl WinRtCoolerTransport {
         }
     }
 
+    /// Constructs a fail-closed [`WinRtCoolerTransport`] backed by [`UnsupportedWinRtGattBridge`].
+    pub fn unsupported_preview() -> Self {
+        Self::new(Arc::new(UnsupportedWinRtGattBridge))
+    }
+
+    /// Returns `true` if the underlying [`WinRtGattBridge`] supports BLE GATT operations.
+    pub fn is_supported(&self) -> bool {
+        self.bridge.is_supported()
+    }
+
     /// Scans BLE devices and filters strictly to recognized LCT water cooler models.
     pub fn discover_lct_coolers(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
+        if !self.bridge.is_supported() {
+            return Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG));
+        }
         let mut coolers: Vec<WinRtBleDeviceInfo> = self
             .bridge
             .scan_devices()?
@@ -508,6 +593,9 @@ impl WinRtCoolerTransport {
         &self,
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
+        if !self.bridge.is_supported() {
+            return Err(WinRtBleError::Unsupported(WINRT_BLE_UNSUPPORTED_MSG));
+        }
         let _lifecycle_guard = self
             .lifecycle_lock
             .write()
@@ -648,6 +736,7 @@ impl Drop for WinRtCoolerTransport {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 mod winrt_ffi {
     use super::{WinRtBleDeviceInfo, WinRtBleError, WinRtGattBridge, WinRtGattHandles, WinRtGuid};
     use core::ffi::c_void;
@@ -662,7 +751,6 @@ mod winrt_ffi {
     const S_OK: HResult = 0;
     const S_FALSE: HResult = 1;
     const RPC_E_CHANGED_MODE: HResult = 0x8001_0106_u32 as i32;
-    const E_NOTIMPL: u32 = 0x8000_4001;
 
     /// `IBluetoothLEDeviceStatics` IID `{C8CF1A19-F0B6-4BF0-8689-41303DE2D9F4}`.
     const IID_IBLUETOOTH_LE_DEVICE_STATICS: WinRtGuid = WinRtGuid {
@@ -674,7 +762,7 @@ mod winrt_ffi {
 
     const BLUETOOTH_LE_DEVICE_CLASS: &str = "Windows.Devices.Bluetooth.BluetoothLEDevice";
 
-    #[link(name = "runtimeobject")]
+    #[link(name = "combase.dll", kind = "raw-dylib")]
     extern "system" {
         fn RoInitialize(init_type: i32) -> HResult;
         fn RoUninitialize();
@@ -768,7 +856,12 @@ mod winrt_ffi {
     }
 
     impl ComUnknownGuard {
-        fn from_raw(ptr: *mut c_void) -> Option<Self> {
+        /// Wraps an owned COM `IUnknown` interface pointer so `Release()` is invoked on drop.
+        ///
+        /// # Safety
+        /// `ptr` must either be null or point to a valid, live COM `IUnknown`-derived object
+        /// whose reference count is owned by the caller.
+        unsafe fn from_raw(ptr: *mut c_void) -> Option<Self> {
             if ptr.is_null() {
                 None
             } else {
@@ -796,20 +889,19 @@ mod winrt_ffi {
         }
     }
 
-    /// Live Windows WinRT BLE GATT bridge using direct `combase.dll` FFI with zero external crates.
-    #[derive(Debug, Default)]
+    /// Live Windows WinRT BLE GATT bridge using direct `runtimeobject` / `combase` FFI with zero external crates.
+    #[derive(Debug)]
     pub struct LiveWinRtGattBridge {
         sessions: Mutex<BTreeMap<u64, WinRtGattHandles>>,
     }
 
     impl LiveWinRtGattBridge {
-        /// Verifies WinRT `BluetoothLEDevice` activation factory availability and creates the bridge.
+        /// Fails closed with [`WinRtBleError::Unsupported`] until live WinRT NUS GATT
+        /// (`IAsyncOperation` / `GattCharacteristic`) completes `G-WIN-VM` verification (F-33).
+        ///
+        /// Callers should check [`super::live_winrt_ble_supported`] before attempting construction.
         pub fn new() -> Result<Self, WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
-            let _factory = Self::activate_ble_statics()?;
-            Ok(Self {
-                sessions: Mutex::new(BTreeMap::new()),
-            })
+            Err(WinRtBleError::Unsupported(super::WINRT_BLE_UNSUPPORTED_MSG))
         }
 
         fn activate_ble_statics() -> Result<ComUnknownGuard, WinRtBleError> {
@@ -828,68 +920,48 @@ mod winrt_ffi {
                     message: "RoGetActivationFactory(BluetoothLEDevice) failed".to_string(),
                 });
             }
-            ComUnknownGuard::from_raw(factory).ok_or_else(|| WinRtBleError::WinRtFailure {
-                hresult: 0x8000_4003,
-                message: "RoGetActivationFactory returned null IBluetoothLEDeviceStatics"
-                    .to_string(),
+            // SAFETY: `RoGetActivationFactory` succeeded (`hr >= 0`) and transferred ownership of
+            // an `IUnknown`-derived COM interface pointer in `factory`.
+            unsafe { ComUnknownGuard::from_raw(factory) }.ok_or_else(|| {
+                WinRtBleError::WinRtFailure {
+                    hresult: 0x8000_4003,
+                    message: "RoGetActivationFactory returned null IBluetoothLEDeviceStatics"
+                        .to_string(),
+                }
             })
         }
     }
 
     impl WinRtGattBridge for LiveWinRtGattBridge {
-        fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
-            let _factory = Self::activate_ble_statics()?;
-            Err(WinRtBleError::WinRtFailure {
-                hresult: E_NOTIMPL,
-                message: "Live WinRT BLE advertisement watcher scan is not implemented".to_string(),
-            })
+        fn is_supported(&self) -> bool {
+            false
         }
 
-        fn connect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
-            let _factory = Self::activate_ble_statics()?;
-            Err(WinRtBleError::WinRtFailure {
-                hresult: E_NOTIMPL,
-                message: format!(
-                    "FromBluetoothAddressAsync(0x{bluetooth_address:012x}) requires dispatcher"
-                ),
-            })
+        fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
+            Err(WinRtBleError::Unsupported(super::WINRT_BLE_UNSUPPORTED_MSG))
+        }
+
+        fn connect(&self, _bluetooth_address: u64) -> Result<(), WinRtBleError> {
+            Err(WinRtBleError::Unsupported(super::WINRT_BLE_UNSUPPORTED_MSG))
         }
 
         fn resolve_gatt_service(
             &self,
-            bluetooth_address: u64,
-            service_uuid: WinRtGuid,
+            _bluetooth_address: u64,
+            _service_uuid: WinRtGuid,
             _tx_char_uuid: WinRtGuid,
             _rx_char_uuid: WinRtGuid,
         ) -> Result<WinRtGattHandles, WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
-            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&bluetooth_address)
-                .cloned()
-                .ok_or_else(|| WinRtBleError::ServiceNotFound {
-                    address: super::format_ble_address_u64(bluetooth_address),
-                    service: service_uuid.to_uuid_string(),
-                })
+            Err(WinRtBleError::Unsupported(super::WINRT_BLE_UNSUPPORTED_MSG))
         }
 
         fn write_characteristic(
             &self,
-            bluetooth_address: u64,
+            _bluetooth_address: u64,
             _char_handle: u32,
             _data: &[u8],
         ) -> Result<(), WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
-            if !self.is_connected(bluetooth_address) {
-                return Err(WinRtBleError::NotConnected);
-            }
-            Err(WinRtBleError::WinRtFailure {
-                hresult: E_NOTIMPL,
-                message: "Live WinRT GATT WriteValueAsync requires an active GattCharacteristic"
-                    .to_string(),
-            })
+            Err(WinRtBleError::Unsupported(super::WINRT_BLE_UNSUPPORTED_MSG))
         }
 
         fn disconnect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {

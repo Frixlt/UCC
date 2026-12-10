@@ -3,7 +3,7 @@
 cmake_minimum_required( VERSION 3.20 )
 
 project( ucc
-  VERSION 1.1.3
+  VERSION 1.2.0
   DESCRIPTION "ucc-rusted - Rust system control suite and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops"
   LANGUAGES CXX
 )
@@ -45,6 +45,7 @@ configure_file(
   "${CMAKE_BINARY_DIR}/include/version.h"
   @ONLY
 )
+file( WRITE "${CMAKE_BINARY_DIR}/installed_version" "${_ucc_ver_base}\n" )
 
 # C++ Standard
 set( CMAKE_CXX_STANDARD 20 )
@@ -68,14 +69,8 @@ if( UCC_WERROR )
   add_compile_options( -Werror )
 endif()
 
-string(TOUPPER "${CMAKE_BUILD_TYPE}" _ucc_build_type_upper)
-if(_ucc_build_type_upper STREQUAL "DEBUG")
-  add_compile_options(-O0 -g3)
-elseif(_ucc_build_type_upper STREQUAL "RELEASE")
-  add_compile_options(-O3)
-elseif(_ucc_build_type_upper STREQUAL "RELWITHDEBINFO")
-  add_compile_options(-O2 -g)
-endif()
+# Rely on CMake's standard CMAKE_CXX_FLAGS_<CONFIG> defaults so distribution
+# CXXFLAGS (makepkg.conf, RPM_OPT_FLAGS, DEB_BUILD_OPTIONS=noopt) take precedence.
 
 # Find dependencies
 find_package( Qt6 REQUIRED COMPONENTS
@@ -203,6 +198,11 @@ if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/com.uniwill.uccd.policy" )
     DESTINATION share/polkit-1/actions
   )
 endif()
+
+# Installed version marker matching CARGO_PKG_VERSION (for GetDriverHealthJSON #50)
+install( FILES "${CMAKE_BINARY_DIR}/installed_version"
+  DESTINATION share/ucc
+)
 
 # Daemon manpage
 if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.8" )

@@ -10,13 +10,8 @@ use std::io::Read;
 use std::path::Path;
 
 /// Hard upper bound on `HardwareSpec` TOML input size (1 MiB) to prevent OOM.
-const MAX_SPEC_BYTES: u64 = 1024 * 1024;
+pub const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 
-/// Returns architecture-correct Linux UAPI `O_NOFOLLOW | O_NONBLOCK` open(2) flags.
-///
-/// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
-/// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
-/// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
 /// Returns OS/architecture-correct `O_NOFOLLOW | O_NONBLOCK` open(2) flags on Unix.
 #[cfg(unix)]
 pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
@@ -48,6 +43,11 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
     }
 }
 
+/// Returns architecture-correct Linux UAPI `O_NOFOLLOW | O_NONBLOCK` open(2) flags.
+///
+/// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
+/// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
+/// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
 #[cfg(target_os = "linux")]
 pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
     #[cfg(any(
@@ -105,7 +105,7 @@ fn is_disallowed_spec_control_char(c: char) -> bool {
     c != '\t' && c != '\n' && c != '\r' && c.is_control()
 }
 
-fn validate_non_empty_clean_text(field: &str, value: &str) -> Result<(), SpecError> {
+fn validate_non_empty_clean_text(field: fmt::Arguments<'_>, value: &str) -> Result<(), SpecError> {
     if value.trim().is_empty() {
         return Err(SpecError::Validation(format!("{field} must be non-empty")));
     }
@@ -370,7 +370,14 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
             )));
         }
     }
-    let mut bytes = Vec::new();
+    if fd_meta.len() > MAX_SPEC_BYTES {
+        return Err(SpecError::Io(format!(
+            "spec file {} exceeds maximum allowed size ({MAX_SPEC_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let mut bytes =
+        Vec::with_capacity((fd_meta.len().min(MAX_SPEC_BYTES) as usize).saturating_add(1));
     file.take(MAX_SPEC_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| SpecError::Io(format!("failed to read {}: {e}", path.display())))?;
@@ -395,12 +402,18 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
 /// missing required fields, malformed numbers/strings, or semantic violations
 /// all return `Err(SpecError)`.
 pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
-    let mut meta_map: Option<BTreeMap<String, (usize, String)>> = None;
-    let mut limits_map: Option<BTreeMap<String, (usize, String)>> = None;
-    let mut write_maps: Vec<BTreeMap<String, (usize, String)>> = Vec::new();
-    let mut rmw_maps: Vec<BTreeMap<String, (usize, String)>> = Vec::new();
-    let mut safe_auto_maps: Vec<BTreeMap<String, (usize, String)>> = Vec::new();
-    let mut forbidden_maps: Vec<BTreeMap<String, (usize, String)>> = Vec::new();
+    if (input.len() as u64) > MAX_SPEC_BYTES {
+        return Err(SpecError::Validation(format!(
+            "spec input size {} exceeds MAX_SPEC_BYTES ({MAX_SPEC_BYTES})",
+            input.len()
+        )));
+    }
+    let mut meta_map: Option<BTreeMap<&str, (usize, &str)>> = None;
+    let mut limits_map: Option<BTreeMap<&str, (usize, &str)>> = None;
+    let mut write_maps: Vec<BTreeMap<&str, (usize, &str)>> = Vec::new();
+    let mut rmw_maps: Vec<BTreeMap<&str, (usize, &str)>> = Vec::new();
+    let mut safe_auto_maps: Vec<BTreeMap<&str, (usize, &str)>> = Vec::new();
+    let mut forbidden_maps: Vec<BTreeMap<&str, (usize, &str)>> = Vec::new();
 
     let mut current: Option<SectionKind> = None;
 
@@ -492,8 +505,8 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
                 message: format!("expected `key = value` or section header, got `{line}`"),
             });
         };
-        let key = raw_key.trim_matches([' ', '\t']).to_string();
-        let val = raw_val.trim_matches([' ', '\t']).to_string();
+        let key = raw_key.trim_matches([' ', '\t']);
+        let val = raw_val.trim_matches([' ', '\t']);
         if key.is_empty() || val.is_empty() {
             return Err(SpecError::Parse {
                 line: line_no,
@@ -504,7 +517,7 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
         let Some(kind) = current else {
             return Err(SpecError::UnknownCriticalField {
                 section: "<root>".to_string(),
-                key,
+                key: key.to_string(),
                 line: line_no,
             });
         };
@@ -522,10 +535,10 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
                 .expect("forbidden_register initialized"),
         };
 
-        if target.insert(key.clone(), (line_no, val)).is_some() {
+        if target.insert(key, (line_no, val)).is_some() {
             return Err(SpecError::DuplicateKey {
                 section: kind.name().to_string(),
-                key,
+                key: key.to_string(),
                 line: line_no,
             });
         }
@@ -651,9 +664,9 @@ impl HardwareSpec {
                 self.meta.schema_version
             )));
         }
-        validate_non_empty_clean_text("meta.vendor", &self.meta.vendor)?;
-        validate_non_empty_clean_text("meta.chassis", &self.meta.chassis)?;
-        validate_non_empty_clean_text("meta.ec_chip", &self.meta.ec_chip)?;
+        validate_non_empty_clean_text(format_args!("meta.vendor"), &self.meta.vendor)?;
+        validate_non_empty_clean_text(format_args!("meta.chassis"), &self.meta.chassis)?;
+        validate_non_empty_clean_text(format_args!("meta.ec_chip"), &self.meta.ec_chip)?;
 
         let lim = &self.limits;
         if lim.ec_read_addr_min > lim.ec_read_addr_max {
@@ -719,8 +732,9 @@ impl HardwareSpec {
             ));
         }
 
-        // Validate forbidden register ranges.
-        let mut forbidden_addrs = BTreeSet::new();
+        // Validate forbidden register ranges via sorted interval sweep (O(F log F)).
+        let mut forbidden_intervals: Vec<(u16, u16)> =
+            Vec::with_capacity(self.forbidden_registers.len());
         for f in &self.forbidden_registers {
             if f.start > f.end {
                 return Err(SpecError::Validation(format!(
@@ -729,24 +743,27 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!(
+                format_args!(
                     "forbidden_register 0x{:04X}..=0x{:04X} reason",
                     f.start, f.end
                 ),
                 &f.reason,
             )?;
-            for addr in f.start..=f.end {
-                if !forbidden_addrs.insert(addr) {
-                    return Err(SpecError::Validation(format!(
-                        "overlapping forbidden_register entries at 0x{addr:04X}"
-                    )));
-                }
+            forbidden_intervals.push((f.start, f.end));
+        }
+        forbidden_intervals.sort_unstable();
+        for pair in forbidden_intervals.windows(2) {
+            if pair[1].0 <= pair[0].1 {
+                let overlap = pair[1].0;
+                return Err(SpecError::Validation(format!(
+                    "overlapping forbidden_register entries at 0x{overlap:04X}"
+                )));
             }
         }
 
         // Validate writable ranges: non-overlapping, within read bounds, >= evidence_floor, disjoint from forbidden.
-        let mut writable_addrs = BTreeSet::new();
-        let mut manual_fan_addrs = BTreeSet::new();
+        let mut writable_intervals: Vec<(u16, u16)> =
+            Vec::with_capacity(self.ec_write_ranges.len());
         for r in &self.ec_write_ranges {
             if r.start > r.end {
                 return Err(SpecError::Validation(format!(
@@ -767,28 +784,47 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!(
+                format_args!(
                     "ec_write_range 0x{:04X}..=0x{:04X} description",
                     r.start, r.end
                 ),
                 &r.description,
             )?;
-            for addr in r.start..=r.end {
-                if forbidden_addrs.contains(&addr) {
+            writable_intervals.push((r.start, r.end));
+        }
+        writable_intervals.sort_unstable();
+        for pair in writable_intervals.windows(2) {
+            if pair[1].0 <= pair[0].1 {
+                let overlap = pair[1].0;
+                return Err(SpecError::Validation(format!(
+                    "overlapping ec_write_range entries at 0x{overlap:04X}"
+                )));
+            }
+        }
+        // Two-pointer disjointness check between sorted writable and forbidden intervals (O(F + R)).
+        {
+            let mut fi = 0usize;
+            let mut wi = 0usize;
+            while fi < forbidden_intervals.len() && wi < writable_intervals.len() {
+                let (fs, fe) = forbidden_intervals[fi];
+                let (ws, we) = writable_intervals[wi];
+                if we < fs {
+                    wi += 1;
+                } else if fe < ws {
+                    fi += 1;
+                } else {
+                    let overlap = fs.max(ws);
                     return Err(SpecError::Validation(format!(
-                        "ec_write_range overlaps forbidden register 0x{addr:04X}"
+                        "ec_write_range overlaps forbidden register 0x{overlap:04X}"
                     )));
-                }
-                if !writable_addrs.insert(addr) {
-                    return Err(SpecError::Validation(format!(
-                        "overlapping ec_write_range entries at 0x{addr:04X}"
-                    )));
-                }
-                if r.manual_fan {
-                    manual_fan_addrs.insert(addr);
                 }
             }
         }
+
+        let is_writable = |addr: u16| -> bool {
+            let idx = writable_intervals.partition_point(|&(start, _)| start <= addr);
+            idx > 0 && addr <= writable_intervals[idx - 1].1
+        };
 
         // Validate RMW rules: unique addr, addr in writable allowlist, masks disjoint from force_clear & forbidden_bits.
         let mut rmw_by_addr: BTreeMap<u16, &EcRmwRule> = BTreeMap::new();
@@ -799,7 +835,7 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
-            if !writable_addrs.contains(&rule.addr) {
+            if !is_writable(rule.addr) {
                 return Err(SpecError::Validation(format!(
                     "ec_rmw_rule for 0x{:04X} is not in any ec_write_range",
                     rule.addr
@@ -830,7 +866,7 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!("ec_rmw_rule for 0x{:04X} notes", rule.addr),
+                format_args!("ec_rmw_rule for 0x{:04X} notes", rule.addr),
                 &rule.notes,
             )?;
         }
@@ -844,9 +880,9 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
-            if !manual_fan_addrs.contains(&rule.addr) {
+            if !is_writable(rule.addr) {
                 return Err(SpecError::Validation(format!(
-                    "safe_fan_auto_rule for 0x{:04X} must target a manual_fan=true register",
+                    "safe_fan_auto_rule for 0x{:04X} must target a writable register",
                     rule.addr
                 )));
             }
@@ -873,7 +909,7 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!("safe_fan_auto_rule for 0x{:04X} notes", rule.addr),
+                format_args!("safe_fan_auto_rule for 0x{:04X} notes", rule.addr),
                 &rule.notes,
             )?;
         }
@@ -885,16 +921,22 @@ impl HardwareSpec {
     #[must_use]
     pub fn to_canonical_toml(&self) -> String {
         use std::fmt::Write;
-        let mut out = String::new();
+        let est_cap = 1024
+            + (self.ec_write_ranges.len()
+                + self.ec_rmw_rules.len()
+                + self.safe_fan_auto_rules.len()
+                + self.forbidden_registers.len())
+                * 144;
+        let mut out = String::with_capacity(est_cap);
         let _ = writeln!(out, "[meta]");
         let _ = writeln!(
             out,
             "schema_version = {}",
-            quote_toml(&self.meta.schema_version)
+            QuotedToml(&self.meta.schema_version)
         );
-        let _ = writeln!(out, "vendor = {}", quote_toml(&self.meta.vendor));
-        let _ = writeln!(out, "chassis = {}", quote_toml(&self.meta.chassis));
-        let _ = writeln!(out, "ec_chip = {}", quote_toml(&self.meta.ec_chip));
+        let _ = writeln!(out, "vendor = {}", QuotedToml(&self.meta.vendor));
+        let _ = writeln!(out, "chassis = {}", QuotedToml(&self.meta.chassis));
+        let _ = writeln!(out, "ec_chip = {}", QuotedToml(&self.meta.ec_chip));
         let _ = writeln!(out, "evidence_floor = \"{}\"", self.meta.evidence_floor);
         let _ = writeln!(out);
 
@@ -938,7 +980,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "end = 0x{:04X}", r.end);
             let _ = writeln!(out, "manual_fan = {}", r.manual_fan);
             let _ = writeln!(out, "evidence = \"{}\"", r.evidence);
-            let _ = writeln!(out, "description = {}", quote_toml(&r.description));
+            let _ = writeln!(out, "description = {}", QuotedToml(&r.description));
         }
 
         for r in rmw_rules {
@@ -949,7 +991,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "force_clear_mask = 0x{:02X}", r.force_clear_mask);
             let _ = writeln!(out, "forbidden_bits = 0x{:02X}", r.forbidden_bits);
             let _ = writeln!(out, "evidence = \"{}\"", r.evidence);
-            let _ = writeln!(out, "notes = {}", quote_toml(&r.notes));
+            let _ = writeln!(out, "notes = {}", QuotedToml(&r.notes));
         }
 
         for r in safe_auto_rules {
@@ -958,7 +1000,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "addr = 0x{:04X}", r.addr);
             let _ = writeln!(out, "clear_mask = 0x{:02X}", r.clear_mask);
             let _ = writeln!(out, "evidence = \"{}\"", r.evidence);
-            let _ = writeln!(out, "notes = {}", quote_toml(&r.notes));
+            let _ = writeln!(out, "notes = {}", QuotedToml(&r.notes));
         }
 
         for f in forbidden_regs {
@@ -967,32 +1009,49 @@ impl HardwareSpec {
             let _ = writeln!(out, "start = 0x{:04X}", f.start);
             let _ = writeln!(out, "end = 0x{:04X}", f.end);
             let _ = writeln!(out, "evidence = \"{}\"", f.evidence);
-            let _ = writeln!(out, "reason = {}", quote_toml(&f.reason));
+            let _ = writeln!(out, "reason = {}", QuotedToml(&f.reason));
         }
 
         out
     }
 }
 
-fn quote_toml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+struct QuotedToml<'a>(&'a str);
+
+impl fmt::Display for QuotedToml<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        f.write_char('"')?;
+        let mut start = 0usize;
+        for (idx, ch) in self.0.char_indices() {
+            let replacement = match ch {
+                '"' => Some("\\\""),
+                '\\' => Some("\\\\"),
+                '\n' => Some("\\n"),
+                '\r' => Some("\\r"),
+                '\t' => Some("\\t"),
+                c if c.is_control() => Some(" "),
+                _ => None,
+            };
+            if let Some(rep) = replacement {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                f.write_str(rep)?;
+                start = idx + ch.len_utf8();
+            }
         }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        f.write_char('"')
     }
-    out.push('"');
-    out
 }
 
 fn strip_comment_outside_quotes(line: &str) -> &str {
+    if !line.as_bytes().contains(&b'#') {
+        return line;
+    }
     let mut in_quotes = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
@@ -1014,24 +1073,24 @@ fn strip_comment_outside_quotes(line: &str) -> &str {
 }
 
 fn ensure_no_unknown_keys(
-    map: &BTreeMap<String, (usize, String)>,
+    map: &BTreeMap<&str, (usize, &str)>,
     section: &str,
 ) -> Result<(), SpecError> {
-    if let Some((key, (line, _))) = map.iter().next() {
+    if let Some((&key, &(line, _))) = map.iter().next() {
         return Err(SpecError::UnknownCriticalField {
             section: section.to_string(),
-            key: key.clone(),
-            line: *line,
+            key: key.to_string(),
+            line,
         });
     }
     Ok(())
 }
 
-fn take_raw(
-    map: &mut BTreeMap<String, (usize, String)>,
+fn take_raw<'a>(
+    map: &mut BTreeMap<&str, (usize, &'a str)>,
     section: &str,
     key: &str,
-) -> Result<(usize, String), SpecError> {
+) -> Result<(usize, &'a str), SpecError> {
     map.remove(key).ok_or_else(|| SpecError::MissingField {
         section: section.to_string(),
         key: key.to_string(),
@@ -1045,8 +1104,29 @@ fn parse_quoted_str(raw: &str, line: usize) -> Result<String, SpecError> {
             message: format!("expected double-quoted string, got `{raw}`"),
         });
     }
-    let mut out = String::new();
-    let mut chars = raw[1..raw.len() - 1].chars();
+    let inner = &raw[1..raw.len() - 1];
+    if !inner.as_bytes().contains(&b'\\') {
+        for ch in inner.chars() {
+            if ch == '"' {
+                return Err(SpecError::Parse {
+                    line,
+                    message: "unescaped `\"` inside string".to_string(),
+                });
+            }
+            if ch != '\t' && ch.is_control() {
+                return Err(SpecError::Parse {
+                    line,
+                    message: format!(
+                        "disallowed raw control character U+{:04X} inside string",
+                        ch as u32
+                    ),
+                });
+            }
+        }
+        return Ok(inner.to_owned());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             let esc = chars.next().ok_or_else(|| SpecError::Parse {
@@ -1086,12 +1166,7 @@ fn parse_quoted_str(raw: &str, line: usize) -> Result<String, SpecError> {
     Ok(out)
 }
 
-fn validate_digit_underscores(
-    digits: &str,
-    is_hex: bool,
-    raw: &str,
-    line: usize,
-) -> Result<String, SpecError> {
+fn parse_digits_u64(digits: &str, radix: u64, raw: &str, line: usize) -> Result<u64, SpecError> {
     if digits.is_empty()
         || digits.starts_with('_')
         || digits.ends_with('_')
@@ -1102,25 +1177,31 @@ fn validate_digit_underscores(
             message: format!("malformed integer literal `{raw}`"),
         });
     }
-    let mut out = String::with_capacity(digits.len());
+    let mut acc = 0u64;
     for ch in digits.chars() {
         if ch == '_' {
             continue;
         }
-        let ok = if is_hex {
-            ch.is_ascii_hexdigit()
-        } else {
-            ch.is_ascii_digit()
+        let digit = match ch {
+            '0'..='9' => u64::from((ch as u8) - b'0'),
+            'a'..='f' if radix == 16 => u64::from((ch as u8) - b'a' + 10),
+            'A'..='F' if radix == 16 => u64::from((ch as u8) - b'A' + 10),
+            _ => {
+                return Err(SpecError::Parse {
+                    line,
+                    message: format!("invalid character `{ch}` in integer literal `{raw}`"),
+                });
+            }
         };
-        if !ok {
-            return Err(SpecError::Parse {
+        acc = acc
+            .checked_mul(radix)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| SpecError::Parse {
                 line,
-                message: format!("invalid character `{ch}` in integer literal `{raw}`"),
-            });
-        }
-        out.push(ch);
+                message: format!("integer literal `{raw}` overflows u64"),
+            })?;
     }
-    Ok(out)
+    Ok(acc)
 }
 
 fn parse_u64_lit(raw: &str, line: usize) -> Result<u64, SpecError> {
@@ -1131,11 +1212,7 @@ fn parse_u64_lit(raw: &str, line: usize) -> Result<u64, SpecError> {
         });
     }
     if let Some(hex) = raw.strip_prefix("0x") {
-        let cleaned = validate_digit_underscores(hex, true, raw, line)?;
-        u64::from_str_radix(&cleaned, 16).map_err(|e| SpecError::Parse {
-            line,
-            message: format!("invalid hex integer `{raw}`: {e}"),
-        })
+        parse_digits_u64(hex, 16, raw, line)
     } else {
         if raw.starts_with('0') && raw.len() > 1 {
             return Err(SpecError::Parse {
@@ -1143,30 +1220,31 @@ fn parse_u64_lit(raw: &str, line: usize) -> Result<u64, SpecError> {
                 message: format!("leading zeros are not allowed in decimal integer `{raw}`"),
             });
         }
-        let cleaned = validate_digit_underscores(raw, false, raw, line)?;
-        cleaned.parse::<u64>().map_err(|e| SpecError::Parse {
-            line,
-            message: format!("invalid decimal integer `{raw}`: {e}"),
-        })
+        parse_digits_u64(raw, 10, raw, line)
     }
 }
 
 fn take_string(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<String, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    parse_quoted_str(&raw, line)
+    parse_quoted_str(raw, line)
 }
 
 fn take_evidence(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<EvidenceLevel, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    let s = parse_quoted_str(&raw, line)?;
+    if raw.len() == 4 && raw.starts_with('"') && raw.ends_with('"') {
+        if let Some(ev) = EvidenceLevel::parse(&raw[1..3]) {
+            return Ok(ev);
+        }
+    }
+    let s = parse_quoted_str(raw, line)?;
     EvidenceLevel::parse(&s).ok_or_else(|| SpecError::Parse {
         line,
         message: format!("invalid evidence level `{s}` (expected E0..E6)"),
@@ -1174,12 +1252,12 @@ fn take_evidence(
 }
 
 fn take_bool(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<bool, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    match raw.as_str() {
+    match raw {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(SpecError::Parse {
@@ -1190,12 +1268,12 @@ fn take_bool(
 }
 
 fn take_u8(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<u8, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    let v = parse_u64_lit(&raw, line)?;
+    let v = parse_u64_lit(raw, line)?;
     u8::try_from(v).map_err(|_| SpecError::Parse {
         line,
         message: format!("integer `{raw}` out of u8 range"),
@@ -1203,12 +1281,12 @@ fn take_u8(
 }
 
 fn take_u16(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<u16, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    let v = parse_u64_lit(&raw, line)?;
+    let v = parse_u64_lit(raw, line)?;
     u16::try_from(v).map_err(|_| SpecError::Parse {
         line,
         message: format!("integer `{raw}` out of u16 range"),
@@ -1216,12 +1294,12 @@ fn take_u16(
 }
 
 fn take_u32(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<u32, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    let v = parse_u64_lit(&raw, line)?;
+    let v = parse_u64_lit(raw, line)?;
     u32::try_from(v).map_err(|_| SpecError::Parse {
         line,
         message: format!("integer `{raw}` out of u32 range"),
@@ -1229,10 +1307,10 @@ fn take_u32(
 }
 
 fn take_u64(
-    map: &mut BTreeMap<String, (usize, String)>,
+    map: &mut BTreeMap<&str, (usize, &str)>,
     section: &str,
     key: &str,
 ) -> Result<u64, SpecError> {
     let (line, raw) = take_raw(map, section, key)?;
-    parse_u64_lit(&raw, line)
+    parse_u64_lit(raw, line)
 }

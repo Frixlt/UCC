@@ -135,7 +135,7 @@ fn test_subcommand_aliases() {
         Cli::try_parse_from(["ucc-cli", "profile", "activate", "p1"]).expect("profile activate");
     match cli.command {
         Some(Commands::Profile {
-            action: Some(ProfileAction::Set { id }),
+            action: Some(ProfileAction::Set { id, .. }),
         }) => assert_eq!(id, "p1"),
         other => panic!("expected Set p1, got {:?}", other),
     }
@@ -371,7 +371,7 @@ fn test_subcommand_argument_parsing_matrix() {
         Cli::try_parse_from(["ucc-cli", "profile", "set", "balanced"]).expect("parse profile set");
     match prof_set.command {
         Some(Commands::Profile {
-            action: Some(ProfileAction::Set { id }),
+            action: Some(ProfileAction::Set { id, .. }),
         }) => assert_eq!(id, "balanced"),
         other => panic!("expected Profile::Set balanced, got {other:?}"),
     }

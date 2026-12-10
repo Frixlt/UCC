@@ -204,16 +204,22 @@ fn hidraw_linux_enumerates_mock_sysfs_and_filters_interfaces() {
     assert!(HidrawDeviceTransport::new().uses_host_sysfs());
 
     let devices = hidraw.enumerate_devices().expect("enumerate mock sysfs");
+    let dev_path = |name: &str| {
+        std::path::Path::new("/dev")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    };
     assert_eq!(devices.len(), 5);
-    assert_eq!(devices[0].path, "/dev/hidraw0");
+    assert_eq!(devices[0].path, dev_path("hidraw0"));
     assert_eq!(devices[0].vendor_id, 0x046D);
-    assert_eq!(devices[1].path, "/dev/hidraw1");
+    assert_eq!(devices[1].path, dev_path("hidraw1"));
     assert_eq!(devices[1].product_id, ITE_KEYBOARD_PRODUCT_ID);
-    assert_eq!(devices[2].path, "/dev/hidraw2");
+    assert_eq!(devices[2].path, dev_path("hidraw2"));
     assert_eq!(devices[2].product_id, ITE_KEYBOARD_PRODUCT_ID);
-    assert_eq!(devices[3].path, "/dev/hidraw3");
+    assert_eq!(devices[3].path, dev_path("hidraw3"));
     assert_eq!(devices[3].product_id, ITE_LIGHTBAR_PRODUCT_ID_4ZONE);
-    assert_eq!(devices[4].path, "/dev/hidraw10");
+    assert_eq!(devices[4].path, dev_path("hidraw10"));
     assert_eq!(devices[4].product_id, ITE_LIGHTBAR_PRODUCT_ID_5ZONE);
 
     assert_eq!(hidraw.device_interface_number("/dev/hidraw1"), Some(0));
@@ -465,7 +471,7 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         Err(LightingError::InvalidConfig(_))
     ));
 
-    // 2. 5-zone Lightbar + lid logo (048D:7000) with EC power hook (0x767/0x768)
+    // 2. 5-zone Lightbar + lid logo (048D:7000) with EC power hook (0x0748)
     let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
     let ec_events_cb = Arc::clone(&ec_events);
     let hook: EcLightbarPowerHook = Arc::new(move |enabled| {
@@ -509,11 +515,19 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
 
     assert_eq!(
         *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![true]
+    );
+    transport_7000
+        .write_lid_logo_color(RgbColor::BLACK)
+        .expect("lid logo black");
+    assert_eq!(
+        *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
         vec![true, false]
     );
     let reports_7000 = mock_7000.recorded_reports();
-    // 2 front brightness (hinge 0x21 + base 0x22) + 1 logo color (0x14 0x03) + 2 front off = 5
-    assert_eq!(reports_7000.len(), 5);
+    // 3 front brightness (hinge 0x21 + base 0x22 + 500ms base repeat 0x22)
+    // + 1 logo color (0x14 0x03) + 2 front off (logo active -> no 0x08 0x05) + 1 logo black = 7
+    assert_eq!(reports_7000.len(), 7);
     let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
     assert_eq!(
         reports_7000[0].1,
@@ -523,9 +537,13 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         reports_7000[1].1,
         vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
     );
-    assert_eq!(reports_7000[2].1, vec![0x14, 0x03, 0x01, 12, 34, 56, 0, 0]);
-    assert_eq!(reports_7000[3].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
-    assert_eq!(reports_7000[4].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        reports_7000[2].1,
+        vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+    );
+    assert_eq!(reports_7000[3].1, vec![0x14, 0x03, 0x01, 12, 34, 56, 0, 0]);
+    assert_eq!(reports_7000[4].1, vec![0x08, 0x01, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(reports_7000[5].1, vec![0x08, 0x01, 0x02, 0, 0, 0, 0, 0]);
 
     // Writing all 3 zones (hinge + base + logo) re-enables EC power automatically for non-black
     mock_7000.clear_reports();
@@ -552,7 +570,7 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
 }
 
 #[test]
-fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off() {
+fn lightbar_controller_over_hid_preserves_all_animations_and_flash_stays_off() {
     let mock_hid = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
         vendor_id: ITE_VENDOR_ID,
         product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
@@ -605,7 +623,7 @@ fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off()
         assert!(lb.trigger(true), "animation {:?} must trigger", anim);
         assert!(lb.is_animating());
 
-        // Step mid-animation and verify 5-zone HID color reports are emitted
+        // Step mid-animation and verify front-zone HID color reports are emitted
         lb.advance(anim.duration_ms() / 2);
         assert!(lb.is_animating());
         let mid_reports = mock_hid.recorded_reports();
@@ -621,16 +639,17 @@ fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off()
         assert!(!lb.is_animating());
 
         let final_reports = mock_hid.recorded_reports();
-        // 2 front zones (hinge flag=1 + base flag=2) written on completion
-        assert_eq!(final_reports.len(), 2);
+        // 2 front color packets (hinge flag=1 + base flag=2) + 2 0x08 apply packets (0x21 + 0x22)
+        assert_eq!(final_reports.len(), 4);
+        let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
         if matches!(anim, LightbarAnimation::Flash | LightbarAnimation::PulseOff) {
             assert!(lb.is_flash_off());
-            for (idx, (_, r)) in final_reports.iter().enumerate() {
+            for (idx, (_, r)) in final_reports[..2].iter().enumerate() {
                 assert_eq!(r, &vec![0x14, (idx + 1) as u8, 0x01, 0, 0, 0, 0, 0]);
             }
         } else {
             assert!(!lb.is_flash_off());
-            for (idx, (_, r)) in final_reports.iter().enumerate() {
+            for (idx, (_, r)) in final_reports[..2].iter().enumerate() {
                 let expected = vec![
                     0x14,
                     (idx + 1) as u8,
@@ -644,6 +663,14 @@ fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off()
                 assert_eq!(r, &expected);
             }
         }
+        assert_eq!(
+            final_reports[2].1,
+            vec![0x08, 0x21, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+        );
+        assert_eq!(
+            final_reports[3].1,
+            vec![0x08, 0x22, 0x01, 0x01, expected_lvl, 0x01, 0, 0]
+        );
     }
 
     assert!(
@@ -1301,7 +1328,7 @@ fn ite7000_five_zone_disabled_lid_logo_stays_off_after_configure_and_animation()
     .expect("configure 5-zone with disabled lid logo");
 
     // On 048D:7000, front lightbar writes only target hinge (flag=1) and base (flag=2), never logo (flag=3),
-    // and lid_logo disabled emits 0x08 0x05 + 0x08 0x01 0x03.
+    // and lid_logo disabled while front lightbar is active emits 0x08 0x01 0x03 (0x08 0x05 only when front is off).
     let cfg_reports = mock_hid.recorded_reports();
     assert!(
         cfg_reports
@@ -1525,5 +1552,177 @@ fn lightbar_glint_prevention_and_animation_error_resilience() {
             .iter()
             .any(|op| matches!(op, LightingOp::WriteLightbarBrightness(160))),
         "on_resume must re-apply brightness"
+    );
+}
+
+#[test]
+fn w16_05_cross_subsystem_reenum_invalidates_peer_without_ping_pong() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ucc_lighting::HidDeviceTransport;
+
+    struct DualReenumHid {
+        reenumerated: AtomicBool,
+        enum_calls: AtomicUsize,
+        written_paths: Mutex<Vec<String>>,
+    }
+
+    impl DualReenumHid {
+        fn kbd_path(&self) -> &'static str {
+            if self.reenumerated.load(Ordering::SeqCst) {
+                "/dev/hidraw10"
+            } else {
+                "/dev/hidraw1"
+            }
+        }
+        fn lb_path(&self) -> &'static str {
+            if self.reenumerated.load(Ordering::SeqCst) {
+                "/dev/hidraw11"
+            } else {
+                "/dev/hidraw2"
+            }
+        }
+    }
+
+    impl HidDeviceTransport for DualReenumHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            self.enum_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: ITE_KEYBOARD_PRODUCT_ID,
+                    path: self.kbd_path().to_string(),
+                },
+                HidDeviceInfo {
+                    vendor_id: ITE_VENDOR_ID,
+                    product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                    path: self.lb_path().to_string(),
+                },
+            ])
+        }
+        fn send_feature_report(&self, path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            self.written_paths.lock().unwrap().push(path.to_string());
+            if path == self.kbd_path() || path == self.lb_path() {
+                Ok(())
+            } else {
+                Err(LightingError::WriteFailed(format!("stale path {path}")))
+            }
+        }
+        fn send_output_report(&self, path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            self.written_paths.lock().unwrap().push(path.to_string());
+            if path == self.kbd_path() {
+                Ok(())
+            } else {
+                Err(LightingError::WriteFailed(format!("stale path {path}")))
+            }
+        }
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0u8; len])
+        }
+    }
+
+    let hid = Arc::new(DualReenumHid {
+        reenumerated: AtomicBool::new(false),
+        enum_calls: AtomicUsize::new(0),
+        written_paths: Mutex::new(Vec::new()),
+    });
+    let transport = UniwillHidTransport::new(Arc::clone(&hid) as _);
+    transport.detect_keyboard().expect("detect kbd");
+    transport.detect_lightbar().expect("detect lb");
+    let after_detect = hid.enum_calls.load(Ordering::SeqCst);
+
+    // Alternating keyboard and lightbar writes in steady state must NOT ping-pong re-enumerations.
+    transport.write_keyboard_brightness(128).expect("kbd 1");
+    transport.write_lightbar_brightness(128).expect("lb 1");
+    transport.write_keyboard_brightness(200).expect("kbd 2");
+    transport.write_lightbar_brightness(200).expect("lb 2");
+    assert_eq!(
+        hid.enum_calls.load(Ordering::SeqCst),
+        after_detect,
+        "alternating kbd/lb writes must not ping-pong enumerate_devices()"
+    );
+
+    // Simulate replug: lightbar write triggers retry re-enumeration, updating snapshot to hidraw10/11.
+    hid.reenumerated.store(true, Ordering::SeqCst);
+    hid.written_paths.lock().unwrap().clear();
+    transport
+        .write_lightbar_brightness(150)
+        .expect("lb replug retry");
+    let after_lb_retry = hid.enum_calls.load(Ordering::SeqCst);
+    assert_eq!(after_lb_retry, after_detect + 1);
+
+    // Next keyboard write must adopt /dev/hidraw10 directly from the latest snapshot
+    // WITHOUT writing to stale /dev/hidraw1 and WITHOUT calling enumerate_devices() again!
+    hid.written_paths.lock().unwrap().clear();
+    transport
+        .write_keyboard_brightness(180)
+        .expect("kbd adopts new path");
+    assert_eq!(hid.enum_calls.load(Ordering::SeqCst), after_lb_retry);
+    let paths = hid.written_paths.lock().unwrap().clone();
+    assert!(
+        paths.iter().all(|p| p == "/dev/hidraw10"),
+        "keyboard must write directly to new /dev/hidraw10, got {paths:?}"
+    );
+}
+
+#[test]
+fn w16_06_ite7001_lid_logo_off_zone2_restore_error_rolls_back_ec_power() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_lighting::HidDeviceTransport;
+
+    struct FailZone2RestoreHid {
+        fail_zone2_on: AtomicBool,
+    }
+    impl HidDeviceTransport for FailZone2RestoreHid {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(vec![HidDeviceInfo {
+                vendor_id: ITE_VENDOR_ID,
+                product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                path: "/dev/hidraw0".to_string(),
+            }])
+        }
+        fn send_feature_report(&self, _path: &str, report: &[u8]) -> Result<(), LightingError> {
+            // 0x1A 0x02 ... is Zone 2 power-on during restore after Zone 3 off
+            if self.fail_zone2_on.load(Ordering::SeqCst)
+                && report.len() >= 2
+                && report[0] == 0x1A
+                && report[1] == 0x02
+            {
+                return Err(LightingError::WriteFailed("zone2 restore failed".into()));
+            }
+            Ok(())
+        }
+        fn get_feature_report(&self, _path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0u8; len])
+        }
+    }
+
+    let hid = Arc::new(FailZone2RestoreHid {
+        fail_zone2_on: AtomicBool::new(false),
+    });
+    let ec_power_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec_cb = Arc::clone(&ec_power_events);
+    let transport = UniwillHidTransport::new(Arc::clone(&hid) as _)
+        .with_ec_lightbar_power_hook(Arc::new(move |enabled| {
+            ec_cb.lock().unwrap().push(enabled);
+            Ok(())
+        }))
+        .with_ec_lid_logo_hook(Arc::new(|_, _, _| Ok(())));
+
+    // Turn on front lightbar (Zone 2) so cached_7001_zone2_colors + brightness are active.
+    transport
+        .write_lightbar_color(RgbColor::new(10, 20, 30))
+        .expect("zone2 on");
+    transport.write_lightbar_brightness(200).expect("zone2 br");
+
+    // Now fail Zone 2 power-on during lid-logo OFF restore; EC power rail must roll back to false.
+    ec_power_events.lock().unwrap().clear();
+    hid.fail_zone2_on.store(true, Ordering::SeqCst);
+    let err = transport.write_lid_logo(false, RgbColor::new(0, 0, 0), 0);
+    assert!(err.is_err());
+    let events = ec_power_events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![false, true, false],
+        "EC power rail must roll back to false when Zone 2 restore fails after lid-logo off"
     );
 }

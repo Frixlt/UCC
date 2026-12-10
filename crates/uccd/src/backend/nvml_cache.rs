@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use ucc_hardware::TelemetrySnapshot;
 
+/// Allowed NVIDIA GPU power offset bounds in watts (SSOT: `ucc_dbus`).
+pub use ucc_dbus::{NVIDIA_POWER_OFFSET_MAX_W, NVIDIA_POWER_OFFSET_MIN_W};
+
 /// Unified NVIDIA power-limit baseline, applied offset, and invalidation epoch under one lock.
 #[derive(Debug, Default)]
 pub(super) struct NvmlPowerCache {
@@ -35,6 +38,7 @@ impl LiveUccdBackend {
         let mut cache = self.lock_mutex(&self.nvml_power_cache);
         cache.cache_epoch = cache.cache_epoch.wrapping_add(1);
         cache.default_power_limit_w = None;
+        cache.power_offset = None;
     }
 
     /// Returns the cached NVIDIA default power limit (watts) if populated.
@@ -78,6 +82,8 @@ impl LiveUccdBackend {
             || self.hardware_activation_pending.load(Ordering::SeqCst)
             || self.write_aborted_by_shutdown()
             || ucc_config::is_read_only_preview()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return;
         }
@@ -131,6 +137,9 @@ impl LiveUccdBackend {
             || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
                 d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
             });
+        if self.is_ec_poisoned() {
+            return;
+        }
         if !(has_dgpu_bdf && has_baseline)
             && self.nvidia_ctgp_sysfs_path().is_none()
             && self.platform.read_ctgp_limits().is_none()
@@ -138,7 +147,12 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
             || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
         {
             return;
@@ -158,6 +172,33 @@ impl LiveUccdBackend {
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
             }
             Some(offset) => {
+                // If using the NVML path while the dGPU is suspended (D3cold), defer without
+                // counting this tick as a failure so we reapply cleanly once the dGPU wakes.
+                if self.nvidia_ctgp_sysfs_path().is_none()
+                    && self.platform.read_ctgp_limits().is_none()
+                {
+                    let dgpu_bdf = snap
+                        .and_then(|s| s.dgpu.as_ref())
+                        .and_then(|d| d.bdf.clone())
+                        .or_else(|| {
+                            self.read_rw(&self.latest_telemetry)
+                                .as_ref()
+                                .and_then(|s| s.dgpu.as_ref())
+                                .and_then(|d| d.bdf.clone())
+                        });
+                    if let Some(ref bdf) = dgpu_bdf {
+                        let status_path = self
+                            .sys_root
+                            .join("sys/bus/pci/devices")
+                            .join(bdf)
+                            .join("power/runtime_status");
+                        if let Ok(status) = self.sysfs.read(&status_path) {
+                            if status.trim() != "active" {
+                                return;
+                            }
+                        }
+                    }
+                }
                 if self.set_nvidia_power_offset_internal(offset) {
                     self.nvml_ctgp_reapply_pending
                         .store(false, Ordering::SeqCst);
@@ -235,7 +276,9 @@ impl LiveUccdBackend {
         if !self.capabilities.device.ctgp_supported {
             return false;
         }
-        if self.nvidia_ctgp_sysfs_path().is_some() || self.platform.read_ctgp_limits().is_some() {
+        if self.nvidia_ctgp_sysfs_path().is_some()
+            || (!self.is_ec_poisoned() && self.platform.read_ctgp_limits().is_some())
+        {
             return true;
         }
         if self.nvml_wrapper().is_some() {
@@ -249,19 +292,34 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_nvidia_power_offset_impl(&self, offset: i32) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
+            return false;
+        }
         let prev_hw_offset = self.snapshot_unmanaged_ctgp_baseline(0);
         let Some(applied_offset) = self.set_nvidia_power_offset_internal_value(offset) else {
             return false;
         };
-        let target_profile_offset = if (0..=1000).contains(&applied_offset) {
-            Some(applied_offset)
-        } else {
-            None
-        };
+        let target_profile_offset =
+            if (NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&applied_offset) {
+                Some(applied_offset)
+            } else {
+                None
+            };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -310,6 +368,9 @@ impl LiveUccdBackend {
             }
         }
         drop(_reconcile_guard);
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         self.emit_profile_changed(&updated);
         true
     }
@@ -323,28 +384,32 @@ impl LiveUccdBackend {
         self.set_nvidia_power_offset_internal_checked(offset, false)
     }
 
-    fn set_nvidia_power_offset_internal_checked(
+    pub(super) fn set_nvidia_power_offset_internal_checked(
         &self,
         offset: i32,
         allow_during_shutdown_rollback: bool,
     ) -> Option<i32> {
         let aborted = || {
-            if allow_during_shutdown_rollback {
+            let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
             } else {
                 self.write_aborted_by_shutdown()
-            }
+            };
+            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if ucc_config::is_read_only_preview()
             || aborted()
             || !self.capabilities.device.ctgp_supported
+            || !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
         {
             return None;
         }
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
-            if !(-1000..=1000).contains(&offset) || aborted() {
+            if !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
+                || aborted()
+            {
                 return None;
             }
             let prev_sysfs = self
@@ -367,7 +432,10 @@ impl LiveUccdBackend {
                     return Some(offset);
                 }
                 if let Some(prev) = prev_sysfs {
-                    if prev != offset && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if prev != offset
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -378,11 +446,14 @@ impl LiveUccdBackend {
         }
 
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+            if self.is_ec_poisoned() {
+                return None;
+            }
             if min_w > max_w {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
                 return None;
             }
-            if !(0..=1000).contains(&offset) || aborted() {
+            if !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset) || aborted() {
                 return None;
             }
             let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
@@ -402,7 +473,10 @@ impl LiveUccdBackend {
                     return Some(clamped_offset);
                 }
                 if let Some(pw) = prev_w {
-                    if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = self.platform.set_ctgp_watts(pw);
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -421,17 +495,25 @@ impl LiveUccdBackend {
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
-            let (dgpu, epoch_before) = {
+            let (dgpu_bdf, immutable_base, epoch_before) = {
                 let latest = self.read_rw(&self.latest_telemetry);
                 let epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
-                (latest.as_ref().and_then(|s| s.dgpu.clone()), epoch)
+                let (bdf, base) = latest
+                    .as_ref()
+                    .and_then(|s| s.dgpu.as_ref())
+                    .map(|d| {
+                        (
+                            d.bdf.clone(),
+                            d.default_power_limit_w
+                                .or(d.max_power_limit_w)
+                                .or(d.enforced_power_limit_w),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                (bdf, base, epoch)
             };
-            if let Some(dgpu) = dgpu {
-                if let Some(ref bdf) = dgpu.bdf {
-                    let immutable_base = dgpu
-                        .default_power_limit_w
-                        .or(dgpu.max_power_limit_w)
-                        .or(dgpu.enforced_power_limit_w);
+            if let Some(ref bdf) = dgpu_bdf {
+                {
                     let baseline_w = {
                         let mut cache = self.lock_mutex(&self.nvml_power_cache);
                         if cache.cache_epoch != epoch_before {
@@ -482,11 +564,18 @@ impl LiveUccdBackend {
                                 Err(_) => false,
                             };
                             if verified {
-                                self.lock_mutex(&self.nvml_power_cache).power_offset = Some(offset);
+                                let mut cache = self.lock_mutex(&self.nvml_power_cache);
+                                if cache.cache_epoch == epoch_before {
+                                    cache.power_offset = Some(offset);
+                                } else {
+                                    self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
+                                }
                                 return Some(offset);
                             }
                             if let Some(pmw) = prev_mw {
-                                if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                                {
                                     self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                                     let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
                                     self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -514,7 +603,10 @@ impl LiveUccdBackend {
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
         }
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if min_w <= max_w {
+            if !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && min_w <= max_w
+            {
                 if let Ok(cur_w) = self.platform.read_ctgp_watts() {
                     return Some(
                         cur_w
@@ -531,14 +623,26 @@ impl LiveUccdBackend {
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref().and_then(|d| d.bdf.clone()));
             if let Some(ref bdf) = dgpu_bdf {
-                if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
-                    let stored_base = self
-                        .lock_mutex(&self.nvml_power_cache)
-                        .default_power_limit_w
-                        .as_ref()
-                        .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
-                    if let Some(base_w) = stored_base {
-                        return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+                let status_path = self
+                    .sys_root
+                    .join("sys/bus/pci/devices")
+                    .join(bdf)
+                    .join("power/runtime_status");
+                let dgpu_active = self
+                    .sysfs
+                    .read(&status_path)
+                    .map(|status| status.trim() == "active")
+                    .unwrap_or(true);
+                if dgpu_active {
+                    if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
+                        let stored_base = self
+                            .lock_mutex(&self.nvml_power_cache)
+                            .default_power_limit_w
+                            .as_ref()
+                            .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
+                        if let Some(base_w) = stored_base {
+                            return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+                        }
                     }
                 }
             }
@@ -546,12 +650,14 @@ impl LiveUccdBackend {
         if let Some(val) = self.lock_mutex(&self.nvml_power_cache).power_offset {
             return Some(val);
         }
-        let dgpu = self
-            .read_rw(&self.latest_telemetry)
-            .as_ref()
-            .and_then(|s| s.dgpu.clone())?;
-        let base_w = dgpu.default_power_limit_w.or(dgpu.max_power_limit_w)?;
-        let cur_w = dgpu.enforced_power_limit_w?;
+        let (base_w, cur_w) = {
+            let latest = self.read_rw(&self.latest_telemetry);
+            let dgpu = latest.as_ref().and_then(|s| s.dgpu.as_ref())?;
+            (
+                dgpu.default_power_limit_w.or(dgpu.max_power_limit_w)?,
+                dgpu.enforced_power_limit_w?,
+            )
+        };
         Some((cur_w - base_w).round() as i32)
     }
 
@@ -562,7 +668,10 @@ impl LiveUccdBackend {
     ) -> bool {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || superseded
+        {
             return false;
         }
         let Some(prev_offset) = prev else {

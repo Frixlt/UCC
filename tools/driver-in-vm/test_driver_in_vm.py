@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for causal VM restore verification (A3-RC-004)."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import pathlib
+import unittest
+
+
+def _load_runner():
+    path = pathlib.Path(__file__).resolve().parent / "run_driver_in_vm.py"
+    spec = importlib.util.spec_from_file_location("run_driver_in_vm", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+RUNNER = _load_runner()
+
+
+def _ev(tag: str, addr: str, val: str) -> dict[str, str]:
+    return {"tag": tag, "addr": addr, "val": val}
+
+
+def _baseline_events() -> list[dict[str, str]]:
+    return [
+        # Pre-deadman ioctl / ACPI baseline
+        _ev("P", "0000", "0003"),
+        _ev("Q", "0000", "00C3"),
+        _ev("P", "0000", "0000"),
+        _ev("Q", "0000", "00C0"),
+        _ev("B", "0000", "0398"),
+        _ev("D", "0000", "00C8"),
+        _ev("M", "0000", "0002"),
+        # Phase 1: deadman_c03_timeout (0x0751=0x40, duty=150=0x96 -> restore idx=11)
+        _ev("W", "07C6", "0004"),
+        _ev("W", "0751", "0040"),
+        _ev("W", "1804", "0096"),
+        _ev("W", "07C6", "0000"),
+        _ev("W", "0751", "0000"),
+        # Phase 2: deadman_sigkill_restore (0x0751=0xC0, duty=160=0xA0 -> RMW BIT(6) restore idx=16 -> 0x80)
+        _ev("W", "07C6", "0004"),
+        _ev("W", "0751", "00C0"),
+        _ev("W", "1804", "00A0"),
+        _ev("W", "07C6", "0000"),
+        _ev("W", "0751", "0080"),
+        # Phase 3: pm_suspend_resume_restore (0x0751=0x40 -> restore idx=20)
+        _ev("W", "07C6", "0004"),
+        _ev("W", "0751", "0040"),
+        _ev("W", "07C6", "0000"),
+        _ev("W", "0751", "0000"),
+        # Phase 4: close auto-restore from Phase 3 re-claim
+        _ev("W", "07C6", "0000"),
+        _ev("W", "0751", "0000"),
+        # Phase 5 (F-14): non-boost 0x0751=0x80 + TCC 0x0786=0x0A without deadman + teardown 0x0786=0x00
+        _ev("W", "0751", "0080"),
+        _ev("W", "0786", "000A"),
+        _ev("W", "0786", "0000"),
+        _ev("W", "0751", "0000"),
+    ]
+
+
+def _baseline_guest_report() -> dict:
+    return {
+        "all_passed": True,
+        "tests": [
+            {"name": "probe_and_info", "passed": True, "detail": "ok"},
+            {"name": "hwmon_telemetry", "passed": True, "detail": "ok"},
+            {"name": "ioctl_ec_smrw_pwup_wmi_gpu_mux", "passed": True, "detail": "ok"},
+            {
+                "name": "deadman_c03_timeout",
+                "passed": True,
+                "detail": "tok1=1 tok2=2 timeout_auto_restored=1",
+            },
+            {
+                "name": "deadman_sigkill_restore",
+                "passed": True,
+                "detail": "tok3=3 sigkill_auto_restored=1",
+            },
+            {
+                "name": "pm_suspend_resume_restore",
+                "passed": True,
+                "detail": "tok4=4 tok5=5 s3_auto_restored=1",
+            },
+            {
+                "name": "f14_non_boost_and_tcc_no_deadman",
+                "passed": True,
+                "detail": "non_boost_0751=0x80 tcc_0786=0x0a persisted_15s=1 teardown_0786_00=1",
+            },
+        ],
+        "causal_windows": {
+            "deadman_c03_timeout": {"start_event_idx": 10, "end_event_idx": 12},
+            "deadman_sigkill_restore": {"start_event_idx": 15, "end_event_idx": 17},
+            "pm_suspend_resume_restore": {"start_event_idx": 19, "end_event_idx": 21},
+        },
+    }
+
+
+class CausalVmRestoreTests(unittest.TestCase):
+    def test_positive_causal_vm_restore_passes(self) -> None:
+        summary = RUNNER.verify_causal_vm_restore(
+            _baseline_events(), guest_report=_baseline_guest_report()
+        )
+        self.assertEqual(summary["auto_fan_restore_pairs"], 4)
+        self.assertEqual(summary["physical_progress_episodes"], 3)
+        self.assertEqual(len(summary["causal_phase_witnesses"]), 3)
+        self.assertEqual(summary["causal_phase_witnesses"][0]["c03_token"], 1)
+        self.assertEqual(summary["causal_phase_witnesses"][1]["c03_token"], 3)
+        self.assertEqual(summary["causal_phase_witnesses"][2]["c03_token"], 4)
+        self.assertTrue(summary["f14_verified"])
+
+    def test_rejects_clustered_pairs(self) -> None:
+        events = [
+            _ev("P", "0000", "0003"),
+            _ev("Q", "0000", "00C3"),
+            _ev("P", "0000", "0000"),
+            _ev("Q", "0000", "00C0"),
+            _ev("B", "0000", "0398"),
+            _ev("D", "0000", "00C8"),
+            _ev("M", "0000", "0002"),
+            # All manual writes first, then 4 clustered restore pairs at the end
+            _ev("W", "07C6", "0004"),
+            _ev("W", "0751", "0040"),
+            _ev("W", "1804", "0096"),
+            _ev("W", "0751", "00C0"),
+            _ev("W", "1804", "00A0"),
+            _ev("W", "07C6", "0000"),
+            _ev("W", "0751", "0000"),
+            _ev("W", "07C6", "0000"),
+            _ev("W", "0751", "0080"),
+            _ev("W", "07C6", "0000"),
+            _ev("W", "0751", "0000"),
+            _ev("W", "07C6", "0000"),
+            _ev("W", "0751", "0000"),
+            _ev("W", "0751", "0080"),
+            _ev("W", "0786", "000A"),
+            _ev("W", "0786", "0000"),
+            _ev("W", "0751", "0000"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "clustered|physical"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_rejects_duplicate_marker(self) -> None:
+        report = copy.deepcopy(_baseline_guest_report())
+        report["tests"].append(
+            {
+                "name": "deadman_c03_timeout",
+                "passed": True,
+                "detail": "tok1=1 tok2=2 timeout_auto_restored=1",
+            }
+        )
+        with self.assertRaisesRegex(RuntimeError, "duplicate phase marker"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report)
+
+    def test_rejects_out_of_window(self) -> None:
+        report = copy.deepcopy(_baseline_guest_report())
+        report["causal_windows"]["deadman_sigkill_restore"] = {
+            "start_event_idx": 1,
+            "end_event_idx": 5,
+        }
+        with self.assertRaisesRegex(RuntimeError, "out-of-window"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report)
+
+    def test_rejects_wrong_order(self) -> None:
+        # 1. Wrong phase order in guest_report
+        report = copy.deepcopy(_baseline_guest_report())
+        report["tests"][3], report["tests"][4] = report["tests"][4], report["tests"][3]
+        with self.assertRaisesRegex(RuntimeError, "wrong restore phase order"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report)
+
+        # 2. Non-monotonic C03 token ordering
+        report2 = copy.deepcopy(_baseline_guest_report())
+        report2["tests"][4]["detail"] = "tok3=1 sigkill_auto_restored=1"
+        with self.assertRaisesRegex(RuntimeError, "non-monotonic C03 token"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report2)
+
+    def test_rejects_no_physical_progress(self) -> None:
+        # Insert a no-op restore pair before Phase 1 while EC is already in auto mode
+        events = _baseline_events()
+        events.insert(7, _ev("W", "07C6", "0000"))
+        events.insert(8, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "lacked physical manual->auto progress"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_clobbered_0751_during_tcc_window(self) -> None:
+        events = _baseline_events()
+        tcc_idx = events.index(_ev("W", "0786", "000A"))
+        events.insert(tcc_idx + 1, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "F-14 violation.*clobbered"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_missing_tcc_teardown(self) -> None:
+        events = [e for e in _baseline_events() if e != _ev("W", "0786", "0000")]
+        with self.assertRaisesRegex(RuntimeError, "0786.*0000"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_f14_rejects_clobbered_non_boost_bit_on_sigkill_restore(self) -> None:
+        events = _baseline_events()
+        # Corrupt Phase 2 SIGKILL restore from 0x0080 (BIT(7) preserved) to 0x0000 (clobbered).
+        events[16] = _ev("W", "0751", "0000")
+        with self.assertRaisesRegex(RuntimeError, "F-14 violation.*SIGKILL restore clobbered"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+
+    def test_accepts_live_qemu_6_pair_shape_without_causal_windows(self) -> None:
+        # Live QEMU shape includes idempotent close(fd1) release-restore after Phase 1 tok2
+        # and idempotent close(fd) release-restore after Phase 3 tok5, without causal_windows.
+        events = _baseline_events()
+        # Insert idempotent release-restore pair after Phase 1 (index 12)
+        events.insert(12, _ev("W", "07C6", "0000"))
+        events.insert(13, _ev("W", "0751", "0000"))
+        # Insert idempotent release-restore pair after Phase 3 (immediately before F-14 tail)
+        f14_idx = len(events) - 4
+        events.insert(f14_idx, _ev("W", "07C6", "0000"))
+        events.insert(f14_idx + 1, _ev("W", "0751", "0000"))
+        report = copy.deepcopy(_baseline_guest_report())
+        del report["causal_windows"]
+        res = RUNNER.verify_causal_vm_restore(events, guest_report=report)
+        self.assertEqual(res["auto_fan_restore_pairs"], 6)
+        self.assertEqual(res["physical_progress_episodes"], 3)
+
+    def test_rejects_stale_manual_entered_idx_after_non_adjacent_exit(self) -> None:
+        events = _baseline_events()
+        # Corrupt Phase 1 restore by inserting unrelated write between 07C6=0000 and 0751=0000,
+        # then appending a no-op pair over already-auto state.
+        p1_c6 = events.index(_ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 1, _ev("W", "1804", "0096"))
+        events.insert(p1_c6 + 3, _ev("W", "07C6", "0000"))
+        events.insert(p1_c6 + 4, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "physical progress|lacked physical"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_rejects_failed_phase_zero_token_and_bool_causal_windows(self) -> None:
+        report_fail = copy.deepcopy(_baseline_guest_report())
+        report_fail["tests"][3]["passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "failed in guest_report"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_fail)
+
+        report_all_false = copy.deepcopy(_baseline_guest_report())
+        report_all_false["all_passed"] = False
+        with self.assertRaisesRegex(RuntimeError, "all_passed must be True"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_all_false)
+
+        report_zero_tok = copy.deepcopy(_baseline_guest_report())
+        report_zero_tok["tests"][3]["detail"] = "tok1=0 tok2=2 timeout_auto_restored=1"
+        with self.assertRaisesRegex(RuntimeError, "non-monotonic C03 token"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_zero_tok)
+
+        report_bool_win = copy.deepcopy(_baseline_guest_report())
+        report_bool_win["causal_windows"]["deadman_c03_timeout"] = {
+            "start_event_idx": False,
+            "end_event_idx": 15,
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
+            RUNNER.verify_causal_vm_restore(_baseline_events(), guest_report=report_bool_win)
+
+    def test_rejects_extra_manual_progress_episode(self) -> None:
+        events = _baseline_events()
+        # Append an unexpected 4th manual->auto episode before rmmod
+        events.insert(-2, _ev("W", "07C6", "0004"))
+        events.insert(-2, _ev("W", "0751", "0040"))
+        events.insert(-2, _ev("W", "07C6", "0000"))
+        events.insert(-2, _ev("W", "0751", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "unexpected manual->auto physical progress episode count"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
+    def test_parse_observer_log_extract_between_and_atomic_symlink_rejection(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            obs_path = pathlib.Path(td) / "obs.log"
+            obs_lines = [f"UWCC_OBS:{e['tag']} {e['addr']} {e['val']}" for e in _baseline_events()]
+            obs_path.write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+            parsed = RUNNER.parse_and_verify_observer_log(obs_path, guest_report=_baseline_guest_report())
+            self.assertEqual(parsed["physical_progress_episodes"], 3)
+            obs_path.write_text("CORRUPT_LINE\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                RUNNER.parse_and_verify_observer_log(obs_path)
+
+            self.assertEqual(RUNNER.extract_between("A\nBEGIN\nhello\nEND\nB", "BEGIN", "END"), "hello")
+            with self.assertRaises(RuntimeError):
+                RUNNER.extract_between("no markers here", "BEGIN", "END")
+
+            real_out = pathlib.Path(td) / "real.json"
+            real_out.write_text("{}", encoding="utf-8")
+            link_out = pathlib.Path(td) / "link.json"
+            link_out.symlink_to(real_out)
+            with self.assertRaises(RuntimeError):
+                RUNNER._write_report_atomic(link_out, '{"ok": true}')
+            good_out = pathlib.Path(td) / "good.json"
+            RUNNER._write_report_atomic(good_out, '{"ok": true}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": true}')
+            RUNNER._write_report_atomic(good_out, '{"ok": false}')
+            self.assertEqual(good_out.read_text(encoding="utf-8"), '{"ok": false}')
+
+
+
+    def test_qmp_watcher_records_error_response(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'{"error":{"class":"GenericError","desc":"boom"}}\n')
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
+            self.assertIn("boom", str(qmp_state.get("error")))
+
+    def test_check_dmesg_and_serial_tail_rejects_post_dmesg_panic(self) -> None:
+        serial = (
+            "===UWCC_DRIVER_VM_DMESG_BEGIN===\n"
+            "uwcc_rs: dead-man switch restored automatic EC fan control\n"
+            "===UWCC_DRIVER_VM_DMESG_END===\n"
+            "Kernel panic - not syncing: poweroff fault\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "serial tail after"):
+            RUNNER.check_dmesg_and_serial_tail(serial)
+
+    def test_rejects_missing_manual_c6_bit2_after_stale_c6_zero_exit(self) -> None:
+        events = _baseline_events()
+        # Find the first manual 07C6=0004 entry and insert an auto-exit 07C6=0000 before 0751=0040
+        # so the subsequent manual entry via 0751=0040 must NOT inherit stale 0x04 in manual_c6.
+        c6_idx = next(i for i, e in enumerate(events) if e == _ev("W", "07C6", "0004"))
+        events.insert(c6_idx + 1, _ev("W", "07C6", "0000"))
+        with self.assertRaisesRegex(RuntimeError, "0x07C6"):
+            RUNNER.verify_causal_vm_restore(events)
+
+    def test_rejects_restore_pairs_out_of_bounds_and_causal_window_bounds(self) -> None:
+        # Remove the final 4th (rmmod) restore pair so only 3 restore pairs remain (< 4).
+        too_few = _baseline_events()
+        last_c6 = max(i for i, e in enumerate(too_few) if e == _ev("W", "07C6", "0000"))
+        del too_few[last_c6 : last_c6 + 2]
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+            RUNNER.verify_causal_vm_restore(too_few)
+
+        # Append 3 extra restore pairs so 7 restore pairs exist (> 6).
+        too_many = _baseline_events()
+        for _ in range(3):
+            too_many.extend([_ev("W", "07C6", "0000"), _ev("W", "0751", "0000")])
+        with self.assertRaisesRegex(RuntimeError, r"expected 4\.\.=6 auto-fan restore pairs"):
+            RUNNER.verify_causal_vm_restore(too_many)
+
+        base = _baseline_events()
+        rep_oob = _baseline_guest_report()
+        rep_oob["causal_windows"]["pm_suspend_resume_restore"]["end_event_idx"] = len(base)
+        with self.assertRaisesRegex(RuntimeError, "invalid causal window bounds"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_oob)
+
+        rep_ov = _baseline_guest_report()
+        rep_ov["causal_windows"]["deadman_c03_timeout"]["end_event_idx"] = 15
+        with self.assertRaisesRegex(RuntimeError, "overlapping/non-monotonic causal window"):
+            RUNNER.verify_causal_vm_restore(base, guest_report=rep_ov)
+
+    def test_resolve_qemu_explicit_missing_fails_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "explicit --qemu"):
+            RUNNER.resolve_qemu("/nonexistent/path/to/qemu-system-x86_64")
+
+    def test_qmp_watcher_rejects_non_dict_json(self) -> None:
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "qmp.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+
+                def serve() -> None:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        _ = conn.recv(4096)
+                        conn.sendall(b'null\n')
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                qmp_state: dict = {}
+                lock = threading.Lock()
+                stop_ev = threading.Event()
+                try:
+                    RUNNER.qmp_suspend_wakeup_watcher(sock_path, stop_ev, qmp_state, lock)
+                finally:
+                    t.join(timeout=2.0)
+            self.assertIn("non-object JSON", str(qmp_state.get("error")))
+
+    def test_run_driver_in_vm_rejects_non_positive_timeout(self) -> None:
+        import argparse
+
+        args = argparse.Namespace(kver="6.12.0-arch1-1", timeout=0)
+        with self.assertRaisesRegex(ValueError, "timeout must be > 0"):
+            RUNNER.run_driver_in_vm(args)
+
+
+if __name__ == "__main__":
+    unittest.main()

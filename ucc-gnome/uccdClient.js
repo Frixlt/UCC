@@ -24,10 +24,35 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-const BUS_NAME    = 'com.uniwill.uccd';
+const DEFAULT_BUS_NAME = 'com.uniwill.uccd';
 const OBJECT_PATH = '/com/uniwill/uccd';
 const IFACE_NAME  = 'com.uniwill.uccd';
+// Read-only queries must accommodate uccd's UID lookup (4 s) + Polkit (5 s) budget
+// (aligned with ucc-cli's 12 s timeout and DBUS_API.md).
+const READ_TIMEOUT_MS = 12000;
+const WRITE_TIMEOUT_MS = 35000;
 const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpeed']);
+const MAX_CONCURRENT_READS = 4;
+
+function parseEnvBool(raw) {
+    if (typeof raw !== 'string') return null;
+    const v = raw.trim().toLowerCase();
+    if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
+    if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+    return null;
+}
+
+function resolveDbusTarget() {
+    const getenv = typeof GLib?.getenv === 'function' ? name => GLib.getenv(name) : () => null;
+    const rawService = getenv('UCCD_DBUS_SERVICE');
+    const customService = typeof rawService === 'string' ? rawService.trim() : '';
+    const sessionOverride = parseEnvBool(getenv('UCCD_DBUS_SESSION'));
+    const useSession = sessionOverride !== null ? sessionOverride : customService.length > 0;
+    return {
+        busName: customService.length > 0 ? customService : DEFAULT_BUS_NAME,
+        busType: useSession ? (Gio.BusType.SESSION ?? Gio.BusType.SYSTEM) : Gio.BusType.SYSTEM,
+    };
+}
 
 /**
  * Asynchronous D-Bus wrapper; daemon delays must never block GNOME Shell.
@@ -36,6 +61,9 @@ const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpee
  */
 export class UccdClient {
     constructor() {
+        const target = resolveDbusTarget();
+        this._busName = target.busName;
+        this._busType = target.busType;
         this._bus = null;
         this._connected = false;
         this._destroyed = false;
@@ -46,6 +74,9 @@ export class UccdClient {
         this._generation = 0;
         this._pendingReads = new Map();
         this._pendingWrites = new Map();
+        this._inFlightReads = 0;
+        this._readQueue = [];
+        this._drainingReadQueue = false;
     }
 
     get connected() { return this._connected; }
@@ -65,7 +96,7 @@ export class UccdClient {
             return;
         }
         const cancellable = this._busCancellable;
-        Gio.bus_get(Gio.BusType.SYSTEM, cancellable, (_source, asyncResult) => {
+        Gio.bus_get(this._busType, cancellable, (_source, asyncResult) => {
             let bus = null;
             try {
                 bus = Gio.bus_get_finish(asyncResult);
@@ -87,12 +118,13 @@ export class UccdClient {
 
     _startWatch(cb) {
         this._watchId = Gio.bus_watch_name_on_connection(
-            this._bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
+            this._bus, this._busName, Gio.BusNameWatcherFlags.NONE,
             () => {
                 if (this._destroyed) return;
                 this._cancellable.cancel();
                 this._cancellable = new Gio.Cancellable();
                 this._generation++;
+                this._cancelQueuedReads();
                 this._connected = true;
                 cb?.(true);
             },
@@ -101,6 +133,7 @@ export class UccdClient {
                 this._connected = false;
                 this._generation++;
                 this._cancellable.cancel();
+                this._cancelQueuedReads();
                 cb?.(false);
             },
         );
@@ -108,35 +141,101 @@ export class UccdClient {
 
     // Low-level helpers
 
+    _cancelQueuedReads() {
+        const queued = this._readQueue.splice(0);
+        for (const entry of queued) {
+            entry.resolve(null);
+        }
+    }
+
+    _dispatchRequest(method, args, signature, voidResult, cancellable, generation, resolve, onComplete) {
+        const failed = voidResult ? false : null;
+        let completed = false;
+        const finish = value => {
+            if (completed) return;
+            completed = true;
+            onComplete?.();
+            resolve(value);
+        };
+
+        if (this._destroyed || !this._connected || !this._bus ||
+            generation !== this._generation || cancellable.is_cancelled()) {
+            finish(failed);
+            return;
+        }
+
+        try {
+            const params = args !== null
+                ? new GLib.Variant(`(${signature})`, args) : null;
+            const timeoutMs = voidResult ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS;
+            this._bus.call(
+                this._busName, OBJECT_PATH, IFACE_NAME, method, params, null,
+                Gio.DBusCallFlags.NO_AUTO_START, timeoutMs, cancellable,
+                (connection, asyncResult) => {
+                    try {
+                        const result = connection.call_finish(asyncResult);
+                        if (this._destroyed || !this._connected ||
+                            generation !== this._generation ||
+                            cancellable.is_cancelled()) {
+                            finish(failed);
+                            return;
+                        }
+                        const value = result && result.n_children() > 0
+                            ? result.get_child_value(0).recursiveUnpack() : null;
+                        finish(voidResult ? value !== false : value);
+                    } catch (_e) { finish(failed); }
+                },
+            );
+        } catch (_e) { finish(failed); }
+    }
+
+    _startQueuedRead(entry) {
+        this._inFlightReads++;
+        this._dispatchRequest(
+            entry.method, entry.args, entry.signature, false,
+            entry.cancellable, entry.generation, entry.resolve,
+            () => {
+                this._inFlightReads = Math.max(0, this._inFlightReads - 1);
+                this._drainReadQueue();
+            },
+        );
+    }
+
+    _drainReadQueue() {
+        if (this._drainingReadQueue) return;
+        this._drainingReadQueue = true;
+        try {
+            while (this._inFlightReads < MAX_CONCURRENT_READS && this._readQueue.length > 0) {
+                const next = this._readQueue.shift();
+                if (this._destroyed || !this._connected || !this._bus ||
+                    next.generation !== this._generation || next.cancellable.is_cancelled()) {
+                    next.resolve(null);
+                    continue;
+                }
+                this._startQueuedRead(next);
+            }
+        } finally {
+            this._drainingReadQueue = false;
+        }
+    }
+
     /** Return a promise; cancellation and daemon disappearance discard stale replies. */
     _request(method, args, signature, voidResult = false) {
         if (!this._connected || !this._bus) return Promise.resolve(voidResult ? false : null);
         const cancellable = this._cancellable;
         const generation = this._generation;
+        if (voidResult) {
+            return new Promise(resolve => {
+                this._dispatchRequest(method, args, signature, true, cancellable, generation, resolve, null);
+            });
+        }
         return new Promise(resolve => {
-            const failed = voidResult ? false : null;
-            try {
-                const params = args !== null
-                    ? new GLib.Variant(`(${signature})`, args) : null;
-                const timeoutMs = voidResult ? 35000 : 2000;
-                this._bus.call(
-                    BUS_NAME, OBJECT_PATH, IFACE_NAME, method, params, null,
-                    Gio.DBusCallFlags.NONE, timeoutMs, cancellable,
-                    (connection, asyncResult) => {
-                        try {
-                            const result = connection.call_finish(asyncResult);
-                            if (!this._connected || generation !== this._generation ||
-                                cancellable.is_cancelled()) {
-                                resolve(failed);
-                                return;
-                            }
-                            const value = result && result.n_children() > 0
-                                ? result.get_child_value(0).recursiveUnpack() : null;
-                            resolve(voidResult ? value !== false : value);
-                        } catch (_e) { resolve(failed); }
-                    },
-                );
-            } catch (_e) { resolve(failed); }
+            const entry = {method, args, signature, cancellable, generation, resolve};
+            if (this._inFlightReads < MAX_CONCURRENT_READS) {
+                this._startQueuedRead(entry);
+            } else {
+                this._readQueue.push(entry);
+            }
         });
     }
 
@@ -164,7 +263,10 @@ export class UccdClient {
                 state.next = {args, signature, resolve};
                 return;
             }
-            state?.next?.resolve(false);
+            if (state?.next) {
+                state.next.resolve(false);
+                state.next = null;
+            }
             state = {generation: this._generation, next: {args, signature, resolve}};
             this._pendingWrites.set(method, state);
             const drain = async () => {
@@ -241,11 +343,13 @@ export class UccdClient {
     async getCpuFrequency() { return await this._call('GetCpuFrequencyMHz') ?? -1; }
 
     async getGpuFrequency() {
-        const parsed = await this._readJsonObject('GetDGpuInfoValuesJSON');
-        if (!parsed) return -1;
-        for (const key of ['coreFrequency', 'coreFreq']) {
-            const v = parsed[key];
-            if (typeof v === 'number' && v >= 0) return v;
+        for (const method of ['GetDGpuInfoValuesJSON', 'GetIGpuInfoValuesJSON']) {
+            const parsed = await this._readJsonObject(method);
+            if (!parsed) continue;
+            for (const key of ['coreFrequency', 'coreFreq']) {
+                const v = parsed[key];
+                if (typeof v === 'number' && v >= 0) return v;
+            }
         }
         return -1;
     }
@@ -262,18 +366,19 @@ export class UccdClient {
         };
 
         let gpuTemp = readNum(dgpu, 'temp');
-        const gpuFreq = readNum(dgpu, 'coreFrequency', 'coreFreq') ?? -1;
+        let gpuFreq = readNum(dgpu, 'coreFrequency', 'coreFreq');
         let gpuPower = readNum(dgpu, 'powerDraw');
 
-        if (gpuTemp === null || gpuPower === null) {
+        if (gpuTemp === null || gpuFreq === null || gpuPower === null) {
             const igpu = await this._readJsonObject('GetIGpuInfoValuesJSON');
             if (gpuTemp === null) gpuTemp = readNum(igpu, 'temp');
+            if (gpuFreq === null) gpuFreq = readNum(igpu, 'coreFrequency', 'coreFreq');
             if (gpuPower === null) gpuPower = readNum(igpu, 'powerDraw');
         }
 
         return {
             gpuTemp: gpuTemp ?? -1,
-            gpuFreq,
+            gpuFreq: gpuFreq ?? -1,
             gpuPower: gpuPower ?? -1,
         };
     }
@@ -286,6 +391,32 @@ export class UccdClient {
         return await this._readJsonNum('GetDGpuInfoValuesJSON', 'powerDraw')
             ?? await this._readJsonNum('GetIGpuInfoValuesJSON', 'powerDraw')
             ?? -1;
+    }
+
+    async getFanMetrics() {
+        const [cpu, gpu1, gpu2] = await Promise.all([
+            this._call('GetFanDataCPU'),
+            this._call('GetFanDataGPU1'),
+            this._call('GetFanDataGPU2'),
+        ]);
+        const cpuTemp = this._extractFanData(cpu, 'temp') ?? -1;
+        const cpuFanRPM = this._extractFanData(cpu, 'realRpm')
+            ?? this._extractFanData(cpu, 'rpm')
+            ?? -1;
+        const cpuFanPct = this._extractFanData(cpu, 'speed') ?? -1;
+        const g1Rpm = this._extractFanData(gpu1, 'realRpm')
+            ?? this._extractFanData(gpu1, 'rpm');
+        const g2Rpm = this._extractFanData(gpu2, 'realRpm')
+            ?? this._extractFanData(gpu2, 'rpm');
+        const gpuFanRPM = (g1Rpm !== null && g2Rpm !== null)
+            ? Math.round((g1Rpm + g2Rpm) / 2)
+            : (g1Rpm ?? g2Rpm ?? -1);
+        const g1Pct = this._extractFanData(gpu1, 'speed');
+        const g2Pct = this._extractFanData(gpu2, 'speed');
+        const gpuFanPct = (g1Pct !== null && g2Pct !== null)
+            ? Math.round((g1Pct + g2Pct) / 2)
+            : (g1Pct ?? g2Pct ?? -1);
+        return { cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct };
     }
 
     async getFanSpeedRPM() {
@@ -340,7 +471,7 @@ export class UccdClient {
     async getDisplayBrightness()  { return await this._call('GetDisplayBrightness'); }
 
     async getWaterCoolerSupported()           { return await this._call('GetWaterCoolerSupported'); }
-    async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected') ?? false; }
+    async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected'); }
     async isWaterCoolerEnabled()              { return await this._call('IsWaterCoolerEnabled'); }
     async isDeviceSupported()                 { return await this._call('IsDeviceSupported'); }
     async getSystemInfoJSON()                 { return await this._call('GetSystemInfoJSON'); }
@@ -362,7 +493,6 @@ export class UccdClient {
     }
 
     async setWebcamEnabled(v) {
-        // Try both method names for compatibility
         return await this._callVoid('SetWebcam', [v], 'b');
     }
 
@@ -402,10 +532,19 @@ export class UccdClient {
         this._generation++;
         this._busCancellable.cancel();
         this._cancellable.cancel();
+        this._cancelQueuedReads();
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
         }
+        for (const state of this._pendingWrites.values()) {
+            if (state?.next) {
+                state.next.resolve(false);
+                state.next = null;
+            }
+        }
+        this._pendingWrites.clear();
+        this._pendingReads.clear();
         this._bus = null;
         this._connected = false;
     }

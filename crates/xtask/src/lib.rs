@@ -6,9 +6,14 @@
 
 pub mod arch_check;
 pub mod maintenance;
+pub mod phase3_check;
 pub mod release;
 
-use std::io;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Sha256 {
     h: [u32; 8],
@@ -154,4 +159,978 @@ pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
     }
     let total = hasher.total_len;
     Ok((total, hasher.finalize_hex()))
+}
+
+#[cfg(unix)]
+pub const fn o_nofollow_flag() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+#[cfg(unix)]
+pub const fn o_nonblock_flag() -> i32 {
+    libc::O_NONBLOCK
+}
+
+/// Generates a unique sibling temporary path in the same directory as `path`.
+pub fn unique_temp_path(path: &Path) -> PathBuf {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = OsString::from(".");
+    if let Some(file_name) = path.file_name() {
+        name.push(file_name);
+    } else {
+        name.push("ucc");
+    }
+    name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Opens an existing regular file with `O_NONBLOCK` (on Unix) so FIFOs cannot hang the caller,
+/// and verifies `metadata().is_file()`.
+pub fn open_regular_file_nonblock(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nonblock_flag());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
+/// FIFOs cannot cause TOCTOU races or hangs, and verifies `metadata().is_file()`.
+pub fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlink is forbidden: {}", path.display()),
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Maximum regular text file size (32 MiB) accepted by [`read_regular_to_string_nofollow`].
+pub const MAX_REGULAR_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Opens an existing regular file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so symlinks and
+/// FIFOs cannot cause TOCTOU races or hangs, verifies `metadata().is_file()` and a
+/// `MAX_REGULAR_TEXT_BYTES` upper bound, and reads it into a UTF-8 `String`.
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    if meta.len() > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file exceeds {} byte limit ({} bytes): {}",
+                MAX_REGULAR_TEXT_BYTES,
+                meta.len(),
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    io::Read::read_to_end(
+        &mut io::Read::take(file, MAX_REGULAR_TEXT_BYTES + 1),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > MAX_REGULAR_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "regular file grew past {} byte limit during read: {}",
+                MAX_REGULAR_TEXT_BYTES,
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Creates a unique sibling temporary file via `create_new(true)` (+ `O_NOFOLLOW` on Unix),
+/// retrying with a fresh suffix on `ErrorKind::AlreadyExists`.
+pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    #[cfg(not(unix))]
+    let _ = mode;
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp = unique_temp_path(path);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode).custom_flags(o_nofollow_flag());
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+/// Atomically writes a file via a sibling temporary file (`create_new(true)` + `O_NOFOLLOW`),
+/// preserving existing permissions (unless `mode` is explicitly provided), calling `sync_all()`
+/// and setting permissions before `fs::rename`, and removing the temporary file on error.
+pub fn atomic_write_with<F, T>(path: &Path, mode: Option<u32>, write_fn: F) -> io::Result<T>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<T>,
+{
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(unix)]
+    let effective_mode: u32 = {
+        use std::os::unix::fs::PermissionsExt;
+        match mode {
+            Some(m) => m & 0o777,
+            None => fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink())
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o644),
+        }
+    };
+    #[cfg(not(unix))]
+    let effective_mode: u32 = {
+        let _ = mode;
+        0o644
+    };
+
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    // Declare `guard` before `file` so on unwind `file` drops/closes before `guard` removes `tmp`
+    // (required on Windows to avoid ERROR_SHARING_VIOLATION).
+    let mut guard = TempFileGuard(None);
+    let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
+    guard.0 = Some(tmp.clone());
+    let result = (|| -> io::Result<T> {
+        let out = write_fn(&mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(effective_mode))?;
+        }
+        file.sync_all()?;
+        Ok(out)
+    })();
+    drop(file);
+    let out = result?;
+    fs::rename(&tmp, path)?;
+    guard.0 = None;
+    sync_parent_dir(path)?;
+    Ok(out)
+}
+
+/// Flushes the parent directory of `path` on Unix after an atomic rename so directory entries are
+/// durable across crashes. Ignores `EINVAL` (`InvalidInput`) and `EROFS` (`ReadOnlyFilesystem`)
+/// for virtual filesystems that do not support directory `fsync`.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = fs::File::open(parent)?;
+        if let Err(err) = dir.sync_all() {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Atomically writes `data` to `path` via [`atomic_write_with`].
+pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
+    atomic_write_with(path, mode, |file| file.write_all(data))
+}
+
+/// Atomically creates or replaces a symlink at `link` pointing to `target` via a unique sibling
+/// temporary symlink (retrying up to 64 times on `ErrorKind::AlreadyExists`) and `fs::rename`.
+#[cfg(unix)]
+pub fn atomic_symlink(target: impl AsRef<Path>, link: &Path) -> io::Result<()> {
+    const MAX_ATTEMPTS: usize = 64;
+    if let Some(parent) = link.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let target = target.as_ref();
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp = unique_temp_path(link);
+        match std::os::unix::fs::symlink(target, &tmp) {
+            Ok(()) => {
+                if let Err(err) = fs::rename(&tmp, link) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                sync_parent_dir(link)?;
+                return Ok(());
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+/// Parsed version metadata from `CMakeLists.txt`'s `project(... VERSION ...)` and
+/// `set(UCC_PRERELEASE ...)` declarations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmakeVersionInfo {
+    /// Version value immediately following `VERSION` inside `project(...)`.
+    pub base: String,
+    /// Byte span `(start, end)` of `base` in the source string (inner slice if quoted).
+    pub base_span: (usize, usize),
+    /// Byte index of the closing `)` of the `project(...)` call.
+    pub project_close_paren: usize,
+    /// Optional non-empty prerelease string from `set(UCC_PRERELEASE ...)`.
+    pub prerelease: Option<String>,
+    /// Optional byte span `(start, end_exclusive)` of the `set(UCC_PRERELEASE ...)` call.
+    pub prerelease_stmt_span: Option<(usize, usize)>,
+}
+
+struct CmakeToken<'a> {
+    raw: &'a str,
+    inner_span: (usize, usize),
+    is_quoted: bool,
+}
+
+struct CmakeBracket {
+    inner_start: usize,
+    inner_end: usize,
+    next_pos: usize,
+    closed: bool,
+}
+
+/// Matches a CMake bracket block (`[[...]]`, `[=[...]=]`, ...) starting at `start`.
+///
+/// Returns `None` if `bytes[start..]` does not begin with `[=*[`.
+fn scan_cmake_bracket(bytes: &[u8], start: usize) -> Option<CmakeBracket> {
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'[' {
+        return None;
+    }
+    let mut eq_count = 0usize;
+    let mut j = start + 1;
+    while j < len && bytes[j] == b'=' {
+        eq_count += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'[' {
+        return None;
+    }
+    let inner_start = j + 1;
+    let mut i = inner_start;
+    while i < len {
+        if bytes[i] == b']' {
+            let mut k = i + 1;
+            let mut matched_eq = 0usize;
+            while k < len && matched_eq < eq_count && bytes[k] == b'=' {
+                matched_eq += 1;
+                k += 1;
+            }
+            if matched_eq == eq_count && k < len && bytes[k] == b']' {
+                return Some(CmakeBracket {
+                    inner_start,
+                    inner_end: i,
+                    next_pos: k + 1,
+                    closed: true,
+                });
+            }
+        }
+        i += 1;
+    }
+    Some(CmakeBracket {
+        inner_start,
+        inner_end: len,
+        next_pos: len,
+        closed: false,
+    })
+}
+
+/// Advances `i` past a CMake line (`# ...`) or bracket (`#[[...]]`, `#[=[...]=]`) comment.
+fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    debug_assert!(i < len && bytes[i] == b'#');
+    i += 1;
+    if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+        return bracket.next_pos;
+    }
+    while i < len && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+/// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
+///
+/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), bracket arguments
+/// (`[[...]]` / `[=[...]=]`), `#` line and `#[[...]]` / `#[=[...]=]` bracket comments outside
+/// quotes, nested parentheses depth, and multi-line arguments such as `VERSION\n  1.2.0`.
+pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let mut base: Option<(String, (usize, usize))> = None;
+    let mut project_close_paren: Option<usize> = None;
+    let mut prerelease: Option<String> = None;
+    let mut prerelease_stmt_span: Option<(usize, usize)> = None;
+
+    while i < len {
+        // Skip whitespace and `# ...` comments outside commands.
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            i = skip_cmake_comment(bytes, i);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let cmd_start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let cmd_name = &content[cmd_start..i];
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'(' {
+                i += 1; // consume '('
+                let mut depth = 1usize;
+                let mut tokens: Vec<CmakeToken<'_>> = Vec::new();
+                let mut close_idx: Option<usize> = None;
+
+                while i < len && depth > 0 {
+                    let b = bytes[i];
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'#' {
+                        i = skip_cmake_comment(bytes, i);
+                        continue;
+                    }
+                    if b == b'(' {
+                        depth += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_idx = Some(i);
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' {
+                        let inner_start = i + 1;
+                        i += 1;
+                        let mut escaped = false;
+                        let mut closed = false;
+                        while i < len {
+                            let c = bytes[i];
+                            if escaped {
+                                escaped = false;
+                                i += 1;
+                            } else if c == b'\\' {
+                                escaped = true;
+                                i += 1;
+                            } else if c == b'"' {
+                                let inner_end = i;
+                                i += 1;
+                                closed = true;
+                                if depth == 1 {
+                                    tokens.push(CmakeToken {
+                                        raw: &content[inner_start..inner_end],
+                                        inner_span: (inner_start, inner_end),
+                                        is_quoted: true,
+                                    });
+                                }
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if !closed {
+                            break;
+                        }
+                        continue;
+                    }
+                    if b == b'[' {
+                        if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+                            i = bracket.next_pos;
+                            if !bracket.closed {
+                                break;
+                            }
+                            if depth == 1 {
+                                tokens.push(CmakeToken {
+                                    raw: &content[bracket.inner_start..bracket.inner_end],
+                                    inner_span: (bracket.inner_start, bracket.inner_end),
+                                    is_quoted: true,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    // Unquoted argument token.
+                    let tok_start = i;
+                    let mut escaped = false;
+                    while i < len {
+                        let c = bytes[i];
+                        if escaped {
+                            escaped = false;
+                            i += 1;
+                        } else if c == b'\\' {
+                            escaped = true;
+                            i += 1;
+                        } else if c.is_ascii_whitespace()
+                            || c == b'#'
+                            || c == b'('
+                            || c == b')'
+                            || c == b'"'
+                        {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let tok_end = i;
+                    if depth == 1 && tok_start < tok_end {
+                        tokens.push(CmakeToken {
+                            raw: &content[tok_start..tok_end],
+                            inner_span: (tok_start, tok_end),
+                            is_quoted: false,
+                        });
+                    }
+                }
+
+                let Some(close_paren) = close_idx else {
+                    continue;
+                };
+
+                if base.is_none() && cmd_name.eq_ignore_ascii_case("project") {
+                    for pair in tokens.windows(2) {
+                        if !pair[0].is_quoted && pair[0].raw == "VERSION" {
+                            let trimmed = pair[1].raw.trim();
+                            if !trimmed.is_empty() {
+                                base = Some((trimmed.to_string(), pair[1].inner_span));
+                                project_close_paren = Some(close_paren);
+                                break;
+                            }
+                        }
+                    }
+                } else if prerelease_stmt_span.is_none() && cmd_name.eq_ignore_ascii_case("set") {
+                    if let Some(first) = tokens.first() {
+                        if !first.is_quoted && first.raw == "UCC_PRERELEASE" {
+                            prerelease_stmt_span = Some((cmd_start, close_paren + 1));
+                            if let Some(val_tok) = tokens.get(1) {
+                                let val = val_tok.raw.trim();
+                                if !val.is_empty() {
+                                    prerelease = Some(val.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let (base, base_span) =
+        base.ok_or_else(|| "Missing project(ucc VERSION ...) in CMakeLists.txt".to_string())?;
+    let project_close_paren = project_close_paren
+        .ok_or_else(|| "Missing closing ')' for project(...) in CMakeLists.txt".to_string())?;
+
+    Ok(CmakeVersionInfo {
+        base,
+        base_span,
+        project_close_paren,
+        prerelease,
+        prerelease_stmt_span,
+    })
+}
+
+/// Strips an inline `# ...` TOML comment while respecting double- and single-quoted strings.
+pub fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// Verifies that `<workspace_root>/Cargo.toml` declares a workspace `rust-version >= 1.89`,
+/// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
+/// `Cargo.toml` inherits `rust-version.workspace = true` inside `[package]`.
+///
+/// Returns `((major, minor, patch), discovered_members)` on success (defaulting `patch` to `0`
+/// when omitted).
+pub type MsrvVersion = (u32, u32, u32);
+
+pub fn verify_workspace_msrv_and_members(
+    workspace_root: &std::path::Path,
+    label: &str,
+) -> Result<(MsrvVersion, Vec<String>), String> {
+    let root_cargo = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+        .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
+
+    let mut section = "";
+    let mut ver_str: Option<String> = None;
+    let mut found_members = false;
+    let mut in_members = false;
+    let mut members_closed = false;
+    let mut members_buf = String::new();
+
+    for raw_line in root_cargo.lines() {
+        let code = strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if in_members {
+            if let Some(close_idx) = code.find(']') {
+                members_buf.push_str(&code[..close_idx]);
+                in_members = false;
+                members_closed = true;
+            } else {
+                members_buf.push_str(code);
+                members_buf.push('\n');
+            }
+            continue;
+        }
+        if code.starts_with('[') {
+            section = code;
+            continue;
+        }
+        if section == "[workspace.package]" && ver_str.is_none() {
+            if let Some(rest) = code.strip_prefix("rust-version") {
+                let rest = rest.trim_start();
+                if let Some(val_part) = rest.strip_prefix('=') {
+                    let val = val_part.trim();
+                    let unquoted = if let Some(inner) =
+                        val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
+                        (!inner.is_empty() && !inner.contains('"')).then_some(inner)
+                    } else if let Some(inner) =
+                        val.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                    {
+                        (!inner.is_empty() && !inner.contains('\'')).then_some(inner)
+                    } else {
+                        None
+                    }
+                    .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
+                    ver_str = Some(unquoted.to_string());
+                }
+            }
+        } else if section == "[workspace]" && !found_members {
+            if let Some(rest) = code.strip_prefix("members") {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start();
+                    if let Some(after_bracket) = after_eq.strip_prefix('[') {
+                        found_members = true;
+                        in_members = true;
+                        if let Some(close_idx) = after_bracket.find(']') {
+                            members_buf.push_str(&after_bracket[..close_idx]);
+                            in_members = false;
+                            members_closed = true;
+                        } else {
+                            members_buf.push_str(after_bracket);
+                            members_buf.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ver_str = ver_str.ok_or_else(|| {
+        format!("{label} Cargo.toml [workspace.package] must declare rust-version")
+    })?;
+    let parts: Vec<&str> = ver_str.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(format!(
+            "{label} workspace rust-version ({ver_str}) is not a valid MSRV (expected MAJOR.MINOR[.PATCH])"
+        ));
+    }
+    let major: u32 = parts[0].parse().map_err(|_| {
+        format!("{label} workspace rust-version ({ver_str}) has invalid major version")
+    })?;
+    let minor: u32 = parts[1].parse().map_err(|_| {
+        format!("{label} workspace rust-version ({ver_str}) has invalid minor version")
+    })?;
+    let patch: u32 = match parts.get(2) {
+        Some(p) => p.parse().map_err(|_| {
+            format!("{label} workspace rust-version ({ver_str}) has invalid patch version")
+        })?,
+        None => 0,
+    };
+    if (major, minor, patch) < (1, 89, 0) {
+        return Err(format!(
+            "{label} workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
+        ));
+    }
+
+    if !found_members {
+        return Err(format!(
+            "{label} Cargo.toml must define [workspace] members = [...]"
+        ));
+    }
+    if !members_closed {
+        return Err(format!(
+            "{label} closing bracket for workspace members missing"
+        ));
+    }
+    let mut members = Vec::new();
+    for item in members_buf.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed =
+            if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
+            } else if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                (!inner.is_empty() && !inner.contains('\'')).then(|| inner.to_string())
+            } else {
+                None
+            };
+        match parsed {
+            Some(member) => members.push(member),
+            None => {
+                return Err(format!(
+                    "{label} unrecognized workspace member entry in members = [...]: {trimmed}"
+                ));
+            }
+        }
+    }
+    if members.is_empty() {
+        return Err(format!(
+            "{label} workspace members = [...] must list workspace crates"
+        ));
+    }
+
+    for unquoted in &members {
+        let manifest = workspace_root.join(unquoted).join("Cargo.toml");
+        let content = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
+        let mut in_package = false;
+        let mut inherits_msrv = false;
+        for raw_line in content.lines() {
+            let code = strip_toml_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            if code.starts_with('[') {
+                in_package = code == "[package]";
+                continue;
+            }
+            if in_package {
+                if let Some((key, val)) = code.split_once('=') {
+                    if key.trim() == "rust-version.workspace" && val.trim() == "true" {
+                        inherits_msrv = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !inherits_msrv {
+            return Err(format!(
+                "{} must inherit rust-version.workspace = true in [package]",
+                manifest.display()
+            ));
+        }
+    }
+
+    Ok(((major, minor, patch), members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_workspace_msrv_tracks_sections_comments_and_single_line_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "# rust-version = \"1.50\"\n",
+                "[package]\n",
+                "rust-version = \"1.70\"\n",
+                "[workspace]\n",
+                "# members = [\"crates/ignored\"]\n",
+                "members = [\"crates/a\", \"crates/b\"] # inline\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\" # msrv\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nrust-version.workspace=true # inherited without spaces\n",
+        )
+        .unwrap();
+
+        let (msrv, members) = verify_workspace_msrv_and_members(root, "test").unwrap();
+        assert_eq!(msrv, (1, 91, 0));
+        assert_eq!(members, vec!["crates/a", "crates/b"]);
+    }
+
+    #[test]
+    fn verify_workspace_msrv_accepts_single_quotes_and_rejects_malformed_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/a\", 'crates/b',]\n",
+                "[workspace.package]\n",
+                "rust-version = '1.91.2'\n",
+            ),
+        )
+        .unwrap();
+        let (msrv, members) = verify_workspace_msrv_and_members(root, "single-quote").unwrap();
+        assert_eq!(msrv, (1, 91, 2));
+        assert_eq!(members, vec!["crates/a", "crates/b"]);
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/a\", crates/b]\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\"\n",
+            ),
+        )
+        .unwrap();
+        let err = verify_workspace_msrv_and_members(root, "malformed").unwrap_err();
+        assert!(
+            err.contains("unrecognized workspace member entry") && err.contains("crates/b"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_workspace_msrv_rejects_invalid_msrv_and_wrong_section_inheritance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+
+        for bad_ver in ["abc", "1", "1.91.bad", "1.91.0.1"] {
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nrust-version = \"{bad_ver}\"\n"
+                ),
+            )
+            .unwrap();
+            assert!(
+                verify_workspace_msrv_and_members(root, "bad-msrv").is_err(),
+                "expected error for invalid MSRV '{bad_ver}'"
+            );
+        }
+
+        // Valid MSRV, but member places rust-version.workspace = true under [package.metadata].
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nrust-version = \"1.91\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            concat!(
+                "[package]\nname = \"a\"\n",
+                "[package.metadata]\nrust-version.workspace = true\n",
+            ),
+        )
+        .unwrap();
+        let err = verify_workspace_msrv_and_members(root, "wrong-section").unwrap_err();
+        assert!(
+            err.contains("rust-version.workspace = true"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn scan_cmake_version_handles_quoted_parens_escapes_multiline_and_unquoted_prerelease() {
+        let cmake = concat!(
+            "# project(fake VERSION 9.9.9)\n",
+            "project(ucc\n",
+            "  DESCRIPTION \"Uniwill Control Center (UCC) \\\"quoted\\\"\"\n",
+            "  VERSION # comment with )\n",
+            "    1.2.0\n",
+            "  LANGUAGES CXX\n",
+            ")\n",
+            "set(UCC_PRERELEASE rc-1)\n",
+        );
+        let info = scan_cmake_version(cmake).unwrap();
+        assert_eq!(info.base, "1.2.0");
+        assert_eq!(&cmake[info.base_span.0..info.base_span.1], "1.2.0");
+        assert_eq!(info.prerelease.as_deref(), Some("rc-1"));
+        assert!(info.prerelease_stmt_span.is_some());
+
+        let nested = concat!(
+            "project(ucc\n",
+            "  DESCRIPTION (nested (parens))\n",
+            "  VERSION \"2.3.4\"\n",
+            ")\n",
+            "set( UCC_PRERELEASE \"beta.2\" )\n",
+        );
+        let nested_info = scan_cmake_version(nested).unwrap();
+        assert_eq!(nested_info.base, "2.3.4");
+        assert_eq!(
+            &nested[nested_info.base_span.0..nested_info.base_span.1],
+            "2.3.4"
+        );
+        assert_eq!(nested_info.prerelease.as_deref(), Some("beta.2"));
+    }
+
+    #[test]
+    fn scan_cmake_version_skips_multiline_bracket_comments() {
+        let cmake = concat!(
+            "#[[\n",
+            "project(fake VERSION 0.0.0)\n",
+            "set(UCC_PRERELEASE fake-1)\n",
+            "]]\n",
+            "#[==[\n",
+            "  still commented ]] and ]=]\n",
+            "  project(fake2 VERSION 9.9.9)\n",
+            "]==]\n",
+            "project(ucc\n",
+            "  #[=[ VERSION 8.8.8\n",
+            "     nested ) inside bracket comment\n",
+            "  ]=]\n",
+            "  VERSION 3.4.5\n",
+            ")\n",
+            "set(UCC_PRERELEASE \"rc.2\")\n",
+        );
+        let info = scan_cmake_version(cmake).unwrap();
+        assert_eq!(info.base, "3.4.5");
+        assert_eq!(&cmake[info.base_span.0..info.base_span.1], "3.4.5");
+        assert_eq!(info.prerelease.as_deref(), Some("rc.2"));
+    }
+
+    #[test]
+    fn scan_cmake_version_handles_bracket_arguments() {
+        let cmake = concat!(
+            "project(ucc\n",
+            "  DESCRIPTION [[Uniwill Control Center ) VERSION 9.9.9]]\n",
+            "  HOMEPAGE_URL [=[https://example.invalid/]] ) \"unclosed]=]\n",
+            "  VERSION [[1.2.3]]\n",
+            ")\n",
+            "set(UCC_PRERELEASE [=[rc.4]=])\n",
+        );
+        let info = scan_cmake_version(cmake).unwrap();
+        assert_eq!(info.base, "1.2.3");
+        assert_eq!(&cmake[info.base_span.0..info.base_span.1], "1.2.3");
+        assert_eq!(info.prerelease.as_deref(), Some("rc.4"));
+        assert!(info.prerelease_stmt_span.is_some());
+    }
 }

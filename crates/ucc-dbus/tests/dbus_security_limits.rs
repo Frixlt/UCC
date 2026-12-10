@@ -84,21 +84,27 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while backend.max_in_flight.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
-    {
+    while backend.max_in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
     backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
+    let mut completed_ok = 0usize;
     for h in handles {
-        let _ = h.await;
+        if h.await.expect("RPC task must not panic").is_ok() {
+            completed_ok += 1;
+        }
     }
 
     assert!(
-        (1..=16).contains(&peak),
-        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (1..=16)"
+        completed_ok >= 4,
+        "expected at least 4 RPCs to complete without D-Bus error, got {completed_ok}"
+    );
+    assert_eq!(
+        peak, 4,
+        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; Display lane concurrency must be exactly 4"
     );
 }
 
@@ -246,7 +252,7 @@ async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
         .unwrap();
     register_uccd_service(
         &server,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(DenyAllAuthorizer),
     )
     .await
@@ -297,9 +303,13 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), tracker.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server,
+        Arc::new(DefaultUccdBackend::new()),
+        tracker.clone(),
+    )
+    .await
+    .unwrap();
 
     let client_conn = zbus::Connection::session().await.unwrap();
     let proxy = UccdProxy::builder(&client_conn)
@@ -364,25 +374,64 @@ fn t_sec_08_dbus_policy_conf_allows_legacy_alias_and_restricts_method_call() {
     let conf_path = manifest.join("../../uccd/com.uniwill.uccd.conf");
     let content = std::fs::read_to_string(&conf_path).expect("read com.uniwill.uccd.conf");
 
+    let default_start = content
+        .find("<policy context=\"default\">")
+        .expect("com.uniwill.uccd.conf must define `<policy context=\"default\">`");
+    let default_after = &content[default_start..];
+    let default_end = default_after
+        .find("</policy>")
+        .expect("unterminated `<policy context=\"default\">` block");
+    let default_section = &default_after[..default_end];
+
+    let mut allow_tags = Vec::new();
+    let mut rest = default_section;
+    while let Some(start) = rest.find("<allow") {
+        let after = &rest[start..];
+        let end = after.find("/>").expect("unterminated <allow tag");
+        let normalized: String = after[..end + 2]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        allow_tags.push(normalized);
+        rest = &after[end + 2..];
+    }
+
     assert!(
-        content.contains("send_interface=\"de.uniwill.uccd\"")
-            || content.contains("send_destination=\"de.uniwill.uccd\""),
+        allow_tags.iter().any(|tag| {
+            tag.contains("send_interface=\"de.uniwill.uccd\"")
+                || tag.contains("send_destination=\"de.uniwill.uccd\"")
+        }),
         "com.uniwill.uccd.conf must allow legacy de.uniwill.uccd interface per DIFF-09"
     );
     assert!(
-        content.contains("send_type=\"method_call\""),
+        allow_tags
+            .iter()
+            .any(|tag| tag.contains("send_type=\"method_call\"")),
         "client <allow send_destination=... rules must restrict send_type=\"method_call\""
     );
+
+    let receive_com_tags: Vec<&String> = allow_tags
+        .iter()
+        .filter(|tag| tag.contains("receive_sender=\"com.uniwill.uccd\""))
+        .collect();
     assert!(
-        !content.contains("<policy context=\"default\">\n                <allow receive_sender=\"com.uniwill.uccd\""),
-        "default policy should not blindly broadcast signals via unrestricted receive_sender"
+        !receive_com_tags.is_empty(),
+        "default policy must include explicit signal receive rules for com.uniwill.uccd"
     );
+    for tag in receive_com_tags {
+        assert!(
+            tag.contains("receive_type=\"signal\"")
+                && tag.contains("receive_interface=\"")
+                && !tag.contains("receive_interface=\"\""),
+            "default policy receive_sender=\"com.uniwill.uccd\" rule must specify receive_type=\"signal\" and an explicit receive_interface; got: {tag}"
+        );
+    }
 }
 
 // Re-export check helper to keep UccdInterface directly constructible
 #[allow(dead_code)]
 fn _ensure_interface_type_constructible() -> UccdInterface<DefaultUccdBackend> {
-    UccdInterface::new(DefaultUccdBackend)
+    UccdInterface::new(DefaultUccdBackend::new())
 }
 
 struct ReadEnabledBackend;
@@ -693,7 +742,7 @@ async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() 
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), auth.clone())
+    register_uccd_service(&server, Arc::new(DefaultUccdBackend::new()), auth.clone())
         .await
         .unwrap();
 
@@ -868,4 +917,60 @@ async fn offload_lane_isolation_across_independent_lanes() {
     for handle in charging_handles {
         let _ = handle.await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_monitor_history_horizon_out_of_range_rejected_before_auth() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let auth = Arc::new(TrackingAuthorizer::new(true));
+
+    let server_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name("com.uniwill.uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(
+        &server_conn,
+        Arc::new(DefaultUccdBackend::new()),
+        auth.clone(),
+    )
+    .await
+    .unwrap();
+
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = UccdProxy::builder(&client_conn)
+        .destination("com.uniwill.uccd")
+        .unwrap()
+        .path(DBUS_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    for invalid_seconds in [-10, 0, 86_401, i32::MAX] {
+        let err = proxy
+            .set_monitor_history_horizon(invalid_seconds)
+            .await
+            .expect_err("out-of-range SetMonitorHistoryHorizon must fail");
+        assert!(
+            matches!(
+                &err,
+                zbus::Error::MethodError(name, _, _)
+                    if name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+            ),
+            "expected InvalidArgs for seconds={invalid_seconds}, got: {err:?}"
+        );
+    }
+
+    assert!(
+        auth.recorded_actions().is_empty(),
+        "out-of-range SetMonitorHistoryHorizon must not invoke authorizer, got: {:?}",
+        auth.recorded_actions()
+    );
 }

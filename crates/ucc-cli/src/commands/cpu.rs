@@ -2,7 +2,9 @@
 //! CPU command implementation.
 
 use crate::cli::CpuAction;
-use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient};
+use crate::client::{
+    emit_rpc_error, is_access_denied, is_transport_error, pick_primary_rpc_error, CliClient,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -56,19 +58,66 @@ pub async fn run_cpu(
 ) -> Result<(), i32> {
     match action {
         None | Some(CpuAction::Status) => {
-            let (cores_res, cpu, govs_res, epps_res, limits_res) = tokio::join!(
+            let (cores_res, (cpu, cpu_errs), govs_res, epps_res, limits_res) = tokio::join!(
                 client.read_rpc(client.proxy().get_cpu_core_count()),
-                client.get_cpu_metrics(),
+                client.try_get_cpu_metrics(),
                 client.read_rpc(client.proxy().get_available_governors()),
                 client.read_rpc(client.proxy().get_available_epps()),
                 client.read_rpc(client.proxy().get_cpu_frequency_limits_json()),
             );
-            if let (Err(e_cores), Err(e_govs), Err(e_epps), Err(e_limits)) =
-                (&cores_res, &govs_res, &epps_res, &limits_res)
+
+            let mut rpc_errs: Vec<zbus::Error> = cpu_errs;
+            let cores = match cores_res {
+                Ok(c) => (c > 0).then_some(c),
+                Err(e) => {
+                    rpc_errs.push(e);
+                    None
+                }
+            };
+            let govs_raw = match govs_res {
+                Ok(raw) => Some(raw),
+                Err(e) => {
+                    rpc_errs.push(e);
+                    None
+                }
+            };
+            let epps_raw = match epps_res {
+                Ok(raw) => Some(raw),
+                Err(e) => {
+                    rpc_errs.push(e);
+                    None
+                }
+            };
+            let limits_raw = match limits_res {
+                Ok(raw) => Some(raw),
+                Err(e) => {
+                    rpc_errs.push(e);
+                    None
+                }
+            };
+
+            let fatal_errs: Vec<&zbus::Error> = rpc_errs
+                .iter()
+                .filter(|e| is_access_denied(e) || is_transport_error(e))
+                .collect();
+            if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve CPU status",
+                    json_mode,
+                ));
+            }
+            if cores.is_none()
+                && govs_raw.is_none()
+                && epps_raw.is_none()
+                && limits_raw.is_none()
+                && cpu.temperature.is_none()
+                && cpu.frequency.is_none()
+                && cpu.power.is_none()
+                && !rpc_errs.is_empty()
             {
-                if cpu.temperature.is_none() && cpu.frequency.is_none() && cpu.power.is_none() {
-                    let primary = pick_primary_rpc_error(&[e_cores, e_govs, e_epps, e_limits])
-                        .unwrap_or(e_cores);
+                let err_refs: Vec<&zbus::Error> = rpc_errs.iter().collect();
+                if let Some(primary) = pick_primary_rpc_error(&err_refs) {
                     return Err(emit_rpc_error(
                         primary,
                         "Could not retrieve CPU status",
@@ -76,18 +125,18 @@ pub async fn run_cpu(
                     ));
                 }
             }
-            let cores = cores_res.ok().filter(|&c| c > 0);
-            let govs_val = match govs_res {
-                Ok(raw) => parse_daemon_json_array(&raw, "CPU governors", json_mode)?,
-                Err(_) => Value::Array(Vec::new()),
+
+            let govs_val = match govs_raw {
+                Some(raw) => parse_daemon_json_array(&raw, "CPU governors", json_mode)?,
+                None => Value::Array(Vec::new()),
             };
-            let epps_val = match epps_res {
-                Ok(raw) => parse_daemon_json_array(&raw, "CPU EPPs", json_mode)?,
-                Err(_) => Value::Array(Vec::new()),
+            let epps_val = match epps_raw {
+                Some(raw) => parse_daemon_json_array(&raw, "CPU EPPs", json_mode)?,
+                None => Value::Array(Vec::new()),
             };
-            let limits_val = match limits_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "CPU frequency limits", json_mode)?,
-                Err(_) => Value::Object(serde_json::Map::new()),
+            let limits_val = match limits_raw {
+                Some(raw) => parse_daemon_json_mode(&raw, "CPU frequency limits", json_mode)?,
+                None => Value::Object(serde_json::Map::new()),
             };
 
             let min_mhz = limits_val

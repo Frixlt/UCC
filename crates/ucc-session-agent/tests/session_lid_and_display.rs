@@ -57,17 +57,31 @@ fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     assert_eq!(close_cmds[0].0, "hyprctl");
     assert_eq!(close_cmds[0].1, vec!["dispatch", "dpms", "off", "DSI-1"]);
 
-    // Verify `internal_monitors_from_config` in `notifications.rs` does not synthesize fake "eDP-1".
-    let notif_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/notifications.rs");
-    let notif_src = std::fs::read_to_string(&notif_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", notif_path.display()));
-    let fn_start = notif_src
-        .find("pub fn internal_monitors_from_config")
-        .expect("internal_monitors_from_config must exist in notifications.rs");
-    let fn_body = &notif_src[fn_start..notif_src.len().min(fn_start + 900)];
+    // Behaviorally verify `internal_monitors_from_config` never synthesizes fake "eDP-1".
     assert!(
-        !fn_body.contains("monitors.push(\"eDP-1\".to_string())"),
-        "R12: internal_monitors_from_config must not fabricate fake \"eDP-1\" when config is None or has no internal panels"
+        ucc_session_agent::notifications::internal_monitors_from_config(None).is_empty(),
+        "R12: internal_monitors_from_config(None) must return empty vec without fabricating eDP-1"
+    );
+    let external_cfg = serde_json::json!({
+        "outputs": [
+            { "name": "HDMI-A-1", "connected": true, "enabled": true },
+            { "name": "DP-1", "connected": true, "enabled": true }
+        ]
+    });
+    assert!(
+        ucc_session_agent::notifications::internal_monitors_from_config(Some(&external_cfg))
+            .is_empty(),
+        "R12: external-only config must return empty vec"
+    );
+    let dsi_cfg = serde_json::json!({
+        "outputs": [
+            { "name": "HDMI-A-1", "connected": true, "enabled": true },
+            { "name": "DSI-1", "connected": true, "enabled": true }
+        ]
+    });
+    assert_eq!(
+        ucc_session_agent::notifications::internal_monitors_from_config(Some(&dsi_cfg)),
+        vec!["DSI-1".to_string()]
     );
 }
 

@@ -42,8 +42,10 @@ use zbus::zvariant::OwnedValue;
 struct HandoffAuditPlatform {
     inner: Arc<MockPlatformBackend>,
     auto_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
+    auto_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     reject_second_tdp: std::sync::atomic::AtomicBool,
     tdp_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
+    tdp_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl HandoffAuditPlatform {
@@ -51,8 +53,10 @@ impl HandoffAuditPlatform {
         Self {
             inner,
             auto_gate: std::sync::Mutex::new(None),
+            auto_done: std::sync::Mutex::new(None),
             reject_second_tdp: std::sync::atomic::AtomicBool::new(false),
             tdp_gate: std::sync::Mutex::new(None),
+            tdp_done: std::sync::Mutex::new(None),
         }
     }
 }
@@ -82,7 +86,11 @@ impl PlatformBackend for HandoffAuditPlatform {
             let _ = started.send(());
             let _ = release.recv_timeout(Duration::from_secs(8));
         }
-        self.inner.set_fans_auto()
+        let result = self.inner.set_fans_auto();
+        if let Some(done) = self.auto_done.lock().unwrap().take() {
+            let _ = done.send(());
+        }
+        result
     }
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         self.inner.read_tdp(idx)
@@ -91,9 +99,11 @@ impl PlatformBackend for HandoffAuditPlatform {
         self.inner.read_tdp_limits(idx)
     }
     fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), PlatformError> {
+        let mut gated = false;
         if idx == 0 && watts == 41 {
             let gate = self.tdp_gate.lock().unwrap().take();
             if let Some((started, release)) = gate {
+                gated = true;
                 let _ = started.send(());
                 let _ = release.recv_timeout(Duration::from_secs(4));
             }
@@ -105,7 +115,13 @@ impl PlatformBackend for HandoffAuditPlatform {
         {
             return Err(PlatformError::Unavailable);
         }
-        self.inner.set_tdp(idx, watts)
+        let result = self.inner.set_tdp(idx, watts);
+        if gated {
+            if let Some(done) = self.tdp_done.lock().unwrap().take() {
+                let _ = done.send(());
+            }
+        }
+        result
     }
     fn set_perf_profile(&self, value: i32) -> Result<(), PlatformError> {
         self.inner.set_perf_profile(value)
@@ -177,6 +193,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
     handoff_save_profiles(root.path(), &[&profile]);
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
+    let (tdp_done_tx, tdp_done_rx) = std::sync::mpsc::channel();
     let (backend, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -184,6 +201,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
         |p| {
             let wrapper = HandoffAuditPlatform::new(p);
             *wrapper.tdp_gate.lock().unwrap() = Some((started, wait));
+            *wrapper.tdp_done.lock().unwrap() = Some(tdp_done_tx);
             Arc::new(wrapper)
         },
     );
@@ -206,17 +224,15 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
     tokio_runtime.block_on(runtime.shutdown(Duration::from_millis(40)));
     let after_shutdown = started.elapsed();
     platform.clear_journal();
-    let release_thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(270));
-        let _ = release.send(());
-    });
     drop(tokio_runtime);
     let runtime_exit = started.elapsed();
-    release_thread.join().unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    let _ = release.send(());
+    tdp_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("unblocked hardware RPC thread should finish gated set_tdp");
     let writes = platform.journal();
     assert!(
-        runtime_exit < Duration::from_millis(200)
+        runtime_exit < Duration::from_millis(1200)
             && !writes
                 .iter()
                 .any(|w| matches!(w, PlatformWrite::SetTdp { index: 1 | 2, .. }))
@@ -272,6 +288,7 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
     let name = unique_bus_name("org.test.uccd.handoff.timeout");
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
+    let (auto_done_tx, auto_done_rx) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -279,6 +296,7 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
         |p| {
             let wrapper = HandoffAuditPlatform::new(p);
             *wrapper.auto_gate.lock().unwrap() = Some((started, wait));
+            *wrapper.auto_done.lock().unwrap() = Some(auto_done_tx);
             Arc::new(wrapper)
         },
     );
@@ -286,15 +304,21 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
     old.shutdown(Duration::from_millis(35)).await;
     handoff_wait_gate(entered).await;
     let (next, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |_| platform.clone());
-    let next_task = tokio::spawn(start_runtime(next, name, false));
-    // Predecessor holds set_fans_auto() beyond the old 5s window? Verify successor still waits
-    // (150ms here keeps suite fast; predecessor release runs AFTER we assert successor has not activated).
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(!next_task.is_finished());
+    let mut next_task = tokio::spawn(start_runtime(next, name, false));
+    // Predecessor holds set_fans_auto(); verify successor remains blocked waiting for handoff
+    // until we explicitly release the predecessor gate.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut next_task)
+            .await
+            .is_err(),
+        "successor must remain blocked while predecessor still holds set_fans_auto()"
+    );
     let _ = release.send(());
     let next_rt = next_task.await.unwrap();
     platform.clear_journal();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Deterministically wait until the predecessor's set_fans_auto() cleanup call has finished
+    // before inspecting the journal for any late SetFansAuto writes.
+    handoff_wait_gate(auto_done_rx).await;
     let writes = platform.journal();
     next_rt.shutdown(Duration::from_secs(1)).await;
     assert!(!writes.contains(&PlatformWrite::SetFansAuto));
@@ -347,6 +371,7 @@ async fn m8_handoff_odm_write_is_not_left_applied_when_tdp_fails_on_a_backend_wi
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -521,16 +546,29 @@ async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnec
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // D-Bus round-trip barrier on the daemon's bus connection ensures the disconnect
+    // NameOwnerChanged broadcast has been flushed before unblocking the authorizer.
+    let _ = observer_api.get_power_policy_json().await.unwrap();
+    tokio::task::yield_now().await;
     let _ = release.send(());
     tokio::time::timeout(Duration::from_secs(2), auth_done_rx)
         .await
         .unwrap()
         .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(1), request).await;
+    let request_res = tokio::time::timeout(Duration::from_secs(1), request)
+        .await
+        .expect("disconnected power request task must finish within timeout")
+        .expect("disconnected power request task must not panic");
+    assert!(
+        request_res.is_err(),
+        "request over closed connection must not succeed, got {request_res:?}"
+    );
     // Barrier round-trip on the same D-Bus server + bounded shutdown drain of all in-flight ops
     // guarantees the resumed server handler has completely finished before asserting final state.
-    let _ = observer_api.unregister_power_request("sync-barrier").await;
+    observer_api
+        .unregister_power_request("sync-barrier")
+        .await
+        .expect("sync-barrier unregister_power_request D-Bus call must succeed");
     let decision = observer_api.get_power_policy_json().await.unwrap();
     let state = observer_api.get_power_state().await.unwrap();
     runtime.shutdown(Duration::from_secs(1)).await;

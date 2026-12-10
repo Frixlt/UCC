@@ -67,6 +67,7 @@ void PumpCurveEditorWidget::setPoints(const QVector<Point>& pts) {
 void PumpCurveEditorWidget::resetInteraction() {
     m_draggedIndex = -1;
     m_dragStartTemps.clear();
+    m_dragSortedSelected.clear();
     m_rubberBandActive = false;
     m_rubberBandRect = QRect();
     m_selectionBeforeBand.clear();
@@ -124,17 +125,30 @@ QRectF PumpCurveEditorWidget::pointRect(const Point& pt) const {
     return QRectF(c.x() - 8.0, c.y() - 8.0, 16.0, 16.0);
 }
 
-void PumpCurveEditorWidget::enforceOrdering() {
+void PumpCurveEditorWidget::enforceOrdering(int modifiedIndex) {
     // Ensure temperatures are in ascending order with minimum 1 degC gap
+    if (modifiedIndex >= 0 && modifiedIndex < m_points.size()) {
+        m_points[modifiedIndex].temp = std::clamp(m_points[modifiedIndex].temp, 20.0, 100.0);
+        for (int i = modifiedIndex - 1; i >= 0; --i) {
+            if (m_points[i].temp >= m_points[i + 1].temp) {
+                m_points[i].temp = std::max(m_points[i + 1].temp - 1.0, 20.0);
+            }
+        }
+        for (int i = modifiedIndex + 1; i < m_points.size(); ++i) {
+            if (m_points[i].temp <= m_points[i - 1].temp) {
+                m_points[i].temp = std::min(m_points[i - 1].temp + 1.0, 100.0);
+            }
+        }
+    }
     for (int i = 1; i < m_points.size(); ++i) {
-        if (m_points[i].temp <= m_points[i-1].temp) {
-            m_points[i].temp = std::min(m_points[i-1].temp + 1.0, 100.0);
+        if (m_points[i].temp <= m_points[i - 1].temp) {
+            m_points[i].temp = std::min(m_points[i - 1].temp + 1.0, 100.0);
         }
     }
     // Backward pass to fix overflows
     for (int i = m_points.size() - 2; i >= 0; --i) {
-        if (m_points[i].temp >= m_points[i+1].temp) {
-            m_points[i].temp = std::max(m_points[i+1].temp - 1.0, 20.0);
+        if (m_points[i].temp >= m_points[i + 1].temp) {
+            m_points[i].temp = std::max(m_points[i + 1].temp - 1.0, 20.0);
         }
     }
 }
@@ -450,6 +464,8 @@ void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
         m_dragStartTemps.resize(m_points.size());
         for (int i = 0; i < m_points.size(); ++i)
             m_dragStartTemps[i] = m_points[i].temp;
+        m_dragSortedSelected = m_selectedIndices.values();
+        std::ranges::sort(m_dragSortedSelected);
         update();
         return;
     }
@@ -507,7 +523,19 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
         m_points[idx].temp = static_cast<double>(qRound(std::clamp(newTemp, 20.0, 100.0)));
     }
 
-    enforceOrdering();
+    // Enforce ordering from every selected point in the drag direction so all
+    // selected points take priority over unselected neighbours.
+    if (m_dragSortedSelected.isEmpty()) {
+        enforceOrdering(m_draggedIndex);
+    } else if (deltaTemp < 0.0) {
+        for (auto it = m_dragSortedSelected.crbegin(); it != m_dragSortedSelected.crend(); ++it) {
+            enforceOrdering(*it);
+        }
+    } else {
+        for (int idx : m_dragSortedSelected) {
+            enforceOrdering(idx);
+        }
+    }
 
     bool changed = false;
     for (int i = 0; i < m_points.size(); ++i) {

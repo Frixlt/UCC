@@ -51,6 +51,7 @@ void FanCurveEditorWidget::setPoints(const QVector<Point>& pts) {
 void FanCurveEditorWidget::resetInteraction() {
     m_draggedIndex = -1;
     m_dragStartDuties.clear();
+    m_dragSortedSelected.clear();
     m_rubberBandActive = false;
     m_rubberBandRect = QRect();
     m_selectionBeforeBand.clear();
@@ -361,6 +362,9 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
     // Draw points
     const double radius = std::clamp((width() - 100.0) / std::max(1LL, static_cast<long long>(m_points.size()) - 1) * 0.35, 3.0, 7.0);
     const int pointCount = static_cast<int>(poly.size());
+    const QPen selectedPen(selectedBorder, 2);
+    const QPen normalPen(curveColor, 2);
+    const QPen disabledPen(disabledBorder, 2);
     for (int i = 0; i < pointCount; ++i) {
         const QPointF &c = poly[i];
         const QRectF r(c.x() - radius, c.y() - radius, radius * 2.0, radius * 2.0);
@@ -368,14 +372,14 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
             bool selected = m_selectedIndices.contains(i);
             if (selected) {
                 p.setBrush(selectedFill);
-                p.setPen(QPen(selectedBorder, 2));
+                p.setPen(selectedPen);
             } else {
                 p.setBrush(brightText);
-                p.setPen(QPen(curveColor, 2));
+                p.setPen(normalPen);
             }
         } else {
             p.setBrush(disabledFill);
-            p.setPen(QPen(disabledBorder, 2));
+            p.setPen(disabledPen);
         }
         p.drawEllipse(r);
     }
@@ -392,17 +396,19 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
         // Draw fading recent EWMA trajectory trail
         if (m_crosshairTrail.size() >= 2) {
             const int n = static_cast<int>(m_crosshairTrail.size());
+            auto clampPt = [&plotRect](QPointF pt) {
+                pt.setX(std::clamp(pt.x(), static_cast<double>(plotRect.left()), static_cast<double>(plotRect.right())));
+                pt.setY(std::clamp(pt.y(), static_cast<double>(plotRect.top()), static_cast<double>(plotRect.bottom())));
+                return pt;
+            };
+            QPointF p0 = clampPt(toWidget(m_crosshairTrail[0]));
             for (int i = 1; i < n; ++i) {
-                QPointF p0 = toWidget(m_crosshairTrail[i - 1]);
-                QPointF p1 = toWidget(m_crosshairTrail[i]);
-                p0.setX(std::clamp(p0.x(), static_cast<double>(plotRect.left()), static_cast<double>(plotRect.right())));
-                p0.setY(std::clamp(p0.y(), static_cast<double>(plotRect.top()), static_cast<double>(plotRect.bottom())));
-                p1.setX(std::clamp(p1.x(), static_cast<double>(plotRect.left()), static_cast<double>(plotRect.right())));
-                p1.setY(std::clamp(p1.y(), static_cast<double>(plotRect.top()), static_cast<double>(plotRect.bottom())));
+                const QPointF p1 = clampPt(toWidget(m_crosshairTrail[i]));
                 QColor segColor = accentColor;
                 segColor.setAlpha(static_cast<int>(35 + (145 * i) / std::max(1, n - 1)));
                 p.setPen(QPen(segColor, 2.0, Qt::SolidLine, Qt::RoundCap));
                 p.drawLine(p0, p1);
+                p0 = p1;
             }
         }
 
@@ -527,6 +533,8 @@ void FanCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
         m_dragStartDuties.resize(m_points.size());
         for (int i = 0; i < m_points.size(); ++i)
             m_dragStartDuties[i] = m_points[i].duty;
+        m_dragSortedSelected = m_selectedIndices.values();
+        std::ranges::sort(m_dragSortedSelected);
         update();
         return;
     }
@@ -572,10 +580,9 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
     double deltaY = position.y() - m_dragStartY;
     double deltaDuty = -(deltaY / plotH) * 100.0;
 
-    QVector<double> previousDuties;
-    previousDuties.reserve(m_points.size());
-    for (const Point& pt : m_points)
-        previousDuties.append(pt.duty);
+    m_prevDutiesScratch.resize(m_points.size());
+    for (int i = 0; i < m_points.size(); ++i)
+        m_prevDutiesScratch[i] = m_points[i].duty;
 
     // Rebuild every preview from the press snapshot. Otherwise monotonicity
     // edits to neighbouring points accumulate and cannot be undone by dragging back.
@@ -591,15 +598,13 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
 
     // Enforce monotonicity from each selected point
     // Process from lowest to highest index
-    QList<int> sorted = m_selectedIndices.values();
-    std::ranges::sort(sorted);
-    for (int idx : sorted) {
+    for (int idx : m_dragSortedSelected) {
         enforceMonotonicity(idx);
     }
 
     bool changed = false;
     for (int i = 0; i < m_points.size(); ++i) {
-        if (m_points[i].duty != previousDuties[i]) {
+        if (m_points[i].duty != m_prevDutiesScratch[i]) {
             changed = true;
             break;
         }

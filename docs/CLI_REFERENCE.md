@@ -47,7 +47,7 @@ ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
   - операции записи: `WRITE_RPC_TIMEOUT = 45 с` (`with_write_rpc_timeout`, с запасом на интерактивную авторизацию Polkit);
   - ограничение параллельных чтений одного клиента: `MAX_CONCURRENT_READ_RPCS = 6` (строго ниже лимита демона `MAX_PER_SENDER_READ_AUTH = 8`).
   - при превышении таймаута RPC возвращается ошибка `RPC call deadline exceeded` (код выхода `1`).
-- Команды `completions`, `man` и `version` выполняются локально и не требуют запущенного `uccd`.
+- Команды `completions`, `man`, `version`, `export` и `import` выполняются локально и не требуют запущенного `uccd`.
 
 ---
 
@@ -108,7 +108,7 @@ ucc-cli monitor -n 5 --json
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetDefaultProfilesJSON`, `GetCustomProfilesJSON`, `GetProfilesJSON`, `GetActiveProfileJSON` | Список всех профилей с тегами привязок `[AC, BAT, ...]` и активным профилем. |
 | `get` | `show`, `active` | `[ID]` | `GetActiveProfileJSON` / списки профилей | Детали активного профиля (если `ID` опущен) или профиля с указанным `ID`. |
-| `set` | `activate` | `<ID>` | `SetActiveProfile` | Активация профиля по `ID`. |
+| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` (+ `GetActiveProfileJSON` для `--for`) | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) удерживает профиль на клиенте и автоматически возвращает предыдущий профиль через `SetActiveProfile`. |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
 | `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
@@ -121,6 +121,7 @@ ucc-cli monitor -n 5 --json
 ucc-cli profile list --json
 ucc-cli prof get
 ucc-cli profile set __balanced__
+ucc-cli profile set __performance__ --for 15m
 ucc-cli profile delete custom-gaming
 ```
 
@@ -168,7 +169,7 @@ ucc-cli fan revert
 | `disable` | `off` | — | `EnableWaterCooler(false)` | Отключение СЖО. |
 | `fan` | — | `<PERCENT>` (`0..=100`) | `SetWaterCoolerFanSpeed` | Скорость вентилятора СЖО в %. |
 | `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и любые прочие значения отклоняются локально с кодом `1`. |
-| `led` | — | `<R> <G> <B> <MODE>` (`0..=255`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=255`; `0`=static, `1`=breathing и др.). |
+| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=10`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=10`; `0`=static, `1`=breathing и др.). |
 | `led-off` | `led_off` | — | `TurnOffWaterCoolerLED` | Выключение LED СЖО. |
 
 ```bash
@@ -374,7 +375,18 @@ ucc-cli hotkey set mode_button cycle_profiles
 ucc-cli hotkeys set fn_f4 emit_key_f13
 ```
 
-### 2.19. `completions`, `man`, `version`
+### 2.19. `run`, `export`, `import`, `reset`
+
+Команды запуска приложений с временным профилем, переноса конфигурации между Linux и Windows 11 и безопасного сброса:
+
+| Подкоманда | Аргументы и флаги | Описание |
+|---|---|---|
+| `run` | `[-p/--profile <PROFILE_ID>] -- <COMMAND...>` | Запускает дочернюю команду (например, Steam `%command%`) с опциональным временным профилем на время её выполнения. |
+| `export` | `[-o/--output <PATH>] [--platform auto\|linux\|windows] [--config <PATH>] [--schema <1.2\|1.0>]` | Экспортирует конфигурацию UCC в переносимый JSON-пакет Linux/Windows 11 (в `stdout`, если `--output` не задан). |
+| `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0`). |
+| `reset` | `--safe` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (флаг `--safe` обязателен для подтверждения). |
+
+### 2.20. `completions`, `man`, `version`
 
 Локальные подкоманды (не требуют запущенного `uccd` и подключения к D-Bus):
 
@@ -404,7 +416,7 @@ uccd [OPTIONS]
 | `--debug` | Запуск с подробным логированием (`debug,zbus=info`). |
 | `--stop` | Остановка работающего экземпляра по PID-файлу (`SIGTERM`, ожидание 5 с, затем `SIGKILL`). |
 
-- **PID-файл**: `/run/uccd.pid` (при отсутствии прав записи в `/run` — `$XDG_RUNTIME_DIR/uccd.pid`, иначе `/run/user/<euid>/uccd.pid`). Проверяются отсутствие symlink (`O_NOFOLLOW`), владелец и `/proc/<pid>/comm == "uccd"`.
+- **PID-файл**: `/run/ucc/uccd.pid` (fallback при отсутствии прав записи: `/run/uccd.pid`, `$XDG_RUNTIME_DIR/uccd.pid`, `/run/user/<euid>/uccd.pid`). Проверяются отсутствие symlink (`O_NOFOLLOW`), владелец и `/proc/<pid>/comm == "uccd"`.
 - **Переменные окружения**:
   - `RUST_LOG` — фильтр `tracing_subscriber` (по умолчанию `info`; перекрывается флагом `--debug`).
   - `UCC_ALLOW_SESSION_BUS=1` — разрешает fallback на сессионную шину D-Bus при запуске не от `root`.
@@ -426,7 +438,7 @@ ucc-sleep prepare|resume
 
 ### 3.3. `ucc-hardware` (`crates/uccd/src/bin/ucc-hardware.rs`)
 
-Привилегированный инструмент прямой диагностики `/dev/tuxedo_io` и аварийного восстановления автоматического управления вентиляторами (используется в `ExecStopPost` systemd-юнита).
+Привилегированный инструмент прямой диагностики аппаратного бэкенда (`select_platform_backend`: `UCC_PLATFORM_BACKEND` → `settings.platformBackend` → `auto`: `/dev/uwcc` → `/dev/tuxedo_io`) и аварийного восстановления автоматического управления вентиляторами (используется в `ExecStopPost` systemd-юнита).
 
 ```text
 ucc-hardware --audit | --fan-auto
@@ -435,9 +447,9 @@ ucc-hardware --audit | --fan-auto
 | Флаг | Действие |
 |---|---|
 | `--audit` | Считывает температуру и EC duty cycle для всех вентиляторов (`fan=<i> EC-duty=<val> temp=<val>`). |
-| `--fan-auto` | Возвращает управление вентиляторами прошивке (`set_fans_auto()`), выводит `Firmware fan control restore: OK|FAILED`. |
+| `--fan-auto` | Отключает `PWUP` и `0x0741 BIT(0)` (`set_mode_enable(false)`), возвращает управление вентиляторами прошивке (`set_fans_auto()`), выводит `Firmware fan control restore: OK|FAILED` (пропускается при `UCC_READ_ONLY_PREVIEW`). |
 
-Коды возврата: `0` — успех, `1` — аппаратная ошибка чтения/записи, `2` — неверные аргументы, `4` — устройство `/dev/tuxedo_io` недоступно.
+Коды возврата: `0` — успех, `1` — аппаратная ошибка чтения/записи, `2` — неверные аргументы, `4` — поддерживаемый аппаратный бэкенд (`/dev/uwcc` или `/dev/tuxedo_io`) недоступен.
 
 ### 3.4. `ucc-import-check` (`crates/uccd/src/bin/ucc-import-check.rs`)
 
@@ -447,7 +459,7 @@ ucc-hardware --audit | --fan-auto
 ucc-import-check <SETTINGS_JSON> <CAPABILITIES_JSON>
 ```
 
-Проверяет размер входных файлов (лимит `16 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны точек кривых `customFanProfiles` (`temp` `0..=150`, `speed` `0..=100`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
+Проверяет размер входных файлов (лимит `16 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) точек кривых `customFanProfiles` (`temp` `-20..=150`, `speed` `0..=100` для вентиляторов и `0..=3` для `tablePump`/`pump`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
 
 - Успешный вывод (`exit 0`): `{"ok":true,"profiles":3,"keyboardZones":<N>,"devices":<M>}`.
 - Коды возврата: `0` — валидно, `1` — импорт отклонён (причина в `stderr`), `2` — неверное число аргументов.
@@ -479,7 +491,7 @@ ucc-session-agent [-h|--help] [-V|--version]
 ```
 
 - **Блокировка единственного экземпляра**: `flock` на `$XDG_RUNTIME_DIR/ucc-session-agent.lock` (fallback `/tmp/ucc-session-agent-<euid>/ucc-session-agent.lock` в приватном каталоге с `O_NOFOLLOW | O_NONBLOCK` и правами `0600`).
-- **Переменные окружения**: `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_LID_BUS_SESSION` (переключает подписку `login1`/`UPower` на сессионную шину для тестов).
+- **Переменные окружения**: `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_DBUS_TIMEOUT_MS`, `UCC_DBUS_WRITE_TIMEOUT_MS`, `UCC_HEALTH_POLL_MS`, `UCC_LID_BUS_SESSION` (переключает подписку `login1`/`UPower` на сессионную шину для тестов).
 - **Коды возврата**: `0` — нормальное завершение (сигнал остановки, `--help`/`--version`, уже запущенный экземпляр или режим read-only preview), `1` — ошибка захвата lock-файла единственного экземпляра. При отказе подключения к D-Bus `uccd` (или сессионной/системной шины) агент **не** завершается с ошибкой: он логирует предупреждение и остаётся работать, автоматически переподключаясь с экспоненциальным backoff.
 
 ---

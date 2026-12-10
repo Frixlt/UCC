@@ -6,7 +6,10 @@ use super::LiveUccdBackend;
 use super::{ChargingFieldInFlightGuard, ChargingFieldSeq};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use ucc_core::UccProfile;
+use ucc_core::{
+    UccProfile, CHARGE_END_THRESHOLD_MAX, CHARGE_END_THRESHOLD_MIN, CHARGE_START_THRESHOLD_MAX,
+    CHARGE_START_THRESHOLD_MIN,
+};
 
 #[derive(Debug, Clone, Copy)]
 enum InFlightChargingBaselineKind {
@@ -212,7 +215,7 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        };
+        } || self.cooler_suspending.load(Ordering::SeqCst);
         if aborted {
             return false;
         }
@@ -260,7 +263,7 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        };
+        } || self.cooler_suspending.load(Ordering::SeqCst);
         if aborted {
             return false;
         }
@@ -284,7 +287,10 @@ impl LiveUccdBackend {
     ) -> bool {
         let superseded =
             || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || superseded()
+        {
             return false;
         }
         let committed = self.lock_mutex(&self.charging_commit_state).clone();
@@ -362,7 +368,10 @@ impl LiveUccdBackend {
                 }
             } else if rb.profile_path.is_none() {
                 if let Some(prev) = prev_prof {
-                    if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                    {
                         ok = false;
                     } else {
                         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -394,14 +403,28 @@ impl LiveUccdBackend {
     pub(super) fn apply_charging_settings_checked(
         &self,
         profile: &UccProfile,
+        start_epoch: Option<u64>,
+        tx_id: Option<u64>,
+        skip: ChargingSkipMask,
+    ) -> Result<ChargingRollback, Box<ChargingRollback>> {
+        self.apply_charging_settings_for_reconcile(profile, start_epoch, tx_id, skip, false)
+    }
+
+    pub(super) fn apply_charging_settings_for_reconcile(
+        &self,
+        profile: &UccProfile,
         _start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
+        allow_during_shutdown_rollback: bool,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         let tx_baseline_key = tx_id.map(|id| id | (1u64 << 63));
         let mut rb = ChargingRollback::default();
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(rb);
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return Err(Box::new(rb));
         }
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
             let s = self.read_rw(&self.settings);
@@ -528,12 +551,21 @@ impl LiveUccdBackend {
                 let start_path = bat.join("charge_control_start_threshold");
                 let end_path = bat.join("charge_control_end_threshold");
                 let ct_path = bat.join("charge_type");
-                let has_start = self.sysfs.exists(&start_path);
-                let has_end = self.sysfs.exists(&end_path);
-                let has_ct = self.sysfs.exists(&ct_path);
+                let has_start = start.is_some() && self.sysfs.exists(&start_path);
+                let has_end = (start.is_some() || end.is_some()) && self.sysfs.exists(&end_path);
+                let has_ct = target_ct.is_some() && self.sysfs.exists(&ct_path);
 
                 if (explicit_end && !has_end) || (explicit_start && !has_start) {
                     return Err(Box::new(rb));
+                }
+                if !has_start {
+                    rb.start_op_seq = None;
+                }
+                if !has_end {
+                    rb.end_op_seq = None;
+                }
+                if !has_ct {
+                    rb.type_op_seq = None;
                 }
 
                 rb.bat_dir = Some(bat.clone());
@@ -600,7 +632,11 @@ impl LiveUccdBackend {
                                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             }
                             rb.wrote_end = true;
-                            if !self.write_charging_u8_checked(&end_path, e, false) {
+                            if !self.write_charging_u8_checked(
+                                &end_path,
+                                e,
+                                allow_during_shutdown_rollback,
+                            ) {
                                 return Err(());
                             }
                         }
@@ -609,7 +645,9 @@ impl LiveUccdBackend {
                 };
                 let write_start_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
                     if let Some(s) = start {
-                        if has_start
+                        if has_start && end.is_some_and(|e| s >= e) {
+                            rb.start_op_seq = None;
+                        } else if has_start
                             && end.is_none_or(|e| s < e)
                             && (has_inflight_start || prev_start_u8 != Some(s))
                         {
@@ -628,7 +666,11 @@ impl LiveUccdBackend {
                                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             }
                             rb.wrote_start = true;
-                            if !self.write_charging_u8_checked(&start_path, s, false) {
+                            if !self.write_charging_u8_checked(
+                                &start_path,
+                                s,
+                                allow_during_shutdown_rollback,
+                            ) {
                                 return Err(());
                             }
                         }
@@ -661,11 +703,21 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_type = true;
-                        if !self.write_charging_token_checked(&ct_path, &ct, false) {
+                        if !self.write_charging_token_checked(
+                            &ct_path,
+                            &ct,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }
                 }
+            } else if explicit_start || explicit_end {
+                return Err(Box::new(rb));
+            } else {
+                rb.start_op_seq = None;
+                rb.end_op_seq = None;
+                rb.type_op_seq = None;
             }
         }
 
@@ -701,13 +753,26 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_profile = true;
-                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                        if !self.write_charging_token_checked(
+                            &cur_path,
+                            desc,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }
                 } else if explicit_prof {
                     return Err(Box::new(rb));
+                } else {
+                    rb.profile_op_seq = None;
                 }
+            } else if self.cooler_suspending.load(Ordering::SeqCst) {
+                return Err(Box::new(rb));
+            } else if self.is_ec_poisoned() {
+                if explicit_prof {
+                    return Err(Box::new(rb));
+                }
+                rb.profile_op_seq = None;
             } else {
                 let avail = self.platform.charging_profiles_available();
                 if !avail.is_empty() {
@@ -720,7 +785,13 @@ impl LiveUccdBackend {
                             return Err(Box::new(rb));
                         }
                         if has_inflight_prof || live_prof.as_deref() != Some(desc) {
-                            if self.write_aborted_by_shutdown() {
+                            if (if allow_during_shutdown_rollback {
+                                self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            } else {
+                                self.write_aborted_by_shutdown()
+                            }) || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.is_ec_poisoned()
+                            {
                                 return Err(Box::new(rb));
                             }
                             if let (Some(key), Some(base)) =
@@ -749,9 +820,13 @@ impl LiveUccdBackend {
                         }
                     } else if explicit_prof {
                         return Err(Box::new(rb));
+                    } else {
+                        rb.profile_op_seq = None;
                     }
                 } else if explicit_prof {
                     return Err(Box::new(rb));
+                } else {
+                    rb.profile_op_seq = None;
                 }
             }
         }
@@ -787,15 +862,23 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_priority = true;
-                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                        if !self.write_charging_token_checked(
+                            &cur_path,
+                            desc,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }
                 } else if explicit_prio {
                     return Err(Box::new(rb));
+                } else {
+                    rb.priority_op_seq = None;
                 }
             } else if explicit_prio {
                 return Err(Box::new(rb));
+            } else {
+                rb.priority_op_seq = None;
             }
         }
 
@@ -878,6 +961,9 @@ impl LiveUccdBackend {
                 .map(|(_, v)| v.clone())
         };
         for _ in 0..4 {
+            if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                return (lookup_inflight(), None);
+            }
             let seq_before = self.charging_write_seq.load(Ordering::SeqCst);
             let inflight_before = lookup_inflight();
             let live = self.platform.read_charging_profile().ok();
@@ -888,6 +974,9 @@ impl LiveUccdBackend {
             if self.charging_write_seq.load(Ordering::SeqCst) == seq_before {
                 return (None, live);
             }
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            return (lookup_inflight(), None);
         }
         (
             lookup_inflight(),
@@ -904,6 +993,9 @@ impl LiveUccdBackend {
     ) -> bool {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return true;
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
         }
         let tx_key = tx_id | (1u64 << 63);
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
@@ -974,14 +1066,19 @@ impl LiveUccdBackend {
             )
         };
         let mut ok = true;
-        if let Some(bat) = self.discover_battery_dir() {
+        if let Some(bat) =
+            (unmanaged_start.is_some() || unmanaged_end.is_some() || unmanaged_type.is_some())
+                .then(|| self.discover_battery_dir())
+                .flatten()
+        {
             let start_path = bat.join("charge_control_start_threshold");
             let end_path = bat.join("charge_control_end_threshold");
-            let cur_end = self
-                .sysfs
-                .read(&end_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<u8>().ok());
+            let cur_end = unmanaged_start.and_then(|_| {
+                self.sysfs
+                    .read(&end_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+            });
             let restore_end_first =
                 matches!((unmanaged_start, cur_end), (Some(ps), Some(ce)) if ps >= ce);
             let restore_end = |ok: &mut bool| {
@@ -1021,10 +1118,13 @@ impl LiveUccdBackend {
                 if !self.write_charging_token_checked(&cur_path, &prof, false) {
                     ok = false;
                 }
+            } else if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+            {
+                ok = false;
             } else if !self.platform.charging_profiles_available().is_empty() {
-                if self.write_aborted_by_shutdown() {
-                    ok = false;
-                } else {
+                {
                     self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                     let res = self.platform.set_charging_profile(&prof).is_ok()
                         && self.platform.read_charging_profile().ok().as_deref()
@@ -1187,7 +1287,9 @@ impl LiveUccdBackend {
     ) {
         let field_seq = self.charging_u8_seq(is_start);
         for _ in 0..3 {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 return;
             }
             let observed_seq = field_seq.seq.load(Ordering::SeqCst);
@@ -1226,7 +1328,9 @@ impl LiveUccdBackend {
     ) {
         let field_seq = self.charging_token_seq(kind);
         for _ in 0..3 {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 return;
             }
             let observed_seq = field_seq.seq.load(Ordering::SeqCst);
@@ -1330,7 +1434,12 @@ impl LiveUccdBackend {
         target: u8,
         prev_hw: u8,
     ) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let field_seq = self.charging_u8_seq(is_start);
@@ -1338,6 +1447,21 @@ impl LiveUccdBackend {
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_baseline_guard, prev_hw) =
             self.register_in_flight_charging_u8_baseline(is_start, my_seq, prev_hw);
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+            }
+            return false;
+        }
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
         let restore_target = || -> u8 {
             let st = self.lock_mutex(&self.charging_commit_state);
@@ -1349,15 +1473,16 @@ impl LiveUccdBackend {
             .unwrap_or(prev_hw)
         };
         let write_ok = self.write_charging_u8_checked(path, target, false);
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if !write_ok {
-            if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_u8_checked(path, restore_target(), true);
-                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+            if !self.cooler_suspending.load(Ordering::SeqCst) {
+                if field_seq.seq.load(Ordering::SeqCst) == my_seq {
+                    let _ = self.write_charging_u8_checked(path, restore_target(), true);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                        self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                    }
+                } else {
                     self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                 }
-            } else {
-                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
             return false;
         }
@@ -1408,17 +1533,20 @@ impl LiveUccdBackend {
             )
             .is_none()
         {
-            if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_u8_checked(path, restore_target(), true);
-                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+            if !self.cooler_suspending.load(Ordering::SeqCst) {
+                if field_seq.seq.load(Ordering::SeqCst) == my_seq {
+                    let _ = self.write_charging_u8_checked(path, restore_target(), true);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                        self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                    }
+                } else {
                     self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                 }
-            } else {
-                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
             return false;
         }
-        if self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
+        if !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
         {
             let _ = self.write_charging_u8_checked(path, target, true);
@@ -1426,7 +1554,7 @@ impl LiveUccdBackend {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn commit_direct_charging_token(
@@ -1436,7 +1564,12 @@ impl LiveUccdBackend {
         target: &str,
         prev_hw: &str,
     ) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let field_seq = self.charging_token_seq(kind);
@@ -1445,6 +1578,21 @@ impl LiveUccdBackend {
         let (_baseline_guard, prev_hw_owned) =
             self.register_in_flight_charging_token_baseline(kind, my_seq, prev_hw);
         let prev_hw = prev_hw_owned.as_str();
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+            }
+            return false;
+        }
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
         let restore_target = || -> String {
             let st = self.lock_mutex(&self.charging_commit_state);
@@ -1456,15 +1604,16 @@ impl LiveUccdBackend {
             .unwrap_or_else(|| prev_hw.to_string())
         };
         let write_ok = self.write_charging_token_checked(path, target, false);
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if !write_ok {
-            if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_token_checked(path, &restore_target(), true);
-                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+            if !self.cooler_suspending.load(Ordering::SeqCst) {
+                if field_seq.seq.load(Ordering::SeqCst) == my_seq {
+                    let _ = self.write_charging_token_checked(path, &restore_target(), true);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                        self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                    }
+                } else {
                     self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                 }
-            } else {
-                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
             return false;
         }
@@ -1516,17 +1665,20 @@ impl LiveUccdBackend {
             )
             .is_none()
         {
-            if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_token_checked(path, &restore_target(), true);
-                if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+            if !self.cooler_suspending.load(Ordering::SeqCst) {
+                if field_seq.seq.load(Ordering::SeqCst) == my_seq {
+                    let _ = self.write_charging_token_checked(path, &restore_target(), true);
+                    if field_seq.seq.load(Ordering::SeqCst) != my_seq {
+                        self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                    }
+                } else {
                     self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                 }
-            } else {
-                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
             return false;
         }
-        if self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
+        if !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
         {
             let _ = self.write_charging_token_checked(path, target, true);
@@ -1534,19 +1686,34 @@ impl LiveUccdBackend {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
-    /// Best-effort charging wrapper used by shutdown restore (`ISSUE-08`, `ISSUE-24`).
+    /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
-        let _ =
-            self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default());
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.facade.is_profile_journal_blocked()
+        {
+            return;
+        }
+        match self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default())
+        {
+            Ok(rb) => self.record_committed_charging_for_profile(profile, Some(&rb)),
+            Err(rb) => {
+                let _ = self.restore_charging_rollback(&rb, None);
+            }
+        }
     }
 
     fn reconcile_platform_charging_profile(&self, fallback: &str) {
         let field_seq = &self.charging_op_seq.charging_profile;
         for _ in 0..4 {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+            {
                 return;
             }
             let seq = field_seq.seq.load(Ordering::SeqCst);
@@ -1572,7 +1739,10 @@ impl LiveUccdBackend {
     fn restore_platform_charging_or_reconcile(&self, my_seq: u64, prev_hw: &str) {
         let field_seq = &self.charging_op_seq.charging_profile;
         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+            {
                 let restore = self
                     .lock_mutex(&self.charging_commit_state)
                     .charging_profile
@@ -1591,7 +1761,13 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn commit_platform_charging_profile(&self, desc: &str, prev_hw: &str) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let field_seq = &self.charging_op_seq.charging_profile;
@@ -1603,11 +1779,27 @@ impl LiveUccdBackend {
             prev_hw,
         );
         let prev_hw = prev_hw_owned.as_str();
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_platform_charging_profile(prev_hw);
+            }
+            return false;
+        }
         let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let write_ok = self.platform.set_charging_profile(desc).is_ok()
             && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let expected_post_write_seq = pre_write_seq.wrapping_add(2);
         if !write_ok || field_seq.seq.load(Ordering::SeqCst) != my_seq {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
@@ -1638,6 +1830,8 @@ impl LiveUccdBackend {
         if self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
         {
             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
             let _ = self.platform.set_charging_profile(desc);
@@ -1646,7 +1840,7 @@ impl LiveUccdBackend {
                 self.reconcile_platform_charging_profile(prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {
@@ -1670,7 +1864,8 @@ impl LiveUccdBackend {
                 return serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
             }
         }
-        let vals: Vec<i32> = (0..=99).collect();
+        let vals: Vec<u8> =
+            (ucc_core::CHARGE_START_THRESHOLD_MIN..=ucc_core::CHARGE_START_THRESHOLD_MAX).collect();
         serde_json::to_string(&vals).unwrap_or_else(|_| "[]".to_string())
     }
 
@@ -1692,7 +1887,485 @@ impl LiveUccdBackend {
                 return serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
             }
         }
-        let vals: Vec<i32> = (1..=100).collect();
+        let vals: Vec<u8> =
+            (ucc_core::CHARGE_END_THRESHOLD_MIN..=ucc_core::CHARGE_END_THRESHOLD_MAX).collect();
         serde_json::to_string(&vals).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+impl LiveUccdBackend {
+    /// Applies and persists a `(start_percent, end_percent)` charge threshold pair under one
+    /// coordinated transaction (`#63`).
+    ///
+    /// Uses a hardware-safe write order (`end` first when raising `end`, `start` first otherwise),
+    /// verifies readback of both sysfs nodes, persists both fields in one atomic settings commit,
+    /// and rolls back BOTH hardware values if either write, readback, or persistence fails.
+    pub(super) fn set_charge_thresholds_pair(
+        &self,
+        start: u8,
+        end: u8,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        use ucc_contracts::{ActionError, ActionErrorCode};
+
+        if ucc_config::is_read_only_preview() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ReadOnlyPreview,
+                "daemon is running in read-only preview mode",
+            ));
+        }
+        if self.is_vendor_unsupported() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "charge threshold control is unavailable on unsupported hardware",
+            ));
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon is shutting down or hardware operations are fenced",
+            ));
+        };
+        if !(CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX).contains(&start)
+            || !(CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX).contains(&end)
+            || start >= end
+        {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!(
+                    "invalid charge threshold pair start={start} ({CHARGE_START_THRESHOLD_MIN}..={CHARGE_START_THRESHOLD_MAX}), end={end} ({CHARGE_END_THRESHOLD_MIN}..={CHARGE_END_THRESHOLD_MAX}), start < end required"
+                ),
+            ));
+        }
+        let sysfs_paths = self.discover_battery_dir().and_then(|bat| {
+            let start_path = bat.join("charge_control_start_threshold");
+            let end_path = bat.join("charge_control_end_threshold");
+            (self.sysfs.exists(&start_path) && self.sysfs.exists(&end_path))
+                .then_some((start_path, end_path))
+        });
+        if sysfs_paths.is_none() && !self.platform.is_available() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "charge threshold sysfs controls and platform EC backend are unavailable",
+            ));
+        }
+
+        // #63 / W-R3 P1-1: Enter both charging field in-flight guards and advance monotonic
+        // per-field sequence counters so concurrent single-field setters and profile rollbacks
+        // cannot interleave or overwrite the committed pair.
+        let start_seq_ctl = self.charging_u8_seq(true);
+        let end_seq_ctl = self.charging_u8_seq(false);
+
+        let mut degraded_rollback: Option<&'static str> = None;
+        let mut clean_rollback: Option<&'static str> = None;
+        let (result, my_start_seq, my_end_seq) = {
+            let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
+            let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || (sysfs_paths.is_none() && self.is_ec_poisoned())
+                || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
+            {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "charge threshold update aborted by shutdown, EC poison, lifecycle, or journal block",
+                ));
+            }
+            let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = if let Some((start_path, end_path)) = sysfs_paths {
+                let (inflight_start, live_start) =
+                    self.snapshot_charging_u8_baseline(&start_path, true, Some(my_start_seq));
+                let (inflight_end, live_end) =
+                    self.snapshot_charging_u8_baseline(&end_path, false, Some(my_end_seq));
+                let live_end_u8 = live_end
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                let prev_start = inflight_start
+                    .or(live_start)
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                let prev_end = inflight_end
+                    .or(live_end)
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                match (prev_start, prev_end) {
+                    (Some(prev_start), Some(prev_end)) => {
+                        let (_start_baseline_guard, prev_start) = self
+                            .register_in_flight_charging_u8_baseline(
+                                true,
+                                my_start_seq,
+                                prev_start,
+                            );
+                        let (_end_baseline_guard, prev_end) = self
+                            .register_in_flight_charging_u8_baseline(false, my_end_seq, prev_end);
+                        let raise_end_first = end > live_end_u8.unwrap_or(prev_end);
+                        let first_ok = if raise_end_first {
+                            self.write_charging_u8_checked(&end_path, end, false)
+                        } else {
+                            self.write_charging_u8_checked(&start_path, start, false)
+                        };
+                        if !first_ok {
+                            // W-R3 P2-2 / W3-R3 P2-1: Only mark degraded if hardware is not already at prev_start/prev_end,
+                            // and restore via paired helper so live start/end ordering cannot trigger EINVAL.
+                            let unchanged = self
+                                .sysfs
+                                .read(&start_path)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u8>().ok())
+                                == Some(prev_start)
+                                && self
+                                    .sysfs
+                                    .read(&end_path)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                    == Some(prev_end);
+                            let restored = unchanged
+                                || self.restore_charge_pair_hardware(
+                                    &start_path,
+                                    &end_path,
+                                    prev_start,
+                                    prev_end,
+                                    !raise_end_first,
+                                );
+                            if restored {
+                                clean_rollback = Some("first charge threshold write failed");
+                            } else {
+                                degraded_rollback = Some("first charge threshold write failed");
+                            }
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "first charge threshold write failed",
+                            ))
+                        } else {
+                            let second_ok = if raise_end_first {
+                                self.write_charging_u8_checked(&start_path, start, false)
+                            } else {
+                                self.write_charging_u8_checked(&end_path, end, false)
+                            };
+                            if !second_ok {
+                                let restored = self.restore_charge_pair_hardware(
+                                    &start_path,
+                                    &end_path,
+                                    prev_start,
+                                    prev_end,
+                                    !raise_end_first,
+                                );
+                                if restored {
+                                    clean_rollback = Some("second charge threshold write failed");
+                                } else {
+                                    degraded_rollback =
+                                        Some("second charge threshold write failed");
+                                }
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "second charge threshold write failed",
+                                ))
+                            } else {
+                                let persisted = self
+                                    .update_settings_with_commit(
+                                        |s| {
+                                            s.charge_start_threshold = Some(start);
+                                            s.charge_end_threshold = Some(end);
+                                            Some(())
+                                        },
+                                        || {
+                                            let mut committed =
+                                                self.lock_mutex(&self.charging_commit_state);
+                                            committed.start_threshold = Some(start);
+                                            committed.end_threshold = Some(end);
+                                            committed.start_seq =
+                                                committed.start_seq.max(my_start_seq);
+                                            committed.end_seq = committed.end_seq.max(my_end_seq);
+                                        },
+                                    )
+                                    .is_some();
+                                if !persisted {
+                                    let restored = self.restore_charge_pair_hardware(
+                                        &start_path,
+                                        &end_path,
+                                        prev_start,
+                                        prev_end,
+                                        !raise_end_first,
+                                    );
+                                    if restored {
+                                        clean_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    } else {
+                                        degraded_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    }
+                                    Err(ActionError::retryable(
+                                        ActionErrorCode::HardwareUnavailable,
+                                        "failed to persist charge threshold pair",
+                                    ))
+                                } else if self.facade.is_profile_journal_blocked() {
+                                    Err(ActionError::retryable(
+                                        ActionErrorCode::HardwareUnavailable,
+                                        "charge threshold settings durability uncertain",
+                                    ))
+                                } else {
+                                    Ok(serde_json::json!({
+                                        "start_percent": start,
+                                        "end_percent": end,
+                                    }))
+                                }
+                            }
+                        }
+                    }
+                    _ => Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "cannot read current charge threshold baselines",
+                    )),
+                }
+            } else {
+                // HA09-4: EC fallback when battery sysfs threshold nodes are absent
+                // but the platform EC backend is available.
+                let prev_ec = match self.platform.read_charge_thresholds() {
+                    Ok(pair) => Some(pair),
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => None,
+                    Err(_) => {
+                        return Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "cannot read current EC charge threshold baselines",
+                        ));
+                    }
+                };
+                let _ec_baseline_guards = prev_ec.map(|(ps, pe)| {
+                    (
+                        self.register_in_flight_charging_u8_baseline(true, my_start_seq, ps),
+                        self.register_in_flight_charging_u8_baseline(false, my_end_seq, pe),
+                    )
+                });
+                let eff_prev_ec = _ec_baseline_guards
+                    .as_ref()
+                    .map(|((_, ps), (_, pe))| (*ps, *pe));
+                match self.platform.set_charge_thresholds(start, end) {
+                    Err(ucc_hardware::PlatformError::Unsupported(msg)) => Err(
+                        ActionError::non_retryable(ActionErrorCode::CapabilityUnavailable, msg),
+                    ),
+                    Err(ucc_hardware::PlatformError::InvalidArgument(msg)) => Err(
+                        ActionError::non_retryable(ActionErrorCode::ValidationError, msg),
+                    ),
+                    Err(err) => {
+                        if let Some((prev_start, prev_end)) = eff_prev_ec {
+                            let unchanged = self.platform.read_charge_thresholds().ok()
+                                == Some((prev_start, prev_end));
+                            let restored = unchanged
+                                || self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                            if restored {
+                                clean_rollback = Some("EC charge threshold write failed");
+                            } else {
+                                degraded_rollback = Some("EC charge threshold write failed");
+                            }
+                        } else {
+                            degraded_rollback = Some("EC charge threshold write failed");
+                        }
+                        Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            format!("EC charge threshold write failed: {err}"),
+                        ))
+                    }
+                    Ok(()) => {
+                        let readback_ok = match self.platform.read_charge_thresholds() {
+                            Ok((obs_start, obs_end)) => obs_start == start && obs_end == end,
+                            Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                            Err(_) => false,
+                        };
+                        if !readback_ok {
+                            if let Some((prev_start, prev_end)) = eff_prev_ec {
+                                let restored =
+                                    self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                if restored {
+                                    clean_rollback = Some("EC charge threshold readback mismatch");
+                                } else {
+                                    degraded_rollback =
+                                        Some("EC charge threshold readback mismatch");
+                                }
+                            } else {
+                                degraded_rollback = Some("EC charge threshold readback mismatch");
+                            }
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "EC charge threshold readback verification failed",
+                            ))
+                        } else {
+                            let persisted = self
+                                .update_settings_with_commit(
+                                    |s| {
+                                        s.charge_start_threshold = Some(start);
+                                        s.charge_end_threshold = Some(end);
+                                        Some(())
+                                    },
+                                    || {
+                                        let mut committed =
+                                            self.lock_mutex(&self.charging_commit_state);
+                                        committed.start_threshold = Some(start);
+                                        committed.end_threshold = Some(end);
+                                        committed.start_seq = committed.start_seq.max(my_start_seq);
+                                        committed.end_seq = committed.end_seq.max(my_end_seq);
+                                    },
+                                )
+                                .is_some();
+                            if !persisted {
+                                if let Some((prev_start, prev_end)) = eff_prev_ec {
+                                    let restored =
+                                        self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                    if restored {
+                                        clean_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    } else {
+                                        degraded_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    }
+                                } else {
+                                    degraded_rollback =
+                                        Some("failed to persist charge threshold pair");
+                                }
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "failed to persist charge threshold pair",
+                                ))
+                            } else if self.facade.is_profile_journal_blocked() {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "charge threshold settings durability uncertain",
+                                ))
+                            } else {
+                                Ok(serde_json::json!({
+                                    "start_percent": start,
+                                    "end_percent": end,
+                                }))
+                            }
+                        }
+                    }
+                }
+            };
+            (res, my_start_seq, my_end_seq)
+        }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
+
+        let start_seq = start_seq_ctl.seq.load(Ordering::SeqCst);
+        let end_seq = end_seq_ctl.seq.load(Ordering::SeqCst);
+        let is_latest_pair = start_seq == my_start_seq && end_seq == my_end_seq;
+        let both_superseded = start_seq != my_start_seq && end_seq != my_end_seq;
+        if let Some(reason) = degraded_rollback {
+            if !both_superseded {
+                return Err(self.paired_charge_rollback_error(reason, false));
+            }
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                format!("{reason} (superseded by newer charge threshold update)"),
+            ));
+        }
+        if let Some(reason) = clean_rollback {
+            return Err(self.paired_charge_rollback_error(reason, true));
+        }
+        if result.is_ok() && is_latest_pair {
+            // W-R3 P2-3 / W2-R3 P2-7 / R13-CC-01: Clear PartialDegraded back to Converged only if
+            // no newer pair superseded us and all Converged preconditions hold.
+            self.facade.state_store().commit_transition(|st| {
+                if !st.applied.mode_reapply_pending
+                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    && self.facade.can_converge_status_preconditions(
+                        st.observed.lifecycle,
+                        st.observed.thermal_safety,
+                        st.applied.durability_unknown,
+                        &st.observed.domain_health,
+                    )
+                {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
+                }
+            });
+        }
+        result
+    }
+
+    fn restore_charge_pair_hardware(
+        &self,
+        start_path: &Path,
+        end_path: &Path,
+        prev_start: u8,
+        prev_end: u8,
+        restore_end_first: bool,
+    ) -> bool {
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let cur_end = self
+            .sysfs
+            .read(end_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let effective_end_first = cur_end.map_or(restore_end_first, |ce| prev_start >= ce);
+        let (a_ok, b_ok) = if effective_end_first {
+            (
+                self.write_charging_u8_checked(end_path, prev_end, true),
+                self.write_charging_u8_checked(start_path, prev_start, true),
+            )
+        } else {
+            (
+                self.write_charging_u8_checked(start_path, prev_start, true),
+                self.write_charging_u8_checked(end_path, prev_end, true),
+            )
+        };
+        if !a_ok || !b_ok {
+            return false;
+        }
+        let obs_start = self
+            .sysfs
+            .read(start_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let obs_end = self
+            .sysfs
+            .read(end_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        obs_start == Some(prev_start) && obs_end == Some(prev_end)
+    }
+
+    fn restore_ec_charge_pair_hardware(&self, prev_start: u8, prev_end: u8) -> bool {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
+            return false;
+        }
+        if self
+            .platform
+            .set_charge_thresholds(prev_start, prev_end)
+            .is_err()
+        {
+            return false;
+        }
+        match self.platform.read_charge_thresholds() {
+            Ok((obs_start, obs_end)) => obs_start == prev_start && obs_end == prev_end,
+            Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn paired_charge_rollback_error(
+        &self,
+        reason: &str,
+        rollback_confirmed: bool,
+    ) -> ucc_contracts::ActionError {
+        if !rollback_confirmed {
+            self.facade.state_store().commit_transition(|st| {
+                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                }
+            });
+            ucc_contracts::ActionError::retryable(
+                ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                format!(
+                    "{reason}; degraded: unable to confirm restoration of prior charge thresholds"
+                ),
+            )
+        } else {
+            ucc_contracts::ActionError::retryable(
+                ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                format!("{reason}; prior charge thresholds restored"),
+            )
+        }
     }
 }

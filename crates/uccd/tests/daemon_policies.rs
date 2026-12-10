@@ -10,33 +10,44 @@
 //! - N30: Concurrent `SaveCustomProfile` calls at 63/64 must respect `MAX_CUSTOM_PROFILES` (<= 64)
 
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 use ucc_config::ConfigManager;
 use ucc_core::UccProfile;
-use ucc_dbus::{AllowAllAuthorizer, UccdBackend};
+#[cfg(unix)]
+use ucc_dbus::AllowAllAuthorizer;
+use ucc_dbus::UccdBackend;
 use ucc_hardware::{
     default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
     PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{
-    DaemonRuntime, LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies,
-};
+#[cfg(unix)]
+use uccd::DaemonRuntime;
+use uccd::{LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies};
+#[cfg(unix)]
 use zbus::connection::Builder;
+#[cfg(unix)]
 use zbus::object_server::SignalEmitter;
+#[cfg(unix)]
 use zbus::zvariant::OwnedFd;
 
+#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: Child,
     address: String,
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let mut child = Command::new("dbus-daemon")
@@ -57,6 +68,7 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -147,12 +159,14 @@ fn build_backend(tmp: &Path, ac_online: bool) -> Arc<LiveUccdBackend> {
     }))
 }
 
+#[cfg(unix)]
 struct MockLogindManager {
     lid_closed: Arc<AtomicBool>,
     inhibit_calls: Arc<AtomicUsize>,
     suspend_calls: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogindManager {
     #[zbus(property, name = "LidClosed")]
@@ -196,6 +210,7 @@ impl MockLogindManager {
 /// N01: When `lid.bat = "suspend"` is configured and the laptop is on battery, closing the lid
 /// must invoke `org.freedesktop.login1.Manager.Suspend` instead of holding `handle-lid-switch`
 /// block inhibitor without executing the configured suspend action.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n01_lid_close_on_battery_invokes_logind_suspend() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -459,14 +474,19 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("ucc-sleep");
     std::fs::create_dir(&state_dir).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    #[cfg(unix)]
     let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
     let snapshot_path = state_dir.join("sleep-state.json");
     let store = SleepStateStore::new(&snapshot_path, uid);
 
     // Write truncated JSON with valid 0600 permissions and current UID ownership.
     std::fs::write(&snapshot_path, r#"{"was_active": tru"#).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snapshot_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     // `save()` must overwrite the corrupted regular file instead of failing on `self.load()?`.
@@ -485,6 +505,7 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
 
     // Re-corrupt and verify `clear()` can remove the corrupted file cleanly.
     std::fs::write(&snapshot_path, r#"{"was_active": tru"#).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snapshot_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let clear_res = store.clear();
     assert!(
@@ -631,6 +652,7 @@ fn n30_concurrent_save_custom_profile_respects_max_limit() {
 
 /// R03: `GetPrimeState` must offload subprocess waiting so a slow `prime-select` helper (sleeping
 /// up to 2s) does not stall the Tokio async worker or block concurrent independent D-Bus RPCs.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     use std::time::Instant;
@@ -817,10 +839,11 @@ fn water_cooler_led_mode_and_pump_bounds_validation() {
         );
     }
 
-    // Unknown/out-of-range LED mode falls back safely to Static (returns true) when RGB is valid,
-    // whereas out-of-range RGB channels (< 0 or > 255) must be rejected.
-    assert!(backend.set_water_cooler_led_color(10, 20, 30, -1));
-    assert!(backend.set_water_cooler_led_color(10, 20, 30, 99));
+    // F-18: Out-of-range LED modes (< 0 or > 3) and out-of-range RGB channels (< 0 or > 255)
+    // must be rejected cleanly without mutating hardware or persisting settings.
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, -1));
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, 4));
+    assert!(!backend.set_water_cooler_led_color(10, 20, 30, 99));
     assert!(!backend.set_water_cooler_led_color(-1, 128, 128, 0));
     assert!(!backend.set_water_cooler_led_color(128, 256, 128, 1));
     assert!(!backend.set_water_cooler_led_color(128, 128, 300, 2));
@@ -853,4 +876,345 @@ fn water_cooler_led_mode_and_pump_bounds_validation() {
     // Re-verify forbidden V12 (1) does not clobber the last valid pump level (4).
     assert!(!backend.set_water_cooler_pump_voltage(1));
     assert_eq!(backend.get_water_cooler_pump_level(), 4);
+}
+
+/// RCA-9 architectural regression gate for Wave RCA invariants:
+/// - RC-1: No mutation gateway bypasses in `LiveUccdBackend`'s `UccdBackend` impl (`check_mutation_gate`)
+/// - RC-3: `nix` dependency scoped to `[target.'cfg(unix)'.dependencies]` in `crates/uccd/Cargo.toml`
+/// - RC-4 / HA09-5: SSOT NVIDIA GPU power offset bounds (`-50..=100`, no legacy `-1000..=1000`)
+/// - HA09-2: Thermal sensor watchdog wired across `facade.rs`, `cooling.rs`, and `orchestrator.rs`
+#[test]
+fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
+    fn strip_line_comments(src: &str) -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn extract_fn_slice<'a>(src: &'a str, fn_name: &str) -> Option<&'a str> {
+        let needle = format!("fn {fn_name}(");
+        let start = src.find(&needle)?;
+        let rest = &src[start + needle.len()..];
+        let next_boundary = [
+            "\n    fn ",
+            "\n    pub(super) fn ",
+            "\n    pub(crate) fn ",
+            "\n    pub fn ",
+            "\n}\n",
+        ]
+        .into_iter()
+        .filter_map(|pat| rest.find(pat))
+        .min()
+        .unwrap_or(rest.len());
+        Some(&src[start..start + needle.len() + next_boundary])
+    }
+
+    fn assert_token_gated_by_cfg_unix(src: &str, token: &str, path_label: &str) {
+        let stripped = strip_line_comments(src);
+        let mut depth: usize = 0;
+        let mut pending_cfg_unix = false;
+        let mut cfg_unix_depths: Vec<usize> = Vec::new();
+        let mut found = 0usize;
+
+        for (line_idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[cfg(unix)]") {
+                pending_cfg_unix = true;
+            }
+            if line.contains(token) {
+                found += 1;
+                assert!(
+                    pending_cfg_unix || !cfg_unix_depths.is_empty(),
+                    "RC-3: `{token}` at {path_label}:{} must be gated under `#[cfg(unix)]`",
+                    line_idx + 1
+                );
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        if pending_cfg_unix {
+                            cfg_unix_depths.push(depth);
+                            pending_cfg_unix = false;
+                        }
+                    }
+                    '}' => {
+                        while cfg_unix_depths.last().is_some_and(|&d| d == depth) {
+                            cfg_unix_depths.pop();
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    ';' if pending_cfg_unix => {
+                        pending_cfg_unix = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            found > 0,
+            "RC-3: expected `{token}` to appear under `#[cfg(unix)]` in {path_label}"
+        );
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. RC-1: No mutation gateway bypasses in `crates/uccd/src/backend/dbus_impl.rs`.
+    let dbus_impl_path = manifest_dir.join("src/backend/dbus_impl.rs");
+    let dbus_impl_raw = std::fs::read_to_string(&dbus_impl_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dbus_impl_path.display()));
+    let dbus_impl_src = strip_line_comments(&dbus_impl_raw);
+    let gate_calls = dbus_impl_src.matches("check_mutation_gate").count();
+    assert!(
+        gate_calls >= 62,
+        "RC-1: expected at least 62 non-comment `check_mutation_gate` calls in dbus_impl.rs, found {gate_calls}"
+    );
+
+    let impl_start = dbus_impl_src
+        .find("impl UccdBackend for LiveUccdBackend")
+        .expect("RC-1: `impl UccdBackend for LiveUccdBackend` must exist in dbus_impl.rs");
+    let impl_body = &dbus_impl_src[impl_start..];
+
+    const PROTECTED_MUTATORS: &[&str] = &[
+        "set_mux_boot_mode",
+        "set_webcam",
+        "set_display_brightness",
+        "set_power_device_settings_json",
+        "scan_power_devices",
+        "set_lightbar_settings_json",
+        "trigger_lightbar_animation",
+        "trigger_lightbar_notification",
+        "set_manual_power_mode",
+        "unregister_power_request_with_sender",
+        "set_fan_profile_cpu",
+        "set_fan_profile_dgpu",
+        "apply_fan_profiles",
+        "revert_fan_profiles",
+        "add_custom_profile",
+        "save_custom_profile",
+        "delete_custom_profile",
+        "update_custom_profile",
+        "set_fan_profile",
+        "set_state_map",
+        "set_batch_state_map",
+        "set_keyboard_backlight_states_json",
+        "save_custom_keyboard_profile",
+        "delete_custom_keyboard_profile",
+        "save_custom_fan_profile",
+        "delete_custom_fan_profile",
+        "set_charging_profile",
+        "set_charging_priority",
+        "set_charge_start_threshold",
+        "set_charge_end_threshold",
+        "set_charge_type",
+        "set_fn_lock_status",
+        "set_sensor_data_collection_status",
+        "set_dgpu_d0_metrics",
+        "set_nvidia_power_offset",
+        "enable_water_cooler",
+        "set_water_cooler_fan_speed",
+        "set_water_cooler_pump_voltage",
+        "set_water_cooler_led_color",
+        "turn_off_water_cooler_led",
+        "turn_off_water_cooler_fan",
+        "turn_off_water_cooler_pump",
+        "set_water_cooler_auto_control",
+        "set_monitor_history_horizon",
+        "set_mode_button_action",
+        "set_hotkey_action",
+    ];
+
+    // Explicit allowlist for non-mutating queries, disconnect cleanup, and thin delegating wrappers
+    // whose target methods enforce their own lifecycle/arbiter/facade mutation gates.
+    const MUTATION_GATE_ALLOWLIST: &[&str] = &[
+        "set_display_refresh_rate",
+        "tuxedo_wmi_available",
+        "fan_hwmon_available",
+        "webcam_sw_available",
+        "consume_mode_reapply_pending",
+        "register_power_request",
+        "register_power_request_with_sender",
+        "unregister_power_request",
+        "set_temp_profile",
+        "set_active_profile",
+        "apply_profile",
+        "odm_profiles_available",
+        "odm_power_limits_json",
+        "on_client_disconnected",
+        "revoke_disconnected_client_fast",
+        "execute_action_json",
+        "execute_action_json_with_remaining_budget",
+        "execute_action_json_with_deadline",
+        "dispatch_m16_domain_command",
+    ];
+
+    let is_gated = |mutator: &str| -> bool {
+        let fn_body = extract_fn_slice(impl_body, mutator).unwrap_or_else(|| {
+            panic!("RC-1: mutator `{mutator}` not found in `impl UccdBackend for LiveUccdBackend`")
+        });
+        let directly_gated = fn_body.contains("check_mutation_gate");
+        let delegated_impl_name = format!("{mutator}_impl");
+        let delegated_gated = fn_body.contains(&format!("self.{delegated_impl_name}("))
+            && extract_fn_slice(&dbus_impl_src, &delegated_impl_name)
+                .is_some_and(|impl_fn| impl_fn.contains("check_mutation_gate"));
+        directly_gated || delegated_gated
+    };
+
+    for &mutator in PROTECTED_MUTATORS {
+        assert!(
+            is_gated(mutator),
+            "RC-1: mutator `{mutator}` in `impl UccdBackend for LiveUccdBackend` must invoke `check_mutation_gate`"
+        );
+    }
+
+    // Enumerate every `fn` in `impl UccdBackend for LiveUccdBackend` so newly added mutators
+    // cannot silently bypass `check_mutation_gate`.
+    for line in impl_body.lines() {
+        let Some(rest) = line.strip_prefix("    fn ") else {
+            continue;
+        };
+        let Some(fn_name) = rest.split('(').next() else {
+            continue;
+        };
+        if fn_name.starts_with("get_")
+            || fn_name.starts_with("is_")
+            || fn_name.starts_with("has_")
+            || MUTATION_GATE_ALLOWLIST.contains(&fn_name)
+        {
+            continue;
+        }
+        assert!(
+            is_gated(fn_name),
+            "RC-1: enumerated mutator `{fn_name}` in `impl UccdBackend for LiveUccdBackend` must invoke `check_mutation_gate` (or be explicitly allowlisted)"
+        );
+    }
+
+    // 2. RC-3: Windows Cargo.toml guard (`nix` only under `[target.'cfg(unix)'.dependencies]`)
+    // and `#[cfg(unix)]` source guards for Unix-only symbols (`nix::libc::EBUSY`, `OwnedFd`).
+    let cargo_toml_path = manifest_dir.join("Cargo.toml");
+    let cargo_toml_src = std::fs::read_to_string(&cargo_toml_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cargo_toml_path.display()));
+    let mut current_section = "";
+    let mut nix_in_unconditional_deps = false;
+    let mut nix_in_unix_target_deps = false;
+    for raw_line in cargo_toml_src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line;
+            continue;
+        }
+        let is_nix_dep =
+            line.starts_with("nix ") || line.starts_with("nix=") || line.starts_with("nix.");
+        if is_nix_dep {
+            if current_section == "[dependencies]" {
+                nix_in_unconditional_deps = true;
+            } else if current_section == "[target.'cfg(unix)'.dependencies]" {
+                nix_in_unix_target_deps = true;
+            }
+        }
+    }
+    assert!(
+        !nix_in_unconditional_deps,
+        "RC-3: `nix` must NOT be in unconditional `[dependencies]` in crates/uccd/Cargo.toml"
+    );
+    assert!(
+        nix_in_unix_target_deps,
+        "RC-3: `nix` must be declared under `[target.'cfg(unix)'.dependencies]` in crates/uccd/Cargo.toml"
+    );
+
+    let cpu_rs_path = manifest_dir.join("src/backend/cpu.rs");
+    let cpu_rs_src = std::fs::read_to_string(&cpu_rs_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cpu_rs_path.display()));
+    assert_token_gated_by_cfg_unix(
+        &cpu_rs_src,
+        "nix::libc::EBUSY",
+        "crates/uccd/src/backend/cpu.rs",
+    );
+
+    // 3. RC-4 / HA09-5: SSOT GPU power offset bounds (`NVIDIA_POWER_OFFSET_RANGE`, `-50..=100`, no legacy `-1000..=1000`).
+    let interface_path = manifest_dir.join("../ucc-dbus/src/interface.rs");
+    let interface_src = std::fs::read_to_string(&interface_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", interface_path.display()));
+    let ipc_path = manifest_dir.join("../ucc-dbus/src/ipc.rs");
+    let ipc_src = std::fs::read_to_string(&ipc_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ipc_path.display()));
+    let nvml_cache_path = manifest_dir.join("src/backend/nvml_cache.rs");
+    let nvml_cache_src = std::fs::read_to_string(&nvml_cache_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", nvml_cache_path.display()));
+
+    assert!(
+        strip_line_comments(&interface_src).contains("NVIDIA_POWER_OFFSET_RANGE"),
+        "RC-4 / HA09-5: crates/ucc-dbus/src/interface.rs must reference `NVIDIA_POWER_OFFSET_RANGE`"
+    );
+    assert!(
+        strip_line_comments(&ipc_src).contains("NVIDIA_POWER_OFFSET_RANGE"),
+        "RC-4 / HA09-5: crates/ucc-dbus/src/ipc.rs must reference `NVIDIA_POWER_OFFSET_RANGE`"
+    );
+    assert!(
+        !interface_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/ucc-dbus/src/interface.rs"
+    );
+    assert!(
+        !ipc_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/ucc-dbus/src/ipc.rs"
+    );
+    assert!(
+        !nvml_cache_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/uccd/src/backend/nvml_cache.rs"
+    );
+
+    assert!(
+        nvml_cache_src.contains("ucc_dbus::{NVIDIA_POWER_OFFSET_MAX_W, NVIDIA_POWER_OFFSET_MIN_W}")
+            || nvml_cache_src
+                .contains("ucc_dbus::{NVIDIA_POWER_OFFSET_MIN_W, NVIDIA_POWER_OFFSET_MAX_W}"),
+        "RC-4 / HA09-5: nvml_cache.rs must re-export NVIDIA_POWER_OFFSET_* from ucc_dbus SSOT"
+    );
+    assert_eq!(
+        ucc_dbus::NVIDIA_POWER_OFFSET_MIN_W,
+        -50,
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MIN_W SSOT must be -50"
+    );
+    assert_eq!(
+        ucc_dbus::NVIDIA_POWER_OFFSET_MAX_W,
+        100,
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MAX_W SSOT must be 100"
+    );
+
+    // 4. HA09-2: Thermal watchdog wired across facade, cooling, and orchestrator.
+    let facade_path = manifest_dir.join("src/facade.rs");
+    let facade_src = std::fs::read_to_string(&facade_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", facade_path.display()));
+    let cooling_path = manifest_dir.join("src/backend/cooling.rs");
+    let cooling_src = std::fs::read_to_string(&cooling_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cooling_path.display()));
+    let orchestrator_path = manifest_dir.join("src/orchestrator.rs");
+    let orchestrator_src = std::fs::read_to_string(&orchestrator_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", orchestrator_path.display()));
+
+    assert_token_gated_by_cfg_unix(
+        &orchestrator_src,
+        "OwnedFd",
+        "crates/uccd/src/orchestrator.rs",
+    );
+
+    assert!(
+        facade_src.contains("record_thermal_sample")
+            && facade_src.contains("evaluate_sensor_watchdog_with")
+            && facade_src.contains("is_manual_thermal_override_blocked"),
+        "HA09-2: facade.rs must wire record_thermal_sample, evaluate_sensor_watchdog_with, and is_manual_thermal_override_blocked"
+    );
+    assert!(
+        cooling_src.contains("record_thermal_sample")
+            && cooling_src.contains("evaluate_sensor_watchdog_with")
+            && cooling_src.contains("is_manual_thermal_override_blocked"),
+        "HA09-2: cooling.rs must wire record_thermal_sample, evaluate_sensor_watchdog_with, and is_manual_thermal_override_blocked"
+    );
+    assert!(
+        orchestrator_src.contains("record_thermal_sample"),
+        "HA09-2: orchestrator.rs must feed thermal samples via record_thermal_sample"
+    );
 }

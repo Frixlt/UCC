@@ -6,14 +6,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FanPoint {
     /// Temperature in degrees Celsius
+    #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Fan speed percentage (0..=100)
+    #[serde(deserialize_with = "deserialize_fan_speed")]
     pub speed: u8,
 }
 
 impl FanPoint {
     pub const fn new(temp: i32, speed: u8) -> Self {
         Self { temp, speed }
+    }
+
+    /// Constructs a validated `FanPoint`, rejecting out-of-range temperatures or speeds.
+    pub fn try_new(temp: i32, speed: u8) -> Result<Self, ValidationError> {
+        let pt = Self { temp, speed };
+        pt.validate()?;
+        Ok(pt)
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -85,6 +94,9 @@ impl FanCurve {
     /// Computes fan speed percentage (0..=100) for a given temperature directly from a slice
     /// via exact integer-rounded linear interpolation (round-half-away-from-zero, avoiding
     /// IEEE-754 1-ULP drift).
+    ///
+    /// Precondition: `points` should be validated (sorted by strictly ascending `temp` with
+    /// `speed <= 100`).
     /// Returns -1 if the slice is empty.
     /// Clamps below the first entry to the first speed, and above the last entry to the last speed.
     pub fn get_speed_for_temp_slice(points: &[FanPoint], temp: i32) -> i32 {
@@ -94,12 +106,12 @@ impl FanCurve {
 
         let first = &points[0];
         if temp <= first.temp {
-            return first.speed as i32;
+            return first.speed.min(100) as i32;
         }
 
         let last = &points[points.len() - 1];
         if temp >= last.temp {
-            return last.speed as i32;
+            return last.speed.min(100) as i32;
         }
 
         for window in points.windows(2) {
@@ -107,24 +119,26 @@ impl FanCurve {
             let entry = &window[1];
 
             if entry.temp == temp {
-                return entry.speed as i32;
+                return entry.speed.min(100) as i32;
             }
 
             if temp > prev.temp && temp < entry.temp {
-                let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
-                if temp_diff == 0 || prev.speed == entry.speed {
-                    return prev.speed as i32;
+                let prev_speed = prev.speed.min(100);
+                let entry_speed = entry.speed.min(100);
+                if prev_speed == entry_speed {
+                    return prev_speed as i32;
                 }
+                let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
                 let dt = i64::from(temp) - i64::from(prev.temp);
-                let ds = i64::from(entry.speed) - i64::from(prev.speed);
-                // Exact non-negative rational value: (prev.speed * temp_diff + dt * ds) / temp_diff.
+                let ds = i64::from(entry_speed) - i64::from(prev_speed);
+                // Exact non-negative rational value: (prev_speed * temp_diff + dt * ds) / temp_diff.
                 // Round half away from zero: (2 * total_num + temp_diff) / (2 * temp_diff).
-                let total_num = i64::from(prev.speed) * temp_diff + dt * ds;
-                return ((total_num * 2 + temp_diff) / (2 * temp_diff)) as i32;
+                let total_num = i64::from(prev_speed) * temp_diff + dt * ds;
+                return (((total_num * 2 + temp_diff) / (2 * temp_diff)).clamp(0, 100)) as i32;
             }
         }
 
-        last.speed as i32
+        last.speed.min(100) as i32
     }
 
     /// Computes fan speed percentage (0..=100) for a given temperature via linear interpolation.
@@ -137,14 +151,70 @@ impl FanCurve {
 }
 
 /// Discrete pump voltage levels for external liquid coolers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
+    #[deprecated(note = "V12 (0x01) is forbidden on production hardware; use SafePumpVoltage")]
     V12 = 0x01, // Reserved/forbidden on LCT coolers in production
     V7 = 0x02,
     V8 = 0x03,
     Off = 0x04,
+}
+
+impl serde::Serialize for PumpVoltage {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::V11 => serializer.serialize_str("V11"),
+            Self::V12 => Err(serde::ser::Error::custom(
+                "PumpVoltage::V12 is forbidden in production",
+            )),
+            Self::V7 => serializer.serialize_str("V7"),
+            Self::V8 => serializer.serialize_str("V8"),
+            Self::Off => serializer.serialize_str("Off"),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PumpVoltage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        enum RawPumpVoltage {
+            V11,
+            V12,
+            V7,
+            V8,
+            Off,
+        }
+        match RawPumpVoltage::deserialize(deserializer)? {
+            RawPumpVoltage::V11 => Ok(Self::V11),
+            RawPumpVoltage::V12 => Err(serde::de::Error::custom(
+                "PumpVoltage::V12 is forbidden in production",
+            )),
+            RawPumpVoltage::V7 => Ok(Self::V7),
+            RawPumpVoltage::V8 => Ok(Self::V8),
+            RawPumpVoltage::Off => Ok(Self::Off),
+        }
+    }
+}
+
+impl Ord for PumpVoltage {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        voltage_to_pump_speed(*self).cmp(&voltage_to_pump_speed(*other))
+    }
+}
+
+impl PartialOrd for PumpVoltage {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PumpVoltage {
@@ -167,6 +237,27 @@ impl PumpVoltage {
         }
     }
 
+    /// Parses a raw hardware pump voltage byte (`0x00`, `0x02`, `0x03`, `0x04`).
+    ///
+    /// Strictly rejects `0x01` (`V12` overdrive) and any unknown code.
+    pub fn from_hw_code(code: u8) -> Result<Self, ValidationError> {
+        Self::from_discrete_code(i32::from(code))
+    }
+
+    /// Returns `true` if this variant is forbidden on production hardware (`V12` / `0x01`).
+    #[allow(deprecated)]
+    pub const fn is_forbidden(self) -> bool {
+        matches!(self, Self::V12)
+    }
+
+    /// Validates that this voltage is safe for production hardware (rejects `V12`).
+    pub fn validate_safe(self) -> Result<Self, ValidationError> {
+        if self.is_forbidden() {
+            return Err(ValidationError::InvalidPumpVoltage(1));
+        }
+        Ok(self)
+    }
+
     pub const fn to_discrete_code(self) -> i32 {
         self as u8 as i32
     }
@@ -176,17 +267,206 @@ impl PumpVoltage {
     }
 }
 
+impl TryFrom<u8> for PumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_hw_code(code)
+    }
+}
+
+impl TryFrom<i32> for PumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: i32) -> Result<Self, Self::Error> {
+        Self::from_discrete_code(code)
+    }
+}
+
+/// Type-safe pump voltage enum that structurally excludes the forbidden `V12` (`0x01`) overdrive level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SafePumpVoltage {
+    V11 = 0x00,
+    V7 = 0x02,
+    V8 = 0x03,
+    Off = 0x04,
+}
+
+impl SafePumpVoltage {
+    /// Parses a hardware pump voltage byte (`0x00`, `0x02`, `0x03`, `0x04`), rejecting `0x01` (`V12`).
+    pub fn from_hw_code(code: u8) -> Result<Self, ValidationError> {
+        Self::from_discrete_code(i32::from(code))
+    }
+
+    /// Parses a discrete pump voltage code (`0`, `2`, `3`, `4`), rejecting `1` (`V12`).
+    pub fn from_discrete_code(code: i32) -> Result<Self, ValidationError> {
+        match code {
+            0 => Ok(Self::V11),
+            2 => Ok(Self::V7),
+            3 => Ok(Self::V8),
+            4 => Ok(Self::Off),
+            other => Err(ValidationError::InvalidPumpVoltage(other)),
+        }
+    }
+
+    pub const fn to_hw_code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn to_discrete_code(self) -> i32 {
+        self as u8 as i32
+    }
+
+    pub const fn speed_level(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::V7 => 1,
+            Self::V8 => 2,
+            Self::V11 => 3,
+        }
+    }
+}
+
+impl Ord for SafePumpVoltage {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.speed_level().cmp(&other.speed_level())
+    }
+}
+
+impl PartialOrd for SafePumpVoltage {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<SafePumpVoltage> for PumpVoltage {
+    fn from(v: SafePumpVoltage) -> Self {
+        match v {
+            SafePumpVoltage::V11 => Self::V11,
+            SafePumpVoltage::V7 => Self::V7,
+            SafePumpVoltage::V8 => Self::V8,
+            SafePumpVoltage::Off => Self::Off,
+        }
+    }
+}
+
+impl TryFrom<PumpVoltage> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    #[allow(deprecated)]
+    fn try_from(v: PumpVoltage) -> Result<Self, Self::Error> {
+        match v {
+            PumpVoltage::V11 => Ok(Self::V11),
+            PumpVoltage::V12 => Err(ValidationError::InvalidPumpVoltage(1)),
+            PumpVoltage::V7 => Ok(Self::V7),
+            PumpVoltage::V8 => Ok(Self::V8),
+            PumpVoltage::Off => Ok(Self::Off),
+        }
+    }
+}
+
+impl TryFrom<u8> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_hw_code(code)
+    }
+}
+
+impl TryFrom<i32> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: i32) -> Result<Self, Self::Error> {
+        Self::from_discrete_code(code)
+    }
+}
+
+/// Deserializes an integer or finite floating-point temperature (rounded half-away-from-zero
+/// to `i32`), preserving compatibility with legacy Qt curve editors that emit float coordinates.
+fn deserialize_fan_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = u8::deserialize(deserializer)?;
+    if speed > 100 {
+        return Err(serde::de::Error::custom(format!(
+            "fan speed {speed} exceeds maximum 100%"
+        )));
+    }
+    Ok(speed)
+}
+
+pub(crate) fn deserialize_rounded_temp<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RoundedTempVisitor;
+
+    impl serde::de::Visitor<'_> for RoundedTempVisitor {
+        type Value = i32;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integer or finite floating-point temperature")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom(format!("temperature {v} out of i32 range")))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom(format!("temperature {v} out of i32 range")))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            if !v.is_finite() {
+                return Err(E::custom("temperature must be finite"));
+            }
+            let rounded = v.round();
+            if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+                return Err(E::custom(format!("temperature {v} out of i32 range")));
+            }
+            Ok(rounded as i32)
+        }
+    }
+
+    deserializer.deserialize_any(RoundedTempVisitor)
+}
+
+fn deserialize_safe_pump_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = u8::deserialize(deserializer)?;
+    if speed > 3 {
+        return Err(serde::de::Error::custom(format!(
+            "pump speed level {speed} exceeds safe maximum 3 (V12 is hardware-forbidden)"
+        )));
+    }
+    Ok(speed)
+}
+
 /// Single temperature/pump speed level coordinate point in a pump curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
+    #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
+    #[serde(deserialize_with = "deserialize_safe_pump_speed")]
     pub speed: u8,
 }
 
 impl PumpPoint {
     pub const fn new(temp: i32, speed: u8) -> Self {
         Self { temp, speed }
+    }
+
+    /// Constructs a validated `PumpPoint`, rejecting out-of-range temperatures and forbidden
+    /// pump speed levels (`speed > 3`, including level `4` / `V12`).
+    pub fn try_new(temp: i32, speed: u8) -> Result<Self, ValidationError> {
+        let pt = Self { temp, speed };
+        pt.validate()?;
+        Ok(pt)
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -228,25 +508,25 @@ impl PumpPoint {
     }
 }
 
-/// Translates a tablePump discrete speed step index (0..4) into the corresponding `PumpVoltage`.
-/// Matching C++ `FanProfile.hpp`:
+/// Translates a tablePump discrete speed step index (`0..=3`) into the corresponding `PumpVoltage`:
 /// - 0 -> `PumpVoltage::Off` (hardware code 4)
 /// - 1 -> `PumpVoltage::V7` (hardware code 2)
 /// - 2 -> `PumpVoltage::V8` (hardware code 3)
 /// - 3 -> `PumpVoltage::V11` (hardware code 0)
-/// - 4 -> `PumpVoltage::V12` (hardware code 1)
+///
+/// Level 4 (`PumpVoltage::V12`, hardware code 1) is strictly forbidden in production and rejected.
 pub fn pump_speed_to_voltage(speed_idx: u8) -> Result<PumpVoltage, ValidationError> {
     match speed_idx {
         0 => Ok(PumpVoltage::Off),
         1 => Ok(PumpVoltage::V7),
         2 => Ok(PumpVoltage::V8),
         3 => Ok(PumpVoltage::V11),
-        4 => Ok(PumpVoltage::V12),
         other => Err(ValidationError::InvalidPumpSpeedLevel(other)),
     }
 }
 
-/// Translates a `PumpVoltage` to the tablePump discrete speed step index (0..4).
+/// Translates a `PumpVoltage` to the tablePump discrete speed step index (0..=4).
+#[allow(deprecated)]
 pub const fn voltage_to_pump_speed(voltage: PumpVoltage) -> u8 {
     match voltage {
         PumpVoltage::Off => 0,

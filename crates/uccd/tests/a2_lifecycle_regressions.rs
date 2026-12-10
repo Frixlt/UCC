@@ -4,7 +4,9 @@
 //! PID lock safety, sleep-state directory permissions, and ucc-sleep hardening).
 
 use serde_json::Value;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,14 +14,18 @@ use std::sync::Arc;
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{
-    default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
-    MockUinputEmitter, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformWrite,
-    PowerDeviceController, Sysfs, TelemetryConfig,
+    default_process_runner, DeviceCapabilities, DeviceVendor, MockClock, MockPlatformBackend,
+    MockSysfs, MockUinputEmitter, PlatformBackend, PlatformBackendKind, PlatformCapabilities,
+    PlatformWrite, PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
+#[cfg(unix)]
+use uccd::PidLock;
+#[cfg(unix)]
+use uccd::WakeupPolicy;
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, LidPolicyConfig, LiveUccdBackend,
-    PidLock, SleepOperations, SleepState, SleepStateStore, UccdDependencies, WakeupPolicy,
+    SleepOperations, SleepState, SleepStateStore, UccdDependencies,
 };
 
 fn default_uniwill_caps() -> PlatformCapabilities {
@@ -49,6 +55,15 @@ fn build_test_backend_with(
     tmp: &Path,
     caps: PlatformCapabilities,
     sysfs: Arc<MockSysfs>,
+) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
+    build_test_backend_with_clock(tmp, caps, sysfs, None)
+}
+
+fn build_test_backend_with_clock(
+    tmp: &Path,
+    caps: PlatformCapabilities,
+    sysfs: Arc<MockSysfs>,
+    clock: Option<Arc<MockClock>>,
 ) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
     sysfs.set_file(
         tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
@@ -84,7 +99,7 @@ fn build_test_backend_with(
     }));
 
     let config_path = tmp.join("settings.json");
-    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+    let backend = LiveUccdBackend::new(UccdDependencies {
         device_name: "Test Uniwill 0x1A".into(),
         platform: platform.clone(),
         sysfs: sysfs.clone(),
@@ -102,7 +117,11 @@ fn build_test_backend_with(
             tmp.join("bin"),
         ),
         lid_policy: LidPolicyConfig::default(),
-    }));
+    });
+    let backend = match clock {
+        Some(clock) => Arc::new(backend.with_clock(clock)),
+        None => Arc::new(backend),
+    };
     (backend, platform)
 }
 
@@ -146,6 +165,7 @@ fn on_system_suspend_explicitly_calls_set_mode_enable_false_and_set_fans_auto() 
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn pid_lock_drop_does_not_remove_replaced_file_with_different_inode() {
     let tmp = tempfile::tempdir().unwrap();
@@ -180,6 +200,7 @@ fn pid_lock_drop_does_not_remove_replaced_file_with_different_inode() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sleep_state_store_creates_directory_with_mode_0700() {
     let tmp = tempfile::tempdir().unwrap();
@@ -213,7 +234,7 @@ fn ucc_sleep_ignores_ucc_systemctl_override_outside_test_builds() {
         "UCC_SYSTEMCTL must be ignored when allow_test_override is false"
     );
     assert!(
-        prod == "/usr/bin/systemctl" || prod == "systemctl",
+        prod == "/usr/bin/systemctl" || prod == "/bin/systemctl",
         "Unexpected production systemctl path: {prod}"
     );
 
@@ -255,7 +276,10 @@ impl SleepOperations for FailingStopSleepOps {
 fn ucc_sleep_prepare_does_not_touch_ec_when_stop_daemon_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let state_path = tmp.path().join("ucc/sleep-state.json");
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&state_path, uid);
 
     let ec_touched = AtomicBool::new(false);
@@ -346,7 +370,10 @@ fn load_sleep_state_from_syncs_water_cooler_user_disabled_and_ignores_inactive_s
 
     let (backend, _platform) =
         build_test_backend_with(tmp.path(), uniwill_caps(true), Arc::new(MockSysfs::new()));
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
 
     // 1. Active sleep snapshot with cooler_enabled=false must sync water_cooler_user_disabled so a
     //    subsequent reconcile_power_state(true) with enable_water_cooler=true does not re-enable it.
@@ -479,6 +506,7 @@ fn activate_hardware_clears_stale_mode_enable_bit_when_mode_button_is_firmware()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn wakeup_policy_rejects_double_slash_curdir_and_parentdir_traversal() {
     let tmp = tempfile::tempdir().unwrap();
@@ -560,15 +588,20 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
     sysfs.set_file(rapl_dir.join("energy_uj"), "10000000\n");
     sysfs.set_file(rapl_dir.join("max_energy_range_uj"), "262143328850\n");
 
-    let (backend, _platform) =
-        build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+    let clock = Arc::new(MockClock::new());
+    let (backend, _platform) = build_test_backend_with_clock(
+        tmp.path(),
+        default_uniwill_caps(),
+        Arc::clone(&sysfs),
+        Some(Arc::clone(&clock)),
+    );
 
     // Poll 0 seeds the initial RAPL baseline (power_w is None on first sample).
     let s0 = backend.poll_telemetry_once();
     assert!(s0.cpu.power_w.is_none());
 
-    // Poll 1 after a short interval produces a valid CPU power reading.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    // Poll 1 after a deterministic 25 ms MockClock advance produces a valid 20 W CPU power reading.
+    clock.advance(std::time::Duration::from_millis(25));
     sysfs.set_file(rapl_dir.join("energy_uj"), "10500000\n");
     let s1 = backend.poll_telemetry_once();
     assert!(
@@ -576,14 +609,14 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
         "pre-suspend telemetry poll must compute CPU RAPL power once baseline is seeded"
     );
 
-    // Simulate suspend, a plausible (+5 J => ~200 W over 25 ms, well below the 1000 W cap)
+    // Simulate suspend, a plausible (+5 J => 200 W over 25 ms, well below the 1000 W cap)
     // counter jump during sleep so a missing reset produces Some(...) instead of being masked.
     backend.on_system_suspend();
     sysfs.set_file(rapl_dir.join("energy_uj"), "15500000\n");
     backend.on_system_resume();
 
     // First post-resume poll must re-baseline cleanly (None) instead of reporting a bogus spike.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    clock.advance(std::time::Duration::from_millis(25));
     let s2 = backend.poll_telemetry_once();
     assert!(
         s2.cpu.power_w.is_none(),
@@ -592,7 +625,7 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
     );
 
     // Subsequent poll re-establishes normal delta power reporting.
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    clock.advance(std::time::Duration::from_millis(25));
     sysfs.set_file(rapl_dir.join("energy_uj"), "16000000\n");
     let s3 = backend.poll_telemetry_once();
     assert!(
@@ -1237,5 +1270,1097 @@ fn sync_water_cooler_pwup_uses_ec_read_pwup_level_and_clears_on_disconnect() {
             level: 1,
         }),
         "expected SetPwup(true, 1) fallback when read_pwup_level() returns 0, got {journal:?}"
+    );
+}
+
+#[test]
+fn windows_named_pipe_scm_lifecycle_dispatches_cleans_up_disconnect_and_shuts_down_backend() {
+    use serde_json::json;
+    use ucc_contracts::{
+        ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
+        GetActiveLeasesResponseDto, LeaseResource, LeaseScope, CONTRACT_VERSION,
+    };
+    use ucc_dbus::{
+        decode_frame_bounded, encode_frame, CallerIdentity, IpcRequest, IpcResponse,
+        MockNamedPipeTransport, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH, WINDOWS_PIPE_SDDL,
+    };
+    use uccd::windows_service::{
+        is_not_started_by_scm_error, run_service_lifecycle_with_pipe, MockServiceStatusReporter,
+        ServiceError, ServiceLifecycle, ServiceState, WindowsServiceConfig,
+        ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+    };
+
+    assert!(is_not_started_by_scm_error(&ServiceError::ScmError {
+        code: ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+        message: "StartServiceCtrlDispatcherW failed".to_string(),
+    }));
+    assert!(!is_not_started_by_scm_error(&ServiceError::ScmError {
+        code: 1056,
+        message: "already running".to_string(),
+    }));
+    assert!(!is_not_started_by_scm_error(&ServiceError::ReporterFailed(
+        "transient".to_string(),
+    )));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform) = build_test_backend(tmp.path());
+
+    let transport = MockNamedPipeTransport::new(WINDOWS_NAMED_PIPE_PATH, WINDOWS_PIPE_SDDL)
+        .expect("hardened SDDL transport must validate");
+    let acquire_payload = ActionPayload::Core(CoreCommand::AcquireLease {
+        resource: LeaseResource::TempProfile,
+        scope: LeaseScope::SessionBound,
+        ttl_ms: None,
+        payload: json!({ "profile_id": ucc_config::PROFILE_ID_HIGH_PERFORMANCE }),
+    });
+    let acquire = ActionRequest {
+        id: acquire_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: acquire_payload,
+        lease: None,
+    };
+    let rx = transport.enqueue_session(
+        CallerIdentity::interactive("IU:pid:4242"),
+        vec![
+            encode_frame(&IpcRequest {
+                id: 1,
+                method: "GetDeviceName".to_string(),
+                params: json!({}),
+            })
+            .unwrap(),
+            encode_frame(&IpcRequest {
+                id: 2,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({ "requestJson": serde_json::to_string(&acquire).unwrap() }),
+            })
+            .unwrap(),
+        ],
+    );
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    let serve_res =
+        run_service_lifecycle_with_pipe(&mut lifecycle, transport, Arc::clone(&backend))
+            .expect("SCM lifecycle transitions must succeed");
+    let stats = serve_res.expect("NamedPipeServer must complete cleanly");
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(stats.requests_served, 2);
+    assert_eq!(stats.rejected_frames, 0);
+
+    // Verify SCM transitions: StartPending -> Running -> StopPending -> Stopped (exit 0).
+    let history = lifecycle.reporter().history();
+    let states: Vec<ServiceState> = history.iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            ServiceState::StartPending,
+            ServiceState::Running,
+            ServiceState::StopPending,
+            ServiceState::Stopped,
+        ]
+    );
+    assert_eq!(history.last().unwrap().win32_exit_code, 0);
+
+    // Verify both framed JSON-RPC responses succeeded.
+    let responses = rx.lock().unwrap();
+    assert_eq!(responses.len(), 2);
+    let resp1: IpcResponse =
+        decode_frame_bounded(&responses[0], MAX_IPC_FRAME_BYTES).expect("decode resp1");
+    assert!(resp1.ok, "GetDeviceName must succeed: {resp1:?}");
+    let resp2: IpcResponse =
+        decode_frame_bounded(&responses[1], MAX_IPC_FRAME_BYTES).expect("decode resp2");
+    assert!(resp2.ok, "ExecuteActionJSON must succeed: {resp2:?}");
+    let dto_str = resp2
+        .result
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .expect("ExecuteActionJSON result string");
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(dto_str).expect("valid ExecuteActionResponseDto");
+    assert!(
+        matches!(dto.outcome, ActionOutcome::Applied { .. }),
+        "lease acquisition must succeed before EOF: {:?}",
+        dto.outcome
+    );
+
+    // Verify disconnect cleanup revoked the SessionBound lease on client EOF.
+    let active: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json("IU:pid:4242", None)).unwrap();
+    assert!(
+        active.leases.is_empty(),
+        "Named Pipe EOF must trigger on_client_disconnected cleanup; found {:?}",
+        active.leases
+    );
+
+    // Verify backend.shutdown() ran on service stop and restored safe EC state.
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&PlatformWrite::SetModeEnable(false)),
+        "SCM/NamedPipe stop must invoke backend.shutdown() -> SetModeEnable(false); journal: {journal:?}"
+    );
+    assert!(
+        journal.contains(&PlatformWrite::SetFansAuto),
+        "SCM/NamedPipe stop must invoke backend.shutdown() -> SetFansAuto; journal: {journal:?}"
+    );
+}
+
+#[test]
+fn r2_w4_1_partial_degraded_to_converged_enforces_f13_preconditions() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    // 1. SensorInvalid, Emergency, and durability_unknown must block PartialDegraded -> Converged
+    //    in both commit_reconciled_temp_profile_with_pending and sync_committed_base_profile.
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    for (label, setup_fault) in [
+        (
+            "SensorInvalid",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
+                st.applied.durability_unknown = false;
+            }) as Box<dyn Fn(&mut ucc_daemon_core::StateTransition<'_>)>,
+        ),
+        (
+            "Emergency",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::Emergency;
+                st.applied.durability_unknown = false;
+            }),
+        ),
+        (
+            "durability_unknown",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::Normal;
+                st.applied.durability_unknown = true;
+            }),
+        ),
+    ] {
+        backend.facade().state_store().commit_transition(|st| {
+            setup_fault(st);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+        let _ = backend
+            .facade()
+            .commit_reconciled_temp_profile_with_pending("office", "office", false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            TransitionStatus::PartialDegraded,
+            "commit_reconciled_temp_profile must not converge from PartialDegraded under {label}"
+        );
+
+        backend.facade().state_store().commit_transition(|st| {
+            setup_fault(st);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+        backend
+            .facade()
+            .sync_committed_base_profile("high_performance", false, false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            TransitionStatus::PartialDegraded,
+            "sync_committed_base_profile must not converge from PartialDegraded under {label}"
+        );
+    }
+
+    // 2. Non-Running lifecycle (Starting) must block PartialDegraded -> Converged.
+    let tmp_not_running = tempfile::tempdir().unwrap();
+    let (backend_not_running, _platform_nr) = build_test_backend(tmp_not_running.path());
+    backend_not_running
+        .facade()
+        .state_store()
+        .commit_transition(|st| {
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+    let _ = backend_not_running
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend_not_running
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "commit_reconciled_temp_profile must not converge while lifecycle != Running"
+    );
+    backend_not_running
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend_not_running
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "sync_committed_base_profile must not converge while lifecycle != Running"
+    );
+
+    // 3. Degraded/vendor-unsupported startup via try_mark_running(true) must never converge
+    //    (whether StateStore stayed Unknown or transitioned to PartialDegraded).
+    let tmp_degraded = tempfile::tempdir().unwrap();
+    let (backend_degraded, _platform_deg) = build_test_backend(tmp_degraded.path());
+    backend_degraded
+        .facade()
+        .state_store()
+        .commit_transition(|st| {
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+    assert!(backend_degraded.facade().try_mark_running(true));
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded
+    );
+    let _ = backend_degraded
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "commit_reconciled_temp_profile must not converge after try_mark_running(true)"
+    );
+    backend_degraded
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "sync_committed_base_profile must not converge after try_mark_running(true)"
+    );
+
+    // 4. Positive control: healthy Running daemon clears PartialDegraded -> Converged once
+    //    mode_reapply_pending clears and all F-13 preconditions hold.
+    backend.facade().state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "healthy Running daemon must converge from PartialDegraded via commit_reconciled_temp_profile"
+    );
+
+    backend.facade().state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    backend
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "healthy Running daemon must converge from PartialDegraded via sync_committed_base_profile"
+    );
+}
+
+#[test]
+fn r2_w4_2_observed_domain_health_degraded_blocks_convergence() {
+    use ucc_daemon_core::{HardwareHealth, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // Non-timeout domain degradation recorded in StateStore.observed.domain_health (while
+    // HardwareArbiter remains Healthy) must block both Unknown -> Converged and
+    // PartialDegraded -> Converged.
+    for initial_status in [TransitionStatus::Unknown, TransitionStatus::PartialDegraded] {
+        backend.facade().state_store().commit_transition(|st| {
+            st.observed
+                .set_domain_health_preserving_poison("cooling", HardwareHealth::Degraded);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = initial_status;
+        });
+
+        let _ = backend
+            .facade()
+            .commit_reconciled_temp_profile_with_pending("office", "office", false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            initial_status,
+            "commit_reconciled_temp_profile must not converge from {initial_status:?} when observed.domain_health is Degraded"
+        );
+
+        backend.facade().state_store().commit_transition(|st| {
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = initial_status;
+        });
+        backend
+            .facade()
+            .sync_committed_base_profile("high_performance", false, false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            initial_status,
+            "sync_committed_base_profile must not converge from {initial_status:?} when observed.domain_health is Degraded"
+        );
+    }
+
+    // Once observed.domain_health returns to Healthy, convergence succeeds.
+    backend.facade().state_store().commit_transition(|st| {
+        st.observed
+            .set_domain_health_preserving_poison("cooling", HardwareHealth::Healthy);
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "convergence must succeed once observed.domain_health recovers to Healthy"
+    );
+}
+
+#[test]
+fn r2_w5_1_reconciled_degraded_startup_is_not_repoisoned_by_repeated_try_mark_running() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    let facade = backend.facade();
+
+    // 1. Enter Running in degraded mode; convergence must stay blocked until explicit reconciliation.
+    facade.state_store().commit_transition(|st| {
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    assert!(facade.try_mark_running(true));
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded
+    );
+
+    // Clear reconciliation preconditions and explicitly mark reconciled.
+    facade.state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = false;
+    });
+    facade
+        .mark_reconciled()
+        .expect("mark_reconciled must succeed once preconditions are clean");
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged
+    );
+
+    // 2. Repeated try_mark_running calls while already Running fail with InvalidTransition
+    //    and must NOT re-poison the degraded-startup gate from stale lifecycle.startup_degraded().
+    assert!(
+        !facade.try_mark_running(false),
+        "try_mark_running(false) in Running must return false"
+    );
+    assert!(
+        !facade.try_mark_running(true),
+        "try_mark_running(true) in Running must return false"
+    );
+
+    // 3. Subsequent PartialDegraded -> Converged transitions must remain allowed.
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = facade.commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "commit_reconciled_temp_profile must still converge PartialDegraded -> Converged after repeated try_mark_running"
+    );
+
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "sync_committed_base_profile must still converge PartialDegraded -> Converged after repeated try_mark_running"
+    );
+}
+
+#[test]
+fn r2_w6_1_mark_reconciled_and_pending_degraded_starts_preserve_epoch_gate() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform) = build_test_backend(tmp.path());
+    let facade = backend.facade();
+
+    // 1. Enter degraded Running; record the claimed degraded epoch.
+    assert!(facade.try_mark_running(true));
+    let degraded_epoch = facade.state_store().load().observed.arbiter_epoch;
+    assert!(
+        degraded_epoch >= 1,
+        "degraded try_mark_running(true) must claim arbiter_epoch >= 1"
+    );
+
+    // 2. Before explicit mark_reconciled(), PartialDegraded -> Converged must stay blocked.
+    facade.state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = facade.commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "before mark_reconciled(), degraded epoch gate must block temp-profile convergence"
+    );
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "before mark_reconciled(), degraded epoch gate must block base-profile convergence"
+    );
+
+    // 3. Explicit mark_reconciled() observing the real degraded_epoch clears the epoch gate.
+    facade.state_store().commit_transition(|st| {
+        st.observed.arbiter_epoch = degraded_epoch;
+        st.applied.mode_reapply_pending = false;
+    });
+    facade
+        .mark_reconciled()
+        .expect("mark_reconciled with real degraded_epoch must succeed");
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "explicit mark_reconciled() at degraded_epoch must allow subsequent PartialDegraded -> Converged"
+    );
+
+    // 4. Suspend -> resume into a newer degraded epoch re-engages the epoch gate.
+    let (susp_res, _) =
+        facade.suspend_with_platform(Arc::clone(&platform) as Arc<dyn PlatformBackend>, true);
+    assert!(susp_res.is_ok(), "suspend_with_platform must succeed");
+    facade.mark_resuming();
+    assert!(facade.try_mark_running(true));
+    assert!(
+        facade.state_store().load().observed.arbiter_epoch > degraded_epoch,
+        "degraded resume must claim a strictly newer arbiter_epoch"
+    );
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("office", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "newer degraded Running epoch must block convergence again until explicitly reconciled"
+    );
+}
+#[test]
+fn r3_1_p0_pwup_panic_returns_err_runs_cleanup_and_fails_handoff_guard() {
+    use std::sync::atomic::AtomicUsize;
+    use ucc_hardware::PlatformError;
+
+    struct PanickingPwupPlatform {
+        inner: MockPlatformBackend,
+        panic_on_pwup: AtomicBool,
+        reset_deadman_calls: AtomicUsize,
+    }
+
+    impl PanickingPwupPlatform {
+        fn new(caps: PlatformCapabilities) -> Self {
+            Self {
+                inner: MockPlatformBackend::new(caps),
+                panic_on_pwup: AtomicBool::new(false),
+                reset_deadman_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformBackend for PanickingPwupPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            if self.panic_on_pwup.load(Ordering::SeqCst) {
+                panic!("injected P0 set_pwup panic");
+            }
+            self.inner.set_pwup(enable, level)
+        }
+        fn reset_deadman_lease(&self) {
+            self.reset_deadman_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.reset_deadman_lease();
+        }
+    }
+
+    let build_panicking_backend = |tmp: &Path| {
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+            "3200000",
+        );
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+            "powersave",
+        );
+        sysfs.set_file(
+            tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"),
+            "performance powersave",
+        );
+        sysfs.set_file(tmp.join("sys/devices/system/cpu/present"), "0-1");
+        sysfs.set_file(tmp.join("sys/class/hwmon/hwmon0/name"), "coretemp");
+        sysfs.set_file(tmp.join("sys/class/hwmon/hwmon0/temp1_input"), "55000");
+        sysfs.set_file(tmp.join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs.set_file(tmp.join("sys/class/power_supply/AC/online"), "1");
+
+        let platform = Arc::new(PanickingPwupPlatform::new(default_uniwill_caps()));
+        platform.inner.set_fan_temp(0, 55);
+        platform.inner.set_fan_temp(1, 50);
+        platform.inner.set_fan_speed(0, 40);
+        platform.inner.set_fan_speed(1, 35);
+        platform.inner.set_tdp_limits(0, (15, 90));
+        platform.inner.set_tdp_limits(1, (20, 120));
+        platform.inner.set_tdp_limits(2, (25, 140));
+
+        let lighting = Arc::new(MockLightingTransport::new());
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Uniwill R3-1".into(),
+            platform: platform.clone(),
+            sysfs: sysfs.clone(),
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.join("settings.json")),
+            sys_root: tmp.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.join("sys"),
+                tmp.join("proc"),
+                default_process_runner(),
+                tmp.join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        }));
+        (backend, platform, sysfs)
+    };
+
+    // 1. Direct `shutdown_checked()` returns `Err` without panicking, and still runs
+    //    `reset_deadman_lease()` and `restore_cpu_defaults()`.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let (backend1, platform1, sysfs1) = build_panicking_backend(tmp1.path());
+    backend1.activate_hardware();
+    let gov_path = tmp1
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    sysfs1.set_file(&gov_path, "performance");
+
+    platform1.reset_deadman_calls.store(0, Ordering::SeqCst);
+    platform1.panic_on_pwup.store(true, Ordering::SeqCst);
+    let err = backend1
+        .shutdown_checked()
+        .expect_err("P0 set_pwup panic must surface as Err from shutdown_checked()");
+    assert!(
+        err.contains("P0 shutdown hardware handoff callback panicked"),
+        "unexpected shutdown_checked error: {err}"
+    );
+    assert!(
+        platform1.reset_deadman_calls.load(Ordering::SeqCst) >= 2,
+        "shutdown_checked must still call reset_deadman_lease() before and after P0 handoff"
+    );
+    assert_eq!(
+        sysfs1.read(&gov_path).unwrap().trim(),
+        "powersave",
+        "shutdown_checked must still execute restore_cpu_defaults() after P0 panic"
+    );
+
+    // 2. Orchestrator shutdown worker joins os_workers and transitions handoff_guard to Failed.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (backend2, platform2, _sysfs2) = build_panicking_backend(tmp2.path());
+    backend2.activate_hardware();
+    platform2.panic_on_pwup.store(true, Ordering::SeqCst);
+
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&worker_finished);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        worker_flag.store(true, Ordering::SeqCst);
+    });
+
+    let handoff_res = uccd::orchestrator::run_shutdown_handoff_for_test(
+        "com.uniwill.uccd.test.r3_1_pwup_panic",
+        backend2,
+        vec![("test-os-worker", worker)],
+    );
+    assert!(
+        worker_finished.load(Ordering::SeqCst),
+        "orchestrator shutdown must join os_workers before failing handoff_guard"
+    );
+    let handoff_err =
+        handoff_res.expect_err("handoff_guard must transition to Failed on shutdown_checked Err");
+    assert!(
+        handoff_err.contains("P0 shutdown hardware handoff callback panicked"),
+        "unexpected handoff_guard failure reason: {handoff_err}"
+    );
+}
+
+#[test]
+fn r4_w3_1_sync_water_cooler_pwup_blocked_during_suspend_fence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    platform.set_pwup(true, 3).expect("seed mock pwup level");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestPwupSuspendFence".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    backend.set_cooler_connected_state(true);
+
+    // Enter P0 suspend fence (runs P0 triad including SetPwup(false, 0)).
+    backend.on_system_suspend();
+    platform.clear_journal();
+
+    // Late cooler disconnect/PWUP clear during suspend MUST NOT write to EC behind the P0 fence.
+    backend.set_cooler_connected_state(false);
+    let journal = platform.journal();
+    assert!(
+        !journal
+            .iter()
+            .any(|w| matches!(w, ucc_hardware::PlatformWrite::SetPwup { .. })),
+        "SetPwup must not bypass P0 suspend fence while suspended: {journal:?}"
+    );
+}
+
+#[test]
+fn r13_cc_02_try_mark_running_from_resume_enforces_c02_preconditions() {
+    use std::time::Duration;
+    use ucc_daemon_core::lifecycle::ResumeSafetyCheck;
+    use ucc_hardware::traits::MockClock;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0x55; 16]);
+    clock.advance(Duration::from_secs(10));
+
+    let facade = uccd::facade::UccdFacade::from_hardware_clock(
+        Arc::clone(&clock) as Arc<dyn ucc_hardware::traits::Clock>,
+        tmp.path().join("tx_journal.jsonl"),
+        uccd::facade::capability_snapshot_from_platform(&platform.capabilities()),
+        false,
+    );
+    assert!(facade.try_mark_running(false));
+    let (res, _) =
+        facade.suspend_with_platform(Arc::clone(&platform) as Arc<dyn PlatformBackend>, false);
+    assert!(res.is_ok());
+    facade.mark_resuming();
+
+    // 1. SafetyPending must block Resuming -> Running.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::SafetyPending, true),
+        "SafetyPending must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 2. boot_leases_expired = false must block Resuming -> Running.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, false),
+        "boot_leases_expired=false must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 3. All-zero boot_id must block Resuming -> Running.
+    clock.set_boot_id([0u8; 16]);
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "zero boot_id must block try_mark_running_from_resume"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Resuming
+    );
+
+    // 4. Valid monotonic boot clock + AutoVerified + boot_leases_expired=true succeeds.
+    clock.set_boot_id([0x55; 16]);
+    clock.advance(Duration::from_secs(5));
+    assert!(
+        facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "valid C02 resume preconditions must transition Resuming -> Running"
+    );
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        ucc_contracts::LifecycleState::Running
+    );
+
+    // 5. Calling try_mark_running_from_resume while already Running returns false cleanly.
+    assert!(
+        !facade.try_mark_running_from_resume(false, ResumeSafetyCheck::AutoVerified, true),
+        "try_mark_running_from_resume while Running must return false"
+    );
+    let _ = cfg_path;
+}
+
+#[test]
+fn w12_06_deferred_base_profile_persists_without_hw_write_and_rejects_unknown() {
+    use ucc_contracts::{
+        ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+        ExecuteActionResponseDto, LeaseResource, LeaseScope, PrivilegeLevel, CONTRACT_VERSION,
+    };
+    use ucc_dbus::UccdBackend;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // 1. Acquire a TtlOnly TempProfile lease ("quiet") so SetActiveProfile is deferred.
+    let acq_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-acq-temp".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload: serde_json::json!({ "profile_id": "quiet" }),
+        }),
+        lease: None,
+    };
+    let acq_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&acq_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(acq_resp.outcome, ActionOutcome::Applied { .. }),
+        "TempProfile lease acquisition must succeed, got: {:?}",
+        acq_resp.outcome
+    );
+
+    // 2. Unknown profile_id while TempProfile lease is active must be rejected with ValidationError.
+    let bad_req = ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-bad-base".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "nonexistent_profile_w12_06".to_string(),
+        }),
+        lease: None,
+    };
+    let bad_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&bad_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            bad_resp.outcome,
+            ActionOutcome::Rejected(ref err) if err.code == ActionErrorCode::ValidationError
+        ),
+        "unknown deferred base profile must be rejected with ValidationError, got: {:?}",
+        bad_resp.outcome
+    );
+
+    // 3. Valid SetActiveProfile ("office") while TempProfile lease ("quiet") is active
+    //    must persist base profile in state_map & StateStore without clobbering active temp profile.
+    let ok_req = ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("w12-06-good-base".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "office".to_string(),
+        }),
+        lease: None,
+    };
+    let ok_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&ok_req).unwrap(),
+        ":1.900",
+        Some(0),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(ok_resp.outcome, ActionOutcome::Applied { .. }),
+        "valid deferred base profile must succeed, got: {:?}",
+        ok_resp.outcome
+    );
+    let snap = backend.facade().state_store().load();
+    assert_eq!(snap.desired.base_profile_id, "office");
+    assert_eq!(snap.desired.active_profile_id, "quiet");
+
+    // Verify persistence on disk in settings.json state_map.
+    let saved_settings: ucc_config::UccSettings =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("settings.json")).unwrap())
+            .unwrap();
+    let power_state = backend.get_power_state();
+    assert_eq!(
+        saved_settings
+            .state_map
+            .get(&power_state)
+            .map(String::as_str),
+        Some(ucc_config::PROFILE_ID_OFFICE),
+        "deferred base profile must be persisted into settings.json state_map for {power_state}"
+    );
+}
+
+#[test]
+fn w13_facade_preserves_latched_unknown_outcome() {
+    use ucc_daemon_core::TransitionStatus;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // Explicitly latch Unknown via mark_unknown_outcome().
+    backend.facade().state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        st.mark_unknown_outcome();
+    });
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown
+    );
+
+    // Neither commit_reconciled_temp_profile nor sync_committed_base_profile may clear latched Unknown.
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown,
+        "commit_reconciled_temp_profile must preserve latched Unknown"
+    );
+
+    backend
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Unknown,
+        "sync_committed_base_profile must preserve latched Unknown"
+    );
+}
+
+#[test]
+fn w10_facade_revoke_temp_profile_leases_uses_dual_clock() {
+    use std::time::Duration;
+    use ucc_contracts::LeaseRequest;
+    use ucc_contracts::{
+        AuthContext, CallerPrincipal, LeasePriority, LeaseResource, LeaseScope, PrivilegeLevel,
+        TrustZone,
+    };
+    use ucc_hardware::traits::MockClock;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0x77; 16]);
+    clock.advance(Duration::from_secs(10));
+
+    let facade = uccd::facade::UccdFacade::from_hardware_clock(
+        Arc::clone(&clock) as Arc<dyn ucc_hardware::traits::Clock>,
+        tmp.path().join("tx_journal.jsonl"),
+        uccd::facade::capability_snapshot_from_platform(&platform.capabilities()),
+        false,
+    );
+    let auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, Some(":1.77".to_string())),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
+    let req = LeaseRequest {
+        principal: auth.principal,
+        is_active_console: true,
+        resource: LeaseResource::TempProfile,
+        priority: LeasePriority::User,
+        scope: LeaseScope::ExplicitOrProfileBound,
+        ttl_ms: Some(5_000),
+        session: None,
+        payload: serde_json::json!({ "profile_id": "custom_boot_prof" }),
+        revoke_on_power_state_change: false,
+    };
+    let now_ns = facade.clock().awake_now().as_nanos();
+    let now_boot = facade.clock().boot_now();
+    facade
+        .lease_manager()
+        .acquire_boot(req, now_ns, now_boot)
+        .unwrap();
+
+    // Advance ONLY boot time past the 5s Boot-axis TTL deadline (simulating suspend/resume
+    // where awake clock stayed frozen).
+    clock.advance_boot_time(Duration::from_secs(10));
+    let revoked = facade.revoke_temp_profile_leases_for_profile("custom_boot_prof", None);
+    assert_eq!(
+        revoked, 0,
+        "expired Boot-axis lease must be pruned by revoke_matching_dual before counting revocations"
+    );
+    assert!(facade.active_temp_profile_lease_target().is_none());
+}
+
+#[test]
+fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
+    use ucc_contracts::LifecycleState;
+    use ucc_daemon_core::TransitionStatus;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+
+    // Simulate startup degradation (e.g., startup hardware activation timed out) and a
+    // PartialDegraded transition status before suspend.
+    backend.facade().mark_running(true);
+    backend.mark_startup_degraded(true);
+    backend.facade().state_store().commit_transition(|st| {
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    // Suspend and resume WITHOUT full power/profile reconciliation (`on_system_resume()`
+    // calls `on_system_resume_epoch_inner(..., reconcile_power = false)`).
+    let epoch = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch);
+    backend.on_system_resume();
+
+    // Lifecycle must have transitioned back to Running while keeping startup_degraded active.
+    let after_light_resume = backend.facade().state_store().load();
+    assert_eq!(
+        after_light_resume.observed.lifecycle,
+        LifecycleState::Running,
+        "on_system_resume must transition lifecycle back to Running"
+    );
+    let health_degraded: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_degraded["startupState"], "degraded",
+        "startupState must remain degraded after resume without full reconciliation"
+    );
+
+    // Startup degradation must remain active because resume did not perform full
+    // reconciliation, so `sync_committed_base_profile` must NOT prematurely promote
+    // PartialDegraded -> Converged.
+    backend
+        .facade()
+        .sync_committed_base_profile("office", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "startup_degraded must continue blocking PartialDegraded -> Converged after resume"
+    );
+
+    // Full post-resume reconciliation (`on_system_resume_epoch`) must clear startup_degraded
+    // once mark_reconciled() succeeds, and stay clean across a subsequent suspend/resume.
+    let epoch2 = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch2);
+    backend.on_system_resume_epoch(epoch2);
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Running
+    );
+    let health_ready: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_ready["startupState"], "ready",
+        "full post-resume reconciliation must clear startup_degraded to ready"
+    );
+
+    let epoch3 = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch3);
+    backend.on_system_resume();
+    let health_still_ready: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_still_ready["startupState"], "ready",
+        "cleared startup_degraded must remain ready across subsequent suspend/resume"
     );
 }

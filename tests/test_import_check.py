@@ -2,15 +2,19 @@
 """Exercise the offline Rust import preflight (ucc-import-check) with valid and corrupted imports."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-CHECKER = Path(sys.argv.pop(1))
+_ENV_CHECKER = os.environ.get('UCC_IMPORT_CHECK_BIN')
+CHECKER = Path(_ENV_CHECKER) if _ENV_CHECKER else None
+_IN_CI = os.environ.get('CI', '').strip().lower() not in {'', '0', 'false', 'no'}
 
 
+@unittest.skipUnless(CHECKER is not None or _IN_CI, 'UCC_IMPORT_CHECK_BIN not configured')
 class ImportCheckTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -34,9 +38,16 @@ class ImportCheckTest(unittest.TestCase):
         (self.root / 'caps').write_text(json.dumps({'zones': 3, 'maxBrightness': 50, 'ledIds': [0, 21, 56]}))
 
     def check(self, settings):
+        if CHECKER is None:
+            self.fail('UCC_IMPORT_CHECK_BIN must be configured in CI')
         file = self.root / 'settings'
         file.write_text(json.dumps(settings))
-        return subprocess.run([CHECKER, file, self.root / 'caps'], capture_output=True, text=True)
+        return subprocess.run(
+            [CHECKER, file, self.root / 'caps'],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
     def test_all_modes_roundtrip_through_production_parsers(self):
         result = self.check(self.settings)
@@ -57,8 +68,14 @@ class ImportCheckTest(unittest.TestCase):
                     settings['profiles']['frixit-ac']['fan']['tableCPU'][0]['speed'] = 101
                 else:
                     settings['powerDevices']['devices'] = [{'path': '/etc/shadow'}]
-                self.assertEqual(self.check(settings).returncode, 1)
+                res = self.check(settings)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertTrue(res.stderr.strip() or res.stdout.strip(), 'expected diagnostic output on exit 1')
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and not sys.argv[1].startswith('-'):
+        CHECKER = Path(sys.argv.pop(1))
+        ImportCheckTest.__unittest_skip__ = False
+        ImportCheckTest.__unittest_skip_why__ = ''
     unittest.main()

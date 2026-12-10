@@ -43,9 +43,11 @@
 #include "KeyboardVisualizerWidget.hpp"
 #include "DashboardTab.hpp"
 #include "FanControlTab.hpp"
+#include "AsyncOpSlot.hpp"
 #include "MonitorTab.hpp"
 
 class TestGuiMemoryLifetime;
+class TestRepro1d07126Gui;
 
 namespace ucc
 {
@@ -122,8 +124,12 @@ namespace ucc
     void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
                                      const QString &boardName = QString(),
                                      const QString &laptopModel = QString() );
+    void refreshKeyboardBacklightCapabilitiesAsync();
+    void applyKeyboardBacklightInfo( const QString &infoJson );
+    void connectKeyboardHardwareSignals();
     void refreshKeyboardLightingState();
     void connectKeyboardBacklightPageWidgets();
+    void syncKeyboardVisualizerLayout();
     void saveFanPoints();
     void connectSignals();
     void populateGovernorCombo();
@@ -134,12 +140,14 @@ namespace ucc
 
     // Slot: called when DBus connection status changes
     void onUccdConnectionChanged( bool connected );
+    void resetAllAsyncOps( bool includePowerMode = true );
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();
     void updateButtonStates();
+    bool isFanMutationBusy() const;
     void setupFanControlTab();
     void connectFanControlTab();
     void updateProfileEditingWidgets( bool isCustom );
@@ -182,17 +190,15 @@ namespace ucc
     QHash< QString, QComboBox * > m_hotkeyActionCombos;
     QHash< QString, QString > m_lastHotkeyActions;
     QLabel *m_modeButtonStatusLabel = nullptr;
-    bool m_modeButtonBusy = false;
+    AsyncOpSlot m_modeButtonOp;
     QSet< QString > m_syncedHotkeyKeys;
-    quint64 m_modeButtonGen = 0;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;
     bool m_muxAvailable = false;
     bool m_muxSupportsDds = true;
     bool m_muxWritable = true;
-    bool m_muxBusy = false;
-    quint64 m_muxGen = 0;
+    AsyncOpSlot m_muxOp;
     QString m_lastMuxBootMode;
     QPushButton *m_aboutNavButton = nullptr;
     FluentEntrance *m_entrance = nullptr;
@@ -272,11 +278,31 @@ namespace ucc
     QSlider *m_odmPowerLimit3Slider = nullptr;
     QLabel *m_odmPowerLimit3Value = nullptr;
 
+    // Sidebar device label & async system info cache
+    QLabel *m_sidebarDeviceLabel = nullptr;
+    QString m_boardName;
+    QString m_laptopModel;
+
     // Keyboard backlight widgets
+    QWidget *m_keyboardWidget = nullptr;
+    QLabel *m_keyboardStatusLabel = nullptr;
+    bool m_keyboardBacklightInitialized = false;
+    bool m_keyboardHardwareSignalsConnected = false;
+    quint64 m_kbInfoReadGen = 0;
+    quint64 m_governorReadGen = 0;
+    quint64 m_eppReadGen = 0;
+    quint64 m_wcEnableReadGen = 0;
+    quint64 m_wcAutoControlReadGen = 0;
     QSlider *m_keyboardBrightnessSlider = nullptr;
     QLabel *m_keyboardBrightnessValueLabel = nullptr;
     QPushButton *m_keyboardColorButton = nullptr;
     KeyboardVisualizerWidget *m_keyboardVisualizer = nullptr;
+    QVBoxLayout *m_keyboardLightingLayout = nullptr;
+    int m_keyboardZones = 0;
+    int m_keyboardMaxBrightness = 255;
+    QJsonArray m_keyboardLedIds;
+    bool m_keyboardHardwareCalibrated = false;
+    bool m_keyboardCalibrated = false;
 
     // Keyboard profile widgets
     QComboBox *m_keyboardProfileCombo = nullptr;
@@ -290,13 +316,21 @@ namespace ucc
 
     // Change tracking
     bool m_profileChanged = false;
+    quint64 m_profileDirtyGen = 0;
     QString m_currentLoadedProfile;
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
-    bool m_saveInProgress = false;
+    AsyncOpSlot m_saveOp;
+    bool m_keyboardProfileDirty = false;
+    AsyncOpSlot m_keyboardMutationOp;
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;
+    AsyncOpSlot m_applyOp;
+    QPointer<QDBusPendingCallWatcher> m_pendingFanApplyWatcher;
+    AsyncOpSlot m_fanApplyOp;
+    AsyncOpSlot m_fanMutationOp;
+    AsyncOpSlot m_fanProfileLoadOp;
     bool m_initializing = true;  // true during constructor, prevents hardware writes
 
     // Device capability flags (queried from daemon at startup)
@@ -310,6 +344,7 @@ namespace ucc
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
     bool m_systemInfoLoaded = false;
+    bool m_cpuCoreCountLoaded = false;
     bool m_cpuFreqLimitsLoaded = false;
     bool m_lidDefaultsLoaded = false;
     bool m_capabilitiesInFlight = false;
@@ -317,6 +352,8 @@ namespace ucc
     bool m_cachedDefaultLidOffWcLed = false;
     quint64 m_profileLoadGen = 0;
     quint64 m_capabilitiesGen = 0;
+    quint64 m_keyboardLightingGen = 0;
+    AsyncOpSlot m_powerModeOp;
 
     // Statusbar connection indicator
     QLabel *m_connectionLabel = nullptr;
@@ -328,5 +365,6 @@ namespace ucc
     QLabel *m_waterCoolerStatusBarLabel = nullptr;
 
     friend class ::TestGuiMemoryLifetime;
+    friend class ::TestRepro1d07126Gui;
   };
 }

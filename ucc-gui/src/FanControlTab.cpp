@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "PreviewMode.hpp"
-#include "FluentToggle.hpp"
-#include "FluentTheme.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,12 +15,16 @@
  */
 
 #include "FanControlTab.hpp"
+#include "PreviewMode.hpp"
+#include "FluentToggle.hpp"
+#include "FluentTheme.hpp"
 
 #include <QTabBar>
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QScrollArea>
 #include <QColorDialog>
+#include <QPointer>
 #include <QMainWindow>
 #include <QStatusBar>
 #include <QDebug>
@@ -72,19 +73,23 @@ void FanControlTab::hideEvent( QHideEvent *event )
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
-  m_waterCoolerReadPending = true;
-  const quint64 gen = m_waterCoolerReadGen;
-  readUccdBatch(this, {"GetWaterCoolerConnected", "GetWaterCoolerPumpLevel", "GetWaterCoolerFanSpeed"},
+  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadOp.busy || m_wcPumpOp.busy || m_wcFanOp.busy) return;
+  const quint64 gen = m_waterCoolerReadOp.begin();
+  static const QStringList kWcPollMethods = {
+    QStringLiteral("GetWaterCoolerConnected"),
+    QStringLiteral("GetWaterCoolerPumpLevel"),
+    QStringLiteral("GetWaterCoolerFanSpeed")
+  };
+  readUccdBatch(this, kWcPollMethods,
     [this, gen](const QVariantMap &values) {
-      if (gen != m_waterCoolerReadGen) return;
-      m_waterCoolerReadPending = false;
+      if (!m_waterCoolerReadOp.isCurrent(gen)) return;
+      m_waterCoolerReadOp.finish(gen);
       if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() ||
-          (m_uccdClient && !m_uccdClient->isConnected()) || !values.contains("GetWaterCoolerConnected")) return;
+          (m_uccdClient && !m_uccdClient->isConnected()) || m_wcPumpOp.busy || m_wcFanOp.busy || !values.contains("GetWaterCoolerConnected")) return;
       if (!values.value("GetWaterCoolerConnected").toBool()) { onDisconnected(); return; }
       onConnected();
       // Reflect the running cooler; never send commands while hydrating the UI.
-      if (!m_wcPumpBusy && values.contains("GetWaterCoolerPumpLevel") && !m_pumpVoltageCombo->hasFocus()) {
+      if (!m_wcPumpOp.busy && values.contains("GetWaterCoolerPumpLevel") && !m_pumpVoltageCombo->hasFocus()) {
         const int index = m_pumpVoltageCombo->findData(values.value("GetWaterCoolerPumpLevel").toInt());
         if (index >= 0) {
           const QSignalBlocker blocked(m_pumpVoltageCombo);
@@ -93,7 +98,7 @@ void FanControlTab::pollWaterCoolerStatus()
         }
       }
       const int speed = values.value("GetWaterCoolerFanSpeed", -1).toInt();
-      if (!m_wcFanBusy && speed >= 0 && speed <= 100 && !m_fanSpeedSlider->isSliderDown() && !m_fanSpeedSlider->hasFocus()) {
+      if (!m_wcFanOp.busy && speed >= 0 && speed <= 100 && !m_fanSpeedSlider->isSliderDown() && !m_fanSpeedSlider->hasFocus()) {
         const QSignalBlocker blocked(m_fanSpeedSlider);
         m_fanSpeedSlider->setValue(speed);
         m_lastAppliedFanSpeed = speed;
@@ -117,22 +122,25 @@ void FanControlTab::setupUI()
   m_fanProfileCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
   m_fanProfileCombo->setMinimumContentsLength( 10 );
 
-  for ( const auto &v : m_profileManager->builtinFanProfilesData() )
+  if ( m_profileManager )
   {
-    QJsonObject o = v.toObject();
-    QString id = o["id"].toString();
-    QString name = o["name"].toString();
-    m_fanProfileCombo->addItem( name, id );
-    m_builtinFanProfiles.append( id );
-  }
-
-  for ( const auto &v : m_profileManager->customFanProfilesData() )
-  {
-    QJsonObject o = v.toObject();
-    QString id = o["id"].toString();
-    QString name = o["name"].toString();
-    if ( !m_builtinFanProfiles.contains( id ) )
+    for ( const auto &v : m_profileManager->builtinFanProfilesData() )
+    {
+      QJsonObject o = v.toObject();
+      QString id = o["id"].toString();
+      QString name = o["name"].toString();
       m_fanProfileCombo->addItem( name, id );
+      m_builtinFanProfiles.append( id );
+    }
+
+    for ( const auto &v : m_profileManager->customFanProfilesData() )
+    {
+      QJsonObject o = v.toObject();
+      QString id = o["id"].toString();
+      QString name = o["name"].toString();
+      if ( !m_builtinFanProfiles.contains( id ) )
+        m_fanProfileCombo->addItem( name, id );
+    }
   }
 
   m_applyFanProfilesButton = new QPushButton( "Apply" );
@@ -161,6 +169,7 @@ void FanControlTab::setupUI()
 
   // Sub-tabs
   QTabWidget *subTabs = new QTabWidget();
+  m_subTabs = subTabs;
   subTabs->setObjectName("coolingPages");
   subTabs->tabBar()->hide();
   subTabs->setStyleSheet(
@@ -291,6 +300,11 @@ void FanControlTab::setupUI()
   }
 
   mainLayout->addWidget( subTabs );
+  connect( subTabs, &QTabWidget::currentChanged, this, [this]( int index ) {
+    updateWaterCoolerPolling();
+    if ( index == 1 )
+      pollWaterCoolerStatus();
+  } );
 }
 
 // Signal wiring
@@ -407,9 +421,12 @@ void FanControlTab::setWaterCoolerMode( bool wcMode )
 
 void FanControlTab::reloadFanProfiles()
 {
+  if ( !m_profileManager || !m_fanProfileCombo )
+    return;
+
   const QSignalBlocker comboBlocker( m_fanProfileCombo );
-  QString prevId = m_fanProfileCombo ? m_fanProfileCombo->currentData().toString() : QString();
-  if ( m_fanProfileCombo ) m_fanProfileCombo->clear();
+  QString prevId = m_fanProfileCombo->currentData().toString();
+  m_fanProfileCombo->clear();
   m_builtinFanProfiles.clear();
 
   const auto builtins = m_profileManager->builtinFanProfilesData();
@@ -473,15 +490,24 @@ void FanControlTab::updateButtonStates( bool uccdConnected )
 {
   const QString id = m_fanProfileCombo ? m_fanProfileCombo->currentData().toString() : QString();
   const bool isCustom = ( !id.isEmpty() && !m_builtinFanProfiles.contains( id ) );
+  const bool busy = m_renameOp.busy || m_mutationBusy;
 
   if ( m_applyFanProfilesButton )   m_applyFanProfilesButton->setEnabled( uccdConnected && !readOnlyPreview );
-  if ( m_saveFanProfilesButton )    m_saveFanProfilesButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
-  if ( m_copyFanProfileButton )     m_copyFanProfileButton->setEnabled( !id.isEmpty() && uccdConnected && !readOnlyPreview );
-  if ( m_removeFanProfileButton )   m_removeFanProfileButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
+  if ( m_saveFanProfilesButton )    m_saveFanProfilesButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview && !busy );
+  if ( m_copyFanProfileButton )     m_copyFanProfileButton->setEnabled( !id.isEmpty() && uccdConnected && !readOnlyPreview && !busy );
+  if ( m_removeFanProfileButton )   m_removeFanProfileButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview && !busy );
 
   // Only allow renaming custom fan profiles
   if ( m_fanProfileCombo && m_fanProfileCombo->lineEdit() )
-    m_fanProfileCombo->lineEdit()->setReadOnly( !isCustom || !uccdConnected || readOnlyPreview );
+    m_fanProfileCombo->lineEdit()->setReadOnly( !isCustom || !uccdConnected || readOnlyPreview || busy );
+}
+
+void FanControlTab::setMutationBusy( bool busy )
+{
+  if ( m_mutationBusy == busy )
+    return;
+  m_mutationBusy = busy;
+  updateButtonStates( m_uccdClient && m_uccdClient->isConnected() );
 }
 
 void FanControlTab::setEditorsEditable( bool editable )
@@ -495,12 +521,17 @@ void FanControlTab::setEditorsEditable( bool editable )
 
 void FanControlTab::onFanProfileComboRenamed()
 {
-  if ( !m_fanProfileCombo || !m_fanProfileCombo->lineEdit() ) return;
+  if ( m_renameOp.busy || m_mutationBusy ) {
+    if ( m_fanProfileCombo && m_fanProfileCombo->currentIndex() >= 0 )
+      m_fanProfileCombo->setEditText( m_fanProfileCombo->itemText( m_fanProfileCombo->currentIndex() ) );
+    return;
+  }
+  if ( !m_profileManager || !m_fanProfileCombo || !m_fanProfileCombo->lineEdit() ) return;
 
   int idx = m_fanProfileCombo->currentIndex();
   if ( idx < 0 ) return;
 
-  if ( readOnlyPreview ) {
+  if ( readOnlyPreview || ( m_uccdClient && !m_uccdClient->isConnected() ) ) {
     m_fanProfileCombo->setEditText( m_fanProfileCombo->itemText( idx ) );
     return;
   }
@@ -520,9 +551,21 @@ void FanControlTab::onFanProfileComboRenamed()
     return;
   }
 
+  const quint64 gen = m_renameOp.begin();
+  updateButtonStates( !m_uccdClient || m_uccdClient->isConnected() );
+  emit renameBusyChanged( true );
+
   m_profileManager->renameFanProfileAsync( fanProfileId, newName, this,
-    [this, fanProfileId, oldName, newName]( bool ok, const QString & ) {
-      if ( !m_fanProfileCombo ) return;
+    [this, fanProfileId, oldName, newName, gen]( bool ok, const QString & ) {
+      if ( !m_renameOp.isCurrent( gen ) ) return;
+      m_renameOp.finish( gen );
+      if ( !m_fanProfileCombo ) {
+        emit renameBusyChanged( false );
+        return;
+      }
+      const bool uccdConnected = ( !m_uccdClient || m_uccdClient->isConnected() );
+      updateButtonStates( uccdConnected );
+      emit renameBusyChanged( false );
       if ( ok ) {
         int curIdx = m_fanProfileCombo->findData( fanProfileId );
         if ( curIdx >= 0 )
@@ -544,9 +587,8 @@ void FanControlTab::onFanProfileComboRenamed()
 
 void FanControlTab::setWaterCoolerEnabled( bool enabled )
 {
-  const bool wasBusy = m_wcEnableBusy;
-  ++m_wcEnableGen;
-  m_wcEnableBusy = false;
+  const bool wasBusy = m_wcEnableOp.busy;
+  m_wcEnableOp.reset();
   m_lastAppliedWcEnabled = enabled;
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   if ( m_waterCoolerEnableCheckBox )
@@ -587,6 +629,15 @@ bool FanControlTab::isWaterCoolerEnabled() const
   return m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : true;
 }
 
+int FanControlTab::dbusLedModeForState( RGBState state )
+{
+  const int raw = static_cast< int >( state );
+  if ( state == RGBState::Temperature || raw < static_cast< int >( RGBState::Static )
+       || raw > static_cast< int >( RGBState::BreatheColor ) )
+    return static_cast< int >( RGBState::Static );
+  return raw;
+}
+
 // Water cooler hardware slots
 
 void FanControlTab::onWaterCoolerEnableToggled( bool enabled )
@@ -602,9 +653,8 @@ void FanControlTab::onWaterCoolerEnableToggled( bool enabled )
     return;
   }
 
-  const bool wasBusy = m_wcEnableBusy;
-  m_wcEnableBusy = true;
-  const quint64 gen = ++m_wcEnableGen;
+  const bool wasBusy = m_wcEnableOp.busy;
+  const quint64 gen = m_wcEnableOp.begin();
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled( false );
   if ( !wasBusy )
@@ -613,8 +663,8 @@ void FanControlTab::onWaterCoolerEnableToggled( bool enabled )
 
   m_uccdClient->callBoolAsync( QStringLiteral( "EnableWaterCooler" ), { enabled }, this,
     [this, enabled, prevEnabled, gen]( bool ok, const QString &err ) {
-      if ( gen != m_wcEnableGen ) return;
-      m_wcEnableBusy = false;
+      if ( !m_wcEnableOp.isCurrent( gen ) ) return;
+      m_wcEnableOp.finish( gen );
       const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
       if ( m_waterCoolerEnableCheckBox )
         m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview && daemonAvailable );
@@ -650,37 +700,46 @@ void FanControlTab::onWaterCoolerEnableToggled( bool enabled )
     } );
 }
 
+void FanControlTab::resetAllAsyncOpsOnDisconnect()
+{
+  m_wcEnableOp.reset();
+  m_wcPumpOp.reset();
+  m_wcFanOp.reset();
+  m_wcLedOp.reset();
+  m_renameOp.reset();
+  m_mutationBusy = false;
+  m_waterCoolerReadOp.reset();
+}
+
 void FanControlTab::onConnectionStatusChanged( bool connected )
 {
   if ( !connected )
   {
-    const bool wasEnableBusy = m_wcEnableBusy;
+    const bool wasEnableBusy = m_wcEnableOp.busy;
+    const bool wasPumpBusy = m_wcPumpOp.busy;
+    const bool wasFanBusy = m_wcFanOp.busy;
+    const bool wasLedBusy = m_wcLedOp.busy;
+    const bool wasRenameBusy = m_renameOp.busy;
+
+    resetAllAsyncOpsOnDisconnect();
+
     if ( wasEnableBusy && m_waterCoolerEnableCheckBox )
     {
       const QSignalBlocker blocked( m_waterCoolerEnableCheckBox );
       m_waterCoolerEnableCheckBox->setChecked( m_lastAppliedWcEnabled );
     }
-    ++m_wcEnableGen;
-    m_wcEnableBusy = false;
-
-    if ( m_wcPumpBusy && m_pumpVoltageCombo &&
+    if ( wasPumpBusy && m_pumpVoltageCombo &&
          m_lastAppliedPumpIndex >= 0 && m_lastAppliedPumpIndex < m_pumpVoltageCombo->count() )
     {
       const QSignalBlocker blocked( m_pumpVoltageCombo );
       m_pumpVoltageCombo->setCurrentIndex( m_lastAppliedPumpIndex );
     }
-    ++m_wcPumpGen;
-    m_wcPumpBusy = false;
-
-    if ( m_wcFanBusy && m_fanSpeedSlider )
+    if ( wasFanBusy && m_fanSpeedSlider )
     {
       const QSignalBlocker blocked( m_fanSpeedSlider );
       m_fanSpeedSlider->setValue( m_lastAppliedFanSpeed );
     }
-    ++m_wcFanGen;
-    m_wcFanBusy = false;
-
-    if ( m_wcLedBusy )
+    if ( wasLedBusy )
     {
       if ( m_ledOnOffCheckBox )
       {
@@ -694,11 +753,15 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
         m_ledModeCombo->setCurrentIndex( m_lastAppliedLedModeIndex );
       }
     }
-    ++m_wcLedGen;
-    m_wcLedBusy = false;
+    if ( wasRenameBusy && m_fanProfileCombo )
+    {
+      const int idx = m_fanProfileCombo->currentIndex();
+      if ( idx >= 0 )
+        m_fanProfileCombo->setEditText( m_fanProfileCombo->itemText( idx ) );
+    }
+    if ( m_fanProfileCombo && m_fanProfileCombo->lineEdit() )
+      m_fanProfileCombo->lineEdit()->setReadOnly( false );
 
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
     m_isWcConnected = false;
     if ( m_waterCoolerPollTimer ) m_waterCoolerPollTimer->stop();
 
@@ -709,6 +772,8 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     if ( m_ledModeCombo )              m_ledModeCombo->setEnabled( false );
     if ( m_colorPickerButton )         m_colorPickerButton->setEnabled( false );
     updateButtonStates( false );
+    if ( wasRenameBusy )
+      emit renameBusyChanged( false );
     if ( wasEnableBusy )
     {
       emit waterCoolerEnableChanged( m_lastAppliedWcEnabled );
@@ -716,6 +781,14 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     }
     return;
   }
+
+  const bool wasEnableBusy = m_wcEnableOp.busy;
+  const bool wasRenameBusy = m_renameOp.busy;
+  resetAllAsyncOpsOnDisconnect();
+  if ( wasRenameBusy )
+    emit renameBusyChanged( false );
+  if ( wasEnableBusy )
+    emit waterCoolerEnableBusyChanged( false );
 
   if ( m_waterCoolerEnableCheckBox )
     m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview );
@@ -765,11 +838,11 @@ void FanControlTab::onDisconnected()
 void FanControlTab::onPumpVoltageChanged( int index )
 {
   if ( readOnlyPreview ) return;
-  if ( index < 0 ) return;
+  if ( index < 0 || !m_pumpVoltageCombo ) return;
   const int prevIndex = m_lastAppliedPumpIndex;
   if ( !m_uccdClient )
   {
-    if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+    if ( prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
     {
       const QSignalBlocker blocked( m_pumpVoltageCombo );
       m_pumpVoltageCombo->setCurrentIndex( prevIndex );
@@ -778,16 +851,17 @@ void FanControlTab::onPumpVoltageChanged( int index )
   }
   const int voltage = m_pumpVoltageCombo->itemData(index).toInt();
   const QString label = m_pumpVoltageCombo->itemText(index);
-  m_wcPumpBusy = true;
-  const quint64 gen = ++m_wcPumpGen;
+  m_waterCoolerReadOp.reset();
+  const quint64 gen = m_wcPumpOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerPumpVoltage" ), { voltage }, this,
     [this, index, prevIndex, label, gen]( bool ok, const QString & ) {
-      if ( gen != m_wcPumpGen ) return;
-      m_wcPumpBusy = false;
+      if ( !m_wcPumpOp.isCurrent( gen ) ) return;
+      m_wcPumpOp.finish( gen );
       updateManualControlState();
       if ( ok )
       {
+        m_waterCoolerReadOp.reset();
         m_lastAppliedPumpIndex = index;
         emit waterCoolerManualChanged( false, "Water cooler pump set to " + label );
       }
@@ -812,16 +886,17 @@ void FanControlTab::onFanSpeedChanged( int speed )
     }
     return;
   }
-  m_wcFanBusy = true;
-  const quint64 gen = ++m_wcFanGen;
+  m_waterCoolerReadOp.reset();
+  const quint64 gen = m_wcFanOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerFanSpeed" ), { speed }, this,
     [this, speed, prevSpeed, gen]( bool ok, const QString & ) {
-      if ( gen != m_wcFanGen ) return;
-      m_wcFanBusy = false;
+      if ( !m_wcFanOp.isCurrent( gen ) ) return;
+      m_wcFanOp.finish( gen );
       updateManualControlState();
       if ( ok )
       {
+        m_waterCoolerReadOp.reset();
         m_lastAppliedFanSpeed = speed;
         emit waterCoolerManualChanged( false, QString( "Water cooler fan set to %1%" ).arg( speed ) );
       }
@@ -851,13 +926,12 @@ void FanControlTab::onLEDOnOffChanged( bool enabled )
     updateColorButtonState();
     return;
   }
-  m_wcLedBusy = true;
-  const quint64 gen = ++m_wcLedGen;
+  const quint64 gen = m_wcLedOp.begin();
   updateColorButtonState();
 
   auto onDone = [this, enabled, prevEnabled, gen]( bool ok, const QString & ) {
-    if ( gen != m_wcLedGen ) return;
-    m_wcLedBusy = false;
+    if ( !m_wcLedOp.isCurrent( gen ) ) return;
+    m_wcLedOp.finish( gen );
     if ( ok )
     {
       m_lastAppliedLedEnabled = enabled;
@@ -872,9 +946,11 @@ void FanControlTab::onLEDOnOffChanged( bool enabled )
 
   if ( enabled )
   {
-    RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
+    RGBState mode = m_ledModeCombo
+      ? static_cast< RGBState >( m_ledModeCombo->currentData().toInt() )
+      : RGBState::Static;
     m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-      { m_currentRed, m_currentGreen, m_currentBlue, static_cast< int >( mode ) }, this, std::move( onDone ) );
+      { m_currentRed, m_currentGreen, m_currentBlue, dbusLedModeForState( mode ) }, this, std::move( onDone ) );
   }
   else
   {
@@ -889,7 +965,7 @@ void FanControlTab::onLEDModeChanged( int index )
     updateColorButtonState();
     return;
   }
-  if ( index < 0 ) return;
+  if ( index < 0 || !m_ledModeCombo ) return;
   const int prevIndex = m_lastAppliedLedModeIndex;
   if ( !m_ledOnOffCheckBox || !m_ledOnOffCheckBox->isChecked() )
   {
@@ -907,15 +983,14 @@ void FanControlTab::onLEDModeChanged( int index )
     updateColorButtonState();
     return;
   }
-  m_wcLedBusy = true;
-  const quint64 gen = ++m_wcLedGen;
+  const quint64 gen = m_wcLedOp.begin();
   updateColorButtonState();
   RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
-    { m_currentRed, m_currentGreen, m_currentBlue, static_cast< int >( mode ) }, this,
+    { m_currentRed, m_currentGreen, m_currentBlue, dbusLedModeForState( mode ) }, this,
     [this, index, prevIndex, gen]( bool ok, const QString & ) {
-      if ( gen != m_wcLedGen ) return;
-      m_wcLedBusy = false;
+      if ( !m_wcLedOp.isCurrent( gen ) ) return;
+      m_wcLedOp.finish( gen );
       if ( ok )
       {
         m_lastAppliedLedModeIndex = index;
@@ -931,34 +1006,37 @@ void FanControlTab::onLEDModeChanged( int index )
 
 void FanControlTab::onColorPickerClicked()
 {
-  if ( readOnlyPreview ) return;
+  if ( readOnlyPreview || m_wcLedOp.busy ) return;
   const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
   QColor currentColor( prevR, prevG, prevB );
+  QPointer< FanControlTab > self( this );
   QColor color = QColorDialog::getColor( currentColor, this, "Choose LED Color", QColorDialog::DontUseNativeDialog );
-  if ( !color.isValid() ) return;
+  if ( !self || !color.isValid() || m_wcLedOp.busy ) return;
+  if ( m_uccdClient && !m_uccdClient->isConnected() ) return;
   const int r = color.red(), g = color.green(), b = color.blue();
   const auto applyButtonColor = [this]( int cr, int cg, int cb ) {
     if ( m_colorPickerButton )
       m_colorPickerButton->setStyleSheet(
         QString( "QPushButton { border-left: 4px solid rgb(%1, %2, %3); }" ).arg( cr ).arg( cg ).arg( cb ) );
   };
-  RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
+  RGBState mode = m_ledModeCombo
+    ? static_cast< RGBState >( m_ledModeCombo->currentData().toInt() )
+    : RGBState::Static;
   if ( m_ledOnOffCheckBox && m_ledOnOffCheckBox->isChecked() && m_uccdClient )
   {
-    const int modeInt = static_cast< int >( mode );
-    m_wcLedBusy = true;
-    const quint64 gen = ++m_wcLedGen;
+    const int modeInt = dbusLedModeForState( mode );
+    const quint64 gen = m_wcLedOp.begin();
     updateColorButtonState();
     readUccdAsync( this, QStringLiteral( "GetWaterCoolerConnected" ), {},
       [this, r, g, b, prevR, prevG, prevB, modeInt, gen, applyButtonColor]( std::optional< QVariant > connected ) {
-        if ( gen != m_wcLedGen ) return;
+        if ( !m_wcLedOp.isCurrent( gen ) ) return;
         if ( connected && connected->toBool() && m_uccdClient )
         {
           m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
             { r, g, b, modeInt }, this,
             [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
-              if ( gen != m_wcLedGen ) return;
-              m_wcLedBusy = false;
+              if ( !m_wcLedOp.isCurrent( gen ) ) return;
+              m_wcLedOp.finish( gen );
               if ( ok )
               {
                 m_currentRed = r;
@@ -978,7 +1056,7 @@ void FanControlTab::onColorPickerClicked()
         }
         else
         {
-          m_wcLedBusy = false;
+          m_wcLedOp.finish( gen );
           m_currentRed = r;
           m_currentGreen = g;
           m_currentBlue = b;
@@ -1011,12 +1089,12 @@ void FanControlTab::updateManualControlState()
   // 4. No async D-Bus/Polkit write is currently in flight
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
-  bool enableManualControls = daemonAvailable && wcEnabled && m_isWcConnected && !m_autoControl && !m_wcEnableBusy && !readOnlyPreview;
+  bool enableManualControls = daemonAvailable && wcEnabled && m_isWcConnected && !m_autoControl && !m_wcEnableOp.busy && !readOnlyPreview;
 
   if ( m_pumpVoltageCombo )
-    m_pumpVoltageCombo->setEnabled( enableManualControls && !m_wcPumpBusy );
+    m_pumpVoltageCombo->setEnabled( enableManualControls && !m_wcPumpOp.busy );
   if ( m_fanSpeedSlider )
-    m_fanSpeedSlider->setEnabled( enableManualControls && !m_wcFanBusy );
+    m_fanSpeedSlider->setEnabled( enableManualControls && !m_wcFanOp.busy );
 }
 
 void FanControlTab::updateWaterCoolerPolling()
@@ -1028,15 +1106,14 @@ void FanControlTab::updateWaterCoolerPolling()
 
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   if ( wcEnabled ) {
-    if ( isVisible() && daemonAvailable ) {
+    if ( isVisible() && isWaterCoolerSubTabActive() && daemonAvailable ) {
       if ( !m_waterCoolerPollTimer->isActive() )
         m_waterCoolerPollTimer->start( 2000 );
     } else {
       m_waterCoolerPollTimer->stop();
     }
   } else {
-    ++m_waterCoolerReadGen;
-    m_waterCoolerReadPending = false;
+    m_waterCoolerReadOp.reset();
     m_waterCoolerPollTimer->stop();
     onDisconnected();
   }
@@ -1046,9 +1123,9 @@ void FanControlTab::updateColorButtonState()
 {
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   if ( m_ledOnOffCheckBox )
-    m_ledOnOffCheckBox->setEnabled( daemonAvailable && !m_wcLedBusy && !readOnlyPreview );
+    m_ledOnOffCheckBox->setEnabled( daemonAvailable && !m_wcLedOp.busy && !readOnlyPreview );
   if ( m_ledModeCombo )
-    m_ledModeCombo->setEnabled( daemonAvailable && !m_wcLedBusy && !readOnlyPreview );
+    m_ledModeCombo->setEnabled( daemonAvailable && !m_wcLedOp.busy && !readOnlyPreview );
   if ( !m_colorPickerButton || !m_ledModeCombo ) return;
 
   // Enable color button only when mode is Static, LED is enabled, daemon is available, and no write is in flight
@@ -1056,7 +1133,7 @@ void FanControlTab::updateColorButtonState()
   bool isStaticMode = ( currentMode == RGBState::Static );
   bool isLEDEnabled = m_ledOnOffCheckBox ? m_ledOnOffCheckBox->isChecked() : false;
 
-  m_colorPickerButton->setEnabled( daemonAvailable && !m_wcLedBusy && isStaticMode && isLEDEnabled && !readOnlyPreview );
+  m_colorPickerButton->setEnabled( daemonAvailable && m_isWcConnected && !m_wcLedOp.busy && isStaticMode && isLEDEnabled && !readOnlyPreview );
 }
 
 } // namespace ucc

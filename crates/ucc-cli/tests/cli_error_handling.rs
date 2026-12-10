@@ -100,6 +100,11 @@ fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     let bin = match bin {
         Some(b) => b,
         None => {
+            if std::env::var("UCC_REQUIRE_CPP_PARITY").as_deref() == Ok("1") {
+                panic!(
+                    "UCC_REQUIRE_CPP_PARITY=1 is set, but C++ baseline CLI binary was not found (set UCC_AUDIT_CPP_CLI or build audit-cpp-build/bin/ucc-cli)"
+                );
+            }
             eprintln!("Notice: Skipping C++ baseline CLI parity step (binary not present)");
             return None;
         }
@@ -231,10 +236,13 @@ async fn owned_bus_name_without_api_is_not_connected_status() {
         Some(124),
         "CLI exceeded the audit timeout"
     );
-    let response: Option<Value> = serde_json::from_slice(&output.stdout).ok();
-    assert!(
-        !output.status.success()
-            || response.as_ref().and_then(|j| j["connected"].as_bool()) != Some(true),
-        "{output:?}, response={response:?}"
-    );
+    if output.status.success() {
+        let response: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("expected valid JSON on success ({e}): {output:?}"));
+        assert_eq!(
+            response["connected"].as_bool(),
+            Some(false),
+            "{output:?}, response={response:?}"
+        );
+    }
 }

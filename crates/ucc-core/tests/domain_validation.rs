@@ -402,11 +402,12 @@ fn test_power_policy_matrix_exhaustive() {
                     } else {
                         source
                     };
-                    let expected_profile_state = if !forced && cooler {
-                        ProfileState::Wc
-                    } else {
-                        expected_effective
-                    };
+                    let expected_profile_state =
+                        if !forced && cooler && expected_effective != ProfileState::Bat {
+                            ProfileState::Wc
+                        } else {
+                            expected_effective
+                        };
 
                     let decision = policy.evaluate(source, cooler);
                     assert_eq!(decision.source, source);

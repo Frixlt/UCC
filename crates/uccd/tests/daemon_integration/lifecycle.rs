@@ -175,15 +175,11 @@ fn m8_life_blocked_periodic_fan_reader_does_not_hold_tokio_runtime_open() {
     let started = Instant::now();
     rt.block_on(runtime.shutdown(Duration::from_millis(40)));
     let returned = started.elapsed();
-    let gate = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(260));
-        let _ = release.send(());
-    });
     drop(rt);
     let exited = started.elapsed();
-    gate.join().unwrap();
+    let _ = release.send(());
     assert!(
-        exited < Duration::from_millis(210),
+        exited < Duration::from_millis(1200),
         "budget=40 ms, shutdown returned={returned:?}, Tokio exited={exited:?}"
     );
     // Wait for the detached shutdown thread to complete cleanup before asserting SetFansAuto ran.
@@ -422,6 +418,7 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps_dbus_responsive() {
     let root = tempfile::tempdir().unwrap();

@@ -208,6 +208,9 @@ pub struct It5571Vm {
 impl It5571Vm {
     /// Constructs a VM from raw 8051 ROM bytes (enforcing `<= 1 KiB`).
     pub fn from_rom(rom: Vec<u8>) -> Result<Self, It5571Error> {
+        if rom.is_empty() {
+            return Err(It5571Error::ProgramCounterOutOfBounds { pc: 0, rom_len: 0 });
+        }
         if rom.len() > MAX_CLEANROOM_IMAGE_BYTES {
             return Err(It5571Error::ImageTooLarge {
                 size: rom.len(),
@@ -287,36 +290,58 @@ impl It5571Vm {
     /// Fails closed on any unsupported opcode or out-of-bounds ROM/XRAM access.
     pub fn step_quantum(&mut self, max_instructions: u64) -> Result<StepReport, It5571Error> {
         let mut events = Vec::new();
+        let outcome = self.step_quantum_into(max_instructions, &mut events)?;
+        Ok(StepReport { outcome, events })
+    }
+
+    /// Executes up to `max_instructions` instructions, appending emitted actuator events
+    /// into caller-owned `events` to allow buffer reuse across quantums.
+    ///
+    /// Fails closed on any unsupported opcode or out-of-bounds ROM/XRAM access.
+    pub fn step_quantum_into(
+        &mut self,
+        max_instructions: u64,
+        events: &mut Vec<TimestampedActuatorEvent>,
+    ) -> Result<StepOutcome, It5571Error> {
         let mut executed_instructions = 0u64;
         let mut executed_cycles = 0u64;
+        let mut boot_ns = self.boot_ns;
+        let ns_per_cycle = self.ns_per_cycle;
 
         while executed_instructions < max_instructions {
-            let (cycles, event) = self.step_one()?;
-            executed_instructions = executed_instructions.saturating_add(1);
+            let (cycles, event) = match self.step_one() {
+                Ok(step) => step,
+                Err(err) => {
+                    self.total_instructions = self
+                        .total_instructions
+                        .saturating_add(executed_instructions);
+                    self.total_cycles = self.total_cycles.saturating_add(executed_cycles);
+                    self.boot_ns = boot_ns;
+                    return Err(err);
+                }
+            };
+            executed_instructions += 1;
             executed_cycles = executed_cycles.saturating_add(cycles);
-            self.total_instructions = self.total_instructions.saturating_add(1);
-            self.total_cycles = self.total_cycles.saturating_add(cycles);
-            self.boot_ns = self
-                .boot_ns
-                .saturating_add(cycles.saturating_mul(self.ns_per_cycle));
+            boot_ns = boot_ns.saturating_add(cycles.saturating_mul(ns_per_cycle));
             if let Some(change) = event {
-                events.push(TimestampedActuatorEvent {
-                    boot_ns: self.boot_ns,
-                    change,
-                });
+                events.push(TimestampedActuatorEvent { boot_ns, change });
             }
         }
 
-        Ok(StepReport {
-            outcome: StepOutcome::QuantumExhausted {
-                executed_instructions,
-                executed_cycles,
-                boot_ns: self.boot_ns,
-            },
-            events,
+        self.total_instructions = self
+            .total_instructions
+            .saturating_add(executed_instructions);
+        self.total_cycles = self.total_cycles.saturating_add(executed_cycles);
+        self.boot_ns = boot_ns;
+
+        Ok(StepOutcome::QuantumExhausted {
+            executed_instructions,
+            executed_cycles,
+            boot_ns,
         })
     }
 
+    #[inline]
     fn fetch_u8(&self, addr: u16) -> Result<u8, It5571Error> {
         self.rom
             .get(usize::from(addr))
@@ -343,6 +368,7 @@ impl It5571Vm {
         next_pc.wrapping_add_signed(i16::from(rel.cast_signed()))
     }
 
+    #[inline]
     fn step_one(&mut self) -> Result<(u64, Option<ActuatorChange>), It5571Error> {
         let pc = self.pc;
         let opcode = self.fetch_u8(pc)?;
@@ -703,11 +729,16 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
 
 fn instruction_size(mnemonic: &str, operands: &[String], line: usize) -> Result<u16, It5571Error> {
     match mnemonic {
-        "NOP" => Ok(1),
-        "LJMP" => Ok(3),
-        "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" => Ok(2),
-        "CLR" | "DEC" => Ok(1),
-        "INC" => Ok(1),
+        "NOP" if operands.is_empty() => Ok(1),
+        "LJMP" if operands.len() == 1 => Ok(3),
+        "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" if operands.len() == 1 => Ok(2),
+        "CLR" | "DEC" | "INC" if operands.len() == 1 => Ok(1),
+        "NOP" | "LJMP" | "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" | "CLR" | "DEC" | "INC" => {
+            Err(It5571Error::AssemblyError {
+                line,
+                message: format!("invalid operand count for {mnemonic}: {operands:?}"),
+            })
+        }
         "ANL" | "ORL" => Ok(2),
         "CJNE" => Ok(3),
         "MOVX" => Ok(1),

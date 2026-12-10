@@ -29,6 +29,16 @@ import { UccdClient } from './uccdClient.js';
 
 // Helpers
 
+let _hasBoxOrientation = null;
+function boxOrientationProps(vertical) {
+    if (_hasBoxOrientation === null) {
+        _hasBoxOrientation = 'orientation' in St.BoxLayout.prototype;
+    }
+    return _hasBoxOrientation
+        ? { orientation: vertical ? Clutter.Orientation.VERTICAL : Clutter.Orientation.HORIZONTAL }
+        : { vertical };
+}
+
 const PUMP_LABELS = ['High', 'Max', 'Low', 'Medium', 'Off'];
 
 function arraysEqual(a, b) {
@@ -76,32 +86,6 @@ function mapPowerState(raw) {
     return raw ?? '—';
 }
 
-/**
- * Unwrap a QSettings @ByteArray()-encoded INI value.
- *
- * Qt's QSettings (IniFormat) stores QByteArray values as:
- * key="@ByteArray(payload)"
- * with all inner quotes and backslashes escaped (\" and \\).
- *
- * GLib.KeyFile.get_value() returns the raw line value, so we must:
- * 1. Strip the surrounding double-quotes
- * 2. Unescape INI encoding (\x -> x)
- * 3. Strip the @ByteArray(...) wrapper
- * before JSON.parse() can consume the payload.
- */
-function unwrapQByteArray(raw) {
-    if (!raw) return raw;
-    let val = raw;
-    // 1. Strip surrounding double-quotes added by QSettings IniFormat
-    if (val.startsWith('"') && val.endsWith('"'))
-        val = val.slice(1, -1);
-    // 2. Unescape: \" -> ", \\ -> \ (any \x -> x in one pass)
-    val = val.replace(/\\(.)/g, '$1');
-    // 3. Strip @ByteArray(...) wrapper
-    const m = val.match(/^@ByteArray\((.*)\)$/s);
-    return m ? m[1] : val;
-}
-
 // Indicator
 
 const UccIndicator = GObject.registerClass(
@@ -112,11 +96,14 @@ class UccIndicator extends PanelMenu.Button {
         this._destroyed = false;
         this._connectionGeneration = 0;
         this._pendingReads = new Map();
+        this._inFlightWrites = new Map();
+        this._slowPollQueued = false;
+        this._profilesReloadQueued = false;
         this._updatingControls = false;
         this._lastBrightnessSent = null;
         this._lastWcFanSent = null;
 
-        // Panel icon - use the project's own tray icon (installed to share/pixmaps)
+        // Panel icon - use the project's own tray icon (installed to share/icons/hicolor)
         this._icon = new St.Icon({
             icon_name: 'ucc-tray',
             style_class: 'system-status-icon',
@@ -171,11 +158,16 @@ class UccIndicator extends PanelMenu.Button {
             if (open && !this._destroyed && this.visible) {
                 if (this._state.connected) {
                     this._startTimers();
-                    if (!this._profilesLoaded) this._loadProfiles();
+                    if (this._activeTab === 'profile') {
+                        this._loadProfiles();
+                    }
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
                     this._pollSlowState();
                 }
             } else if (!open) {
+                this._slowPollQueued = false;
+                if (this._profilesReloadQueued) this._profilesLoaded = false;
+                this._profilesReloadQueued = false;
                 this._stopTimers();
             }
         });
@@ -185,6 +177,9 @@ class UccIndicator extends PanelMenu.Button {
             if (this._destroyed) return;
             this._connectionGeneration++;
             this._pendingReads.clear();
+            this._inFlightWrites?.clear();
+            this._slowPollQueued = false;
+            this._profilesReloadQueued = false;
             this._capabilitiesLoaded = false;
             this._profilesLoaded = false;
             this._lastBrightnessSent = null;
@@ -195,7 +190,7 @@ class UccIndicator extends PanelMenu.Button {
                 this._loadCapabilities();
                 if (this.menu?.isOpen) {
                     this._startTimers();
-                    this._loadProfiles();
+                    if (this._activeTab === 'profile') this._loadProfiles();
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
                     this._pollSlowState();
                 }
@@ -205,10 +200,6 @@ class UccIndicator extends PanelMenu.Button {
             }
         });
 
-        // Watch ~/.config/uccrc for changes (so we pick up edits from the GUI)
-        this._uccrcPath = GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
-        this._uccrcMonitor = null;
-        this._startUccrcMonitor();
     }
 
     // Popup layout
@@ -283,6 +274,7 @@ class UccIndicator extends PanelMenu.Button {
             label,
             style_class: 'ucc-tab-button',
             toggle_mode: true,
+            can_focus: true,
             x_expand: true,
         });
         btn.connect('clicked', () => this._selectTab(id));
@@ -304,15 +296,28 @@ class UccIndicator extends PanelMenu.Button {
         if (content) {
             this._contentBin.set_child(content);
         }
-        if (id === 'dashboard' && this.menu?.isOpen) this._pollMetrics();
-        if (id === 'hardware' && this.menu?.isOpen && this._state.connected) this._pollSlowState();
+        if (id === 'dashboard') {
+            if (this.menu?.isOpen && this._state.connected && !this._destroyed && this.visible) {
+                this._startFastTimer();
+                this._pollMetrics();
+            }
+        } else {
+            this._stopFastTimer();
+        }
+        if (id === 'profile' && this.menu?.isOpen && this._state.connected) {
+            this._loadProfiles();
+        }
+        if ((id === 'hardware' || id === 'profile' || id === 'watercooler') &&
+            this.menu?.isOpen && this._state.connected) {
+            this._pollSlowState();
+        }
     }
 
     // Dashboard tab
 
     _buildDashboardTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -332,7 +337,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._cpuTitleLabel);
 
-        const cpuGrid = new St.BoxLayout({ vertical: true, style_class: 'ucc-grid' });
+        const cpuGrid = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._lCpuTemp  = labelRow('Temp');   cpuGrid.add_child(this._lCpuTemp.box);
         this._lCpuFreq  = labelRow('Freq');   cpuGrid.add_child(this._lCpuFreq.box);
         this._lCpuPower = labelRow('Power');  cpuGrid.add_child(this._lCpuPower.box);
@@ -346,7 +351,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._gpuTitleLabel);
 
-        const gpuGrid = new St.BoxLayout({ vertical: true, style_class: 'ucc-grid' });
+        const gpuGrid = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._lGpuTemp  = labelRow('Temp');   gpuGrid.add_child(this._lGpuTemp.box);
         this._lGpuFreq  = labelRow('Freq');   gpuGrid.add_child(this._lGpuFreq.box);
         this._lGpuPower = labelRow('Power');  gpuGrid.add_child(this._lGpuPower.box);
@@ -354,9 +359,9 @@ class UccIndicator extends PanelMenu.Button {
         box.add_child(gpuGrid);
 
         // Water cooler metrics (hidden until supported)
-        this._wcMetricsBox = new St.BoxLayout({ vertical: true, style_class: 'ucc-cpu-gpu-model' });
+        this._wcMetricsBox = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._wcMetricsBox.visible = false;
-        this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
+        this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-cpu-gpu-model' }));
         this._lWcFan  = labelRow('Fan');   this._wcMetricsBox.add_child(this._lWcFan.box);
         this._lWcPump = labelRow('Pump');  this._wcMetricsBox.add_child(this._lWcPump.box);
         box.add_child(this._wcMetricsBox);
@@ -368,8 +373,8 @@ class UccIndicator extends PanelMenu.Button {
     //               like the Power Mode / Wi-Fi / Bluetooth selectors)
 
     _buildProfileTab() {
-        // We use a PopupMenuSection so we get native GNOME menu items
-        // with ornament support (Ornament.DOT for the active choice).
+        // Scrollable container (St.ScrollView + St.BoxLayout) populated with
+        // _makeChooserRow() items for profile and fan profile selection.
         const scroll = new St.ScrollView({
             style_class: 'ucc-profile-scroll',
             x_expand: true,
@@ -377,7 +382,7 @@ class UccIndicator extends PanelMenu.Button {
             overlay_scrollbars: true,
         });
         const box = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -386,7 +391,7 @@ class UccIndicator extends PanelMenu.Button {
         // System Profile
         box.add_child(new St.Label({ text: 'System Profile', style_class: 'ucc-section-title' }));
         this._profileListBox = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -396,7 +401,7 @@ class UccIndicator extends PanelMenu.Button {
         this._fanProfileHeader = new St.Label({ text: 'Fan Profile', style_class: 'ucc-section-title' });
         box.add_child(this._fanProfileHeader);
         this._fanProfileListBox = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -406,7 +411,7 @@ class UccIndicator extends PanelMenu.Button {
         this._kbProfileHeader = new St.Label({ text: 'Keyboard Profile', style_class: 'ucc-section-title' });
         box.add_child(this._kbProfileHeader);
         this._kbProfileListBox = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -419,7 +424,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildHardwareTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -434,19 +439,29 @@ class UccIndicator extends PanelMenu.Button {
         this._fnLockSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Fn Lock',
             label: 'OFF',
         });
         this._fnLockSwitch.connect('clicked', async () => {
             const val = this._fnLockSwitch.checked;
             const prev = this._state.fnLock;
+            this._fnLockSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._fnLockReqSeq = (this._fnLockReqSeq ?? 0) + 1);
-            const ok = await this._client.setFnLock(val);
+            this._beginWrite('fnLock');
+            let ok = false;
+            try {
+                ok = await this._client.setFnLock(val);
+            } finally {
+                this._endWrite('fnLock', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._fnLockReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.fnLock = resolved;
             this._fnLockSwitch.checked = resolved;
             this._fnLockSwitch.label = resolved ? 'ON' : 'OFF';
+            if (!ok) this._pollSlowState();
         });
         fnRow.add_child(this._fnLockSwitch);
         box.add_child(fnRow);
@@ -461,19 +476,29 @@ class UccIndicator extends PanelMenu.Button {
         this._webcamSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Webcam',
             label: 'OFF',
         });
         this._webcamSwitch.connect('clicked', async () => {
             const val = this._webcamSwitch.checked;
             const prev = this._state.webcamEnabled;
+            this._webcamSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._webcamReqSeq = (this._webcamReqSeq ?? 0) + 1);
-            const ok = await this._client.setWebcamEnabled(val);
+            this._beginWrite('webcam');
+            let ok = false;
+            try {
+                ok = await this._client.setWebcamEnabled(val);
+            } finally {
+                this._endWrite('webcam', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._webcamReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.webcamEnabled = resolved;
             this._webcamSwitch.checked = resolved;
             this._webcamSwitch.label = resolved ? 'ON' : 'OFF';
+            if (!ok) this._pollSlowState();
         });
         camRow.add_child(this._webcamSwitch);
         box.add_child(camRow);
@@ -491,20 +516,31 @@ class UccIndicator extends PanelMenu.Button {
             const generation = this._connectionGeneration;
             const seq = (this._brightnessReqSeq = (this._brightnessReqSeq ?? 0) + 1);
             this._brightnessValueLabel.text = `${val}%`;
-            const ok = await this._client.setDisplayBrightness(val);
+            this._beginWrite('brightness');
+            let ok = false;
+            try {
+                ok = await this._client.setDisplayBrightness(val);
+            } finally {
+                this._endWrite('brightness', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._brightnessReqSeq) return;
             if (ok) {
                 this._state.displayBrightness = val;
             } else {
                 const prev = this._state.displayBrightness;
                 this._lastBrightnessSent = prev;
-                this._updatingControls = true;
-                try {
-                    this._brightnessSlider.value = prev / 100;
-                    this._brightnessValueLabel.text = `${prev}%`;
-                } finally {
-                    this._updatingControls = false;
+                if (prev >= 0) {
+                    this._updatingControls = true;
+                    try {
+                        this._brightnessSlider.value = prev / 100;
+                        this._brightnessValueLabel.text = `${prev}%`;
+                    } finally {
+                        this._updatingControls = false;
+                    }
+                } else {
+                    this._brightnessValueLabel.text = '—';
                 }
+                this._pollSlowState();
             }
         });
         this._brightnessValueLabel = new St.Label({
@@ -520,6 +556,7 @@ class UccIndicator extends PanelMenu.Button {
         const openBtn = new St.Button({
             label: 'Open Control Center',
             style_class: 'ucc-open-btn',
+            can_focus: true,
             x_expand: true,
         });
         openBtn.connect('clicked', () => {
@@ -546,7 +583,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildWaterCoolerTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -561,19 +598,29 @@ class UccIndicator extends PanelMenu.Button {
         this._wcEnableSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler',
             label: 'OFF',
         });
         this._wcEnableSwitch.connect('clicked', async () => {
             const val = this._wcEnableSwitch.checked;
             const prev = this._state.wcEnabled;
+            this._wcEnableSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._wcEnableReqSeq = (this._wcEnableReqSeq ?? 0) + 1);
-            const ok = await this._client.enableWaterCooler(val);
+            this._beginWrite('wcEnable');
+            let ok = false;
+            try {
+                ok = await this._client.enableWaterCooler(val);
+            } finally {
+                this._endWrite('wcEnable', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcEnableReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.wcEnabled = resolved;
             this._wcEnableSwitch.checked = resolved;
             this._wcEnableSwitch.label = resolved ? 'ON' : 'OFF';
+            if (!ok) this._pollSlowState();
         });
         enRow.add_child(this._wcEnableSwitch);
         box.add_child(enRow);
@@ -591,7 +638,13 @@ class UccIndicator extends PanelMenu.Button {
             const generation = this._connectionGeneration;
             const seq = (this._wcFanReqSeq = (this._wcFanReqSeq ?? 0) + 1);
             this._wcFanValueLabel.text = `${val}%`;
-            const ok = await this._client.setWaterCoolerFanSpeed(val);
+            this._beginWrite('wcFan');
+            let ok = false;
+            try {
+                ok = await this._client.setWaterCoolerFanSpeed(val);
+            } finally {
+                this._endWrite('wcFan', generation);
+            }
             if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcFanReqSeq) return;
             if (ok) {
                 this._state.wcFanPercent = val;
@@ -605,6 +658,7 @@ class UccIndicator extends PanelMenu.Button {
                 } finally {
                     this._updatingControls = false;
                 }
+                this._pollSlowState();
             }
         });
         this._wcFanValueLabel = new St.Label({
@@ -621,7 +675,7 @@ class UccIndicator extends PanelMenu.Button {
         // Ordered as Off / 7V / 8V / 11V to match KDE applet
         box.add_child(new St.Label({ text: 'Pump Voltage', style_class: 'ucc-section-title' }));
         this._pumpVoltageBox = new St.BoxLayout({
-            vertical: false,
+            ...boxOrientationProps(false),
             style_class: 'ucc-combo-row',
             x_expand: true,
         });
@@ -634,17 +688,28 @@ class UccIndicator extends PanelMenu.Button {
                 label,
                 style_class: 'ucc-combo-btn',
                 toggle_mode: true,
+                can_focus: true,
                 x_expand: true,
             });
             btn._voltageCode = code;
             btn.connect('clicked', async () => {
                 const prev = this._state.wcPumpVoltageCode;
+                for (const b of this._pumpVoltageButtons) {
+                    b.checked = (b._voltageCode === code);
+                }
                 const generation = this._connectionGeneration;
                 const seq = (this._wcPumpReqSeq = (this._wcPumpReqSeq ?? 0) + 1);
-                const ok = await this._client.setWaterCoolerPumpVoltage(code);
+                this._beginWrite('wcPump');
+                let ok = false;
+                try {
+                    ok = await this._client.setWaterCoolerPumpVoltage(code);
+                } finally {
+                    this._endWrite('wcPump', generation);
+                }
                 if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcPumpReqSeq) return;
                 this._state.wcPumpVoltageCode = ok ? code : prev;
                 this._updatePumpVoltageUI();
+                if (!ok) this._pollSlowState();
             });
             this._pumpVoltageBox.add_child(btn);
             this._pumpVoltageButtons.push(btn);
@@ -661,11 +726,14 @@ class UccIndicator extends PanelMenu.Button {
         this._wcLedSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler LED',
             label: 'OFF',
         });
         this._wcLedSwitch.connect('clicked', async () => {
             const val = this._wcLedSwitch.checked;
             const prev = this._state.wcLedEnabled;
+            this._wcLedSwitch.label = val ? 'ON' : 'OFF';
             const generation = this._connectionGeneration;
             const seq = (this._wcLedReqSeq = (this._wcLedReqSeq ?? 0) + 1);
             const ok = val
@@ -679,10 +747,12 @@ class UccIndicator extends PanelMenu.Button {
             this._state.wcLedEnabled = resolved;
             this._wcLedSwitch.checked = resolved;
             this._wcLedSwitch.label = resolved ? 'ON' : 'OFF';
+            if (!ok) this._pollSlowState();
         });
         ledRow.add_child(this._wcLedSwitch);
         box.add_child(ledRow);
 
+        this._updatePumpVoltageUI();
         this._updateWaterCoolerControlsEnabled();
         this._tabs['watercooler'] = box;
     }
@@ -691,15 +761,13 @@ class UccIndicator extends PanelMenu.Button {
 
     /** Build a single chooser row with a radio-dot icon for the active item. */
     _makeChooserRow(name, isActive, onActivate) {
-        const row = new St.BoxLayout({
-            style_class: isActive ? 'ucc-chooser-row ucc-chooser-active' : 'ucc-chooser-row',
+        const content = new St.BoxLayout({
             x_expand: true,
-            reactive: true,
-            track_hover: true,
+            style: 'spacing: 8px;',
         });
         // Use GNOME Shell's own ornament-dot icons for a native look
         const dot = new St.Icon({
-            icon_name: isActive ? 'ornament-dot-checked-symbolic' : 'ornament-dot-unchecked-symbolic',
+            icon_name: isActive ? 'radio-checked-symbolic' : 'radio-symbolic',
             style_class: 'ucc-chooser-dot',
             icon_size: 16,
             y_align: Clutter.ActorAlign.CENTER,
@@ -710,11 +778,18 @@ class UccIndicator extends PanelMenu.Button {
             y_align: Clutter.ActorAlign.CENTER,
             x_expand: true,
         });
-        row.add_child(dot);
-        row.add_child(label);
-        row.connect('button-press-event', () => {
+        content.add_child(dot);
+        content.add_child(label);
+        const row = new St.Button({
+            style_class: isActive ? 'ucc-chooser-row ucc-chooser-active' : 'ucc-chooser-row',
+            can_focus: true,
+            x_expand: true,
+            reactive: true,
+            track_hover: true,
+            child: content,
+        });
+        row.connect('clicked', () => {
             onActivate();
-            return Clutter.EVENT_STOP;
         });
         return row;
     }
@@ -730,13 +805,20 @@ class UccIndicator extends PanelMenu.Button {
             const row = this._makeChooserRow(name, isActive, async () => {
                 const generation = this._connectionGeneration;
                 const seq = (this._profileReqSeq = (this._profileReqSeq ?? 0) + 1);
-                if (await this._client.setActiveProfile(id) && !this._destroyed &&
-                    generation === this._connectionGeneration && seq === this._profileReqSeq) {
+                this._beginWrite('profile');
+                let ok = false;
+                try {
+                    ok = await this._client.setActiveProfile(id);
+                } finally {
+                    this._endWrite('profile', generation);
+                }
+                if (this._destroyed || generation !== this._connectionGeneration || seq !== this._profileReqSeq) return;
+                if (ok) {
                     s.activeProfileId = id;
                     s.activeProfileName = name;
                     this._rebuildProfileButtons();
-                    this._pollSlowState(); // refresh fan/keyboard sub-profiles
                 }
+                this._pollSlowState(); // refresh fan/keyboard sub-profiles (or reconcile on failure)
             });
             this._profileListBox.add_child(row);
         }
@@ -758,10 +840,17 @@ class UccIndicator extends PanelMenu.Button {
                 const prev = s.activeProfileFanId;
                 const generation = this._connectionGeneration;
                 const seq = (this._fanProfileReqSeq = (this._fanProfileReqSeq ?? 0) + 1);
-                const ok = await this._applyFanProfile(id);
+                this._beginWrite('fanProfile');
+                let ok = false;
+                try {
+                    ok = await this._applyFanProfile(id, seq);
+                } finally {
+                    this._endWrite('fanProfile', generation);
+                }
                 if (this._destroyed || generation !== this._connectionGeneration || seq !== this._fanProfileReqSeq) return;
                 s.activeProfileFanId = ok ? id : prev;
                 this._rebuildFanProfileButtons();
+                if (!ok) this._pollSlowState();
             });
             this._fanProfileListBox.add_child(row);
         }
@@ -782,19 +871,30 @@ class UccIndicator extends PanelMenu.Button {
             const row = this._makeChooserRow(name, isActive, async () => {
                 const generation = this._connectionGeneration;
                 const seq = (this._kbProfileReqSeq = (this._kbProfileReqSeq ?? 0) + 1);
-                const ok = await this._applyKeyboardProfile(id);
-                if (!ok || this._destroyed || generation !== this._connectionGeneration || seq !== this._kbProfileReqSeq) return;
-                s.activeKeyboardProfileId = id;
-                this._rebuildKeyboardProfileButtons();
+                this._beginWrite('kbProfile');
+                let ok = false;
+                try {
+                    ok = await this._applyKeyboardProfile(id);
+                } finally {
+                    this._endWrite('kbProfile', generation);
+                }
+                if (this._destroyed || generation !== this._connectionGeneration || seq !== this._kbProfileReqSeq) return;
+                if (ok) {
+                    s.activeKeyboardProfileId = id;
+                    this._rebuildKeyboardProfileButtons();
+                } else {
+                    this._pollSlowState();
+                }
             });
             this._kbProfileListBox.add_child(row);
         }
     }
 
-    async _applyFanProfile(fanProfileId) {
+    async _applyFanProfile(fanProfileId, seq = this._fanProfileReqSeq) {
         const generation = this._connectionGeneration;
         const raw = await this._client.getFanProfile(fanProfileId);
-        if (!raw || this._destroyed || generation !== this._connectionGeneration) return false;
+        if (!raw || this._destroyed || generation !== this._connectionGeneration ||
+            (seq !== undefined && seq !== this._fanProfileReqSeq)) return false;
         try {
             const src = JSON.parse(raw);
             const dst = { fanProfileId };
@@ -863,6 +963,17 @@ class UccIndicator extends PanelMenu.Button {
 
     // Data loading
 
+    _beginWrite(key) {
+        this._inFlightWrites?.set(key, (this._inFlightWrites?.get(key) ?? 0) + 1);
+    }
+
+    _endWrite(key, generation) {
+        if (generation !== this._connectionGeneration) return;
+        const next = (this._inFlightWrites?.get(key) ?? 0) - 1;
+        if (next > 0) this._inFlightWrites?.set(key, next);
+        else this._inFlightWrites?.delete(key);
+    }
+
     // One outstanding read batch per category; never block the Shell main loop.
     async _readState(key, read, apply) {
         if (this._destroyed || !this._client.connected || this._pendingReads.has(key)) return;
@@ -878,7 +989,18 @@ class UccIndicator extends PanelMenu.Button {
         } catch (error) {
             if (!this._destroyed) console.error('[UCC] Asynchronous refresh failed:', error);
         } finally {
-            if (this._pendingReads.get(key) === token) this._pendingReads.delete(key);
+            const isCurrentToken = this._pendingReads.get(key) === token;
+            if (isCurrentToken) this._pendingReads.delete(key);
+            if (isCurrentToken && key === 'slow' && this._slowPollQueued &&
+                !this._destroyed && this._client.connected && this.menu?.isOpen) {
+                this._slowPollQueued = false;
+                this._pollSlowState();
+            }
+            if (isCurrentToken && key === 'profiles' && this._profilesReloadQueued &&
+                !this._destroyed && this._client.connected && this.menu?.isOpen) {
+                this._profilesReloadQueued = false;
+                this._loadProfiles();
+            }
         }
     }
 
@@ -889,20 +1011,33 @@ class UccIndicator extends PanelMenu.Button {
             this._client.getSystemInfoJSON()
         ]), ([supported, wc, sysInfoRaw]) => {
             if (supported === null) return;
-            this._capabilitiesLoaded = true;
+            this._capabilitiesLoaded = !supported || (wc !== null && sysInfoRaw !== null);
             if (!supported) {
                 console.log('[UCC] Device not supported — hiding indicator');
                 this._stopTimers();
+                this.menu?.close();
                 this.visible = false;
                 return;
+            }
+            if (!this.visible) {
+                this.visible = true;
             }
 
             if (wc !== null && wc !== this._state.waterCoolerSupported) {
                 this._state.waterCoolerSupported = wc;
                 this._wcMetricsBox.visible = wc;
                 // Show/hide water cooler tab
-                if (wc && !this._tabButtons['watercooler']) {
-                    this._addTab('watercooler', 'Water Cooler');
+                if (wc) {
+                    if (!this._tabButtons['watercooler']) {
+                        this._addTab('watercooler', 'Water Cooler');
+                    } else {
+                        this._tabButtons['watercooler'].visible = true;
+                    }
+                } else if (this._tabButtons['watercooler']) {
+                    this._tabButtons['watercooler'].visible = false;
+                    if (this._activeTab === 'watercooler') {
+                        this._selectTab('dashboard');
+                    }
                 }
             }
 
@@ -920,63 +1055,33 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _loadProfiles() {
+        if (this._pendingReads.has('profiles')) {
+            if (!this._destroyed && this._client.connected) {
+                this._profilesReloadQueued = true;
+            }
+            return Promise.resolve();
+        }
+        this._profilesReloadQueued = false;
+        const startProfileSeq = this._profileReqSeq ?? 0;
+        const startFanProfileSeq = this._fanProfileReqSeq ?? 0;
+        const startKbProfileSeq = this._kbProfileReqSeq ?? 0;
         return this._readState('profiles', () => Promise.all([
             this._client.getDefaultProfilesJSON(),
             this._client.getCustomProfilesJSON(),
             this._client.getActiveProfileJSON(),
             this._client.getFanProfileNames(),
             this._client.getCustomFanProfiles(),
-            this._client.getCustomKeyboardProfiles()
+            this._client.getCustomKeyboardProfiles(),
         ]), ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust]) => {
-            if (rawDef === null && rawCust === null) return;
-            this._profilesLoaded = true;
+            const hasProfiles = rawDef !== null && rawCust !== null;
+            const hasFans = fpRaw !== null && rawFanCust !== null;
+            const hasKb = rawKbCust !== null;
+            if (!hasProfiles && !hasFans && !hasKb && ap === null) {
+                this._profilesLoaded = false;
+                return;
+            }
+            this._profilesLoaded = hasProfiles && hasFans && hasKb;
             const s = this._state;
-
-            // Built-in profiles
-            const names = [], ids = [];
-            if (rawDef) {
-                try {
-                    for (const p of JSON.parse(rawDef)) {
-                        if (p.id) { ids.push(p.id); names.push(p.name ?? p.id); }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Custom profiles from daemon (Primary Source)
-            if (rawCust) {
-                try {
-                    for (const p of JSON.parse(rawCust)) {
-                        if (p.id && !ids.includes(p.id)) {
-                            ids.push(p.id); names.push(p.name ?? p.id);
-                        }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Load uccrc once - QSettings (IniFormat) wraps byte arrays with
-            // @ByteArray(...) which GLib.KeyFile returns verbatim.
-            // We must use get_value() (raw) instead of get_string() because
-            // GLib cannot interpret the @ByteArray encoding.
-            let uccrcKf = null;
-            try {
-                const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
-                uccrcKf = new GLib.KeyFile();
-                uccrcKf.load_from_file(uccrc, GLib.KeyFileFlags.NONE);
-            } catch { /* file may not exist */ }
-
-            // Fallback: Custom profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const cp = unwrapQByteArray(uccrcKf.get_value('General', 'customProfiles'));
-                    if (cp) {
-                        for (const p of JSON.parse(cp)) {
-                            if (p.id && !ids.includes(p.id)) {
-                                ids.push(p.id); names.push(p.name ?? p.id);
-                            }
-                        }
-                    }
-                } catch { /* ignore parse errors */ }
-            }
 
             const prevProfileIds = s.profileIds;
             const prevProfileNames = s.profileNames;
@@ -988,97 +1093,96 @@ class UccIndicator extends PanelMenu.Button {
             const prevKbNames = s.keyboardProfileNames;
             const prevActiveKbId = s.activeKeyboardProfileId;
 
-            s.profileNames = names;
-            s.profileIds = ids;
+            if (hasProfiles) {
+                const names = [], ids = [];
+                if (rawDef) {
+                    try {
+                        for (const p of JSON.parse(rawDef)) {
+                            if (p.id) { ids.push(p.id); names.push(p.name ?? p.id); }
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (rawCust) {
+                    try {
+                        for (const p of JSON.parse(rawCust)) {
+                            if (p.id && !ids.includes(p.id)) {
+                                ids.push(p.id); names.push(p.name ?? p.id);
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+                s.profileNames = names;
+                s.profileIds = ids;
+            }
 
             // Active profile (parse once and reuse for keyboard profile resolution below)
             let activeProfileObj = null;
             if (ap) {
                 try {
                     activeProfileObj = JSON.parse(ap);
-                    s.activeProfileId = activeProfileObj.id ?? '';
-                    s.activeProfileName = activeProfileObj.name ?? '';
-                    s.activeProfileFanId = activeProfileObj.fan?.fanProfile ?? '';
-                    s.wcAutoControl = activeProfileObj.fan?.autoControlWC ?? true;
+                    if (startProfileSeq === (this._profileReqSeq ?? 0) &&
+                        !(this._inFlightWrites?.get('profile') > 0)) {
+                        s.activeProfileId = activeProfileObj.id ?? '';
+                        s.activeProfileName = activeProfileObj.name ?? '';
+                        const oldAutoControl = s.wcAutoControl;
+                        s.wcAutoControl = activeProfileObj.fan?.autoControlWC ?? true;
+                        if (oldAutoControl !== s.wcAutoControl) {
+                            this._updateWaterCoolerControlsEnabled();
+                        }
+                    }
+                    if (startFanProfileSeq === (this._fanProfileReqSeq ?? 0) &&
+                        !(this._inFlightWrites?.get('fanProfile') > 0)) {
+                        s.activeProfileFanId = activeProfileObj.fan?.fanProfile ?? '';
+                    }
                 } catch { /* ignore */ }
             }
 
             // Fan profiles
-            const fanNames = [], fanIds = [];
-            if (fpRaw) {
-                try {
-                    for (const p of JSON.parse(fpRaw)) {
-                        if (p.id) { fanIds.push(p.id); fanNames.push(p.name ?? p.id); }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Custom fan profiles from daemon
-            if (rawFanCust) {
-                try {
-                    for (const p of JSON.parse(rawFanCust)) {
-                        if (p.id && !fanIds.includes(p.id)) {
-                            fanIds.push(p.id); fanNames.push(p.name ?? p.id);
+            if (hasFans) {
+                const fanNames = [], fanIds = [];
+                if (fpRaw) {
+                    try {
+                        for (const p of JSON.parse(fpRaw)) {
+                            if (p.id) { fanIds.push(p.id); fanNames.push(p.name ?? p.id); }
                         }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Fallback: Custom fan profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const cfp = unwrapQByteArray(uccrcKf.get_value('General', 'customFanProfiles'));
-                    if (cfp) {
-                        for (const p of JSON.parse(cfp)) {
+                    } catch { /* ignore */ }
+                }
+                if (rawFanCust) {
+                    try {
+                        for (const p of JSON.parse(rawFanCust)) {
                             if (p.id && !fanIds.includes(p.id)) {
                                 fanIds.push(p.id); fanNames.push(p.name ?? p.id);
                             }
                         }
-                    }
-                } catch { /* ignore */ }
+                    } catch { /* ignore */ }
+                }
+                s.fanProfileNames = fanNames;
+                s.fanProfileIds = fanIds;
             }
-
-            s.fanProfileNames = fanNames;
-            s.fanProfileIds = fanIds;
 
             // Keyboard profiles
-            const kbNames = [], kbIds = [], kbData = [];
-
-            // Custom keyboard profiles from daemon
-            if (rawKbCust) {
-                try {
-                    for (const p of JSON.parse(rawKbCust)) {
-                        if (p.id) {
-                            kbIds.push(p.id);
-                            kbNames.push(p.name ?? p.id);
-                            kbData.push(p);
-                        }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Fallback: Keyboard profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const ckp = unwrapQByteArray(uccrcKf.get_value('General', 'customKeyboardProfiles'));
-                    if (ckp) {
-                        for (const p of JSON.parse(ckp)) {
-                            if (p.id && !kbIds.includes(p.id)) {
+            if (hasKb) {
+                const kbNames = [], kbIds = [], kbData = [];
+                if (rawKbCust) {
+                    try {
+                        for (const p of JSON.parse(rawKbCust)) {
+                            if (p.id) {
                                 kbIds.push(p.id);
                                 kbNames.push(p.name ?? p.id);
                                 kbData.push(p);
                             }
                         }
-                    }
-                } catch { /* ignore */ }
+                    } catch { /* ignore */ }
+                }
+                s.keyboardProfileNames = kbNames;
+                s.keyboardProfileIds = kbIds;
+                s.keyboardProfilesData = kbData;
             }
 
-            s.keyboardProfileNames = kbNames;
-            s.keyboardProfileIds = kbIds;
-            s.keyboardProfilesData = kbData;
-
             // Extract active keyboard profile from the parsed active profile JSON
-            if (activeProfileObj) {
+            if (activeProfileObj &&
+                startKbProfileSeq === (this._kbProfileReqSeq ?? 0) &&
+                !(this._inFlightWrites?.get('kbProfile') > 0)) {
                 const kbRef = activeProfileObj.selectedKeyboardProfile ?? '';
                 // Resolve: may be a UUID or a display name
                 s.activeKeyboardProfileId = this._resolveKeyboardProfileId(kbRef);
@@ -1117,12 +1221,22 @@ class UccIndicator extends PanelMenu.Button {
 
     // Polling
 
-    _startTimers() {
+    _startFastTimer() {
         if (!this._fastTimerId) {
             this._fastTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 if (this.menu.isOpen && (!this._activeTab || this._activeTab === 'dashboard')) this._pollMetrics();
                 return GLib.SOURCE_CONTINUE;
             });
+        }
+    }
+
+    _stopFastTimer() {
+        if (this._fastTimerId) { GLib.source_remove(this._fastTimerId); this._fastTimerId = 0; }
+    }
+
+    _startTimers() {
+        if (!this._activeTab || this._activeTab === 'dashboard') {
+            this._startFastTimer();
         }
         if (!this._slowTimerId) {
             this._slowTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
@@ -1133,23 +1247,28 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _stopTimers() {
-        if (this._fastTimerId) { GLib.source_remove(this._fastTimerId); this._fastTimerId = 0; }
+        this._stopFastTimer();
         if (this._slowTimerId) { GLib.source_remove(this._slowTimerId); this._slowTimerId = 0; }
     }
 
     _pollMetrics() {
         const wcSupported = this._state.waterCoolerSupported !== false;
+        const hasCombinedFan = 'getFanMetrics' in this._client && typeof this._client.getFanMetrics === 'function';
         const hasCombinedGpu = 'getGpuMetrics' in this._client && typeof this._client.getGpuMetrics === 'function';
         return this._readState('metrics', () => Promise.all([
-            this._client.getCpuTemperature(),
             this._client.getCpuFrequency(),
             this._client.getCpuPower(),
-            this._client.getFanSpeedRPM(),
-            this._client.getGpuFanSpeedRPM(),
-            this._client.getFanSpeedPercent(),
-            this._client.getGpuFanSpeedPercent(),
             wcSupported ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(-1),
             wcSupported ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(-1),
+            ...(hasCombinedFan
+                ? [this._client.getFanMetrics()]
+                : [
+                    this._client.getCpuTemperature(),
+                    this._client.getFanSpeedRPM(),
+                    this._client.getGpuFanSpeedRPM(),
+                    this._client.getFanSpeedPercent(),
+                    this._client.getGpuFanSpeedPercent(),
+                ]),
             ...(hasCombinedGpu
                 ? [this._client.getGpuMetrics()]
                 : [
@@ -1157,10 +1276,20 @@ class UccIndicator extends PanelMenu.Button {
                     this._client.getGpuFrequency(),
                     this._client.getGpuPower(),
                 ]),
-        ]), ([cpuTemp, cpuFreq, cpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel, gpuOrTemp, gpuFreqVal, gpuPowerVal]) => {
+        ]), (results) => {
+            const [cpuFreq, cpuPower, wcFanSpeed, wcPumpLevel] = results;
+            let idx = 4;
+            let cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct;
+            if (hasCombinedFan) {
+                ({ cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct } =
+                    results[idx++] ?? { cpuTemp: -1, cpuFanRPM: -1, gpuFanRPM: -1, cpuFanPct: -1, gpuFanPct: -1 });
+            } else {
+                [cpuTemp, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct] = results.slice(idx, idx + 5);
+                idx += 5;
+            }
             const { gpuTemp, gpuFreq, gpuPower } = hasCombinedGpu
-                ? (gpuOrTemp ?? { gpuTemp: -1, gpuFreq: -1, gpuPower: -1 })
-                : { gpuTemp: gpuOrTemp, gpuFreq: gpuFreqVal, gpuPower: gpuPowerVal };
+                ? (results[idx] ?? { gpuTemp: -1, gpuFreq: -1, gpuPower: -1 })
+                : { gpuTemp: results[idx], gpuFreq: results[idx + 1], gpuPower: results[idx + 2] };
             Object.assign(this._state, {cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel});
             this._updateDashboard();
         });
@@ -1168,18 +1297,39 @@ class UccIndicator extends PanelMenu.Button {
 
     _pollSlowState() {
         if (!this._capabilitiesLoaded) this._loadCapabilities();
-        if (!this._profilesLoaded) this._loadProfiles();
+        if (!this._profilesLoaded && this._activeTab === 'profile') this._loadProfiles();
+        if (this._pendingReads.has('slow')) {
+            if (!this._destroyed && this._client.connected) {
+                this._slowPollQueued = true;
+            }
+            return Promise.resolve();
+        }
+        this._slowPollQueued = false;
+        const startProfileSeq = this._profileReqSeq ?? 0;
+        const startFanProfileSeq = this._fanProfileReqSeq ?? 0;
+        const startKbProfileSeq = this._kbProfileReqSeq ?? 0;
+        const startWebcamSeq = this._webcamReqSeq ?? 0;
+        const startFnLockSeq = this._fnLockReqSeq ?? 0;
+        const startBrightnessSeq = this._brightnessReqSeq ?? 0;
+        const startWcEnableSeq = this._wcEnableReqSeq ?? 0;
+        const startWcFanSeq = this._wcFanReqSeq ?? 0;
+        const startWcPumpSeq = this._wcPumpReqSeq ?? 0;
         const wcSupported = this._state.waterCoolerSupported !== false;
         const hardwareVisible = !this._activeTab || this._activeTab === 'hardware';
+        const profileVisible = !this._activeTab || this._activeTab === 'profile';
+        const wcVisible = wcSupported && (!this._activeTab || this._activeTab === 'watercooler');
+        const needActiveProfile = profileVisible || wcVisible;
         return this._readState('slow', () => Promise.all([
-            this._client.getActiveProfileJSON(),
+            needActiveProfile ? this._client.getActiveProfileJSON() : Promise.resolve(null),
             this._client.getPowerState(),
             hardwareVisible ? this._client.getWebcamEnabled() : Promise.resolve(null),
             hardwareVisible ? this._client.getFnLock() : Promise.resolve(null),
             hardwareVisible ? this._client.getDisplayBrightness() : Promise.resolve(null),
-            wcSupported ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
-            wcSupported ? this._client.getWaterCoolerConnected() : Promise.resolve(false),
-        ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
+            wcVisible ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
+            wcVisible ? this._client.getWaterCoolerConnected() : Promise.resolve(null),
+            wcVisible ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(null),
+            wcVisible ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(null),
+        ]), ([ap, ps, webcam, fn, br, wcEn, wcConn, wcFan, wcPump]) => {
             const s = this._state;
 
             // Active profile and sub-profiles (compare independently so post-switch refreshes always apply)
@@ -1189,23 +1339,30 @@ class UccIndicator extends PanelMenu.Button {
                     const newId = obj.id ?? '';
                     const nextFanId = obj.fan?.fanProfile ?? '';
                     const nextKbId = this._resolveKeyboardProfileId(obj.selectedKeyboardProfile ?? '');
-                    if (newId !== s.activeProfileId) {
-                        s.activeProfileId = newId;
-                        s.activeProfileName = obj.name ?? '';
-                        this._rebuildProfileButtons();
+                    if (startProfileSeq === (this._profileReqSeq ?? 0) &&
+                        !(this._inFlightWrites?.get('profile') > 0)) {
+                        if (newId !== s.activeProfileId) {
+                            s.activeProfileId = newId;
+                            s.activeProfileName = obj.name ?? '';
+                            this._rebuildProfileButtons();
+                        }
+                        const oldAutoControl = s.wcAutoControl;
+                        s.wcAutoControl = obj.fan?.autoControlWC ?? true;
+                        if (oldAutoControl !== s.wcAutoControl) {
+                            this._updateWaterCoolerControlsEnabled();
+                        }
                     }
-                    if (nextFanId !== s.activeProfileFanId) {
+                    if (startFanProfileSeq === (this._fanProfileReqSeq ?? 0) &&
+                        !(this._inFlightWrites?.get('fanProfile') > 0) &&
+                        nextFanId !== s.activeProfileFanId) {
                         s.activeProfileFanId = nextFanId;
                         this._rebuildFanProfileButtons();
                     }
-                    if (nextKbId !== s.activeKeyboardProfileId) {
+                    if (startKbProfileSeq === (this._kbProfileReqSeq ?? 0) &&
+                        !(this._inFlightWrites?.get('kbProfile') > 0) &&
+                        nextKbId !== s.activeKeyboardProfileId) {
                         s.activeKeyboardProfileId = nextKbId;
                         this._rebuildKeyboardProfileButtons();
-                    }
-                    const oldAutoControl = s.wcAutoControl;
-                    s.wcAutoControl = obj.fan?.autoControlWC ?? true;
-                    if (oldAutoControl !== s.wcAutoControl) {
-                        this._updateWaterCoolerControlsEnabled();
                     }
                 } catch { /* ignore */ }
             }
@@ -1215,46 +1372,96 @@ class UccIndicator extends PanelMenu.Button {
                 s.powerState = ps;
                 this._powerLabel.text = mapPowerState(ps);
             }
-            const nextWcConnected = Boolean(wcConn);
-            if (nextWcConnected !== s.wcConnected) {
-                s.wcConnected = nextWcConnected;
-                this._updateWaterCoolerControlsEnabled();
+            if (wcConn !== null) {
+                const nextWcConnected = Boolean(wcConn);
+                if (nextWcConnected !== s.wcConnected) {
+                    s.wcConnected = nextWcConnected;
+                    this._updateWaterCoolerControlsEnabled();
+                }
             }
 
             // Hardware toggles
-            if (webcam !== null && webcam !== s.webcamEnabled) {
+            if (webcam !== null &&
+                startWebcamSeq === (this._webcamReqSeq ?? 0) &&
+                !(this._inFlightWrites?.get('webcam') > 0) &&
+                (webcam !== s.webcamEnabled ||
+                 (this._webcamSwitch && this._webcamSwitch.checked !== webcam))) {
                 s.webcamEnabled = webcam;
-                this._webcamSwitch.checked = webcam;
-                this._webcamSwitch.label = webcam ? 'ON' : 'OFF';
-            }
-
-            if (fn !== null && fn !== s.fnLock) {
-                s.fnLock = fn;
-                this._fnLockSwitch.checked = fn;
-                this._fnLockSwitch.label = fn ? 'ON' : 'OFF';
-            }
-
-            if (br !== null && br >= 0) {
-                if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
-                if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
-                if (br !== s.displayBrightness) {
-                    s.displayBrightness = br;
-                    this._lastBrightnessSent = br;
-                    this._brightnessSlider.value = br / 100;
-                    setLabelText(this._brightnessValueLabel, `${br}%`);
+                if (this._webcamSwitch) {
+                    this._webcamSwitch.checked = webcam;
+                    this._webcamSwitch.label = webcam ? 'ON' : 'OFF';
                 }
-            } else if (br !== null && br < 0) {
-                if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
-                if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
-                setLabelText(this._brightnessValueLabel, '—');
+            }
+
+            if (fn !== null &&
+                startFnLockSeq === (this._fnLockReqSeq ?? 0) &&
+                !(this._inFlightWrites?.get('fnLock') > 0) &&
+                (fn !== s.fnLock ||
+                 (this._fnLockSwitch && this._fnLockSwitch.checked !== fn))) {
+                s.fnLock = fn;
+                if (this._fnLockSwitch) {
+                    this._fnLockSwitch.checked = fn;
+                    this._fnLockSwitch.label = fn ? 'ON' : 'OFF';
+                }
+            }
+
+            if (br !== null &&
+                startBrightnessSeq === (this._brightnessReqSeq ?? 0) &&
+                !(this._inFlightWrites?.get('brightness') > 0)) {
+                if (br >= 0) {
+                    if (this._brightnessSlider) {
+                        if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
+                        if (this._brightnessSlider.can_focus !== true) this._brightnessSlider.can_focus = true;
+                        if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
+                    }
+                    const sliderVal = this._brightnessSlider ? Math.round(this._brightnessSlider.value * 100) : br;
+                    if (br !== s.displayBrightness || sliderVal !== br) {
+                        s.displayBrightness = br;
+                        this._lastBrightnessSent = br;
+                        if (this._brightnessSlider) this._brightnessSlider.value = br / 100;
+                        setLabelText(this._brightnessValueLabel, `${br}%`);
+                    }
+                } else {
+                    s.displayBrightness = -1;
+                    if (this._brightnessSlider) {
+                        if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
+                        if (this._brightnessSlider.can_focus !== false) this._brightnessSlider.can_focus = false;
+                        if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
+                    }
+                    setLabelText(this._brightnessValueLabel, '—');
+                }
             }
 
             // Water cooler
             if (s.waterCoolerSupported) {
-                if (wcEn !== null && wcEn !== s.wcEnabled) {
+                if (wcEn !== null &&
+                    startWcEnableSeq === (this._wcEnableReqSeq ?? 0) &&
+                    !(this._inFlightWrites?.get('wcEnable') > 0) &&
+                    (wcEn !== s.wcEnabled ||
+                     (this._wcEnableSwitch && this._wcEnableSwitch.checked !== wcEn))) {
                     s.wcEnabled = wcEn;
-                    this._wcEnableSwitch.checked = wcEn;
-                    this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
+                    if (this._wcEnableSwitch) {
+                        this._wcEnableSwitch.checked = wcEn;
+                        this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
+                    }
+                }
+                if (wcFan !== null && wcFan >= 0 &&
+                    startWcFanSeq === (this._wcFanReqSeq ?? 0) &&
+                    !(this._inFlightWrites?.get('wcFan') > 0)) {
+                    const clamped = Math.max(0, Math.min(100, Math.round(wcFan)));
+                    const sliderVal = this._wcFanSlider ? Math.round(this._wcFanSlider.value * 100) : clamped;
+                    if (clamped !== s.wcFanPercent || sliderVal !== clamped) {
+                        s.wcFanPercent = clamped;
+                        this._lastWcFanSent = clamped;
+                        if (this._wcFanSlider) this._wcFanSlider.value = clamped / 100;
+                        setLabelText(this._wcFanValueLabel, `${clamped}%`);
+                    }
+                }
+                if (wcPump !== null && wcPump >= 0 && wcPump < PUMP_LABELS.length &&
+                    startWcPumpSeq === (this._wcPumpReqSeq ?? 0) &&
+                    !(this._inFlightWrites?.get('wcPump') > 0)) {
+                    s.wcPumpVoltageCode = wcPump;
+                    if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
                 }
             }
         });
@@ -1329,6 +1536,37 @@ class UccIndicator extends PanelMenu.Button {
             powerState: '',
         });
         if (this._powerLabel) this._powerLabel.text = '';
+        this._updatingControls = true;
+        try {
+            const s = this._state;
+            if (this._webcamSwitch) {
+                this._webcamSwitch.checked = Boolean(s.webcamEnabled);
+                this._webcamSwitch.label = s.webcamEnabled ? 'ON' : 'OFF';
+            }
+            if (this._fnLockSwitch) {
+                this._fnLockSwitch.checked = Boolean(s.fnLock);
+                this._fnLockSwitch.label = s.fnLock ? 'ON' : 'OFF';
+            }
+            if (this._brightnessSlider && s.displayBrightness >= 0) {
+                this._brightnessSlider.value = s.displayBrightness / 100;
+                setLabelText(this._brightnessValueLabel, `${s.displayBrightness}%`);
+            }
+            if (this._wcEnableSwitch) {
+                this._wcEnableSwitch.checked = Boolean(s.wcEnabled);
+                this._wcEnableSwitch.label = s.wcEnabled ? 'ON' : 'OFF';
+            }
+            if (this._wcLedSwitch) {
+                this._wcLedSwitch.checked = Boolean(s.wcLedEnabled);
+                this._wcLedSwitch.label = s.wcLedEnabled ? 'ON' : 'OFF';
+            }
+            if (this._wcFanSlider && typeof s.wcFanPercent === 'number') {
+                this._wcFanSlider.value = s.wcFanPercent / 100;
+                setLabelText(this._wcFanValueLabel, `${s.wcFanPercent}%`);
+            }
+            if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
+        } finally {
+            this._updatingControls = false;
+        }
         this._updateDashboard();
         this._updateWaterCoolerControlsEnabled();
     }
@@ -1338,95 +1576,44 @@ class UccIndicator extends PanelMenu.Button {
     // Water cooler control enable/disable (matches KDE wcConnected logic)
 
     _updateWaterCoolerControlsEnabled() {
-        const enabled = this._state.wcConnected && !this._state.wcAutoControl;
-        const wcConnected = this._state.wcConnected;
+        const enabled = Boolean(this._state.wcConnected && !this._state.wcAutoControl);
+        const wcConnected = Boolean(this._state.wcConnected);
+        const manualOpacity = enabled ? 255 : 128;
+        const wcOpacity = wcConnected ? 255 : 128;
 
         // Fan slider & pump voltage buttons: require wcConnected AND !autoControl
-        if (this._wcFanSlider && this._wcFanSlider.reactive !== enabled) {
-            this._wcFanSlider.reactive = enabled;
+        if (this._wcFanSlider) {
+            if (this._wcFanSlider.reactive !== enabled) this._wcFanSlider.reactive = enabled;
+            if (this._wcFanSlider.can_focus !== enabled) this._wcFanSlider.can_focus = enabled;
+            if (this._wcFanSlider.opacity !== manualOpacity) this._wcFanSlider.opacity = manualOpacity;
         }
         for (const btn of (this._pumpVoltageButtons ?? [])) {
             if (btn.reactive !== enabled) btn.reactive = enabled;
+            if (btn.can_focus !== enabled) btn.can_focus = enabled;
+            if (btn.opacity !== manualOpacity) btn.opacity = manualOpacity;
         }
 
-        // Enable/LED toggles: require wcConnected
-        if (this._wcLedSwitch && this._wcLedSwitch.reactive !== wcConnected) {
-            this._wcLedSwitch.reactive = wcConnected;
-        }
-    }
-
-    // uccrc file monitor
-
-    _startUccrcMonitor() {
-        try {
-            const file = Gio.File.new_for_path(this._uccrcPath);
-            // Monitor the parent directory - some editors replace the file
-            // (delete + create) which breaks a direct file monitor
-            const parent = file.get_parent();
-            if (!parent) return;
-
-            this._uccrcMonitor = parent.monitor_directory(
-                Gio.FileMonitorFlags.WATCH_MOVES, null);
-
-            this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, otherFile, eventType) => {
-                if (this._destroyed) return;
-                // React to CREATED / CHANGED / CHANGES_DONE_HINT / atomic rename for uccrc
-                const isTarget = changedFile?.get_basename() === 'uccrc' ||
-                    otherFile?.get_basename() === 'uccrc';
-                if (!isTarget) return;
-                if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
-                    eventType !== Gio.FileMonitorEvent.CREATED &&
-                    eventType !== Gio.FileMonitorEvent.CHANGED &&
-                    eventType !== Gio.FileMonitorEvent.RENAMED &&
-                    eventType !== Gio.FileMonitorEvent.MOVED_IN &&
-                    eventType !== Gio.FileMonitorEvent.MOVED) return;
-
-                // Debounce: delay reload slightly (some editors do delete + create)
-                if (this._uccrcReloadId) {
-                    GLib.source_remove(this._uccrcReloadId);
-                }
-                this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-                    this._uccrcReloadId = 0;
-                    if (this._destroyed) return GLib.SOURCE_REMOVE;
-                    if (!this.menu?.isOpen) {
-                        this._profilesLoaded = false;
-                        return GLib.SOURCE_REMOVE;
-                    }
-                    console.log('[UCC] uccrc changed, reloading profiles…');
-                    this._loadProfiles();
-                    return GLib.SOURCE_REMOVE;
-                });
-            });
-        } catch (e) {
-            console.error('[UCC] Failed to start uccrc monitor:', e);
+        // LED toggle: requires wcConnected (enable toggle stays active)
+        if (this._wcLedSwitch) {
+            if (this._wcLedSwitch.reactive !== wcConnected) this._wcLedSwitch.reactive = wcConnected;
+            if (this._wcLedSwitch.can_focus !== wcConnected) this._wcLedSwitch.can_focus = wcConnected;
+            if (this._wcLedSwitch.opacity !== wcOpacity) this._wcLedSwitch.opacity = wcOpacity;
         }
     }
 
-    _stopUccrcMonitor() {
-        if (this._uccrcReloadId) {
-            GLib.source_remove(this._uccrcReloadId);
-            this._uccrcReloadId = 0;
-        }
-        if (this._uccrcMonitor) {
-            if (this._uccrcMonitorChangedId) {
-                this._uccrcMonitor.disconnect(this._uccrcMonitorChangedId);
-                this._uccrcMonitorChangedId = 0;
-            }
-            this._uccrcMonitor.cancel();
-            this._uccrcMonitor = null;
-        }
-    }
-
-    destroy() {
+    _cleanup() {
+        if (this._destroyed) return;
         this._destroyed = true;
         this._connectionGeneration++;
         this._pendingReads.clear();
+        this._inFlightWrites?.clear();
+        this._slowPollQueued = false;
+        this._profilesReloadQueued = false;
         if (this._menuOpenChangedId && this.menu) {
             this.menu.disconnect(this._menuOpenChangedId);
             this._menuOpenChangedId = 0;
         }
         this._stopTimers();
-        this._stopUccrcMonitor();
         this._client?.destroy();
         const activeTab = this._contentBin?.get_child?.() ?? null;
         if (this._tabs) {
@@ -1437,6 +1624,16 @@ class UccIndicator extends PanelMenu.Button {
             }
             this._tabs = {};
         }
+    }
+
+    _onDestroy() {
+        this._cleanup();
+        super._onDestroy?.();
+    }
+
+    destroy() {
+        if (this._destroyed) return;
+        this._cleanup();
         super.destroy();
     }
 });  // end GObject.registerClass
@@ -1446,7 +1643,7 @@ class UccIndicator extends PanelMenu.Button {
 export default class UccExtension extends Extension {
     enable() {
         this._indicator = new UccIndicator();
-        Main.panel.addToStatusArea('ucc-indicator', this._indicator);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
     }
 
     disable() {

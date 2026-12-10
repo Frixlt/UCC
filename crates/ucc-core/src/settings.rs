@@ -111,6 +111,11 @@ impl ExperimentalSettings {
                     VALID_HOTKEY_ACTIONS
                 )));
             }
+            if action == "firmware" && key != "mode_button" {
+                return Err(ValidationError::Custom(format!(
+                    "invalid hotkeyActions action 'firmware' for '{key}': only valid for 'mode_button'"
+                )));
+            }
         }
         for reserved in ["modeButton0x00b0Action", "hotkeyActions"] {
             if self.extra.contains_key(reserved) {

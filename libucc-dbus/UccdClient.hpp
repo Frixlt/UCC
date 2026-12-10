@@ -18,6 +18,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QJsonObject>
 #include <QDBusInterface>
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
@@ -43,6 +44,20 @@ enum class DeviceSupportStatus
   Timeout
 };
 
+struct ResolvedDbusTarget
+{
+  QString serviceName;
+  bool useSession = false;
+
+  QDBusConnection bus() const
+  {
+    return useSession ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
+  }
+};
+
+ResolvedDbusTarget resolveDbusTarget();
+int methodTimeoutMs( const QString &method );
+
 /**
  * @brief DBus client for communicating with uccd daemon
  *
@@ -61,11 +76,12 @@ public:
   ~UccdClient() override = default;
 
   // System Information
+  static QJsonObject normalizeSystemInfoJson( QJsonObject object );
   std::optional< std::string > getSystemInfoJSON();
   std::optional< bool > isDeviceSupported();
   DeviceSupportStatus checkDeviceSupport( QString *errorDetail = nullptr );
   // One nonblocking read per source, shared by every metric in the GUI refresh.
-  void requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context = nullptr);
+  void requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context = nullptr, bool includeWaterCooler = true);
 
   // Profile Management
   std::optional< std::string > getDefaultProfilesJSON();
@@ -248,7 +264,7 @@ public:
   std::optional< int > getGpuFrequency();
   std::optional< double > getCpuPower();
   std::optional< double > getGpuPower();
-  // Extended discrete GPU metrics (NVIDIA, -1 when unavailable)
+  // Extended discrete GPU metrics (NVIDIA, std::nullopt when unavailable; daemon sentinel -999)
   std::optional< int > getDGpuGrClockOffsetMHz();     ///< Graphics-clock offset at current P-state
   std::optional< int > getDGpuMemClockOffsetMHz();    ///< Memory-clock offset at current P-state
   std::optional< int > getFanSpeedRPM();
@@ -298,11 +314,15 @@ private slots:
   void onServiceOwnerChanged( const QString &service, const QString &oldOwner, const QString &newOwner );
 
 private:
-  void connectToDaemon();          ///< (Re)create the interface and subscribe to D-Bus signals
-  void subscribeDbusSignals();     ///< Connect D-Bus signals (idempotent - disconnects first)
+  void connectToDaemon();          ///< Track daemon availability and subscribe to D-Bus signals without Introspect
+  void subscribeDbusSignals();     ///< Connect D-Bus signals (idempotent via m_dbusSignalsSubscribed)
+  QDBusConnection currentBus() const;
+  QDBusInterface *ensureInterface() const;
 
-  std::unique_ptr< QDBusInterface > m_interface;
+  mutable std::unique_ptr< QDBusInterface > m_interface;
   QDBusServiceWatcher *m_serviceWatcher = nullptr;
+  QString m_destination;
+  bool m_useSessionBus = false;
   bool m_connected = false;
   std::array< bool, 7 > m_dbusSignalsSubscribed = { false, false, false, false, false, false, false };
 

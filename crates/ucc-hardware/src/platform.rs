@@ -146,12 +146,12 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("Webcam switch unsupported"))
     }
 
-    /// Reads CPU TCC temperature offset (`0..=63` °C) when supported.
+    /// Reads CPU TCC temperature offset (`0..=40` °C) when supported.
     fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
         Err(PlatformError::Unsupported("CPU TCC offset unsupported"))
     }
 
-    /// Sets CPU TCC temperature offset (`0..=63` °C) when supported.
+    /// Sets CPU TCC temperature offset (`0..=40` °C) when supported.
     fn set_tcc_offset(&self, _offset_c: u8) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("CPU TCC offset unsupported"))
     }
@@ -288,7 +288,7 @@ pub trait PlatformBackend: Send + Sync {
         ))
     }
 
-    /// Sets battery `(start, end)` charging thresholds (`20 <= start < end <= 100`) when supported.
+    /// Sets battery `(start, end)` charging thresholds (`20 <= start <= 95` and `start < end <= 100`) when supported.
     fn set_charge_thresholds(&self, _start: u8, _end: u8) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(
             "Battery charge thresholds unsupported",
@@ -320,13 +320,78 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("Display MUX unsupported"))
     }
 
+    /// Returns `true` when this backend currently holds an active dead-man watchdog ownership
+    /// lease (strictly read-only: performs no hardware I/O and never claims ownership).
+    ///
+    /// Note that [`Self::heartbeat_deadman`] returns `Ok(())` as a no-op when ownership has not
+    /// been claimed (e.g., auto-fan mode), so diagnostics must consult this method rather than
+    /// inferring ownership from a successful `heartbeat_deadman()` call.
+    fn is_deadman_lease_claimed(&self) -> bool {
+        false
+    }
+
+    /// Returns the active kernel-issued dead-man owner generation when fan ownership is claimed.
+    fn deadman_owner_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the highest `ThermalCycleProof` `cycle_seq` already consumed for the currently
+    /// claimed dead-man `owner_generation` (`0` if none consumed or unclaimed) (`R2-W3-1`).
+    fn deadman_last_proof_cycle_seq(&self) -> u64 {
+        0
+    }
+
     /// Sends a periodic kernel dead-man watchdog heartbeat when fan ownership is claimed.
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
         Ok(())
     }
 
+    /// Consumes a single-use [`ThermalCycleProof`] from a verified fresh thermal cycle
+    /// (valid sensor readings + successful fan write I/O) and sends exactly one dead-man
+    /// watchdog heartbeat for the matching `owner_generation` (`A1-RC-004`).
+    fn heartbeat_deadman_with_proof(&self, _proof: ThermalCycleProof) -> Result<(), PlatformError> {
+        self.heartbeat_deadman()
+    }
+
     /// Invalidates cached dead-man watchdog ownership (e.g. after system resume).
     fn reset_deadman_lease(&self) {}
+}
+
+/// Linear, single-use proof of a verified fresh thermal control cycle (`A1-RC-004`).
+///
+/// Intentionally neither `Clone` nor `Copy`: each proof is bound to a specific dead-man
+/// `owner_generation` and monotonic `cycle_seq`, and is consumed by value by
+/// [`PlatformBackend::heartbeat_deadman_with_proof`]. Missing/stale/invalid samples,
+/// failed/unknown fan writes, and cancelled/late cycles never mint a proof.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ThermalCycleProof {
+    owner_generation: u64,
+    cycle_seq: u64,
+}
+
+impl ThermalCycleProof {
+    /// Issues a single-use thermal cycle proof bound to `(owner_generation, cycle_seq)`.
+    /// Returns `None` if either `owner_generation == 0` or `cycle_seq == 0`.
+    #[must_use]
+    pub const fn issue(owner_generation: u64, cycle_seq: u64) -> Option<Self> {
+        if owner_generation == 0 || cycle_seq == 0 {
+            return None;
+        }
+        Some(Self {
+            owner_generation,
+            cycle_seq,
+        })
+    }
+
+    #[must_use]
+    pub const fn owner_generation(&self) -> u64 {
+        self.owner_generation
+    }
+
+    #[must_use]
+    pub const fn cycle_seq(&self) -> u64 {
+        self.cycle_seq
+    }
 }
 
 /// Validates vendor-specific ODM performance profile wire codes (`W1-12`):
@@ -387,6 +452,7 @@ pub struct TuxedoIoBackend<H: HardwareIo> {
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     production_sysfs: Option<crate::sysfs::SysfsRoot>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
+    clevo_fan_lock: std::sync::Mutex<()>,
 }
 
 fn detect_readable_platform_profile(
@@ -530,18 +596,23 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         owned_sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     ) -> Self {
         let (device, tdp_channels) = detect_device_capabilities_with_tdp(&hw, dmi, sysfs);
-        let production_sysfs = if owned_sysfs.is_none() {
+        let allow_host_fallback = owned_sysfs.is_none() && sysfs.is_some_and(|s| s.is_host_sysfs());
+        let production_sysfs = if allow_host_fallback {
             Some(crate::sysfs::SysfsRoot::production())
         } else {
             None
         };
         let (platform_profile_path, initial_perf_profile) =
-            match detect_readable_platform_profile(device.device_id, sysfs) {
-                Some((path, raw)) => (
-                    Some(path),
-                    map_platform_profile_str_to_code(device.vendor, &raw),
-                ),
-                None => (None, None),
+            if owned_sysfs.is_some() || allow_host_fallback {
+                match detect_readable_platform_profile(device.device_id, sysfs) {
+                    Some((path, raw)) => (
+                        Some(path),
+                        map_platform_profile_str_to_code(device.vendor, &raw),
+                    ),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
             };
         let backend = if device.vendor == DeviceVendor::Unsupported {
             PlatformBackendKind::Unsupported
@@ -595,6 +666,7 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             sysfs: owned_sysfs,
             production_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
+            clevo_fan_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -709,6 +781,10 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 set_uniwill_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
             }
             DeviceVendor::Clevo => {
+                let _guard = self
+                    .clevo_fan_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 set_clevo_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
             }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
@@ -718,7 +794,13 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         match self.require_available()? {
             DeviceVendor::Uniwill => set_uniwill_fans_auto(&self.hw).map_err(map_ioctl_err),
-            DeviceVendor::Clevo => set_clevo_fans_auto(&self.hw).map_err(map_ioctl_err),
+            DeviceVendor::Clevo => {
+                let _guard = self
+                    .clevo_fan_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set_clevo_fans_auto(&self.hw).map_err(map_ioctl_err)
+            }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
         }
     }
@@ -971,6 +1053,10 @@ pub struct MockPlatformBackend {
     win_lock: AtomicBool,
     usb_sleep_charging: AtomicBool,
     fan_boost: AtomicBool,
+    deadman_lease_claimed: AtomicBool,
+    deadman_owner_gen: std::sync::atomic::AtomicU64,
+    last_proof_cycle_seq: std::sync::atomic::AtomicU64,
+    heartbeat_count: std::sync::atomic::AtomicU64,
     capabilities: Mutex<PlatformCapabilities>,
     fan_temps: Mutex<HashMap<usize, Result<i32, ()>>>,
     fan_speeds: Mutex<HashMap<usize, u8>>,
@@ -998,6 +1084,10 @@ impl MockPlatformBackend {
             win_lock: AtomicBool::new(false),
             usb_sleep_charging: AtomicBool::new(false),
             fan_boost: AtomicBool::new(false),
+            deadman_lease_claimed: AtomicBool::new(false),
+            deadman_owner_gen: std::sync::atomic::AtomicU64::new(0),
+            last_proof_cycle_seq: std::sync::atomic::AtomicU64::new(0),
+            heartbeat_count: std::sync::atomic::AtomicU64::new(0),
             capabilities: Mutex::new(capabilities),
             fan_temps: Mutex::new(HashMap::new()),
             fan_speeds: Mutex::new(HashMap::new()),
@@ -1163,6 +1253,19 @@ impl MockPlatformBackend {
 
     pub fn mock_fan_boost(&self) -> bool {
         self.fan_boost.load(Ordering::SeqCst)
+    }
+
+    pub fn set_mock_deadman_lease_claimed(&self, claimed: bool) {
+        if claimed {
+            self.deadman_owner_gen.fetch_add(1, Ordering::SeqCst);
+            self.last_proof_cycle_seq.store(0, Ordering::SeqCst);
+        }
+        self.deadman_lease_claimed.store(claimed, Ordering::SeqCst);
+    }
+
+    /// Returns the number of accepted dead-man heartbeats observed by this mock backend.
+    pub fn mock_heartbeat_count(&self) -> u64 {
+        self.heartbeat_count.load(Ordering::SeqCst)
     }
 
     pub fn mock_ramfan_curve(&self) -> Option<crate::uwcc::RamFanCurve> {
@@ -1442,7 +1545,7 @@ impl PlatformBackend for MockPlatformBackend {
         self.ensure_write_ready()?;
         if offset_c > crate::uwcc::MAX_TCC_OFFSET_C {
             return Err(PlatformError::InvalidArgument(
-                "CPU TCC offset must be 0..=63 C",
+                "CPU TCC offset must be 0..=40 C",
             ));
         }
         self.tcc_offset.store(offset_c, Ordering::SeqCst);
@@ -1551,14 +1654,14 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn set_charge_thresholds(&self, start: u8, end: u8) -> Result<(), PlatformError> {
         self.ensure_write_ready()?;
-        if !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=crate::uwcc::MAX_CHARGE_THRESHOLD_PCT)
-            .contains(&start)
+        const MAX_CHARGE_START_PCT: u8 = 95;
+        if !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=MAX_CHARGE_START_PCT).contains(&start)
             || !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=crate::uwcc::MAX_CHARGE_THRESHOLD_PCT)
                 .contains(&end)
             || start >= end
         {
             return Err(PlatformError::InvalidArgument(
-                "Charge thresholds must satisfy 20 <= start < end <= 100",
+                "Charge thresholds must satisfy 20 <= start <= 95 and start < end <= 100",
             ));
         }
         *self
@@ -1602,5 +1705,71 @@ impl PlatformBackend for MockPlatformBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front())
+    }
+
+    fn is_deadman_lease_claimed(&self) -> bool {
+        self.deadman_lease_claimed.load(Ordering::SeqCst)
+    }
+
+    fn deadman_owner_generation(&self) -> Option<u64> {
+        if self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            let gen = self.deadman_owner_gen.load(Ordering::SeqCst);
+            (gen != 0).then_some(gen)
+        } else {
+            None
+        }
+    }
+
+    fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+        if !self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Err(err) = self.ensure_write_ready() {
+            self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn deadman_last_proof_cycle_seq(&self) -> u64 {
+        if self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            self.last_proof_cycle_seq.load(Ordering::SeqCst)
+        } else {
+            0
+        }
+    }
+
+    fn heartbeat_deadman_with_proof(&self, proof: ThermalCycleProof) -> Result<(), PlatformError> {
+        if !self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            return Err(PlatformError::InvalidArgument(
+                "dead-man lease is not claimed",
+            ));
+        }
+        let active_gen = self.deadman_owner_gen.load(Ordering::SeqCst);
+        if proof.owner_generation() != active_gen {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof owner_generation mismatch (transferred/revoked)",
+            ));
+        }
+        let prev = self.last_proof_cycle_seq.load(Ordering::SeqCst);
+        if proof.cycle_seq() <= prev {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof cycle_seq replay or out-of-order",
+            ));
+        }
+        if let Err(err) = self.ensure_write_ready() {
+            self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        self.last_proof_cycle_seq
+            .store(proof.cycle_seq(), Ordering::SeqCst);
+        self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn reset_deadman_lease(&self) {
+        self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+        self.last_proof_cycle_seq.store(0, Ordering::SeqCst);
     }
 }

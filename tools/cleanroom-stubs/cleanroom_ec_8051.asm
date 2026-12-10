@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; Clean-room 8051 EC stub
 ; 0x0410 temp, 0x0420 fan_req
 ; 0x0421 fan_out, 0x0430 pwup

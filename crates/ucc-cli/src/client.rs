@@ -3,14 +3,19 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use ucc_dbus::DBUS_SERVICE;
+#[cfg(not(windows))]
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
+#[cfg(not(windows))]
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value as ZValue};
+#[cfg(not(windows))]
 use zbus::Connection;
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(12);
@@ -88,10 +93,17 @@ pub fn is_access_denied(err: &zbus::Error) -> bool {
         zbus::Error::MethodError(name, _, _) => {
             let s = name.as_str();
             s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+                || s == "org.freedesktop.DBus.Error.AuthFailed"
                 || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
                 || s.ends_with(".AccessDenied")
         }
-        zbus::Error::FDO(fdo) => matches!(**fdo, zbus::fdo::Error::AccessDenied(_)),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::AccessDenied(_)
+                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
+                | zbus::fdo::Error::AuthFailed(_)
+        ),
         _ => false,
     }
 }
@@ -99,7 +111,10 @@ pub fn is_access_denied(err: &zbus::Error) -> bool {
 /// Returns `true` if `err` represents a D-Bus transport or connection failure.
 pub fn is_transport_error(err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::InputOutput(_) | zbus::Error::Address(_) | zbus::Error::Handshake(_) => true,
+        zbus::Error::InputOutput(_)
+        | zbus::Error::Address(_)
+        | zbus::Error::Handshake(_)
+        | zbus::Error::Connection(_, _) => true,
         zbus::Error::MethodError(name, _, _) => matches!(
             name.as_str(),
             "org.freedesktop.DBus.Error.ServiceUnknown"
@@ -219,6 +234,20 @@ pub async fn with_write_rpc_timeout<T>(
 pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
     match res {
         Ok(val) => crate::format::ok_json(val, json_mode),
+        Err(err) => Err(emit_rpc_error(&err, "D-Bus call failed", json_mode)),
+    }
+}
+
+/// Complete a write D-Bus RPC silently on success (for composite commands that emit their own
+/// single JSON or text summary).
+pub fn finish_write_rpc_quiet(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
+    match res {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(crate::format::err_json(
+            "Daemon rejected the requested operation",
+            json_mode,
+            1,
+        )),
         Err(err) => Err(emit_rpc_error(&err, "D-Bus call failed", json_mode)),
     }
 }
@@ -414,24 +443,151 @@ pub fn extract_variant_i32(v: &OwnedValue) -> Option<i32> {
     extract_value_i32(v)
 }
 
+struct TolerantOptF64(Option<f64>);
+
+impl<'de> serde::Deserialize<'de> for TolerantOptF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TolerantOptF64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v as f64)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v as f64)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(TolerantOptF64(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct CpuPowerDrawDto {
+    power_draw: Option<f64>,
+}
+
+impl<'de> serde::Deserialize<'de> for CpuPowerDrawDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CpuPowerDrawDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CPU power JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut power_draw = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "powerDraw" {
+                        power_draw = map.next_value::<TolerantOptF64>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(CpuPowerDrawDto { power_draw })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct GpuTelemetryDto {
+    temp: Option<f64>,
+    core_frequency: Option<f64>,
+    core_freq_fallback: Option<f64>,
+    power_draw: Option<f64>,
+}
+
+impl<'de> serde::Deserialize<'de> for GpuTelemetryDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GpuTelemetryDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GPU telemetry JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut temp = None;
+                let mut core_frequency = None;
+                let mut core_freq_fallback = None;
+                let mut power_draw = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "temp" => temp = map.next_value::<TolerantOptF64>()?.0,
+                        "coreFrequency" => core_frequency = map.next_value::<TolerantOptF64>()?.0,
+                        "coreFreq" => core_freq_fallback = map.next_value::<TolerantOptF64>()?.0,
+                        "powerDraw" => power_draw = map.next_value::<TolerantOptF64>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GpuTelemetryDto {
+                    temp,
+                    core_frequency,
+                    core_freq_fallback,
+                    power_draw,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn f64_to_nonneg_i32(v: f64) -> Option<i32> {
+    (v.is_finite() && v >= 0.0 && v <= f64::from(i32::MAX)).then_some(v.round() as i32)
+}
+
 fn parse_gpu_telemetry_json(raw: &str) -> (Option<i32>, Option<i32>, Option<f64>) {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(dto) = serde_json::from_str::<GpuTelemetryDto>(raw) else {
         return (None, None, None);
     };
-    let temperature = val
-        .get("temp")
-        .and_then(json_number_as_i32)
-        .filter(|&t| t >= 0);
-    let frequency = val
-        .get("coreFrequency")
-        .or_else(|| val.get("coreFreq"))
-        .and_then(json_number_as_i32)
-        .filter(|&f| f >= 0);
-    let power = val
-        .get("powerDraw")
-        .and_then(Value::as_f64)
-        .filter(|&p| p >= 0.0);
-    (temperature, frequency, power)
+    (
+        dto.temp.and_then(f64_to_nonneg_i32),
+        dto.core_frequency
+            .or(dto.core_freq_fallback)
+            .and_then(f64_to_nonneg_i32),
+        dto.power_draw.filter(|&p| p.is_finite() && p >= 0.0),
+    )
 }
 
 fn push_unique_state(map: &mut HashMap<String, Vec<String>>, key: &str, state: &str) {
@@ -484,14 +640,116 @@ fn attach_sub_assignments(
     }
 }
 
+#[cfg(not(windows))]
+pub type CliProxy = UccdProxy<'static>;
+#[cfg(windows)]
+pub type CliProxy = crate::win_ipc::Win32IpcProxy;
+
 pub struct CliClient {
+    #[cfg(not(windows))]
     _conn: Connection,
-    proxy: UccdProxy<'static>,
+    proxy: CliProxy,
     read_sem: Arc<Semaphore>,
 }
 
+/// Handle returned by [`CliClient::acquire_temp_profile_lease`] for deterministic release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempProfileLeaseHandle {
+    /// M16 `SessionBound` lease acquired via `ExecuteActionJSON` (with optional server TTL).
+    Lease { lease_id: Option<u64> },
+    /// Legacy `SetTempProfile` fallback when talking to a pre-M16 daemon.
+    Legacy,
+}
+
+/// Returns `true` if `err` indicates the daemon does not implement a newer M16 D-Bus/IPC method.
+pub fn is_unknown_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
+        ),
+        _ => false,
+    }
+}
+
 impl CliClient {
+    /// Connect to `uccd` (D-Bus on Unix, Windows Named Pipe on Windows), emitting
+    /// `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    #[cfg(windows)]
+    pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
+        let pipe_env = std::env::var("UCCD_PIPE_PATH").ok();
+        let pipe_path = crate::win_ipc::resolve_pipe_path(pipe_env.as_deref());
+        let base_connect_err = crate::win_ipc::windows_connect_error(&pipe_path);
+        let connect_timeout = Duration::from_secs(2);
+        let pipe_path_clone = pipe_path.clone();
+        let client = match tokio::time::timeout(
+            connect_timeout,
+            tokio::task::spawn_blocking(move || {
+                ucc_dbus::Win32NamedPipeClient::connect(&pipe_path_clone)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(Ok(client))) => client,
+            Ok(Ok(Err(err))) => {
+                let code = match &err {
+                    ucc_dbus::NamedPipeError::InvalidAcl(_) => 1,
+                    ucc_dbus::NamedPipeError::Io(msg) if msg.contains("(Win32 error 5)") => 1,
+                    _ => 2,
+                };
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: {err}"),
+                    json_mode,
+                    code,
+                ));
+            }
+            Ok(Err(err)) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
+            }
+            Err(_) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: Named Pipe connection timed out"),
+                    json_mode,
+                    2,
+                ));
+            }
+        };
+        let proxy = crate::win_ipc::Win32IpcProxy::from_client(client);
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, proxy.get_device_name()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let (code, msg) = if is_access_denied(&err) {
+                    (1, format_access_denied_error(&err))
+                } else {
+                    (2, format!("{base_connect_err}\nDetails: {err}"))
+                };
+                return Err(crate::format::err_json(&msg, json_mode, code));
+            }
+            Err(_) => {
+                return Err(crate::format::err_json(
+                    &format!("{base_connect_err}\nDetails: GetDeviceName timed out"),
+                    json_mode,
+                    2,
+                ));
+            }
+        }
+        Ok(Self {
+            proxy,
+            read_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS)),
+        })
+    }
+
     /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    #[cfg(not(windows))]
     pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
         let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
         let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
@@ -605,9 +863,194 @@ impl CliClient {
         })
     }
 
-    /// Access the typed UccdProxy.
-    pub fn proxy(&self) -> &UccdProxy<'static> {
+    /// Access the typed daemon proxy (`UccdProxy` on Unix, `Win32IpcProxy` on Windows).
+    pub fn proxy(&self) -> &CliProxy {
         &self.proxy
+    }
+
+    /// Acquire a `SessionBound` `TempProfile` lease via M16 `ExecuteActionJSON` (with optional
+    /// server-side TTL), falling back to legacy `SetTempProfile` on `UnknownMethod` or
+    /// `UnsupportedInVersion`.
+    pub async fn acquire_temp_profile_lease(
+        &self,
+        profile_id: &str,
+        ttl: Option<Duration>,
+        json_mode: bool,
+    ) -> Result<TempProfileLeaseHandle, i32> {
+        self.ensure_writable(json_mode)?;
+        let ttl_ms = ttl.and_then(|d| {
+            let ms = u64::try_from(d.as_millis()).ok()?;
+            (1..=ucc_contracts::MAX_LEASE_TTL_MS)
+                .contains(&ms)
+                .then_some(ms)
+        });
+        let req = ucc_contracts::ActionRequest {
+            id: ucc_contracts::ActionId::new("core.profile.set_temp"),
+            schema_version: ucc_contracts::CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetTempProfile {
+                    profile_id: profile_id.to_string(),
+                },
+            ),
+            lease: Some(ucc_contracts::LeaseSpec {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ttl_ms,
+            }),
+        };
+        let req_json = serde_json::to_string(&req).map_err(|err| {
+            crate::format::err_json(
+                &format!("Failed to serialize temp profile lease request: {err}"),
+                json_mode,
+                1,
+            )
+        })?;
+        match with_write_rpc_timeout(self.proxy().execute_action_json(&req_json)).await {
+            Ok(resp_raw) => {
+                let resp: ucc_contracts::ExecuteActionResponseDto = serde_json::from_str(&resp_raw)
+                    .map_err(|err| {
+                        crate::format::err_json(
+                            &format!("Malformed ExecuteActionJSON response: {err}"),
+                            json_mode,
+                            1,
+                        )
+                    })?;
+                match resp.outcome {
+                    ucc_contracts::ActionOutcome::Applied { data, .. } => {
+                        let lease_id = data.get("lease_id").and_then(Value::as_u64);
+                        Ok(TempProfileLeaseHandle::Lease { lease_id })
+                    }
+                    ucc_contracts::ActionOutcome::PartiallyApplied { details } => {
+                        let lease_id = details
+                            .get("data")
+                            .and_then(|d| d.get("lease_id"))
+                            .and_then(Value::as_u64)
+                            .or_else(|| details.get("lease_id").and_then(Value::as_u64));
+                        Ok(TempProfileLeaseHandle::Lease { lease_id })
+                    }
+                    ucc_contracts::ActionOutcome::Rejected(err)
+                        if err.code == ucc_contracts::ActionErrorCode::UnsupportedInVersion =>
+                    {
+                        self.run_write_rpc_quiet(
+                            self.proxy().set_temp_profile(profile_id),
+                            json_mode,
+                        )
+                        .await?;
+                        Ok(TempProfileLeaseHandle::Legacy)
+                    }
+                    ucc_contracts::ActionOutcome::Rejected(err) => Err(crate::format::err_json(
+                        &format!("Daemon rejected temporary profile '{profile_id}': {}", err.message),
+                        json_mode,
+                        1,
+                    )),
+                    other => Err(crate::format::err_json(
+                        &format!(
+                            "Unexpected daemon outcome for temporary profile '{profile_id}': {other:?}"
+                        ),
+                        json_mode,
+                        1,
+                    )),
+                }
+            }
+            Err(err) if is_unknown_method(&err) => {
+                self.run_write_rpc_quiet(self.proxy().set_temp_profile(profile_id), json_mode)
+                    .await?;
+                Ok(TempProfileLeaseHandle::Legacy)
+            }
+            Err(err) => {
+                let (code, msg) = classify_rpc_error(
+                    &err,
+                    &format!("Failed to set temporary profile '{profile_id}'"),
+                );
+                Err(crate::format::err_json(&msg, json_mode, code))
+            }
+        }
+    }
+
+    /// Release a previously acquired temporary profile lease (or clear legacy `SetTempProfile("")`).
+    pub async fn release_temp_profile_lease(
+        &self,
+        handle: &TempProfileLeaseHandle,
+        profile_id: &str,
+    ) -> Result<(), (i32, String)> {
+        match handle {
+            TempProfileLeaseHandle::Lease {
+                lease_id: Some(lease_id),
+            } => {
+                let req = ucc_contracts::ActionRequest {
+                    id: ucc_contracts::ActionId::new("core.lease.release"),
+                    schema_version: ucc_contracts::CONTRACT_VERSION,
+                    idempotency_key: None,
+                    expected_revision: None,
+                    deadline_ms: None,
+                    payload: ucc_contracts::ActionPayload::Core(
+                        ucc_contracts::CoreCommand::ReleaseLease {
+                            lease_id: *lease_id,
+                        },
+                    ),
+                    lease: None,
+                };
+                let req_json = serde_json::to_string(&req).map_err(|err| {
+                    (
+                        1,
+                        format!("Failed to serialize lease release request: {err}"),
+                    )
+                })?;
+                match with_write_rpc_timeout(self.proxy().execute_action_json(&req_json)).await {
+                    Ok(resp_raw) => {
+                        let resp: ucc_contracts::ExecuteActionResponseDto =
+                            serde_json::from_str(&resp_raw).map_err(|err| {
+                                (1, format!("Malformed ExecuteActionJSON response: {err}"))
+                            })?;
+                        match resp.outcome {
+                            ucc_contracts::ActionOutcome::Applied { .. }
+                            | ucc_contracts::ActionOutcome::PartiallyApplied { .. } => Ok(()),
+                            ucc_contracts::ActionOutcome::Rejected(err)
+                                if err.code == ucc_contracts::ActionErrorCode::ValidationError
+                                    && err.message.to_ascii_lowercase().contains("not found") =>
+                            {
+                                // Server-side TTL or power-state-change revocation already ended
+                                // this lease cleanly before explicit release.
+                                Ok(())
+                            }
+                            ucc_contracts::ActionOutcome::Rejected(err) => Err((
+                                1,
+                                format!(
+                                    "Daemon rejected reverting temporary profile '{profile_id}': {}",
+                                    err.message
+                                ),
+                            )),
+                            other => Err((
+                                1,
+                                format!(
+                                    "Unexpected daemon outcome reverting temporary profile '{profile_id}': {other:?}"
+                                ),
+                            )),
+                        }
+                    }
+                    Err(err) => Err(classify_rpc_error(
+                        &err,
+                        &format!("Failed to revert temporary profile '{profile_id}'"),
+                    )),
+                }
+            }
+            TempProfileLeaseHandle::Lease { lease_id: None, .. }
+            | TempProfileLeaseHandle::Legacy => {
+                match with_write_rpc_timeout(self.proxy().set_temp_profile("")).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err((
+                        1,
+                        format!("Daemon rejected reverting temporary profile '{profile_id}'"),
+                    )),
+                    Err(err) => Err(classify_rpc_error(
+                        &err,
+                        &format!("Failed to revert temporary profile '{profile_id}'"),
+                    )),
+                }
+            }
+        }
     }
 
     /// Access the read concurrency semaphore bounding parallel read RPCs.
@@ -637,6 +1080,17 @@ impl CliClient {
     ) -> Result<(), i32> {
         self.ensure_writable(json_mode)?;
         finish_write_rpc(with_write_rpc_timeout(fut).await, json_mode)
+    }
+
+    /// Guard writability and execute a mutating D-Bus RPC without printing `"OK"` / `{"ok":true}`
+    /// on success.
+    pub async fn run_write_rpc_quiet(
+        &self,
+        fut: impl Future<Output = zbus::Result<bool>>,
+        json_mode: bool,
+    ) -> Result<(), i32> {
+        self.ensure_writable(json_mode)?;
+        finish_write_rpc_quiet(with_write_rpc_timeout(fut).await, json_mode)
     }
 
     async fn try_fetch_json(
@@ -730,11 +1184,8 @@ impl CliClient {
         m.frequency = freq_res.filter(|&freq| freq > 0);
 
         if let Some(raw_pow) = pow_res {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw_pow) {
-                m.power = val
-                    .get("powerDraw")
-                    .and_then(Value::as_f64)
-                    .filter(|&p| p >= 0.0);
+            if let Ok(dto) = serde_json::from_str::<CpuPowerDrawDto>(&raw_pow) {
+                m.power = dto.power_draw.filter(|&p| p.is_finite() && p >= 0.0);
             }
         }
 
@@ -860,7 +1311,25 @@ impl CliClient {
         self.try_get_gpu_metrics().await.0
     }
 
-    /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
+    fn take_primary_rpc_error(mut errs: Vec<zbus::Error>) -> Option<zbus::Error> {
+        if errs.is_empty() {
+            return None;
+        }
+        let idx = {
+            let refs: Vec<&zbus::Error> = errs.iter().collect();
+            pick_primary_rpc_error(&refs)
+                .and_then(|p| errs.iter().position(|e| std::ptr::eq(e, p)))
+                .unwrap_or(0)
+        };
+        Some(errs.swap_remove(idx))
+    }
+
+    fn take_primary_fatal_rpc_error(mut errs: Vec<zbus::Error>) -> Option<zbus::Error> {
+        errs.retain(|e| is_access_denied(e) || is_transport_error(e));
+        Self::take_primary_rpc_error(errs)
+    }
+
+    /// Fetch CPU and GPU metrics for `monitor`, failing on fatal errors or if every RPC errors.
     pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), (i32, String)> {
         let (fan_res, freq_res, pow_res, dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
             self.read_rpc(self.proxy.get_fan_data_cpu()),
@@ -871,11 +1340,38 @@ impl CliClient {
             self.read_rpc(self.proxy.get_fan_data_gpu2()),
         );
 
-        if let (Err(e_fan), Err(e_freq), Err(e_pow), Err(e_dgpu), Err(e_g1), Err(e_g2)) = (
-            &fan_res, &freq_res, &pow_res, &dgpu_res, &gpu1_res, &gpu2_res,
-        ) {
-            let primary = pick_primary_rpc_error(&[e_fan, e_freq, e_pow, e_dgpu, e_g1, e_g2])
-                .unwrap_or(e_fan);
+        let mut errs: Vec<&zbus::Error> = Vec::new();
+        if let Err(ref e) = fan_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = freq_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = pow_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = dgpu_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = gpu1_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = gpu2_res {
+            errs.push(e);
+        }
+        let fatal_errs: Vec<&zbus::Error> = errs
+            .iter()
+            .copied()
+            .filter(|e| is_access_denied(e) || is_transport_error(e))
+            .collect();
+        if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+            return Err(classify_rpc_error(
+                primary,
+                "Could not retrieve telemetry from uccd",
+            ));
+        }
+        if errs.len() == 6 {
+            let primary = pick_primary_rpc_error(&errs).unwrap_or(errs[0]);
             return Err(classify_rpc_error(
                 primary,
                 "Could not retrieve telemetry from uccd",
@@ -959,18 +1455,60 @@ impl CliClient {
             self.read_rpc(self.proxy.get_water_cooler_connected()),
             self.read_rpc(self.proxy.is_water_cooler_enabled()),
         );
-        let connected = connected_res?;
-        let enabled = enabled_res.ok();
+        let mut stage1_errs = Vec::new();
+        let connected_opt = match connected_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                stage1_errs.push(e);
+                None
+            }
+        };
+        let enabled = match enabled_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                stage1_errs.push(e);
+                None
+            }
+        };
+        let connected = match connected_opt {
+            Some(v) => {
+                if let Some(fatal) = Self::take_primary_fatal_rpc_error(stage1_errs) {
+                    return Err(fatal);
+                }
+                v
+            }
+            None => {
+                if let Some(primary) = Self::take_primary_rpc_error(stage1_errs) {
+                    return Err(primary);
+                }
+                false
+            }
+        };
 
         let (fan_speed, pump_level) = if connected {
             let (fan_res, pump_res) = tokio::join!(
                 self.read_rpc(self.proxy.get_water_cooler_fan_speed()),
                 self.read_rpc(self.proxy.get_water_cooler_pump_level()),
             );
-            (
-                fan_res.ok().filter(|&v| v >= 0),
-                pump_res.ok().filter(|&v| v >= 0),
-            )
+            let mut stage2_errs = Vec::new();
+            let fan = match fan_res {
+                Ok(v) => (v >= 0).then_some(v),
+                Err(e) => {
+                    stage2_errs.push(e);
+                    None
+                }
+            };
+            let pump = match pump_res {
+                Ok(v) => (v >= 0).then_some(v),
+                Err(e) => {
+                    stage2_errs.push(e);
+                    None
+                }
+            };
+            if let Some(fatal) = Self::take_primary_fatal_rpc_error(stage2_errs) {
+                return Err(fatal);
+            }
+            (fan, pump)
         } else {
             (None, None)
         };
@@ -996,20 +1534,58 @@ impl CliClient {
             self.read_rpc(self.proxy.get_charging_priorities_available()),
             self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
         );
-        let raw = profiles_res?;
+        let mut errs = Vec::new();
+        let raw_opt = match profiles_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let priorities_raw = match priorities_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let end_avail_raw = match end_avail_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let raw = match raw_opt {
+            Some(s) => {
+                if let Some(fatal) = Self::take_primary_fatal_rpc_error(errs) {
+                    return Err(fatal);
+                }
+                s
+            }
+            None => {
+                return Err(Self::take_primary_rpc_error(errs).unwrap_or_else(|| {
+                    zbus::Error::Failure("Failed to query charging profiles".to_string())
+                }));
+            }
+        };
         let has_profiles = serde_json::from_str::<Value>(&raw)
             .ok()
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        let has_priorities = priorities_res
-            .ok()
+        let has_priorities = priorities_raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        let has_end_thresholds = end_avail_res
-            .ok()
+        let has_end_thresholds = end_avail_raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
         let has_hw = has_profiles || has_priorities || has_end_thresholds;
-        Ok(self.get_charging_metrics_if_available(has_hw).await)
+        let (ch, ch_errs) = self
+            .try_get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+            .await;
+        if let Some(fatal) = Self::take_primary_fatal_rpc_error(ch_errs) {
+            return Err(fatal);
+        }
+        Ok(ch)
     }
 
     pub async fn get_charging_metrics(&self) -> ChargingMetrics {
@@ -1020,46 +1596,108 @@ impl CliClient {
         if !has_hw {
             return ChargingMetrics::default();
         }
-
-        let (profile_res, priority_res, charge_type_res, end_avail_res) = tokio::join!(
-            self.read_rpc(self.proxy.get_current_charging_profile()),
-            self.read_rpc(self.proxy.get_current_charging_priority()),
-            self.read_rpc(self.proxy.get_charge_type()),
-            self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
-        );
-
-        let profile = profile_res.ok().filter(|s| !s.is_empty());
-        let priority = priority_res.ok().filter(|s| !s.is_empty());
-        let charge_type = charge_type_res
-            .ok()
-            .filter(|s| !s.is_empty() && s != "Unknown" && s != "N/A");
-
-        let has_thresholds = end_avail_res
+        let has_thresholds = self
+            .read_rpc(self.proxy.get_charge_end_available_thresholds())
+            .await
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        self.get_charging_metrics_with_thresholds(true, has_thresholds)
+            .await
+    }
 
-        let (start_threshold, end_threshold) = if has_thresholds {
-            let (start_res, end_res) = tokio::join!(
-                self.read_rpc(self.proxy.get_charge_start_threshold()),
-                self.read_rpc(self.proxy.get_charge_end_threshold()),
-            );
-            (
-                start_res.ok().filter(|&v| v >= 0),
-                end_res.ok().filter(|&v| v >= 0),
-            )
-        } else {
-            (None, None)
+    pub(crate) async fn get_charging_metrics_with_thresholds(
+        &self,
+        has_hw: bool,
+        has_thresholds: bool,
+    ) -> ChargingMetrics {
+        self.try_get_charging_metrics_with_thresholds(has_hw, has_thresholds)
+            .await
+            .0
+    }
+
+    pub(crate) async fn try_get_charging_metrics_with_thresholds(
+        &self,
+        has_hw: bool,
+        has_thresholds: bool,
+    ) -> (ChargingMetrics, Vec<zbus::Error>) {
+        if !has_hw {
+            return (ChargingMetrics::default(), Vec::new());
+        }
+
+        let (profile_res, priority_res, charge_type_res, start_res, end_res) = tokio::join!(
+            self.read_rpc(self.proxy.get_current_charging_profile()),
+            self.read_rpc(self.proxy.get_current_charging_priority()),
+            self.read_rpc(self.proxy.get_charge_type()),
+            async {
+                if has_thresholds {
+                    Some(self.read_rpc(self.proxy.get_charge_start_threshold()).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if has_thresholds {
+                    Some(self.read_rpc(self.proxy.get_charge_end_threshold()).await)
+                } else {
+                    None
+                }
+            },
+        );
+
+        let mut errs = Vec::new();
+        let profile = match profile_res {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let priority = match priority_res {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let charge_type = match charge_type_res {
+            Ok(s) if !s.is_empty() && s != "Unknown" && s != "N/A" => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let start_threshold = match start_res {
+            Some(Ok(v)) if v >= 0 => Some(v),
+            Some(Ok(_)) | None => None,
+            Some(Err(e)) => {
+                errs.push(e);
+                None
+            }
+        };
+        let end_threshold = match end_res {
+            Some(Ok(v)) if v >= 0 => Some(v),
+            Some(Ok(_)) | None => None,
+            Some(Err(e)) => {
+                errs.push(e);
+                None
+            }
         };
 
-        ChargingMetrics {
-            available: true,
-            profile,
-            priority,
-            charge_type,
-            start_threshold,
-            end_threshold,
-        }
+        (
+            ChargingMetrics {
+                available: true,
+                profile,
+                priority,
+                charge_type,
+                start_threshold,
+                end_threshold,
+            },
+            errs,
+        )
     }
 
     pub async fn load_local_assignments(&self) -> LocalAssignments {
@@ -1243,6 +1881,28 @@ mod tests {
         );
         assert!(is_access_denied(&denied));
         assert!(!is_transport_error(&denied));
+
+        let interactive = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired")
+                .unwrap(),
+            Some("Interactive authorization required".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_access_denied(&interactive));
+
+        let auth_failed = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.AuthFailed").unwrap(),
+            Some("Authentication failed".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_access_denied(&auth_failed));
+
+        assert!(is_access_denied(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::InteractiveAuthorizationRequired("prompt".to_string())
+        ))));
+        assert!(is_access_denied(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::AuthFailed("failed".to_string())
+        ))));
 
         let (conn_code, conn_msg) = classify_connect_error(&denied, "com.uniwill.uccd", false);
         assert_eq!(conn_code, 1);

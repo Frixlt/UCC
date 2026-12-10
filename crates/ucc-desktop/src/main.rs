@@ -83,32 +83,77 @@ fn resolve_uccd_dbus_target(
 fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     let (tx, rx) = watch::channel(false);
     let signal_tx = tx.clone();
-    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warn!("Failed to install SIGTERM handler: {err}");
-            None
-        }
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm, mut sighup) = {
+        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGINT handler: {err}");
+                None
+            }
+        };
+        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGTERM handler: {err}");
+                None
+            }
+        };
+        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGHUP handler: {err}");
+                None
+            }
+        };
+        (sigint, sigterm, sighup)
     };
     tokio::spawn(async move {
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                if let Err(err) = res {
-                    warn!("SIGINT listener failed: {err}");
-                } else {
-                    info!("Received SIGINT, closing tray");
-                }
-            }
-            _ = async {
-                match sigterm.as_mut() {
+        #[cfg(unix)]
+        {
+            let sigint_fut = async {
+                match sigint.as_mut() {
                     Some(s) => {
                         s.recv().await;
+                        info!("Received SIGINT, closing tray");
                     }
                     None => std::future::pending::<()>().await,
                 }
-            } => {
-                info!("Received SIGTERM, closing tray");
+            };
+            let sigterm_fut = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                        info!("Received SIGTERM, closing tray");
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let sighup_fut = async {
+                match sighup.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                        info!("Received SIGHUP, closing tray");
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = sigint_fut => {}
+                _ = sigterm_fut => {}
+                _ = sighup_fut => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => info!("Received SIGINT, closing tray"),
+                Err(err) => {
+                    warn!("SIGINT listener failed: {err}");
+                    std::future::pending::<()>().await;
+                }
             }
         }
         signal_tx.send_replace(true);
@@ -138,6 +183,12 @@ fn is_disconnect_error(err: &RpcError) -> bool {
             "org.freedesktop.DBus.Error.ServiceUnknown"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
                 | "org.freedesktop.DBus.Error.Disconnected"
+        ),
+        RpcError::Dbus(zbus::Error::FDO(fdo)) => matches!(
+            **fdo,
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::Disconnected(_)
         ),
         RpcError::Dbus(zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _)) => true,
         RpcError::Dbus(_) => false,
@@ -204,6 +255,40 @@ where
     }
 }
 
+async fn resolve_bus_name_owner(
+    conn: &Connection,
+    dest: zbus::names::BusName<'_>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Option<Result<String, ()>> {
+    let dbus_proxy = match run_rpc_raw_with_timeout_or_shutdown(
+        shutdown_rx,
+        rpc_timeout_duration(),
+        zbus::fdo::DBusProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build(),
+    )
+    .await
+    {
+        None => return None,
+        Some(Ok(p)) => p,
+        Some(Err(_)) => return Some(Err(())),
+    };
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let mut stop_rx = shutdown_rx.clone();
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stop| stop) => None,
+        res = tokio::time::timeout(rpc_timeout_duration(), dbus_proxy.get_name_owner(dest)) => {
+            match res {
+                Ok(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
+                Ok(Err(_)) | Err(_) => Some(Err(())),
+            }
+        }
+    }
+}
+
 async fn run_read_rpc_raw_with_timeout_or_shutdown<F, T>(
     read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
@@ -240,19 +325,6 @@ where
         .await
 }
 
-async fn run_rpc_with_timeout_or_shutdown<F, T>(
-    shutdown_rx: &watch::Receiver<bool>,
-    timeout: Duration,
-    fut: F,
-) -> Option<Result<T, String>>
-where
-    F: Future<Output = Result<T, zbus::Error>>,
-{
-    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, timeout, fut)
-        .await
-        .map(|res| res.map_err(|e| e.to_string()))
-}
-
 async fn run_read_rpc_or_shutdown<F, T>(
     read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
@@ -269,11 +341,11 @@ where
 async fn run_write_rpc_or_shutdown<F, T>(
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
-) -> Option<Result<T, String>>
+) -> Option<Result<T, RpcError>>
 where
     F: Future<Output = Result<T, zbus::Error>>,
 {
-    run_rpc_with_timeout_or_shutdown(shutdown_rx, write_rpc_timeout_duration(), fut).await
+    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, write_rpc_timeout_duration(), fut).await
 }
 
 fn next_wc_toggle_target(state: &DaemonSnapshot) -> bool {
@@ -289,7 +361,9 @@ struct DaemonSnapshot {
     profile_ids: Vec<String>,
     profile_names: Vec<String>,
     profiles_complete: bool,
+    active_ok: bool,
     active_id: Option<String>,
+    active_name: Option<String>,
     active_idx: Option<usize>,
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
@@ -306,17 +380,16 @@ enum WriteCategory {
 
 enum WriteRpcOutcome {
     SelectProfile {
-        idx: usize,
         id: String,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
     },
     ToggleFanAuto {
         target_fan_auto: bool,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
     },
     ToggleWaterCooler {
         target: bool,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
         readback: Option<(bool, bool)>,
     },
 }
@@ -706,6 +779,8 @@ struct SettingsWire<'a> {
 struct ActiveProfileIdWire<'a> {
     #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
+    name: Option<Cow<'a, str>>,
 }
 
 fn make_refresh_interval(connected: bool) -> tokio::time::Interval {
@@ -802,24 +877,27 @@ fn merge_snapshot(prev: &DaemonSnapshot, mut next: DaemonSnapshot) -> DaemonSnap
     {
         next.profile_ids = prev.profile_ids.clone();
         next.profile_names = prev.profile_names.clone();
+    }
+
+    if next.active_ok {
         next.active_idx = next
             .active_id
             .as_deref()
-            .and_then(|id| next.profile_ids.iter().position(|pid| pid == id))
-            .or(prev.active_idx);
+            .filter(|id| !id.is_empty() && *id != "unapplied")
+            .and_then(|id| next.profile_ids.iter().position(|pid| pid == id));
+    } else {
+        if next.profile_ids == prev.profile_ids {
+            next.active_idx = prev.active_idx;
+        } else if let Some(prev_id) = prev.active_idx.and_then(|i| prev.profile_ids.get(i)) {
+            next.active_idx = next.profile_ids.iter().position(|pid| pid == prev_id);
+        } else {
+            next.active_idx = None;
+        }
         if next.active_id.is_none() {
             next.active_id = prev.active_id.clone();
         }
-    } else if next.active_idx.is_none() {
-        if let Some(ref active_id) = next.active_id {
-            next.active_idx = next.profile_ids.iter().position(|pid| pid == active_id);
-        }
-        if next.active_idx.is_none() {
-            if next.profile_ids == prev.profile_ids {
-                next.active_idx = prev.active_idx;
-            } else if let Some(prev_id) = prev.active_idx.and_then(|i| prev.profile_ids.get(i)) {
-                next.active_idx = next.profile_ids.iter().position(|pid| pid == prev_id);
-            }
+        if next.active_name.is_none() {
+            next.active_name = prev.active_name.clone();
         }
     }
     if next.wc_supported.is_none() {
@@ -1031,17 +1109,26 @@ async fn fetch_snapshot(
         }
     };
 
-    let active_id = match active_res {
+    let (active_ok, active_id, active_name) = match active_res {
         None => return Err(SnapshotError::Shutdown),
         Some(Ok(s)) => {
             any_ok = true;
-            serde_json::from_str::<ActiveProfileIdWire<'_>>(&s)
+            let (id, name) = serde_json::from_str::<ActiveProfileIdWire<'_>>(&s)
                 .ok()
-                .and_then(|v| v.id.filter(|id| !id.is_empty()).map(Cow::into_owned))
+                .map(|v| {
+                    (
+                        v.id.filter(|id| !id.is_empty()).map(Cow::into_owned),
+                        v.name
+                            .filter(|name| !name.trim().is_empty())
+                            .map(Cow::into_owned),
+                    )
+                })
+                .unwrap_or((None, None));
+            (true, id, name)
         }
         Some(Err(err)) => {
             record_err(err);
-            None
+            (false, None, None)
         }
     };
 
@@ -1186,6 +1273,7 @@ async fn fetch_snapshot(
 
     let active_idx = active_id
         .as_deref()
+        .filter(|id| *id != "unapplied")
         .and_then(|id| list.iter().position(|(pid, _)| pid == id));
 
     let (profile_ids, profile_names) = list.into_iter().unzip();
@@ -1193,7 +1281,9 @@ async fn fetch_snapshot(
         profile_ids,
         profile_names,
         profiles_complete,
+        active_ok,
         active_id,
+        active_name,
         active_idx,
         wc_supported,
         wc_enabled,
@@ -1259,29 +1349,64 @@ async fn main() {
         TRAY_DBUS_SERVICE
     };
 
-    let singleton_conn = match Connection::session().await {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Error: failed to connect to session D-Bus: {err}");
-            std::process::exit(2);
+    let startup_timeout = rpc_timeout_duration();
+    let mut session_stop_rx = shutdown_rx.clone();
+    let singleton_conn = tokio::select! {
+        biased;
+        _ = session_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                eprintln!("Error: failed to connect to session D-Bus: {err}");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("Error: timed out connecting to session D-Bus");
+                std::process::exit(2);
+            }
         }
     };
-    if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&singleton_conn).await {
+    let mut proxy_stop_rx = shutdown_rx.clone();
+    let dbus_proxy = tokio::select! {
+        biased;
+        _ = proxy_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(startup_timeout, zbus::fdo::DBusProxy::new(&singleton_conn)) => match res {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(err)) => {
+                warn!("Could not build session D-Bus proxy for singleton {singleton_name}: {err}");
+                None
+            }
+            Err(_) => {
+                warn!("Timed out building session D-Bus proxy for singleton {singleton_name}");
+                None
+            }
+        }
+    };
+    if let Some(dbus_proxy) = dbus_proxy {
         let bus_name = zbus::names::WellKnownName::from_static_str_unchecked(singleton_name);
-        match dbus_proxy
-            .request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into())
-            .await
-        {
-            Ok(
+        let mut name_stop_rx = shutdown_rx.clone();
+        let name_res = tokio::select! {
+            biased;
+            _ = name_stop_rx.wait_for(|&stop| stop) => return,
+            res = tokio::time::timeout(
+                startup_timeout,
+                dbus_proxy.request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()),
+            ) => res,
+        };
+        match name_res {
+            Ok(Ok(
                 zbus::fdo::RequestNameReply::PrimaryOwner
                 | zbus::fdo::RequestNameReply::AlreadyOwner,
-            ) => {}
-            Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue) => {
+            )) => {}
+            Ok(Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue)) => {
                 info!("{singleton_name} is already owned on session D-Bus; exiting");
                 return;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!("Could not claim singleton name {singleton_name}: {err}");
+            }
+            Err(_) => {
+                warn!("Timed out claiming singleton name {singleton_name}");
             }
         }
     }
@@ -1289,10 +1414,11 @@ async fn main() {
     let mut profile_stream = None;
     let mut wc_stream = None;
     let mut owner_stream = None;
+    let mut uccd_owner: Option<String> = None;
     let mut snapshot_cache = SnapshotCache::default();
 
     macro_rules! subscribe_uccd_signals {
-        ($proxy:expr, $on_shutdown:expr) => {{
+        ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
             let need_profile = profile_stream.is_none();
             let need_wc = wc_stream.is_none();
             let need_owner = owner_stream.is_none();
@@ -1370,6 +1496,21 @@ async fn main() {
                             None
                         }
                     };
+                    if owner_stream.is_some() && uccd_owner.is_none() {
+                        match resolve_bus_name_owner(
+                            $conn,
+                            $proxy.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner)) => {
+                                uccd_owner = Some(owner);
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
                 }
             }
         }};
@@ -1383,8 +1524,8 @@ async fn main() {
             res.ok().and_then(Result::ok)
         }
     };
-    if let Some((_, ref proxy)) = conn_pair {
-        subscribe_uccd_signals!(proxy, return);
+    if let Some((ref conn, ref proxy)) = conn_pair {
+        subscribe_uccd_signals!(conn, proxy, return);
     }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
@@ -1402,6 +1543,7 @@ async fn main() {
                     profile_stream = None;
                     wc_stream = None;
                     owner_stream = None;
+                    uccd_owner = None;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1418,23 +1560,35 @@ async fn main() {
     }
 
     let (tx, mut rx) = mpsc::channel(ACTION_CHANNEL_CAPACITY);
-    let handle = match spawn_tray_bounded_with_quit(
-        state.profile_names.clone(),
-        state.active_idx.unwrap_or(0),
-        connected,
-        state.wc_supported.unwrap_or(false),
-        state.wc_enabled.unwrap_or(false),
-        state.wc_connected.unwrap_or(false),
-        preview,
-        tx,
-        shutdown_tx,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
-            std::process::exit(1);
+    let mut tray_stop_rx = shutdown_rx.clone();
+    let handle = tokio::select! {
+        biased;
+        _ = tray_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(
+            startup_timeout,
+            spawn_tray_bounded_with_quit(
+                state.profile_ids.clone(),
+                state.profile_names.clone(),
+                state.active_idx,
+                state.active_name.clone(),
+                connected,
+                state.wc_supported.unwrap_or(false),
+                state.wc_enabled.unwrap_or(false),
+                state.wc_connected.unwrap_or(false),
+                preview,
+                tx,
+                shutdown_tx,
+            ),
+        ) => match res {
+            Ok(Ok(h)) => h,
+            Ok(Err(err)) => {
+                eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
+                std::process::exit(1);
+            }
+            Err(_) => {
+                eprintln!("Error: timed out registering StatusNotifierItem tray");
+                std::process::exit(1);
+            }
         }
     };
     info!(
@@ -1457,6 +1611,7 @@ async fn main() {
         warn!("Tray handle closed while applying initial live fan_auto state");
     }
     let mut write_tasks = WriteTaskTracker::new();
+    let mut open_gui_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! mark_disconnected {
         ($reason:expr) => {{
@@ -1483,6 +1638,7 @@ async fn main() {
             profile_stream = None;
             wc_stream = None;
             owner_stream = None;
+            uccd_owner = None;
             snapshot_cache.clear();
             slow_refresh = false;
             refresh = make_refresh_interval(false);
@@ -1500,8 +1656,8 @@ async fn main() {
                             || next.profile_ids != state.profile_ids)
                             && !next.profile_names.is_empty();
                         let active_changed = !profiles_changed
-                            && next.active_idx.is_some()
-                            && next.active_idx != state.active_idx;
+                            && (next.active_idx != state.active_idx
+                                || next.active_name != state.active_name);
                         let wc_changed = next.wc_supported != state.wc_supported
                             || next.wc_enabled != state.wc_enabled
                             || next.wc_connected != state.wc_connected;
@@ -1533,9 +1689,10 @@ async fn main() {
                             || wc_changed
                             || fan_auto_changed
                         {
-                            let next_profiles =
-                                profiles_changed.then(|| next.profile_names.clone());
-                            let next_active_idx = next.active_idx.unwrap_or(0);
+                            let next_profiles = profiles_changed
+                                .then(|| (next.profile_ids.clone(), next.profile_names.clone()));
+                            let next_active_idx = next.active_idx;
+                            let next_active_name = next.active_name.clone();
                             let next_wc_supported = next.wc_supported.unwrap_or(false);
                             let next_wc_enabled = next.wc_enabled.unwrap_or(false);
                             let next_wc_connected = next.wc_connected.unwrap_or(false);
@@ -1544,10 +1701,15 @@ async fn main() {
                                     if reconnected {
                                         tray.set_daemon_connected(true);
                                     }
-                                    if let Some(profiles) = next_profiles {
-                                        tray.set_profiles(profiles, next_active_idx);
+                                    if let Some((profile_ids, profiles)) = next_profiles {
+                                        tray.set_profiles_with_ids(
+                                            profile_ids,
+                                            profiles,
+                                            next_active_idx,
+                                            next_active_name,
+                                        );
                                     } else if active_changed {
-                                        tray.set_active_profile(next_active_idx);
+                                        tray.set_active_profile(next_active_idx, next_active_name);
                                     }
                                     if reconnected || fan_auto_changed {
                                         tray.set_fan_auto(next_fan_auto);
@@ -1617,36 +1779,48 @@ async fn main() {
                     continue;
                 }
                 match outcome {
-                    WriteRpcOutcome::SelectProfile { idx, id, res } => {
+                    WriteRpcOutcome::SelectProfile { id, res } => {
                         if !id.is_empty() {
                             match res {
                                 None => break,
                                 Some(Ok(true)) => {
-                                    let resolved_idx = state
-                                        .profile_ids
-                                        .iter()
-                                        .position(|pid| pid == &id)
-                                        .unwrap_or(idx);
-                                    state.active_id = Some(id);
-                                    state.active_idx = Some(resolved_idx);
-                                    fan_auto = true;
-                                    if handle
-                                        .update(move |tray| {
-                                            tray.set_active_profile(resolved_idx);
-                                            tray.set_fan_auto(true);
-                                        })
-                                        .await
-                                        .is_none()
+                                    if let Some(resolved_idx) =
+                                        state.profile_ids.iter().position(|pid| pid == &id)
                                     {
-                                        warn!("Tray handle closed after SelectProfile");
+                                        let resolved_name =
+                                            state.profile_names.get(resolved_idx).cloned();
+                                        state.active_ok = true;
+                                        state.active_id = Some(id);
+                                        state.active_name = resolved_name.clone();
+                                        state.active_idx = Some(resolved_idx);
+                                        fan_auto = true;
+                                        if handle
+                                            .update(move |tray| {
+                                                tray.set_active_profile(
+                                                    Some(resolved_idx),
+                                                    resolved_name,
+                                                );
+                                                tray.set_fan_auto(true);
+                                            })
+                                            .await
+                                            .is_none()
+                                        {
+                                            warn!("Tray handle closed after SelectProfile");
+                                        }
+                                    } else {
+                                        warn!(
+                                            "Selected profile {id} no longer in cached profile list; resyncing"
+                                        );
+                                        refresh_from_proxy!();
                                     }
                                 }
                                 Some(Ok(false)) => {
                                     warn!("Daemon rejected profile switch to {id}");
-                                    let current_idx = state.active_idx.unwrap_or(0);
+                                    let current_idx = state.active_idx;
+                                    let current_name = state.active_name.clone();
                                     if handle
                                         .update(move |tray| {
-                                            tray.set_active_profile(current_idx);
+                                            tray.set_active_profile(current_idx, current_name);
                                         })
                                         .await
                                         .is_none()
@@ -1658,6 +1832,23 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     warn!("Failed to switch profile to {id}: {err}");
+                                    if is_disconnect_error(&err) {
+                                        mark_disconnected!(err);
+                                    } else {
+                                        let current_idx = state.active_idx;
+                                        let current_name = state.active_name.clone();
+                                        if handle
+                                            .update(move |tray| {
+                                                tray.set_active_profile(current_idx, current_name);
+                                            })
+                                            .await
+                                            .is_none()
+                                        {
+                                            warn!(
+                                                "Tray handle closed while resyncing profile after error"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1675,6 +1866,11 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                } else {
+                                    update_fan_auto(&handle, fan_auto).await;
+                                }
                             }
                         }
                     }
@@ -1699,6 +1895,16 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                } else {
+                                    update_water_cooler_state(
+                                        &handle,
+                                        state.wc_enabled.unwrap_or(false),
+                                        state.wc_connected.unwrap_or(false),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -1714,13 +1920,16 @@ async fn main() {
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if connected {
+                        if uccd_owner.is_none() {
+                            uccd_owner = Some(new_name.to_string());
+                            if !connected {
+                                info!("uccd D-Bus owner appeared ({new_name}); refreshing snapshot");
+                                snapshot_cache.clear();
+                                refresh_from_proxy!();
+                            }
+                        } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; resetting connection");
                             mark_disconnected!("uccd D-Bus owner changed");
-                        } else {
-                            info!("uccd D-Bus owner appeared ({new_name}); refreshing snapshot");
-                            snapshot_cache.clear();
-                            refresh_from_proxy!();
                         }
                     }
                 }
@@ -1749,13 +1958,13 @@ async fn main() {
                             res.ok().and_then(Result::ok)
                         }
                     };
-                    if let Some((_, ref proxy)) = conn_pair {
+                    if let Some((ref conn, ref proxy)) = conn_pair {
                         snapshot_cache.clear();
-                        subscribe_uccd_signals!(proxy, break);
+                        subscribe_uccd_signals!(conn, proxy, break);
                     }
                 } else if profile_stream.is_none() || wc_stream.is_none() || owner_stream.is_none() {
-                    if let Some((_, ref proxy)) = conn_pair {
-                        subscribe_uccd_signals!(proxy, break);
+                    if let Some((ref conn, ref proxy)) = conn_pair {
+                        subscribe_uccd_signals!(conn, proxy, break);
                     }
                 }
                 refresh_from_proxy!();
@@ -1767,26 +1976,31 @@ async fn main() {
                 };
                 match action {
                     TrayAction::OpenGui(token) => {
-                        let mut open_stop_rx = shutdown_rx.clone();
-                        let res = tokio::select! {
-                            biased;
-                            _ = open_stop_rx.wait_for(|&stop| stop) => break,
-                            r = tokio::time::timeout(
-                                rpc_timeout_duration() + Duration::from_secs(2),
-                                activate_or_launch_gui(token.as_deref(), preview),
-                            ) => r,
-                        };
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                warn!("Failed to activate or launch ucc-gui: {err}");
-                            }
-                            Err(_) => {
-                                warn!("Timed out activating or launching ucc-gui");
-                            }
+                        if let Some(prev) = open_gui_task.take() {
+                            prev.abort();
                         }
+                        let mut open_stop_rx = shutdown_rx.clone();
+                        open_gui_task = Some(tokio::spawn(async move {
+                            let res = tokio::select! {
+                                biased;
+                                _ = open_stop_rx.wait_for(|&stop| stop) => return,
+                                r = tokio::time::timeout(
+                                    rpc_timeout_duration() + Duration::from_secs(2),
+                                    activate_or_launch_gui(token.as_deref(), preview),
+                                ) => r,
+                            };
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!("Failed to activate or launch ucc-gui: {err}");
+                                }
+                                Err(_) => {
+                                    warn!("Timed out activating or launching ucc-gui");
+                                }
+                            }
+                        }));
                     }
-                    TrayAction::SelectProfile(idx) => {
+                    TrayAction::SelectProfile(id) => {
                         if preview {
                             warn!("Ignoring SelectProfile in preview mode");
                             continue;
@@ -1795,7 +2009,7 @@ async fn main() {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
-                        if let Some(id) = state.profile_ids.get(idx).cloned() {
+                        if state.profile_ids.iter().any(|known| known == &id) {
                             let task_proxy = proxy.clone();
                             let task_shutdown = shutdown_rx.clone();
                             write_tasks.spawn_category(WriteCategory::Profile, async move {
@@ -1804,7 +2018,7 @@ async fn main() {
                                     task_proxy.set_active_profile(&id),
                                 )
                                 .await;
-                                WriteRpcOutcome::SelectProfile { idx, id, res }
+                                WriteRpcOutcome::SelectProfile { id, res }
                             });
                         }
                     }
@@ -1928,6 +2142,10 @@ async fn main() {
         }
     }
 
+    if let Some(task) = open_gui_task.take() {
+        task.abort();
+        let _ = task.await;
+    }
     write_tasks.abort_all().await;
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
         .await
@@ -2102,7 +2320,9 @@ mod tests {
             profile_ids: vec!["office".into(), "gaming".into()],
             profile_names: vec!["Office".into(), "Gaming".into()],
             profiles_complete: true,
+            active_ok: true,
             active_id: Some("office".into()),
+            active_name: Some("Office".into()),
             active_idx: Some(0),
             wc_supported: Some(true),
             wc_enabled: Some(false),
@@ -2113,7 +2333,9 @@ mod tests {
             profile_ids: vec![],
             profile_names: vec![],
             profiles_complete: false,
+            active_ok: true,
             active_id: Some("gaming".into()),
+            active_name: Some("Gaming".into()),
             active_idx: None,
             wc_supported: None,
             wc_enabled: None,
@@ -2128,6 +2350,90 @@ mod tests {
         assert_eq!(merged.wc_supported, Some(true));
     }
 
+    #[test]
+    fn r6_1_merge_snapshot_clears_active_idx_on_unapplied_and_preserves_on_rpc_error() {
+        let prev = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: true,
+            active_id: Some("gaming".into()),
+            active_name: Some("Gaming".into()),
+            active_idx: Some(1),
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+
+        // 1. Daemon reports active_ok = true with active_id = "unapplied" -> clears stale active_idx.
+        let unapplied_next = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: true,
+            active_id: Some("unapplied".into()),
+            active_name: Some("Hardware Baseline (Unapplied)".into()),
+            active_idx: None,
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+        let merged_unapplied = merge_snapshot(&prev, unapplied_next);
+        assert_eq!(merged_unapplied.active_idx, None);
+        assert_eq!(merged_unapplied.active_id.as_deref(), Some("unapplied"));
+        assert_eq!(
+            merged_unapplied.active_name.as_deref(),
+            Some("Hardware Baseline (Unapplied)")
+        );
+
+        // Verify tray rendering from the merged unapplied snapshot.
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let (quit_tx, _quit_rx) = watch::channel(false);
+        let tray = ucc_desktop::tray::UccTray::new_bounded_with_quit(
+            merged_unapplied.profile_names.clone(),
+            merged_unapplied.active_idx,
+            true,
+            tx,
+            quit_tx,
+        )
+        .with_active_profile_label(merged_unapplied.active_name.clone());
+        let tooltip = ksni::Tray::tool_tip(&tray);
+        assert!(tooltip
+            .description
+            .contains("Profile: Hardware Baseline (Unapplied)"));
+        assert!(!tooltip.description.contains("Office"));
+        let radio = ksni::Tray::menu(&tray)
+            .into_iter()
+            .find_map(|item| match item {
+                ksni::MenuItem::RadioGroup(rg) => Some(rg),
+                _ => None,
+            })
+            .expect("RadioGroup must exist");
+        assert_eq!(radio.selected, ucc_desktop::tray::NO_ACTIVE_PROFILE);
+        assert!(radio.selected >= radio.options.len());
+
+        // 2. RPC error (active_ok = false) -> preserves previous active_idx and active_name.
+        let rpc_err_next = DaemonSnapshot {
+            profile_ids: vec!["office".into(), "gaming".into()],
+            profile_names: vec!["Office".into(), "Gaming".into()],
+            profiles_complete: true,
+            active_ok: false,
+            active_id: None,
+            active_name: None,
+            active_idx: None,
+            wc_supported: Some(false),
+            wc_enabled: Some(false),
+            wc_connected: Some(false),
+            fan_auto: Some(true),
+        };
+        let merged_err = merge_snapshot(&prev, rpc_err_next);
+        assert_eq!(merged_err.active_idx, Some(1));
+        assert_eq!(merged_err.active_id.as_deref(), Some("gaming"));
+        assert_eq!(merged_err.active_name.as_deref(), Some("Gaming"));
+    }
+
     #[tokio::test]
     async fn write_task_tracker_aborts_same_category_and_fan_on_profile_switch() {
         let mut tracker = WriteTaskTracker::new();
@@ -2140,7 +2446,6 @@ mod tests {
         });
         let gen2 = tracker.spawn_category(WriteCategory::Profile, async {
             WriteRpcOutcome::SelectProfile {
-                idx: 1,
                 id: "gaming".into(),
                 res: Some(Ok(true)),
             }
@@ -2705,12 +3010,20 @@ mod tests {
                     r#"{"id":"custom-1","name":"Custom Work"}"#.to_string()
                 }
             }
-            #[zbus(name = "IsWaterCoolerSupported")]
-            fn is_water_cooler_supported(&self) -> bool {
+            #[zbus(name = "GetWaterCoolerSupported")]
+            fn get_water_cooler_supported(&self) -> bool {
                 false
             }
             #[zbus(name = "GetWaterCoolerAvailable")]
             fn get_water_cooler_available(&self) -> bool {
+                false
+            }
+            #[zbus(name = "IsWaterCoolerEnabled")]
+            fn is_water_cooler_enabled(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerConnected")]
+            fn get_water_cooler_connected(&self) -> bool {
                 false
             }
             #[zbus(name = "HasTemporaryFanCurves")]

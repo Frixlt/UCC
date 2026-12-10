@@ -393,18 +393,12 @@ fn merge_tcc_rejects_non_finite_or_out_of_range_refresh_rate() {
 #[test]
 fn legacy_settings_parser_uses_checked_i32_conversion() {
     let mgr = SettingsManager::new("/nonexistent/settings");
-    let parsed = mgr
-        .parse_settings_json(
-            r#"{"chargeStartThreshold": 9999999999999, "chargeEndThreshold": -9999999999999}"#,
-        )
-        .expect("parse legacy json");
-    assert_eq!(
-        parsed.charge_start_threshold, None,
-        "overflowing i64 chargeStartThreshold must not silently truncate via `as i32`"
+    let parsed = mgr.parse_settings_json(
+        r#"{"chargeStartThreshold": 9999999999999, "chargeEndThreshold": -9999999999999}"#,
     );
-    assert_eq!(
-        parsed.charge_end_threshold, None,
-        "overflowing i64 chargeEndThreshold must not silently truncate via `as i32`"
+    assert!(
+        parsed.is_none(),
+        "overflowing i64 charge thresholds must reject legacy JSON instead of silently truncating or dropping to None"
     );
 }
 
@@ -665,4 +659,46 @@ fn validate_settings_rejects_extra_shadowing_known_settings_keys() {
             "error should mention {reserved}, got: {err}"
         );
     }
+}
+
+#[test]
+fn r2_1_legacy_and_merge_tcc_accept_minus_one_charge_threshold_sentinel() {
+    let mgr = SettingsManager::new("/nonexistent/settings");
+    let parsed = mgr
+        .parse_settings_json(r#"{"chargeStartThreshold": -1, "chargeEndThreshold": -1}"#)
+        .expect("legacy -1 sentinel must parse as unset thresholds");
+    assert_eq!(parsed.charge_start_threshold, None);
+    assert_eq!(parsed.charge_end_threshold, None);
+
+    let points = vec![
+        TccFanPoint { temp: 0, speed: 0 },
+        TccFanPoint {
+            temp: 100,
+            speed: 100,
+        },
+    ];
+    let mut presets = BTreeMap::new();
+    presets.insert(
+        "Silent".to_string(),
+        TccFanPreset {
+            table_cpu: points.clone(),
+            table_gpu: points,
+        },
+    );
+    let settings = json!({
+        "chargeStartThreshold": -1,
+        "chargeEndThreshold": -1
+    });
+    let profile = json!({
+        "id": "p-minus-one",
+        "name": "Legacy Unset",
+        "chargeStartThreshold": -1,
+        "chargeEndThreshold": -1,
+        "fan": { "useControl": true, "fanProfile": "Silent" }
+    });
+    let res = merge_tcc(&settings, &json!({}), &json!([profile]), &presets);
+    assert!(
+        res.is_ok(),
+        "merge_tcc must accept legacy -1 charge threshold sentinel, got {res:?}"
+    );
 }

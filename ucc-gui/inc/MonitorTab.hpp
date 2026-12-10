@@ -53,6 +53,7 @@
 #include <string_view>
 #include <vector>
 #include <functional>
+#include "AsyncOpSlot.hpp"
 
 namespace ucc
 {
@@ -302,6 +303,7 @@ private:
   {
     std::string metricKey;
     double      rawValue = 0.0;
+    int         metricIndex = -1;
     QString     groupLabel{};    ///< Cached per-group label
     QString     unifiedLabel{};  ///< Cached unified row label
   };
@@ -309,6 +311,7 @@ private:
   /// A grouped sticky mark at a single timestamp, shown as one label box + vertical line
   struct StickyMark
   {
+    quint64                           id         = 0;
     qint64                            timestamp  = 0;
     double                            clickDataY = 0.5; ///< Fractional Y within plot area (0=top,1=bottom)
     QString                           timestampText{};  ///< Cached formatted "HH:mm:ss"
@@ -324,6 +327,7 @@ private:
   };
 
   std::vector< StickyMark > m_stickyMarks;
+  quint64                   m_nextStickyMarkId = 1;
 
   void handleSeriesClick( QLineSeries *ls, const QPointF &point );
   MarkGfx createMarkGfx( QChart *chart, const QColor &borderColor,
@@ -382,8 +386,9 @@ private:
   int         m_lastAxisWindowSeconds = 0;
   int         m_lastAxisStackIndex = -1;
   bool        m_monitoringActive = false;
-  bool        m_fetchPending = false;
-  unsigned    m_fetchGeneration = 0;
+  AsyncOpSlot m_fetchOp;
+  AsyncOpSlot m_maxPowerOp;
+  AsyncOpSlot m_cpuTopoOp;
   qint64      m_lastTimestamp = 0;    ///< Last fetched timestamp (ms since epoch)
   int         m_windowSeconds = 300;  ///< Visible time window (default 5 min)
   bool        m_unifiedSeriesActive = false;  ///< Shadow series created?

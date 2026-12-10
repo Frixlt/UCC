@@ -358,7 +358,9 @@ fn dbus_json_telemetry_exposes_contract_v1_live_ec_fields() {
     let sysfs = Arc::new(MockSysfs::new());
     let (backend, platform, _lighting) = build_backend(tmp.path(), sysfs);
 
-    backend.set_sensor_data_collection_status(true);
+    backend
+        .set_sensor_data_collection_status(true)
+        .expect("set_sensor_data_collection_status(true) should succeed");
     platform.set_tdp(0, 42).unwrap();
     platform.set_tdp(1, 64).unwrap();
     platform.set_tdp(2, 88).unwrap();
@@ -454,10 +456,16 @@ fn overview_and_dbus_toggles_persist_across_daemon_restart() {
         assert!(backend.get_fn_lock_status());
 
         // 5. Telemetry & history toggles
-        backend.set_sensor_data_collection_status(false);
+        backend
+            .set_sensor_data_collection_status(false)
+            .expect("set_sensor_data_collection_status(false) should succeed");
         assert!(!backend.get_sensor_data_collection_status());
-        backend.set_dgpu_d0_metrics(false);
-        backend.set_monitor_history_horizon(1800);
+        backend
+            .set_dgpu_d0_metrics(false)
+            .expect("set_dgpu_d0_metrics(false) should succeed");
+        backend
+            .set_monitor_history_horizon(1800)
+            .expect("set_monitor_history_horizon(1800) should succeed");
         assert_eq!(backend.get_monitor_history_horizon(), 1800);
     }
 
@@ -956,6 +964,7 @@ fn fn_f2_default_emits_key_prog3_for_win_lock_codes_and_lock_screen_falls_back_t
 
 #[test]
 fn concurrent_profile_power_charging_cpu_suspend_stress() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;
 
@@ -1023,17 +1032,30 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     let json_b = serde_json::to_string(&p_b).unwrap();
 
     let barrier = Arc::new(Barrier::new(6));
+    // Post-storm barrier guarantees that after the suspend/resume worker finishes in the
+    // Running state (paired suspend+resume cycles), every mutator executes at least one
+    // deterministic post-resume mutation regardless of OS thread scheduling under CI load.
+    let post_resume_barrier = Arc::new(Barrier::new(4));
+    let successes = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
+        let ok = Arc::clone(&successes);
         let ja = json_a.clone();
         let jb = json_b.clone();
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.apply_profile(if i % 2 == 0 { &ja } else { &jb });
+                if b.apply_profile(if i % 2 == 0 { &ja } else { &jb }) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            post.wait();
+            if b.apply_profile(&ja) {
+                ok.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -1041,11 +1063,19 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
+        let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.set_manual_power_mode(if i % 3 == 0 { "ac" } else { "auto" });
+                if b.set_manual_power_mode(if i % 3 == 0 { "ac" } else { "auto" }) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
                 b.reconcile_power_state(false);
+            }
+            post.wait();
+            if b.set_manual_power_mode("auto") {
+                ok.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -1064,12 +1094,22 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
+        let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.set_charge_start_threshold(30 + (i % 10));
-                let _ = b.set_charge_end_threshold(80 + (i % 15));
+                if b.set_charge_start_threshold(30 + (i % 10)) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+                if b.set_charge_end_threshold(80 + (i % 15)) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = b.get_settings_json();
+            }
+            post.wait();
+            if b.set_charge_start_threshold(40) {
+                ok.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -1077,17 +1117,20 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let post = Arc::clone(&post_resume_barrier);
         handles.push(thread::spawn(move || {
             bar.wait();
-            for i in 0..15 {
-                if i % 2 == 0 {
-                    b.on_system_suspend();
-                } else {
-                    b.on_system_resume();
-                }
+            // Always execute paired suspend -> resume cycles so the backend returns to
+            // Running rather than exiting stranded in Suspended state.
+            for _ in 0..8 {
+                b.on_system_suspend();
+                let _ = b.tick_fans_once();
+                let _ = b.get_fan_data_cpu();
+                b.on_system_resume();
                 let _ = b.tick_fans_once();
                 let _ = b.get_fan_data_cpu();
             }
+            post.wait();
         }));
     }
 
@@ -1109,6 +1152,11 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     for h in handles {
         h.join().expect("stress worker must not panic or deadlock");
     }
+
+    assert!(
+        successes.load(Ordering::Relaxed) > 0,
+        "at least one concurrent mutation must succeed during stress test"
+    );
 
     let start = backend.get_charge_start_threshold();
     let end = backend.get_charge_end_threshold();
@@ -1171,5 +1219,1549 @@ fn r2_save_custom_profile_cannot_disable_active_water_cooler() {
         backend.is_water_cooler_enabled(),
         "SaveCustomProfile must not bypass EnableWaterCooler(false) to disable active WC"
     );
+    backend.shutdown();
+}
+
+#[test]
+fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
+    use ucc_daemon_core::HardwareDomain;
+    use uccd::backend::MutationGatePolicy;
+
+    #[derive(Clone, Copy)]
+    enum BlockedState {
+        EcPoisoned,
+        CoolerSuspending,
+        ShuttingDown,
+        JournalBlocked,
+        ReadOnlyPreview,
+    }
+
+    struct PreviewEnvGuard;
+    impl Drop for PreviewEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("UCC_READ_ONLY_PREVIEW");
+        }
+    }
+
+    let is_preview_child = std::env::var_os("UCC_TEST_RCA_GATE_PREVIEW_CHILD").is_some();
+    let cases: &[(&str, BlockedState)] = if is_preview_child {
+        &[("read_only_preview", BlockedState::ReadOnlyPreview)]
+    } else {
+        &[
+            ("ec_poisoned", BlockedState::EcPoisoned),
+            ("cooler_suspending", BlockedState::CoolerSuspending),
+            ("shutting_down", BlockedState::ShuttingDown),
+            ("journal_blocked", BlockedState::JournalBlocked),
+            ("read_only_preview", BlockedState::ReadOnlyPreview),
+        ]
+    };
+
+    for &(label, state) in cases {
+        if matches!(state, BlockedState::ReadOnlyPreview) && !is_preview_child {
+            // Isolate process-wide `UCC_READ_ONLY_PREVIEW` env mutation in a single-test subprocess
+            // so concurrent tests in this binary never observe transient read-only preview state.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rca_ssot_mutation_gate_blocks_mutators_across_blocked_states",
+                    "--nocapture",
+                ])
+                .env("UCC_TEST_RCA_GATE_PREVIEW_CHILD", "1")
+                .env_remove("UCC_READ_ONLY_PREVIEW")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label}: subprocess failed: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("1 passed"),
+                "{label}: subprocess must actually execute (got stdout: {stdout})"
+            );
+            continue;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/max_brightness"),
+            "1000",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            "500",
+        );
+        sysfs.set_file(tmp.path().join("sys/devices/platform/uniwill/fn_lock"), "0");
+        sysfs.set_file(
+            tmp.path().join("sys/class/power_supply/BAT0/charge_type"),
+            "Custom",
+        );
+        sysfs.set_file(
+            tmp.path().join(
+                "sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profiles_available",
+            ),
+            "high_capacity balanced stationary",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profile"),
+            "balanced",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_priority/charging_priorities_available"),
+            "charge_battery performance",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/charging_priority/charging_priority"),
+            "charge_battery",
+        );
+
+        struct MuxCapablePlatform {
+            inner: Arc<MockPlatformBackend>,
+            mux_writes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PlatformBackend for MuxCapablePlatform {
+            fn kind(&self) -> PlatformBackendKind {
+                self.inner.kind()
+            }
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn capabilities(&self) -> PlatformCapabilities {
+                self.inner.capabilities()
+            }
+            fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_temp(fan_idx)
+            }
+            fn read_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+            ) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_fan_speed_percent(fan_idx)
+            }
+            fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, ucc_hardware::PlatformError> {
+                self.inner.read_fan_rpm(fan_idx)
+            }
+            fn set_fan_speed_percent(
+                &self,
+                fan_idx: usize,
+                percent: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_speed_percent(fan_idx, percent)
+            }
+            fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fans_auto()
+            }
+            fn read_tdp(&self, index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_tdp(index)
+            }
+            fn read_tdp_limits(
+                &self,
+                index: usize,
+            ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+                self.inner.read_tdp_limits(index)
+            }
+            fn set_tdp(&self, index: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tdp(index, watts)
+            }
+            fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+                self.inner.read_perf_profile()
+            }
+            fn set_perf_profile(
+                &self,
+                profile_code: i32,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_perf_profile(profile_code)
+            }
+            fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode_enable(enable)
+            }
+            fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_mode(mode)
+            }
+            fn read_webcam(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_webcam()
+            }
+            fn set_webcam(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_webcam(enabled)
+            }
+            fn read_tcc_offset(&self) -> Result<u8, ucc_hardware::PlatformError> {
+                self.inner.read_tcc_offset()
+            }
+            fn set_tcc_offset(&self, offset_c: u8) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_tcc_offset(offset_c)
+            }
+            fn read_pwup_level(&self) -> Result<u32, ucc_hardware::PlatformError> {
+                self.inner.read_pwup_level()
+            }
+            fn set_pwup(
+                &self,
+                enable: bool,
+                level: u32,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_pwup(enable, level)
+            }
+            fn set_lightbar_power(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_lightbar_power(enabled)
+            }
+            fn read_fn_lock(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_fn_lock()
+            }
+            fn set_fn_lock(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fn_lock(enabled)
+            }
+            fn read_win_lock(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_win_lock()
+            }
+            fn set_win_lock(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_win_lock(enabled)
+            }
+            fn read_usb_sleep_charging(&self) -> Result<bool, ucc_hardware::PlatformError> {
+                self.inner.read_usb_sleep_charging()
+            }
+            fn set_usb_sleep_charging(
+                &self,
+                enabled: bool,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_usb_sleep_charging(enabled)
+            }
+            fn read_charge_thresholds(&self) -> Result<(u8, u8), ucc_hardware::PlatformError> {
+                self.inner.read_charge_thresholds()
+            }
+            fn set_charge_thresholds(
+                &self,
+                start: u8,
+                end: u8,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_charge_thresholds(start, end)
+            }
+            fn set_fan_boost(&self, enabled: bool) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.set_fan_boost(enabled)
+            }
+            fn apply_ramfan_curve(
+                &self,
+                curve: &ucc_hardware::RamFanCurve,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.apply_ramfan_curve(curve)
+            }
+            fn poll_wmi_event(
+                &self,
+            ) -> Result<Option<ucc_hardware::UwccWmiEvent>, ucc_hardware::PlatformError>
+            {
+                self.inner.poll_wmi_event()
+            }
+            fn set_mux_boot_mode(
+                &self,
+                _mode: ucc_hardware::MuxBootMode,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.mux_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn is_deadman_lease_claimed(&self) -> bool {
+                self.inner.is_deadman_lease_claimed()
+            }
+            fn deadman_owner_generation(&self) -> Option<u64> {
+                self.inner.deadman_owner_generation()
+            }
+            fn heartbeat_deadman(&self) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.heartbeat_deadman()
+            }
+            fn heartbeat_deadman_with_proof(
+                &self,
+                proof: ucc_hardware::ThermalCycleProof,
+            ) -> Result<(), ucc_hardware::PlatformError> {
+                self.inner.heartbeat_deadman_with_proof(proof)
+            }
+            fn reset_deadman_lease(&self) {
+                self.inner.reset_deadman_lease()
+            }
+        }
+
+        seed_basic_sysfs(tmp.path(), &sysfs);
+        let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        platform.set_fan_temp(0, 55);
+        platform.set_fan_temp(1, 50);
+        platform.set_fan_speed(0, 40);
+        platform.set_fan_speed(1, 35);
+        platform.set_tdp_limits(0, (15, 90));
+        platform.set_tdp_limits(1, (20, 120));
+        platform.set_tdp_limits(2, (25, 140));
+        platform.set_tdp(0, 45).unwrap();
+        platform.set_tdp(1, 65).unwrap();
+        platform.set_tdp(2, 85).unwrap();
+        platform.set_perf_profile(2).unwrap();
+        platform.set_tcc_offset(10).unwrap();
+
+        let mux_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mux_platform: Arc<dyn PlatformBackend> = Arc::new(MuxCapablePlatform {
+            inner: Arc::clone(&platform),
+            mux_writes: Arc::clone(&mux_writes),
+        });
+
+        let lighting = Arc::new(MockLightingTransport::new());
+        lighting.set_keyboard_caps(Some(KeyboardCapabilities {
+            zones: 1,
+            max_brightness: 255,
+            max_red: 255,
+            max_green: 255,
+            max_blue: 255,
+            led_ids: vec![0],
+        }));
+        lighting.set_lightbar_caps(Some(LightbarCapabilities {
+            zones: 4,
+            max_brightness: 255,
+        }));
+
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: mux_platform,
+            sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        }));
+        backend.activate_hardware();
+
+        // Healthy baseline: all three SSOT policies permit mutation and seed fixtures succeed.
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::PreLock),
+            Ok(()),
+            "{label}: healthy baseline PreLock must succeed"
+        );
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+            Ok(()),
+            "{label}: healthy baseline PreLockWithJournal must succeed"
+        );
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+            Ok(()),
+            "{label}: healthy baseline UnderHwLock must succeed"
+        );
+
+        let mut custom_prof = default_office_profile();
+        custom_prof.id = "rca-gate-prof".to_string();
+        custom_prof.name = "RCA Gate Profile".to_string();
+        let prof_json = serde_json::to_string(&custom_prof).unwrap();
+        assert!(
+            backend.save_custom_profile(&prof_json),
+            "{label}: baseline save_custom_profile must succeed"
+        );
+        assert!(
+            backend.set_active_profile("rca-gate-prof"),
+            "{label}: baseline set_active_profile must succeed"
+        );
+        assert!(
+            backend.save_custom_keyboard_profile(
+                "rca-gate-kb",
+                "RCA Gate KB",
+                r#"[{"brightness":100,"red":10,"green":20,"blue":30}]"#,
+            ),
+            "{label}: baseline save_custom_keyboard_profile must succeed"
+        );
+        assert!(
+            backend.set_display_brightness(60),
+            "{label}: baseline set_display_brightness must succeed"
+        );
+        assert!(
+            backend.set_charge_start_threshold(45),
+            "{label}: baseline set_charge_start_threshold must succeed"
+        );
+        assert!(
+            backend.set_charge_end_threshold(85),
+            "{label}: baseline set_charge_end_threshold must succeed"
+        );
+        assert!(
+            backend.set_mux_boot_mode("dgpu_only"),
+            "{label}: baseline set_mux_boot_mode must succeed"
+        );
+        assert_eq!(
+            mux_writes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: baseline set_mux_boot_mode must reach platform backend"
+        );
+
+        // Induce the blocked state under test.
+        let _preview_guard = match state {
+            BlockedState::EcPoisoned => {
+                backend
+                    .facade()
+                    .arbiter()
+                    .mark_domain_poisoned(HardwareDomain::Ec);
+                None
+            }
+            BlockedState::CoolerSuspending => {
+                backend.on_system_suspend();
+                None
+            }
+            BlockedState::ShuttingDown => {
+                backend.begin_shutdown();
+                None
+            }
+            BlockedState::JournalBlocked => {
+                backend.facade().mark_journal_durability_unknown();
+                None
+            }
+            BlockedState::ReadOnlyPreview => {
+                std::env::set_var("UCC_READ_ONLY_PREVIEW", "1");
+                assert!(ucc_config::is_read_only_preview());
+                Some(PreviewEnvGuard)
+            }
+        };
+
+        // Verify check_mutation_gate across all three policies.
+        match state {
+            BlockedState::EcPoisoned => {
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err(),
+                    "{label}: PreLock must fail closed when EC is poisoned"
+                );
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                        .is_err(),
+                    "{label}: PreLockWithJournal must fail closed when EC is poisoned"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject when EC is poisoned"
+                );
+            }
+            BlockedState::CoolerSuspending => {
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err(),
+                    "{label}: PreLock must reject during suspend"
+                );
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                        .is_err(),
+                    "{label}: PreLockWithJournal must reject during suspend"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject during suspend"
+                );
+            }
+            BlockedState::ShuttingDown => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Err("Daemon shutting down"),
+                    "{label}: PreLock must reject during shutdown"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("Daemon shutting down"),
+                    "{label}: PreLockWithJournal must reject during shutdown"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("Daemon shutting down"),
+                    "{label}: UnderHwLock must reject during shutdown"
+                );
+            }
+            BlockedState::JournalBlocked => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Ok(()),
+                    "{label}: PreLock does not check profile journal state"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: PreLockWithJournal must reject when journal is blocked"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject when journal is blocked"
+                );
+            }
+            BlockedState::ReadOnlyPreview => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Err("Daemon is running in read-only preview mode"),
+                    "{label}: PreLock must reject in read-only preview mode"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("Daemon is running in read-only preview mode"),
+                    "{label}: PreLockWithJournal must reject in read-only preview mode"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Ok(()),
+                    "{label}: UnderHwLock checks lifecycle/journal state after PreLock preview gate"
+                );
+            }
+        }
+
+        // Clear hardware journal before probing D-Bus mutators so we also verify zero EC writes.
+        platform.clear_journal();
+        mux_writes.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let mut updated_prof = custom_prof.clone();
+        updated_prof.name = "RCA Gate Profile Updated".to_string();
+        let updated_prof_json = serde_json::to_string(&updated_prof).unwrap();
+
+        assert!(
+            !backend.set_display_brightness(75),
+            "{label}: set_display_brightness must be blocked"
+        );
+        assert!(
+            !backend.set_webcam(false),
+            "{label}: set_webcam must be blocked"
+        );
+        assert!(
+            backend.set_fn_lock_status(true).is_err(),
+            "{label}: set_fn_lock_status must be blocked"
+        );
+        assert!(
+            !backend.set_hotkey_action("mode_button".to_string(), "cycle_profiles".to_string()),
+            "{label}: set_hotkey_action(mode_button) must be blocked"
+        );
+        assert!(
+            !backend.save_custom_profile(&updated_prof_json),
+            "{label}: save_custom_profile must be blocked"
+        );
+        assert!(
+            !backend.delete_custom_profile("rca-gate-prof"),
+            "{label}: delete_custom_profile must be blocked"
+        );
+        assert!(
+            !backend.delete_custom_keyboard_profile("rca-gate-kb"),
+            "{label}: delete_custom_keyboard_profile must be blocked"
+        );
+        assert!(
+            !backend.enable_water_cooler(true),
+            "{label}: enable_water_cooler must be blocked"
+        );
+        assert!(
+            !backend.set_charge_type("Standard"),
+            "{label}: set_charge_type must be blocked"
+        );
+        assert!(
+            !backend.set_charging_profile("stationary"),
+            "{label}: set_charging_profile must be blocked"
+        );
+        assert!(
+            !backend.set_charging_priority("performance"),
+            "{label}: set_charging_priority must be blocked"
+        );
+        assert!(
+            !backend.set_charge_start_threshold(50),
+            "{label}: set_charge_start_threshold must be blocked"
+        );
+        assert!(
+            !backend.set_charge_end_threshold(90),
+            "{label}: set_charge_end_threshold must be blocked"
+        );
+        assert!(
+            !backend.set_mux_boot_mode("dgpu_only"),
+            "{label}: set_mux_boot_mode must be blocked"
+        );
+        assert!(
+            !backend.set_nvidia_power_offset(15),
+            "{label}: set_nvidia_power_offset must be blocked"
+        );
+
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+                )
+                .ok()
+                .map(|s| s.trim().to_string()),
+            Some("45".to_string()),
+            "{label}: blocked set_charge_start_threshold must not mutate sysfs"
+        );
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+                )
+                .ok()
+                .map(|s| s.trim().to_string()),
+            Some("85".to_string()),
+            "{label}: blocked set_charge_end_threshold must not mutate sysfs"
+        );
+        assert!(
+            platform.journal().is_empty(),
+            "{label}: blocked mutators must not issue EC writes; journal: {:?}",
+            platform.journal()
+        );
+        assert_eq!(
+            mux_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{label}: blocked set_mux_boot_mode must not reach platform backend"
+        );
+
+        backend.shutdown();
+    }
+}
+
+#[test]
+fn barrier_repro_suspend_blocks_admission_and_resume_restores_mutations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/online"), "1");
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+    backend.activate_hardware();
+
+    let mut p_a = default_office_profile();
+    p_a.charging.start_threshold = Some(45);
+    p_a.charging.end_threshold = Some(85);
+    let json_a = serde_json::to_string(&p_a).unwrap();
+
+    // Reproduce the exact CI schedule where suspend completes before mutators run:
+    // Phase 1 (suspended): admission MUST deterministically reject 100% of mutations (0 successes).
+    // Phase 2 (resumed): admission MUST deterministically permit mutations (>0 successes).
+    let b_after_suspend = Arc::new(Barrier::new(2));
+    let b_after_suspended_attempts = Arc::new(Barrier::new(2));
+    let b_after_resume = Arc::new(Barrier::new(2));
+    let suspended_ok = Arc::new(AtomicUsize::new(0));
+    let resumed_ok = Arc::new(AtomicUsize::new(0));
+
+    let b1 = Arc::clone(&backend);
+    let s1 = Arc::clone(&b_after_suspend);
+    let s2 = Arc::clone(&b_after_suspended_attempts);
+    let s3 = Arc::clone(&b_after_resume);
+    let lifecycle_thread = thread::spawn(move || {
+        b1.on_system_suspend();
+        s1.wait();
+        s2.wait();
+        b1.on_system_resume();
+        s3.wait();
+    });
+
+    let b2 = Arc::clone(&backend);
+    let m1 = Arc::clone(&b_after_suspend);
+    let m2 = Arc::clone(&b_after_suspended_attempts);
+    let m3 = Arc::clone(&b_after_resume);
+    let susp_cnt = Arc::clone(&suspended_ok);
+    let res_cnt = Arc::clone(&resumed_ok);
+    let mutator_thread = thread::spawn(move || {
+        m1.wait();
+        if b2.apply_profile(&json_a) {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_manual_power_mode("ac") {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_charge_start_threshold(35) {
+            susp_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        m2.wait();
+        m3.wait();
+        if b2.apply_profile(&json_a) {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_manual_power_mode("ac") {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+        if b2.set_charge_start_threshold(35) {
+            res_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    lifecycle_thread.join().unwrap();
+    mutator_thread.join().unwrap();
+
+    assert_eq!(
+        suspended_ok.load(Ordering::Relaxed),
+        0,
+        "admission must deterministically block all mutations while suspended"
+    );
+    assert!(
+        resumed_ok.load(Ordering::Relaxed) >= 2,
+        "mutations must deterministically succeed once resumed (got {})",
+        resumed_ok.load(Ordering::Relaxed)
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn f16_display_refresh_rate_returns_false_and_matches_capabilities_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+
+    assert!(
+        !backend.set_display_refresh_rate("eDP-1", 120),
+        "SetDisplayRefreshRate must return false (refresh-rate switching is owned by ucc-session-agent)"
+    );
+
+    let caps_raw = backend.get_capabilities_json();
+    let caps_val: Value = serde_json::from_str(&caps_raw).expect("valid capabilities JSON");
+    assert_eq!(
+        caps_val["displayRefreshRateSupported"],
+        Value::Bool(false),
+        "GetCapabilitiesJSON must honestly advertise displayRefreshRateSupported=false"
+    );
+    let caps_dto: ucc_contracts::GetCapabilitiesResponseDto =
+        serde_json::from_str(&caps_raw).expect("GetCapabilitiesResponseDto must still deserialize");
+    assert_eq!(caps_dto.contract_version, ucc_contracts::CONTRACT_VERSION);
+    backend.shutdown();
+}
+
+#[test]
+fn f18_water_cooler_led_mode_rejects_out_of_range_without_persisting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+
+    for mode in 0..=3 {
+        assert!(
+            backend.set_water_cooler_led_color(10, 20, 30, mode),
+            "valid water cooler LED mode {mode} must be accepted"
+        );
+    }
+
+    let settings_path = tmp.path().join("settings.json");
+    let before_raw = std::fs::read_to_string(&settings_path).expect("settings.json written");
+    let before_val: Value = serde_json::from_str(&before_raw).expect("valid settings.json");
+    assert_eq!(before_val["waterCoolerLed"]["ledMode"], json!(3));
+
+    for invalid_mode in [-1, 4, 5, 10] {
+        assert!(
+            !backend.set_water_cooler_led_color(200, 100, 50, invalid_mode),
+            "out-of-range water cooler LED mode {invalid_mode} must be rejected"
+        );
+    }
+
+    let after_raw = std::fs::read_to_string(&settings_path).expect("settings.json still readable");
+    let after_val: Value = serde_json::from_str(&after_raw).expect("valid settings.json");
+    assert_eq!(
+        after_val["waterCoolerLed"], before_val["waterCoolerLed"],
+        "rejected LED mode must not mutate waterCoolerLed in settings.json"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn f27_register_power_request_via_execute_action_cleaned_on_disconnect_including_named_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+    backend.activate_hardware();
+
+    // Named Pipe sender (`pipe:...`)
+    let pipe_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "game-pipe".to_string(),
+                mode: "ac".to_string(),
+                ttl_ms: None,
+            },
+        ),
+        lease: None,
+    };
+    let pipe_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&pipe_req).unwrap(),
+            "pipe:4242",
+            None,
+            ucc_contracts::PrivilegeLevel::Control,
+            true,
+        ))
+        .unwrap();
+    assert!(matches!(
+        pipe_resp.outcome,
+        ucc_contracts::ActionOutcome::Applied { .. }
+    ));
+
+    // D-Bus unique sender (`:1.x`)
+    let dbus_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "game-dbus".to_string(),
+                mode: "ac".to_string(),
+                ttl_ms: None,
+            },
+        ),
+        lease: None,
+    };
+    let dbus_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&dbus_req).unwrap(),
+            ":1.77",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(matches!(
+        dbus_resp.outcome,
+        ucc_contracts::ActionOutcome::Applied { .. }
+    ));
+
+    let policy_before: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_before["registered_apps"].as_array().unwrap().len(),
+        2
+    );
+
+    backend.on_client_disconnected("pipe:4242");
+    let policy_mid: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_mid["registered_apps"].as_array().unwrap().len(),
+        1,
+        "Named Pipe disconnect must evict RegisterPowerRequest without leaking"
+    );
+
+    backend.on_client_disconnected(":1.77");
+    let policy_after: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert!(
+        policy_after["registered_apps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "D-Bus disconnect must evict RegisterPowerRequest without leaking"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn f35_read_getters_are_strictly_read_only_without_hardware_mutations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+
+    let clock = Arc::new(ucc_hardware::MockClock::new());
+    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    platform.set_fan_temp(0, 55);
+    platform.set_fan_temp(1, 50);
+    platform.set_tdp_limits(0, (15, 90));
+    platform.set_tdp_limits(1, (20, 120));
+    platform.set_tdp_limits(2, (25, 140));
+    platform.set_perf_profile(2).unwrap();
+
+    let lighting = Arc::new(MockLightingTransport::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "Test Laptop".into(),
+            platform: platform.clone(),
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ucc_hardware::Clock>),
+    );
+    backend.activate_hardware();
+
+    // Register a short-TTL power request and a short-TTL temporary profile lease.
+    let power_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.power.register_request"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::RegisterPowerRequest {
+                app_id: "short-ttl-app".to_string(),
+                mode: "bat".to_string(),
+                ttl_ms: Some(500),
+            },
+        ),
+        lease: None,
+    };
+    let power_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&power_req).unwrap(),
+            ":1.90",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            power_resp.outcome,
+            ucc_contracts::ActionOutcome::Applied { .. }
+        ),
+        "RegisterPowerRequest must return Applied, got: {:?}",
+        power_resp.outcome
+    );
+
+    let temp_req = ucc_contracts::ActionRequest {
+        id: ucc_contracts::ActionId::new("core.profile.set_temp"),
+        schema_version: ucc_contracts::CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(ucc_contracts::LeaseSpec {
+            scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+        }),
+    };
+    let temp_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&temp_req).unwrap(),
+            ":1.90",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            temp_resp.outcome,
+            ucc_contracts::ActionOutcome::Applied { .. }
+        ),
+        "SetTempProfile must return Applied, got: {:?}",
+        temp_resp.outcome
+    );
+
+    // Verify both entries are active before advancing the clock.
+    let policy_before: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert!(
+        policy_before["registered_apps"]
+            .as_array()
+            .is_some_and(|apps| apps.iter().any(|r| r["name"] == "short-ttl-app")),
+        "short-ttl-app must be present in registered_apps before TTL expiry: {policy_before}"
+    );
+    let leases_before: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.90", Some(1000))).unwrap();
+    assert!(
+        !leases_before.leases.is_empty(),
+        "temporary profile lease must be present before TTL expiry"
+    );
+
+    // Advance awake clock past both TTLs so entries are expired.
+    clock.set_awake_now(10_000_000_000);
+    let writes_before = platform.journal().len();
+
+    let _state = backend.get_power_state();
+    let policy_val: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    let leases_dto: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.90", Some(1000))).unwrap();
+
+    assert_eq!(
+        platform.journal().len(),
+        writes_before,
+        "GetPowerState, GetPowerPolicyJSON, and GetActiveLeasesJSON must NOT mutate hardware on OffloadLane::Read"
+    );
+    assert!(
+        policy_val["registered_apps"].as_array().unwrap().is_empty(),
+        "expired power request must be filtered in memory"
+    );
+    assert!(
+        leases_dto.leases.is_empty(),
+        "expired lease must be filtered in memory"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn a2_rc_007_unknown_platform_backend_choice_fails_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_hardware::{DmiInfo, PlatformBackendSelection};
+
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("bogus_backend"), None)
+            .is_err(),
+        "unknown UCC_PLATFORM_BACKEND must return Err"
+    );
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("bogus_backend"), Some("uwcc"))
+            .is_err(),
+        "unknown UCC_PLATFORM_BACKEND must not silently fall back to settings or Auto"
+    );
+    assert!(
+        uccd::backend::resolve_platform_backend_choice_checked(None, Some("unknown_cfg")).is_err(),
+        "unknown settings.platform_backend must return Err"
+    );
+    assert_eq!(
+        uccd::backend::resolve_platform_backend_choice_checked(None, None).unwrap(),
+        PlatformBackendSelection::Auto
+    );
+    assert_eq!(
+        uccd::backend::resolve_platform_backend_choice_checked(Some("  "), Some("uwcc")).unwrap(),
+        PlatformBackendSelection::Uwcc
+    );
+
+    let sysfs: Arc<dyn Sysfs> = Arc::new(MockSysfs::new());
+    let dmi = DmiInfo::default();
+    let uwcc_called = AtomicBool::new(false);
+    let tuxedo_called = AtomicBool::new(false);
+    let selected = uccd::select_platform_backend_with_openers(
+        Some("bogus_backend"),
+        Some("uwcc"),
+        &dmi,
+        &sysfs,
+        || {
+            uwcc_called.store(true, Ordering::SeqCst);
+            None
+        },
+        || {
+            tuxedo_called.store(true, Ordering::SeqCst);
+            None
+        },
+    );
+    assert_eq!(selected.kind(), PlatformBackendKind::Unsupported);
+    assert!(!selected.is_available());
+    assert!(
+        !uwcc_called.load(Ordering::SeqCst) && !tuxedo_called.load(Ordering::SeqCst),
+        "fail-closed platform selection must not open uwcc or tuxedo_io on unknown env override"
+    );
+}
+
+#[test]
+fn r3_w4_1_nvidia_power_offset_domain_matches_ctgp_limits_not_platform_availability() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_daemon_core::HardwareDomain;
+    use ucc_hardware::PlatformError;
+
+    struct CtgpAwarePlatform {
+        inner: Arc<MockPlatformBackend>,
+        ctgp_limits: Option<(i32, i32)>,
+        ctgp_written: AtomicBool,
+    }
+
+    impl PlatformBackend for CtgpAwarePlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
+            self.ctgp_limits
+        }
+        fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+            self.ctgp_limits
+                .map(|(min_w, _)| min_w)
+                .ok_or(PlatformError::Unsupported("no EC cTGP"))
+        }
+        fn set_ctgp_watts(&self, _watts: i32) -> Result<(), PlatformError> {
+            self.ctgp_written.store(true, Ordering::SeqCst);
+            if self.ctgp_limits.is_some() {
+                Ok(())
+            } else {
+                Err(PlatformError::Unsupported("no EC cTGP"))
+            }
+        }
+    }
+
+    let make_backend = |tmp: &Path,
+                        sysfs: Arc<MockSysfs>,
+                        ctgp_limits: Option<(i32, i32)>|
+     -> (Arc<LiveUccdBackend>, Arc<CtgpAwarePlatform>) {
+        let inner = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        inner.set_perf_profile(2).unwrap();
+        let platform = Arc::new(CtgpAwarePlatform {
+            inner,
+            ctgp_limits,
+            ctgp_written: AtomicBool::new(false),
+        });
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "R3-W4-1 Laptop".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.join("settings.json")),
+            sys_root: tmp.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.join("sys"),
+                tmp.join("proc"),
+                default_process_runner(),
+                tmp.join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        }));
+        (backend, platform)
+    };
+
+    // 1. Platform is available (`TuxedoIo` / WMI-only `Uwcc`) with NO sysfs ctgp_offset and
+    //    `read_ctgp_limits() == None`: must arbitrate under `HardwareDomain::Nvml`, NOT `Ec`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let (backend, platform) = make_backend(tmp.path(), sysfs, None);
+        assert!(platform.is_available());
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::Nvml,
+            "platform without read_ctgp_limits() must arbitrate under HardwareDomain::Nvml"
+        );
+        backend.shutdown();
+    }
+
+    // 2. Platform provides EC cTGP limits (`read_ctgp_limits() == Some((80, 140))`) without sysfs:
+    //    must arbitrate under `HardwareDomain::Ec` and fail closed when `Ec` is poisoned.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let (backend, platform) = make_backend(tmp.path(), sysfs, Some((80, 140)));
+        backend.activate_hardware();
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::Ec,
+            "platform with read_ctgp_limits() must arbitrate under HardwareDomain::Ec"
+        );
+        backend
+            .facade()
+            .arbiter()
+            .mark_domain_poisoned(HardwareDomain::Ec);
+        assert!(
+            !backend.set_nvidia_power_offset(10),
+            "poisoned Ec domain must block set_nvidia_power_offset when EC cTGP is active"
+        );
+        assert!(
+            !platform.ctgp_written.load(Ordering::SeqCst),
+            "poisoned Ec domain must prevent EC set_ctgp_watts I/O"
+        );
+        backend.shutdown();
+    }
+
+    // 3. Sysfs `tuxedo_nvidia_power_ctrl/ctgp_offset` takes precedence -> `SysfsDevice`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset"),
+            "10",
+        );
+        let (backend, _platform) = make_backend(tmp.path(), sysfs, Some((80, 140)));
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::SysfsDevice,
+            "sysfs ctgp_offset path must arbitrate under HardwareDomain::SysfsDevice"
+        );
+        backend.shutdown();
+    }
+}
+
+#[test]
+fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_domain_reentry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use ucc_contracts::{CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope};
+    use ucc_daemon_core::{ArbiterError, ArbiterPriority, HardwareDomain};
+    use ucc_hardware::PlatformError;
+
+    struct GatedEcPlatform {
+        inner: Arc<MockPlatformBackend>,
+        armed: AtomicBool,
+        set_perf_profile_calls: AtomicUsize,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl PlatformBackend for GatedEcPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.set_perf_profile_calls.fetch_add(1, Ordering::SeqCst);
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_webcam(&self) -> Result<bool, PlatformError> {
+            self.inner.read_webcam()
+        }
+        fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+            self.inner.set_webcam(enabled)
+        }
+        fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+            self.inner.read_tcc_offset()
+        }
+        fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
+            self.inner.set_tcc_offset(offset_c)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+
+    let inner = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    inner.set_fan_temp(0, 55);
+    inner.set_fan_temp(1, 50);
+    inner.set_fan_speed(0, 40);
+    inner.set_fan_speed(1, 35);
+    inner.set_tdp_limits(0, (15, 90));
+    inner.set_tdp_limits(1, (20, 120));
+    inner.set_tdp_limits(2, (25, 140));
+    inner.set_tdp(0, 45).unwrap();
+    inner.set_tdp(1, 65).unwrap();
+    inner.set_tdp(2, 85).unwrap();
+    inner.set_perf_profile(1).unwrap();
+    inner.set_tcc_offset(10).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let platform = Arc::new(GatedEcPlatform {
+        inner: Arc::clone(&inner),
+        armed: AtomicBool::new(false),
+        set_perf_profile_calls: AtomicUsize::new(0),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "R10-W4-3 Laptop".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    // Save a custom profile that writes EC perf profile ("overboost" -> 3) when applied.
+    let mut prof = default_high_performance_profile();
+    prof.id = "r10-w4-3-arb-gate".into();
+    prof.name = "R10-W4-3 Arb Gate".into();
+    prof.odm_profile_name = Some("overboost".into());
+    prof.odm_power_limits = vec![45, 65, 85];
+    assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
+
+    // Ensure current EC perf profile differs from overboost (3), then arm the EC write gate.
+    inner.set_perf_profile(1).unwrap();
+    platform.armed.store(true, Ordering::SeqCst);
+
+    let b_worker = Arc::clone(&backend);
+    let handle = std::thread::spawn(move || b_worker.set_temp_profile("r10-w4-3-arb-gate"));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("set_temp_profile must reach EC set_perf_profile I/O");
+
+    // While `set_temp_profile` is executing EC I/O, `PhysicalBus::EcAcpi` (shared by `Ec` and
+    // `HidLighting`) must remain locked by `HardwareArbiter`, blocking concurrent writers.
+    let conflict_res = backend.facade().arbiter().execute_sync(
+        HardwareDomain::HidLighting,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_millis(80),
+        |_| (),
+    );
+    assert!(
+        matches!(conflict_res, Err(ArbiterError::TimedOut { .. })),
+        "expected HidLighting to time out while set_temp_profile holds EcAcpi bus, got {conflict_res:?}"
+    );
+
+    let _ = release_tx.send(());
+    assert!(
+        handle.join().expect("set_temp_profile thread"),
+        "set_temp_profile must succeed once EC write completes"
+    );
+
+    // Once `set_temp_profile` exits `run_arbited_write`, `EcAcpi` is released immediately.
+    let after_res = backend.facade().arbiter().execute_sync(
+        HardwareDomain::HidLighting,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| (),
+    );
+    assert!(
+        after_res.is_ok(),
+        "HidLighting must succeed after set_temp_profile releases EcAcpi bus, got {after_res:?}"
+    );
+
+    // Verify same-domain reentrancy on `Ec` (`R9-W5-1`): power-policy mutators hold
+    // `IN_ARBITED_WRITE = Some(HardwareDomain::Ec)` while calling `reconcile_power_state`.
+    // With a surviving M16 `LeaseResource::TempProfile` lease (`revoke_on_power_state_change: false`),
+    // `reconcile_power_state_checked` enters `apply_reconciled_lease_profile` ->
+    // `set_temp_profile_with_resume_and_lease`, which performs a nested
+    // `run_arbited_write(HardwareDomain::Ec, ...)`. If nested `run_arbited_write` returned `None`,
+    // EC `set_perf_profile(3)` and active-profile/StateStore commits below would not occur.
+    assert!(backend.set_temp_profile(""));
+    let base_active: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_ne!(
+        base_active["id"], "r10-w4-3-arb-gate",
+        "clearing legacy temp profile must restore base profile before lease re-entry check"
+    );
+
+    let _surviving_lease = backend
+        .facade()
+        .lease_manager()
+        .acquire(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: CallerPrincipal::internal("r10-w4-3-reentry"),
+                session: None,
+                ttl_ms: None,
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "r10-w4-3-arb-gate" }),
+            },
+            0,
+        )
+        .expect("acquire surviving M16 TempProfile lease");
+    assert_eq!(
+        backend
+            .facade()
+            .active_temp_profile_lease_target()
+            .as_deref(),
+        Some("r10-w4-3-arb-gate")
+    );
+
+    // 1. `set_manual_power_mode("bat")`: power_ac -> power_bat triggers
+    //    `apply_reconciled_lease_profile` -> nested EC `set_temp_profile_with_resume_and_lease`.
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_manual = platform.set_perf_profile_calls.load(Ordering::SeqCst);
+    assert!(backend.set_manual_power_mode("bat"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_manual,
+        "set_manual_power_mode must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "nested EC set_temp_profile_with_resume_and_lease must apply overboost (3)"
+    );
+    let active_after_manual: Value =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(
+        active_after_manual["id"], "r10-w4-3-arb-gate",
+        "nested lease reconcile must commit leased profile as active_profile"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        "r10-w4-3-arb-gate",
+        "nested lease reconcile must commit leased profile in M16 StateStore"
+    );
+
+    // 2. `register_power_request` and `unregister_power_request` under physical Battery + Auto
+    //    manual mode transition power_bat -> power_ac -> power_bat, each re-entering the EC
+    //    arbiter via `apply_reconciled_lease_profile` -> `set_temp_profile_with_resume_and_lease`.
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "0");
+    assert!(backend.set_manual_power_mode("auto"));
+
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_reg = platform.set_perf_profile_calls.load(Ordering::SeqCst);
+    assert!(backend.register_power_request("r10-w4-3-app", "reentry check", "ac"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_reg,
+        "register_power_request must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "register_power_request nested lease reconcile must re-apply overboost (3)"
+    );
+
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_unreg = platform.set_perf_profile_calls.load(Ordering::SeqCst);
+    assert!(backend.unregister_power_request("r10-w4-3-app"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_unreg,
+        "unregister_power_request must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "unregister_power_request nested lease reconcile must re-apply overboost (3)"
+    );
+
+    assert_eq!(
+        backend
+            .facade()
+            .revoke_temp_profile_leases_for("r10-w4-3-arb-gate"),
+        1,
+        "surviving TempProfile lease must be cleanly revocable after re-entry checks"
+    );
+    assert!(backend.set_temp_profile(""));
+
+    backend.shutdown();
+}
+#[test]
+fn r10_3_partial_apply_fan_profiles_preserves_existing_temporary_cpu_curve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
+    backend.activate_hardware();
+
+    // Set a distinct temporary CPU fan curve (flat 88% across all temperatures).
+    let cpu_pts = r#"[{"temp":20,"speed":88},{"temp":100,"speed":88}]"#;
+    assert!(backend.set_fan_profile_cpu(cpu_pts));
+    for _ in 0..10 {
+        let _ = backend.tick_fans_once();
+    }
+    assert_eq!(
+        platform.read_fan_speed_percent(0).unwrap(),
+        88,
+        "set_fan_profile_cpu must drive CPU fan speed to 88%"
+    );
+
+    // Apply a partial temporary fan profile touching only the pump channel;
+    // the previously set temporary CPU curve must NOT be clobbered by active_profile.
+    let pump_only = r#"{"pump":[{"temp":30,"speed":1},{"temp":70,"speed":3}]}"#;
+    assert!(backend.apply_fan_profiles(pump_only));
+    for _ in 0..5 {
+        let _ = backend.tick_fans_once();
+    }
+    assert!(
+        backend.has_temporary_fan_curves(),
+        "temporary fan curves must remain active after partial apply_fan_profiles"
+    );
+    assert_eq!(
+        platform.read_fan_speed_percent(0).unwrap(),
+        88,
+        "partial apply_fan_profiles({{\"pump\": ...}}) must preserve existing temporary CPU curve"
+    );
+
+    assert!(backend.revert_fan_profiles());
     backend.shutdown();
 }

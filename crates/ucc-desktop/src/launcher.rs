@@ -102,6 +102,7 @@ fn spawn_gui_binary_tokio(
     handle: &tokio::runtime::Handle,
     bin: &Path,
     activation_token: Option<&str>,
+    preview: bool,
 ) -> std::io::Result<()> {
     let _guard = handle.enter();
     let mut cmd = TokioCommand::new(bin);
@@ -111,6 +112,9 @@ fn spawn_gui_binary_tokio(
         .stderr(Stdio::null())
         .process_group(0)
         .env_remove("DESKTOP_STARTUP_ID");
+    if preview {
+        cmd.env("UCC_READ_ONLY_PREVIEW", "1");
+    }
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     } else {
@@ -127,7 +131,7 @@ fn spawn_gui_binary_tokio(
 
 fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Result<()> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        return spawn_gui_binary_tokio(&handle, bin, activation_token);
+        return spawn_gui_binary_tokio(&handle, bin, activation_token, false);
     }
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--show")
@@ -247,7 +251,7 @@ pub async fn activate_or_launch_gui(
                 "Preview ucc-gui instance not running and no preview binary available",
             )
         })?;
-        spawn_gui_binary_tokio(&handle, &bin, activation_token)
+        spawn_gui_binary_tokio(&handle, &bin, activation_token, true)
     } else {
         let bin = find_gui_binary().ok_or_else(|| {
             std::io::Error::new(
@@ -255,7 +259,7 @@ pub async fn activate_or_launch_gui(
                 "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
             )
         })?;
-        spawn_gui_binary_tokio(&handle, &bin, activation_token)
+        spawn_gui_binary_tokio(&handle, &bin, activation_token, false)
     }
 }
 
@@ -269,7 +273,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::ENV_LOCK;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirGuard {
@@ -483,7 +487,7 @@ mod tests {
         let _tok_guard = EnvGuard::set("XDG_ACTIVATION_TOKEN", "stale-parent-tok");
 
         let handle = tokio::runtime::Handle::current();
-        spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123")).unwrap();
+        spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123"), false).unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.exists() && tokio::time::Instant::now() < deadline {
@@ -512,7 +516,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&marker);
-        spawn_gui_binary_tokio(&handle, &fake_bin, None).unwrap();
+        spawn_gui_binary_tokio(&handle, &fake_bin, None, false).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

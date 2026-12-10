@@ -21,7 +21,8 @@ pub(super) fn is_builtin_profile_id(id: &str) -> bool {
             default_max_energy_save_profile().id,
         ]
     });
-    ids.iter().any(|builtin| builtin == id)
+    let trimmed = id.trim();
+    ids.iter().any(|builtin| builtin == trimmed)
 }
 
 pub(super) fn is_builtin_profile_name(name: &str) -> bool {
@@ -91,8 +92,10 @@ impl LiveUccdBackend {
         sys_root: &Path,
         capabilities: &PlatformCapabilities,
         preserve_empty_tdps: bool,
+        ec_poisoned: bool,
     ) {
-        if platform.is_available()
+        if !ec_poisoned
+            && platform.is_available()
             && capabilities.tdp_channels > 0
             && (!preserve_empty_tdps || !profile.odm_power_limits.is_empty())
         {
@@ -121,13 +124,11 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if all_ok || !read_tdps.is_empty() {
+            if all_ok {
                 profile.odm_power_limits = read_tdps;
-            } else if preserve_empty_tdps {
-                profile.odm_power_limits.clear();
             }
         }
-        if platform.is_available() && capabilities.perf_profiles_available > 0 {
+        if !ec_poisoned && platform.is_available() && capabilities.perf_profiles_available > 0 {
             if let Ok(code) = platform.read_perf_profile() {
                 if let Some(name) = Self::odm_profile_name_for_code(capabilities, code) {
                     profile.odm_profile_name = Some(name);
@@ -179,6 +180,7 @@ impl LiveUccdBackend {
             sys_root,
             capabilities,
             false,
+            false,
         );
         profile
     }
@@ -192,6 +194,10 @@ impl LiveUccdBackend {
             &self.sys_root,
             &self.capabilities,
             true,
+            self.is_ec_poisoned()
+                || self
+                    .cooler_suspending
+                    .load(std::sync::atomic::Ordering::SeqCst),
         );
         // Update only readback-owned fields in place so concurrent orthogonal mutations
         // (e.g., webcam, water cooler, or cTGP direct setters) are never clobbered.

@@ -16,9 +16,13 @@ use crate::it5571::{ActuatorChange, TimestampedActuatorEvent};
 
 /// Maximum raw PWM duty value (`CTR = 200` on IT5571 hardware).
 pub const EC_FAN_DUTY_MAX_RAW: u8 = 200;
-/// Minimum non-zero battery charge end threshold (%).
+/// Minimum non-zero battery charge start threshold (`0x07D0`, %).
+pub const EC_CHARGE_START_MIN_PCT: u8 = 20;
+/// Maximum battery charge start threshold (`0x07D0`, %).
+pub const EC_CHARGE_START_MAX_PCT: u8 = 95;
+/// Minimum non-zero battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MIN_PCT: u8 = 20;
-/// Maximum battery charge end threshold (%).
+/// Maximum battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MAX_PCT: u8 = 100;
 /// Number of points per channel in a RamFan 1.5 curve table.
 pub const RAMFAN_TABLE_POINTS: usize = 16;
@@ -212,6 +216,16 @@ impl RamFanChannelTable {
         if self.duty_raw[..active_end].iter().all(|&d| d == 0) {
             return Err(EcModelError::AllZeroFanTable);
         }
+        for i in 1..active_end {
+            if self.up_temp_c[i] >= 90 && self.duty_raw[i] < 60 {
+                return Err(EcModelError::UnsafeHighTempFanDuty {
+                    step: i,
+                    temp_c: self.up_temp_c[i],
+                    raw_duty: self.duty_raw[i],
+                    min_duty: 60,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -308,7 +322,9 @@ impl Default for EcPowerLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EcChargingState {
     pub mode: EcChargeMode,
-    /// `0` = disabled (charge to 100%), or `20..=100`.
+    /// Lower charge start threshold (`0x07D0`): `0` = disabled, or `20..=95`.
+    pub start_threshold_pct: u8,
+    /// Upper charge stop threshold (`0x07B9`): `0` = disabled (charge to 100%), or `20..=100`.
     pub end_threshold_pct: u8,
     /// EC-managed inhibit status (`0x07B9 BIT(7)`).
     pub limit_reached: bool,
@@ -320,6 +336,7 @@ impl Default for EcChargingState {
     fn default() -> Self {
         Self {
             mode: EcChargeMode::Normal,
+            start_threshold_pct: 0,
             end_threshold_pct: 0,
             limit_reached: false,
             touchpad_led_bit: false,
@@ -356,6 +373,10 @@ pub enum EcModelError {
     InvalidChargeModeBits {
         raw: u8,
     },
+    InvalidChargeStartThreshold {
+        start_pct: u8,
+        end_pct: u8,
+    },
     InvalidChargeEndThreshold {
         pct: u8,
     },
@@ -364,6 +385,12 @@ pub enum EcModelError {
         max_duty: u8,
     },
     AllZeroFanTable,
+    UnsafeHighTempFanDuty {
+        step: usize,
+        temp_c: u8,
+        raw_duty: u8,
+        min_duty: u8,
+    },
     InvalidRamFanHysteresis {
         step: usize,
         up_temp_c: u8,
@@ -403,6 +430,12 @@ impl fmt::Display for EcModelError {
                     "invalid 0x07A6 charge mode bits 0x{raw:02X} (0x30 is forbidden)"
                 )
             }
+            Self::InvalidChargeStartThreshold { start_pct, end_pct } => {
+                write!(
+                    f,
+                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and start < end)"
+                )
+            }
             Self::InvalidChargeEndThreshold { pct } => {
                 write!(
                     f,
@@ -410,7 +443,7 @@ impl fmt::Display for EcModelError {
                 )
             }
             Self::FanDutyOutOfRange { raw_duty, max_duty } => {
-                write!(f, "fan raw duty {raw_duty} exceeds max {max_duty}")
+                write!(f, "fan duty {raw_duty} exceeds max {max_duty}")
             }
             Self::AllZeroFanTable => {
                 write!(
@@ -418,6 +451,15 @@ impl fmt::Display for EcModelError {
                     "RamFan 1.5 table must contain at least one non-zero duty point"
                 )
             }
+            Self::UnsafeHighTempFanDuty {
+                step,
+                temp_c,
+                raw_duty,
+                min_duty,
+            } => write!(
+                f,
+                "RamFan step {step} at {temp_c} C has unsafe raw duty {raw_duty} < min {min_duty}"
+            ),
             Self::InvalidRamFanHysteresis {
                 step,
                 up_temp_c,
@@ -425,7 +467,7 @@ impl fmt::Display for EcModelError {
             } => {
                 write!(
                     f,
-                    "invalid RamFan hysteresis at step {step}: down={down_temp_c}C >= up={up_temp_c}C"
+                    "invalid RamFan hysteresis/monotonicity/sentinel at step {step} (up={up_temp_c}C, down={down_temp_c}C)"
                 )
             }
             Self::InvalidThermalThresholds {
@@ -457,6 +499,20 @@ impl fmt::Display for EcModelError {
 }
 
 impl std::error::Error for EcModelError {}
+
+/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and `start_pct < end_pct`).
+pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(), EcModelError> {
+    if start_pct == 0 {
+        return Ok(());
+    }
+    if start_pct < EC_CHARGE_START_MIN_PCT || start_pct > EC_CHARGE_START_MAX_PCT {
+        return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
+    }
+    if end_pct == 0 || start_pct >= end_pct {
+        return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
+    }
+    Ok(())
+}
 
 /// Validates a `0x07B9` charge end threshold (`0` or `20..=100`).
 pub const fn validate_charge_end_pct(pct: u8) -> Result<(), EcModelError> {
@@ -747,10 +803,23 @@ impl Tier0EcModel {
         self.charging.mode = mode;
     }
 
-    /// Sets battery charge stop threshold (`0x07B9`, `0` or `20..=100`), updating inhibit state.
+    /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95` with active `end_threshold > 0`
+    /// and `start < end_threshold`), updating inhibit hysteresis state.
+    pub fn set_charge_start_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
+        validate_charge_start_pct(pct, self.charging.end_threshold_pct)?;
+        self.charging.start_threshold_pct = pct;
+        self.recompute_charge_inhibit();
+        Ok(())
+    }
+
+    /// Sets battery charge stop threshold (`0x07B9`, `0` or `20..=100`), enforcing consistency with
+    /// any active `0x07D0` start threshold and updating inhibit hysteresis state.
     pub fn set_charge_end_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
         validate_charge_end_pct(pct)?;
+        validate_charge_start_pct(self.charging.start_threshold_pct, pct)?;
         self.charging.end_threshold_pct = pct;
+        // Hardware 0x07B9 write mask force-clears BIT(7) (CHARGE_CTRL_REACHED) before EC recomputes.
+        self.charging.limit_reached = false;
         self.recompute_charge_inhibit();
         Ok(())
     }
@@ -774,15 +843,15 @@ impl Tier0EcModel {
         }
         self.last_boot_ns = Some(boot_ns);
         self.lc_connected = connected;
-        let mut events = Vec::new();
         if self.pwup_level != pwup_level {
             self.pwup_level = pwup_level;
-            events.push(TimestampedActuatorEvent {
+            Ok(vec![TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::PowerLevel { level: pwup_level },
-            });
+            }])
+        } else {
+            Ok(Vec::new())
         }
-        Ok(events)
     }
 
     /// Attempts to toggle thermal watchdog; hardware enforces it stays enabled (`0x07C5 BIT(4)` clear).
@@ -805,7 +874,6 @@ impl Tier0EcModel {
         self.last_cpu_temp_c = cpu_temp_c;
         self.last_gpu_temp_c = gpu_temp_c;
 
-        let mut events = Vec::new();
         let max_temp = cpu_temp_c.max(gpu_temp_c);
 
         if self.thermal_watchdog_enabled && max_temp >= self.thermal_override_c {
@@ -813,7 +881,20 @@ impl Tier0EcModel {
             self.thermal_override_active = true;
             self.fan_mode = EcFanControlMode::Auto;
             self.fan_boost = true;
-            events.extend(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns));
+            let cap = usize::from(self.applied_cpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                + usize::from(self.applied_gpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                + usize::from(newly_engaged);
+            let mut events = if cap == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            };
+            self.apply_fan_duties_into(
+                EC_FAN_DUTY_MAX_RAW,
+                EC_FAN_DUTY_MAX_RAW,
+                boot_ns,
+                &mut events,
+            );
             if newly_engaged {
                 events.push(TimestampedActuatorEvent {
                     boot_ns,
@@ -831,8 +912,7 @@ impl Tier0EcModel {
         }
 
         let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
-        Ok(events)
+        Ok(self.apply_fan_duties(target_cpu, target_gpu, boot_ns))
     }
 
     fn validate_boot_ns(&self, boot_ns: u64) -> Result<(), EcModelError> {
@@ -870,17 +950,12 @@ impl Tier0EcModel {
                     .cpu
                     .evaluate(self.last_cpu_temp_c, self.ramfan_cpu_step);
                 self.ramfan_cpu_step = cpu_step;
-                let gpu_input = if self.split_tables {
-                    self.last_gpu_temp_c
-                } else {
-                    self.last_cpu_temp_c
-                };
-                let (gpu_step, gpu_duty) = self
-                    .ramfan_table
-                    .gpu
-                    .evaluate(gpu_input, self.ramfan_gpu_step);
-                self.ramfan_gpu_step = gpu_step;
                 if self.split_tables {
+                    let (gpu_step, gpu_duty) = self
+                        .ramfan_table
+                        .gpu
+                        .evaluate(self.last_gpu_temp_c, self.ramfan_gpu_step);
+                    self.ramfan_gpu_step = gpu_step;
                     (cpu_duty, gpu_duty)
                 } else {
                     (cpu_duty, cpu_duty)
@@ -890,8 +965,20 @@ impl Tier0EcModel {
     }
 
     fn recompute_charge_inhibit(&mut self) {
-        self.charging.limit_reached = self.charging.end_threshold_pct != 0
-            && self.battery_soc_pct >= self.charging.end_threshold_pct;
+        let end = self.charging.end_threshold_pct;
+        let start = self.charging.start_threshold_pct;
+        if end == 0 {
+            self.charging.limit_reached = false;
+        } else if self.battery_soc_pct >= end {
+            self.charging.limit_reached = true;
+        } else if start != 0 {
+            // Hysteresis band (`start < soc < end`): keep inhibit latched until SoC drops to `<= start`.
+            if self.battery_soc_pct <= start {
+                self.charging.limit_reached = false;
+            }
+        } else {
+            self.charging.limit_reached = false;
+        }
     }
 
     fn apply_fan_duties(
@@ -900,7 +987,23 @@ impl Tier0EcModel {
         gpu_duty_raw: u8,
         boot_ns: u64,
     ) -> Vec<TimestampedActuatorEvent> {
-        let mut events = Vec::new();
+        let cap = usize::from(self.applied_cpu_duty_raw != cpu_duty_raw)
+            + usize::from(self.applied_gpu_duty_raw != gpu_duty_raw);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(cap);
+        self.apply_fan_duties_into(cpu_duty_raw, gpu_duty_raw, boot_ns, &mut events);
+        events
+    }
+
+    fn apply_fan_duties_into(
+        &mut self,
+        cpu_duty_raw: u8,
+        gpu_duty_raw: u8,
+        boot_ns: u64,
+        events: &mut Vec<TimestampedActuatorEvent>,
+    ) {
         if self.applied_cpu_duty_raw != cpu_duty_raw {
             self.applied_cpu_duty_raw = cpu_duty_raw;
             events.push(TimestampedActuatorEvent {
@@ -921,7 +1024,6 @@ impl Tier0EcModel {
                 },
             });
         }
-        events
     }
 }
 
@@ -1081,5 +1183,57 @@ mod tests {
         assert!(ec.set_manual_fan_duty(201, 50, 9_000).is_err());
         assert_eq!(ec.last_boot_ns(), Some(1_000));
         assert!(ec.step_thermal(2_000, 50, 50).is_ok());
+    }
+
+    #[test]
+    fn tier0_charge_start_07d0_validation_and_hysteresis() {
+        let mut ec = Tier0EcModel::new();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 0);
+
+        // Bounds on 0x07D0: 0 or 20..=95 allowed; 1..=19 and 96..=100 rejected.
+        assert!(ec.set_charge_start_threshold(1).is_err());
+        assert!(ec.set_charge_start_threshold(19).is_err());
+        assert!(ec.set_charge_start_threshold(96).is_err());
+        assert!(ec.set_charge_start_threshold(100).is_err());
+
+        // Set end threshold to 80%, then validate start < end ordering.
+        ec.set_charge_end_threshold(80).unwrap();
+        assert!(ec.set_charge_start_threshold(80).is_err());
+        assert!(ec.set_charge_start_threshold(85).is_err());
+        ec.set_charge_start_threshold(60).unwrap();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 60);
+
+        // Lowering end threshold <= active start threshold must fail closed.
+        assert!(ec.set_charge_end_threshold(60).is_err());
+        assert!(ec.set_charge_end_threshold(50).is_err());
+
+        // Hysteresis behavior:
+        // 1. Below end (55%) -> charging allowed (not inhibited).
+        ec.set_battery_soc(55);
+        assert!(!ec.observe().charging.limit_reached);
+        // 2. Inside hysteresis band (70%) while rising -> still charging (not inhibited).
+        ec.set_battery_soc(70);
+        assert!(!ec.observe().charging.limit_reached);
+        // 3. Reaches end threshold (80%) -> inhibit latches.
+        ec.set_battery_soc(80);
+        assert!(ec.observe().charging.limit_reached);
+        // 4. Discharges into hysteresis band (70%, 61%) -> inhibit stays latched.
+        ec.set_battery_soc(70);
+        assert!(ec.observe().charging.limit_reached);
+        ec.set_battery_soc(61);
+        assert!(ec.observe().charging.limit_reached);
+        // 5. Drops to <= start threshold (60%) -> inhibit clears and charging resumes.
+        ec.set_battery_soc(60);
+        assert!(!ec.observe().charging.limit_reached);
+        // 6. Rises again to 75% -> remains uninhibited until reaching 80%.
+        ec.set_battery_soc(75);
+        assert!(!ec.observe().charging.limit_reached);
+
+        // Disabling start threshold (0) restores direct end-threshold check.
+        ec.set_charge_start_threshold(0).unwrap();
+        ec.set_battery_soc(80);
+        assert!(ec.observe().charging.limit_reached);
+        ec.set_battery_soc(79);
+        assert!(!ec.observe().charging.limit_reached);
     }
 }

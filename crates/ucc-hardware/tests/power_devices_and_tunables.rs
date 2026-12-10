@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use serde_json::json;
 use std::fs;
 use std::path::Path;

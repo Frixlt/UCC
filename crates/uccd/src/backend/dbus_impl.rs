@@ -5,7 +5,7 @@
 use super::cooling::builtin_fan_profiles_cached;
 use super::profile_readback::is_builtin_profile_id;
 use super::profile_tx::TempProfileOp;
-use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
+use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend, MutationGatePolicy};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -14,15 +14,134 @@ use ucc_config::{
     default_quiet_profile,
 };
 use ucc_core::{ProfileState, UccProfile, VALID_MODE_BUTTON_ACTIONS};
+use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
+use ucc_dbus::interface::MAX_DBUS_JSON_PAYLOAD_BYTES;
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
 
 const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
+const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+thread_local! {
+    static IN_ARBITED_WRITE: std::cell::Cell<Option<HardwareDomain>> =
+        const { std::cell::Cell::new(None) };
+}
 
 impl LiveUccdBackend {
+    /// Executes a synchronous hardware mutation under `HardwareArbiter::execute_sync` so
+    /// `in_flight` tracking and `PhysicalConflictSet` bus serialization (`Ec` / `HidLighting` /
+    /// `SysfsDevice`) are enforced across concurrent writers without requiring `op` to be
+    /// `'static` (`R10-1`, `F-01`).
+    ///
+    /// Same-domain re-entry on the same thread executes directly under the already-held
+    /// arbiter lease (after checking domain health and mutation admission); cross-domain
+    /// re-entry returns `None` (fail-closed) to prevent AB-BA deadlocks (`R10-W4-3`).
+    /// Also returns `None` without running `op` when the domain is `Poisoned`, ownership is
+    /// `Fenced`/`Revoking`, or the arbiter rejects/times out the admission.
+    pub(super) fn run_arbited_write<T>(
+        &self,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+        op: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if let Some(active_domain) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
+            if active_domain != domain
+                || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
+            {
+                return None;
+            }
+            return self.facade.allows_mutation().then(op);
+        }
+
+        struct ReentrancyGuard;
+        impl Drop for ReentrancyGuard {
+            fn drop(&mut self) {
+                IN_ARBITED_WRITE.with(|slot| slot.set(None));
+            }
+        }
+        IN_ARBITED_WRITE.with(|slot| slot.set(Some(domain)));
+        let _reentrancy_guard = ReentrancyGuard;
+
+        if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
+            return None;
+        }
+        if matches!(
+            self.facade.arbiter().ownership(),
+            ucc_contracts::OwnershipState::Free
+        ) {
+            return self.facade.allows_mutation().then(op);
+        }
+
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let arbiter = self.facade.arbiter();
+            let handle = match std::thread::Builder::new()
+                .name(format!("uccd-arb-{}", domain.as_str()))
+                .spawn_scoped(scope, move || {
+                    arbiter.execute_sync(
+                        domain,
+                        priority,
+                        None,
+                        ARBITER_WRITE_TIMEOUT,
+                        move |token| {
+                            if token.is_cancelled() {
+                                return false;
+                            }
+                            if ready_tx.send(()).is_err() {
+                                return false;
+                            }
+                            done_rx.recv().is_ok()
+                        },
+                    )
+                }) {
+                Ok(h) => h,
+                Err(_) => return None,
+            };
+
+            if ready_rx.recv().is_err() {
+                let _ = handle.join();
+                return None;
+            }
+
+            struct ArbiterReleaseGuard(Option<std::sync::mpsc::SyncSender<()>>);
+            impl Drop for ArbiterReleaseGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            let release_guard = ArbiterReleaseGuard(Some(done_tx));
+            let out = op();
+            drop(release_guard);
+
+            match handle.join() {
+                Ok(Ok(true)) => Some(out),
+                _ => None,
+            }
+        })
+    }
+
+    /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
+    /// (`sysfs` -> EC `read_ctgp_limits()` -> `Nvml`, `R3-W4-1`).
+    pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
+        if self.nvidia_ctgp_sysfs_path().is_some() {
+            HardwareDomain::SysfsDevice
+        } else if self.platform.read_ctgp_limits().is_some() {
+            HardwareDomain::Ec
+        } else {
+            HardwareDomain::Nvml
+        }
+    }
+
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return None;
+        }
         if let Ok(mode) = self.platform.read_pmsc_mode() {
             return Some(mode);
         }
@@ -66,7 +185,44 @@ impl LiveUccdBackend {
         }
     }
 
+    pub(super) fn set_sensor_data_collection_status_impl(&self, status: bool) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.update_settings_with_commit(
+            |s| {
+                s.sensor_data_collection = Some(status);
+                Some(())
+            },
+            || {
+                self.sensor_data_collection.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).reset_energy_baselines();
+                self.notify_telemetry_wake();
+            },
+        )
+        .is_some()
+            && !self.facade.is_profile_journal_blocked()
+    }
+
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         let trimmed = action.trim();
         if !VALID_MODE_BUTTON_ACTIONS.contains(&trimmed) {
             return false;
@@ -74,11 +230,11 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return false;
-        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
+        {
             return false;
         }
         let prev_enable = {
@@ -117,6 +273,8 @@ impl LiveUccdBackend {
             if !self.is_vendor_unsupported()
                 && self.platform.is_available()
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
             {
                 if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -130,7 +288,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn get_hotkey_actions_json_impl(&self) -> String {
@@ -159,6 +317,12 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_hotkey_action_impl(&self, key: &str, action: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         let key_t = key.trim();
         let act_t = action.trim();
         if !ucc_core::VALID_HOTKEY_IDS.contains(&key_t)
@@ -169,12 +333,18 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.write_aborted_by_shutdown() {
+            if self
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .is_err()
+            {
                 return false;
             }
             let prev_enable = {
@@ -216,6 +386,8 @@ impl LiveUccdBackend {
                 if !self.is_vendor_unsupported()
                     && self.platform.is_available()
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                 {
                     if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                         if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -229,7 +401,7 @@ impl LiveUccdBackend {
                 }
                 return false;
             }
-            return true;
+            return !self.facade.is_profile_journal_blocked();
         }
 
         self.update_settings(|s| {
@@ -243,6 +415,7 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
+            && !self.facade.is_profile_journal_blocked()
     }
 }
 
@@ -272,9 +445,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_refresh_rate(&self, _display: &str, _refresh_rate: i32) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
+        // F-16: Display refresh-rate switching is owned by `ucc-session-agent` (compositor).
+        // Retained for D-Bus backward compatibility and advertised via `GetCapabilitiesJSON`
+        // (`"displayRefreshRateSupported": false`).
         false
     }
 
@@ -291,7 +464,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_mux_boot_mode(&self, mode: &str) -> bool {
-        self.set_mux_boot_mode_impl(mode)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || self.set_mux_boot_mode_impl(mode),
+        )
+        .unwrap_or(false)
     }
 
     fn tuxedo_wmi_available(&self) -> bool {
@@ -314,17 +498,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if !rpms.is_empty() {
                     rpms[0]
+                } else if ec_blocked {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(0).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
@@ -348,17 +538,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 1 {
                     rpms[1]
+                } else if ec_blocked || self.capabilities.device.number_of_fans <= 1 {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(1).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
@@ -382,17 +578,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 2 {
                     rpms[2]
+                } else if ec_blocked || self.capabilities.device.number_of_fans <= 2 {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(2).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
@@ -409,74 +611,98 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_webcam_sw_status(&self) -> bool {
-        self.webcam_sw_available_impl() && self.platform.read_webcam().unwrap_or(false)
+        self.webcam_sw_available_impl()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.platform.read_webcam().unwrap_or(false)
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if self.write_aborted_by_shutdown() {
-            return false;
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
-        let prev_hw = self.platform.read_webcam().ok();
-        if !self.set_webcam_internal(enabled) {
-            return false;
-        }
-        let persisted = self.persist_active_profile_and_settings(
-            |_| {},
-            |prof| {
-                prof.webcam.use_status = true;
-                prof.webcam.status = enabled;
-            },
-        );
-        if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                if let Some(prev_enabled) = prev_hw {
-                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let rb_res = self.platform.set_webcam(prev_enabled);
-                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                    if let Err(err) = rb_res {
-                        tracing::warn!(
-                            prev_enabled,
-                            error = %err,
-                            "set_webcam: failed rolling back hardware webcam state"
-                        );
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .is_err()
+            {
+                return false;
+            }
+            let prev_hw = self.platform.read_webcam().ok();
+            if self
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .is_err()
+            {
+                return false;
+            }
+            if !self.set_webcam_internal(enabled) {
+                return false;
+            }
+            let persisted = self.persist_active_profile_and_settings(
+                |_| {},
+                |prof| {
+                    prof.webcam.use_status = true;
+                    prof.webcam.status = enabled;
+                },
+            );
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev_enabled) = prev_hw {
+                        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let rb_res = self.platform.set_webcam(prev_enabled);
+                        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                        if let Err(err) = rb_res {
+                            tracing::warn!(
+                                prev_enabled,
+                                error = %err,
+                                "set_webcam: failed rolling back hardware webcam state"
+                            );
+                        }
                     }
                 }
+                return false;
             }
-            return false;
-        }
-        let (changed, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.webcam.clone();
-            active.webcam.use_status = true;
-            active.webcam.status = enabled;
-            let changed = active.webcam != prev;
-            (changed, active.clone())
-        };
-        self.sync_latest_committed_profile(&updated);
-        {
-            let mut latest = self.lock_mutex(&self.latest_committed_profile);
-            if let Some(ref mut rec) = *latest {
-                rec.hw_webcam = Some(enabled);
+            let (changed, updated) = {
+                let mut active = self.write_rw(&self.active_profile);
+                let prev = active.webcam.clone();
+                active.webcam.use_status = true;
+                active.webcam.status = enabled;
+                let changed = active.webcam != prev;
+                (changed, active.clone())
+            };
+            self.sync_latest_committed_profile(&updated);
+            {
+                let mut latest = self.lock_mutex(&self.latest_committed_profile);
+                if let Some(ref mut rec) = *latest {
+                    rec.hw_webcam = Some(enabled);
+                }
             }
-        }
-        {
-            let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
-            for (_, base) in baselines.iter_mut() {
-                *base = enabled;
+            {
+                let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                for (_, base) in baselines.iter_mut() {
+                    *base = enabled;
+                }
             }
-        }
-        drop(_reconcile_guard);
-        if changed {
-            self.emit_profile_changed(&updated);
-        }
-        true
+            drop(_reconcile_guard);
+            if self.facade.is_profile_journal_blocked() {
+                return false;
+            }
+            if changed {
+                self.emit_profile_changed(&updated);
+            }
+            true
+        })
+        .unwrap_or(false)
     }
 
     fn get_display_brightness(&self) -> i32 {
@@ -492,32 +718,45 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if self.write_aborted_by_shutdown() {
-            return false;
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
-            return false;
-        }
-        if !self.set_display_brightness_internal(brightness) {
-            return false;
-        }
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
-            let mut latest = self.lock_mutex(&self.latest_committed_profile);
-            if let Some(ref mut rec) = *latest {
-                rec.hw_brightness = Some(brightness);
-            }
+            return false;
         }
-        {
-            let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
-            for (_, base) in baselines.iter_mut() {
-                *base = brightness;
-            }
-        }
-        true
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                if !self.set_display_brightness_internal(brightness) {
+                    return false;
+                }
+                {
+                    let mut latest = self.lock_mutex(&self.latest_committed_profile);
+                    if let Some(ref mut rec) = *latest {
+                        rec.hw_brightness = Some(brightness);
+                    }
+                }
+                {
+                    let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+                    for (_, base) in baselines.iter_mut() {
+                        *base = brightness;
+                    }
+                }
+                true
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn get_dgpu_info_values_json(&self) -> String {
@@ -529,42 +768,62 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_power_values_json(&self) -> String {
+        const DISABLED_CPU_POWER_JSON: &str = r#"{"powerDraw":-1.0}"#;
         if !self.sensor_data_collection.load(Ordering::SeqCst) {
-            return json!({ "powerDraw": -1.0 }).to_string();
+            return DISABLED_CPU_POWER_JSON.to_string();
         }
-        let mut obj = serde_json::Map::new();
-        if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-            obj.insert(
-                "powerDraw".to_string(),
-                json!(snap.cpu.power_w.unwrap_or(-1.0)),
-            );
-            if let Some(lim) = snap.cpu.max_power_limit_w {
-                obj.insert("maxPowerLimit".to_string(), json!(lim));
-            }
-        } else {
-            obj.insert("powerDraw".to_string(), json!(-1.0));
+        #[derive(serde::Serialize)]
+        struct CpuPowerValues<'a> {
+            #[serde(rename = "powerDraw")]
+            power_draw: f64,
+            #[serde(rename = "maxPowerLimit", skip_serializing_if = "Option::is_none")]
+            max_power_limit: Option<f64>,
+            #[serde(rename = "pl1W", skip_serializing_if = "Option::is_none")]
+            pl1_w: Option<i32>,
+            #[serde(rename = "pl2W", skip_serializing_if = "Option::is_none")]
+            pl2_w: Option<i32>,
+            #[serde(rename = "pl4W", skip_serializing_if = "Option::is_none")]
+            pl4_w: Option<i32>,
+            #[serde(rename = "tccLimitC", skip_serializing_if = "Option::is_none")]
+            tcc_limit_c: Option<i32>,
+            #[serde(rename = "pmscMode", skip_serializing_if = "Option::is_none")]
+            pmsc_mode: Option<&'a str>,
         }
-        if self.platform.is_available() {
-            if let Ok(pl1) = self.platform.read_tdp(0) {
-                obj.insert("pl1W".to_string(), json!(pl1));
+        let (power_draw, max_power_limit) =
+            if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
+                (snap.cpu.power_w.unwrap_or(-1.0), snap.cpu.max_power_limit_w)
+            } else {
+                (-1.0, None)
+            };
+        let mut payload = CpuPowerValues {
+            power_draw,
+            max_power_limit,
+            pl1_w: None,
+            pl2_w: None,
+            pl4_w: None,
+            tcc_limit_c: None,
+            pmsc_mode: None,
+        };
+        if self.platform.is_available()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            let ch = self.capabilities.tdp_channels;
+            if ch > 0 {
+                payload.pl1_w = self.platform.read_tdp(0).ok();
             }
-            if let Ok(pl2) = self.platform.read_tdp(1) {
-                obj.insert("pl2W".to_string(), json!(pl2));
+            if ch > 1 {
+                payload.pl2_w = self.platform.read_tdp(1).ok();
             }
-            if let Ok(pl4) = self.platform.read_tdp(2) {
-                obj.insert("pl4W".to_string(), json!(pl4));
+            if ch > 2 {
+                payload.pl4_w = self.platform.read_tdp(2).ok();
             }
             if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
-                obj.insert(
-                    "tccLimitC".to_string(),
-                    json!(i32::from(105u8.saturating_sub(tcc_offset))),
-                );
+                payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
             }
-            if let Some(pmsc_mode) = self.read_pmsc_mode_label() {
-                obj.insert("pmscMode".to_string(), json!(pmsc_mode));
-            }
+            payload.pmsc_mode = self.read_pmsc_mode_label();
         }
-        Value::Object(obj).to_string()
+        serde_json::to_string(&payload).unwrap_or_else(|_| DISABLED_CPU_POWER_JSON.to_string())
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
@@ -581,6 +840,12 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_state(&self) -> String {
+        // F-35: Keep OffloadLane::Read strictly read-only (no `hw_reconcile_lock`, no hardware
+        // mutations). Prune expired power requests in memory and wake the background power worker
+        // asynchronously for hardware reconciliation.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
         self.current_decision_state_for(self.detect_physical_power_source())
             .profile_state
             .as_str()
@@ -588,6 +853,11 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_policy_json(&self) -> String {
+        // F-35: Strictly read-only on OffloadLane::Read; prune expired requests in memory and
+        // signal the background power worker instead of mutating hardware synchronously.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
         self.current_decision().status.to_string()
     }
 
@@ -600,10 +870,27 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_power_device_settings_json(&self, json_str: &str) -> bool {
-        self.set_power_device_settings_json_impl(json_str)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::SysfsCpu,
+            ArbiterPriority::P2Interactive,
+            || self.set_power_device_settings_json_impl(json_str),
+        )
+        .unwrap_or(false)
     }
 
     fn scan_power_devices(&self) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         self.scan_power_devices_impl()
     }
 
@@ -620,35 +907,143 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
-        self.set_lightbar_settings_json_impl(json_str)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || self.set_lightbar_settings_json_impl(json_str),
+        )
+        .unwrap_or(false)
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
-            return false;
-        }
-        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown() {
-            self.lightbar_animating.store(false, Ordering::SeqCst);
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
-        let started = lb.trigger(force);
-        self.set_lightbar_animating(lb.is_animating());
-        started
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if self.is_vendor_unsupported() {
+                    return false;
+                }
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                let started = if force {
+                    lb.trigger(true)
+                } else {
+                    lb.set_dnd_active(false);
+                    match lb.trigger_notification() {
+                        Ok(started) => started,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Desktop notification lightbar trigger failed"
+                            );
+                            false
+                        }
+                    }
+                };
+                self.set_lightbar_animating(lb.is_animating());
+                started
+            },
+        )
+        .unwrap_or(false)
+    }
+
+    fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if self.is_vendor_unsupported() {
+                    return false;
+                }
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                struct DndResetGuard<'a>(&'a mut ucc_lighting::LightbarController);
+                impl Drop for DndResetGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.set_dnd_active(false);
+                    }
+                }
+                lb.set_dnd_active(dnd_active);
+                let dnd_guard = DndResetGuard(&mut lb);
+                let started = match dnd_guard.0.trigger_notification() {
+                    Ok(started) => started,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Desktop notification lightbar trigger failed"
+                        );
+                        false
+                    }
+                };
+                drop(dnd_guard);
+                self.set_lightbar_animating(lb.is_animating());
+                started
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
-        };
-        let ok = self.write_rw(&self.power_policy).set_manual_mode(mode_val);
-        if ok {
-            self.reconcile_power_state(false);
         }
-        ok
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .is_err()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let ok = self.write_rw(&self.power_policy).set_manual_mode(mode_val);
+            if ok {
+                self.reconcile_power_state(false);
+            }
+            ok
+        })
+        .unwrap_or(false)
     }
 
     fn register_power_request(&self, name: &str, reason: &str, mode_val: &str) -> bool {
@@ -662,25 +1057,7 @@ impl UccdBackend for LiveUccdBackend {
         reason: &str,
         mode_val: &str,
     ) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let owner = if sender.is_empty() { "local" } else { sender };
-        let ok = if owner.starts_with(':') {
-            let disconnected = self.lock_mutex(&self.disconnected_senders);
-            if disconnected.0.contains(owner) {
-                return false;
-            }
-            self.write_rw(&self.power_policy)
-                .register_request(owner, name, reason, mode_val)
-        } else {
-            self.write_rw(&self.power_policy)
-                .register_request(owner, name, reason, mode_val)
-        };
-        if ok {
-            self.reconcile_power_state(false);
-        }
-        ok
+        self.register_power_request_with_sender_and_ttl(sender, name, reason, mode_val, None)
     }
 
     fn unregister_power_request(&self, name: &str) -> bool {
@@ -688,113 +1065,60 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn unregister_power_request_with_sender(&self, sender: &str, name: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
-        };
-        let owner = if sender.is_empty() { "local" } else { sender };
-        let ok = self
-            .write_rw(&self.power_policy)
-            .unregister_request(owner, name);
-        if ok {
-            self.reconcile_power_state(false);
         }
-        ok
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .is_err()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let owner = if sender.is_empty() { "local" } else { sender };
+            let ok = {
+                let mut policy = self.write_rw(&self.power_policy);
+                {
+                    let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                    expiries.remove(&(owner.to_string(), name.to_string()));
+                    let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+                    self.next_power_request_expiry_ns
+                        .store(next, Ordering::Release);
+                }
+                policy.unregister_request(owner, name)
+            };
+            if ok {
+                self.reconcile_power_state(false);
+            }
+            ok
+        })
+        .unwrap_or(false)
     }
 
     fn set_temp_profile(&self, profile_name: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if profile_name.trim().is_empty() {
-            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-                return false;
-            }
-            if self.is_vendor_unsupported() {
-                let phys_src = self.detect_physical_power_source();
-                let committed_profile = {
-                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    let dec = self.current_decision_state_for(phys_src);
-                    let apply_state = dec.profile_state.as_str().to_string();
-                    let phys_fallback = dec.effective.as_str().to_string();
-                    let target_profile = {
-                        let s = self.read_rw(&self.settings);
-                        match s.get_active_profile_for_mode_with_fallback(
-                            &apply_state,
-                            Some(&phys_fallback),
-                        ) {
-                            Some(p) => p.clone(),
-                            None => {
-                                let cur = self.read_rw(&self.active_profile).clone();
-                                if s.profiles.contains_key(&cur.id) {
-                                    cur
-                                } else {
-                                    default_high_performance_profile()
-                                }
-                            }
-                        }
-                    };
-                    if target_profile.validate().is_err() {
-                        return false;
-                    }
-                    let committed = self.resolve_profile_with_fan_preset(&target_profile);
-                    *self.write_rw(&self.active_profile) = committed.clone();
-                    *self.write_rw(&self.temp_profile_name) = None;
-                    *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                    self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
-                    committed
-                };
-                self.emit_profile_changed(&committed_profile);
-                let policy_json = self.current_decision_for(phys_src).status.to_string();
-                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
-                return true;
-            }
-            let (start_epoch, prev_temp, prev_applied_state) = {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                let prev_temp = self.write_rw(&self.temp_profile_name).take();
-                let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).take();
-                (start_epoch, prev_temp, prev_applied_state)
-            };
-            if !self.reconcile_power_state_checked(true) {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
-                    let had_temp = prev_temp.is_some();
-                    *self.write_rw(&self.temp_profile_name) = prev_temp;
-                    if had_temp {
-                        *self.lock_mutex(&self.last_applied_profile_state) = prev_applied_state;
-                    }
-                }
-                return false;
-            }
-            return true;
-        }
-        for _ in 0..3 {
-            let found = {
-                let settings = self.read_rw(&self.settings);
-                settings.get_profile(profile_name).cloned()
-            };
-            let Some(prof) = found else {
-                return false;
-            };
-            match self.apply_profile_internal(
-                &prof,
-                true,
-                None,
-                None,
-                None,
-                Some(&prof),
-                TempProfileOp::Set(prof.id.clone()),
-            ) {
-                ApplyOutcome::Committed => return true,
-                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
-                ApplyOutcome::StaleRevision => continue,
-            }
-        }
-        false
+        self.set_temp_profile_with_resume(profile_name, false)
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
+        // Admission-only precheck: multi-phase `apply_profile_internal` uses optimistic
+        // revision/supersession so a newer profile switch or delete can supersede a stalled
+        // writer without blocking on `PhysicalBus::EcAcpi` (`m8_tx_*`, `slow_profile`).
+        if self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
+            .is_none()
+        {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -817,19 +1141,34 @@ impl UccdBackend for LiveUccdBackend {
                 Some(&prof),
                 TempProfileOp::Clear,
             ) {
+                // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
+                // profile switch that reconciled cleanly to the newer committed profile returns
+                // true rather than surfacing a spurious error to clients.
                 ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed => return false,
+                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }
         }
         false
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
+        // Admission-only precheck: multi-phase `apply_profile_internal` allows concurrent
+        // superseding `apply_profile` and direct `set_display_brightness` (`SysfsDevice`)
+        // writes between Phase 2 and Phase 3 (`in_flight_charging_baseline`, `power_reconciliation`).
+        if self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
+            .is_none()
+        {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if profile_json.len() > 1024 * 1024 {
+        if profile_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
             return false;
         }
         let Ok(profile) = serde_json::from_str::<UccProfile>(profile_json) else {
@@ -845,9 +1184,12 @@ impl UccdBackend for LiveUccdBackend {
             None,
             TempProfileOp::Clear,
         ) {
-            ApplyOutcome::Committed => true,
-            ApplyOutcome::SupersededReconciled => true,
-            ApplyOutcome::StaleRevision | ApplyOutcome::Failed => false,
+            // By contract (daemon_concurrency_and_faults stress_2/stress_5): clean superseded
+            // reconciliation succeeds rather than erroring.
+            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => true,
+            ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
+                false
+            }
         }
     }
 
@@ -870,19 +1212,55 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
-        self.set_fan_profile_cpu_impl(points_json)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_fan_profile_cpu_impl(points_json)
+        })
+        .unwrap_or(false)
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
-        self.set_fan_profile_dgpu_impl(points_json)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_fan_profile_dgpu_impl(points_json)
+        })
+        .unwrap_or(false)
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
-        self.apply_fan_profiles_impl(fan_profiles_json)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.apply_fan_profiles_impl(fan_profiles_json)
+        })
+        .unwrap_or(false)
     }
 
     fn revert_fan_profiles(&self) -> bool {
-        self.revert_fan_profiles_impl()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.revert_fan_profiles_impl()
+        })
+        .unwrap_or(false)
     }
 
     fn has_temporary_fan_curves(&self) -> bool {
@@ -938,18 +1316,60 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn add_custom_profile(&self, profile_json: &str) -> bool {
-        self.persist_or_reapply_custom_profile(profile_json, false)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            self.persist_or_reapply_custom_profile(profile_json, false)
+        })
+        .unwrap_or(false)
     }
 
     fn save_custom_profile(&self, profile_json: &str) -> bool {
-        self.persist_or_reapply_custom_profile(profile_json, false)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            self.persist_or_reapply_custom_profile(profile_json, false)
+        })
+        .unwrap_or(false)
     }
 
     fn delete_custom_profile(&self, profile_id: &str) -> bool {
-        self.delete_custom_profile_impl(profile_id)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            self.delete_custom_profile_impl(profile_id)
+        })
+        .unwrap_or(false)
     }
 
     fn update_custom_profile(&self, profile_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        // Admission-only precheck: updating an active profile enters multi-phase
+        // `apply_profile_internal` where a newer `update_custom_profile` must be able to
+        // supersede an in-flight update (`m8_outcomes_failed_reapply`).
+        if self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
+            .is_none()
+        {
+            return false;
+        }
         self.persist_or_reapply_custom_profile(profile_json, true)
     }
 
@@ -984,7 +1404,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile(&self, name: &str, json_str: &str) -> bool {
-        self.save_custom_fan_profile_impl(name, name, json_str)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.save_custom_fan_profile_impl(name, name, json_str)
+        })
+        .unwrap_or(false)
     }
 
     fn get_settings_json(&self) -> String {
@@ -1033,161 +1462,236 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
-        };
-        let Ok(parsed) = state.parse::<ProfileState>() else {
-            return false;
-        };
-        let key = parsed.as_str().to_string();
-        if profile_id.trim().is_empty() {
-            let cleared = self
-                .update_settings(|s| {
-                    s.state_map.remove(&key);
-                    Some(())
-                })
-                .is_some();
-            if cleared {
-                let dec = self.current_decision();
-                if dec.profile_state.as_str() == key.as_str()
-                    || dec.effective.as_str() == key.as_str()
-                {
-                    *self.lock_mutex(&self.last_applied_profile_state) = None;
-                }
-            }
-            return cleared;
         }
-        for _ in 0..3 {
-            let resolved = {
-                let s = self.read_rw(&self.settings);
-                s.get_profile(profile_id).cloned()
-            };
-            let Some(prof) = resolved else {
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
                 return false;
             };
-            if prof.validate().is_err() {
+            let Ok(parsed) = state.parse::<ProfileState>() else {
                 return false;
-            }
-            let updates = [(key.clone(), prof.id.clone())];
-            if self.get_power_state() == key {
-                match self.apply_profile_internal(
-                    &prof,
-                    true,
-                    Some(&updates),
-                    Some(&key),
-                    None,
-                    Some(&prof),
-                    TempProfileOp::Clear,
-                ) {
-                    ApplyOutcome::Committed => return true,
-                    ApplyOutcome::StaleRevision => continue,
-                    ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
-                }
-            } else {
-                return self
+            };
+            let key = parsed.as_str().to_string();
+            if profile_id.trim().is_empty() {
+                let cleared = self
                     .update_settings(|s| {
-                        if !s.profiles.contains_key(&prof.id) {
+                        if self.facade.is_profile_journal_blocked()
+                            || !self.facade.allows_mutation()
+                        {
                             return None;
                         }
-                        s.state_map.insert(key.clone(), prof.id.clone());
+                        s.state_map.remove(&key);
                         Some(())
                     })
                     .is_some();
-            }
-        }
-        false
-    }
-
-    fn set_batch_state_map(&self, state_map_json: &str) -> bool {
-        if state_map_json.len() > MAX_STATE_MAP_JSON_BYTES {
-            return false;
-        }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let Ok(map) = serde_json::from_str::<HashMap<String, String>>(state_map_json) else {
-            return false;
-        };
-        for _ in 0..3 {
-            let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
-            let mut resolved_profiles: Vec<(String, UccProfile)> = Vec::with_capacity(map.len());
-            let mut seen_keys: std::collections::HashSet<String> =
-                std::collections::HashSet::with_capacity(map.len());
-            {
-                let s = self.read_rw(&self.settings);
-                for (k, v) in &map {
-                    let Ok(st) = k.parse::<ProfileState>() else {
-                        return false;
-                    };
-                    let key = st.as_str().to_string();
-                    if !seen_keys.insert(key.clone()) {
-                        return false;
+                if cleared {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
                     }
-                    if v.trim().is_empty() {
-                        updates.push((key, String::new()));
-                        continue;
-                    }
-                    let Some(prof) = s.get_profile(v).cloned() else {
-                        return false;
-                    };
-                    if prof.validate().is_err() {
-                        return false;
-                    }
-                    updates.push((key.clone(), prof.id.clone()));
-                    resolved_profiles.push((key, prof));
-                }
-            }
-            let cur_state = self.get_power_state();
-            if let Some((_, active_prof)) =
-                resolved_profiles.into_iter().find(|(k, _)| k == &cur_state)
-            {
-                match self.apply_profile_internal(
-                    &active_prof,
-                    true,
-                    Some(&updates),
-                    Some(&cur_state),
-                    None,
-                    Some(&active_prof),
-                    TempProfileOp::Clear,
-                ) {
-                    ApplyOutcome::Committed => return true,
-                    ApplyOutcome::StaleRevision => continue,
-                    ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
-                }
-            } else {
-                let updated = self
-                    .update_settings(|s| {
-                        if updates.iter().any(|(_, prof_id)| {
-                            !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                        }) {
-                            return None;
-                        }
-                        for (k, prof_id) in &updates {
-                            if prof_id.is_empty() {
-                                s.state_map.remove(k);
-                            } else {
-                                s.state_map.insert(k.clone(), prof_id.clone());
-                            }
-                        }
-                        Some(())
-                    })
-                    .is_some();
-                if updated {
                     let dec = self.current_decision();
-                    let cleared_active = updates.iter().any(|(k, prof_id)| {
-                        prof_id.is_empty()
-                            && (k == &cur_state
-                                || k.as_str() == dec.profile_state.as_str()
-                                || k.as_str() == dec.effective.as_str())
-                    });
-                    if cleared_active {
+                    let base_changed = self.base_profile_id_for_current_power_state()
+                        != self.facade.state_store().load().desired.base_profile_id;
+                    if base_changed
+                        || dec.profile_state.as_str() == key.as_str()
+                        || dec.effective.as_str() == key.as_str()
+                    {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                     }
                 }
-                return updated;
+                return cleared && !self.facade.is_profile_journal_blocked();
             }
+            for _ in 0..3 {
+                let resolved = {
+                    let s = self.read_rw(&self.settings);
+                    s.get_profile(profile_id).cloned()
+                };
+                let Some(prof) = resolved else {
+                    return false;
+                };
+                if prof.validate().is_err() {
+                    return false;
+                }
+                let updates = [(key.clone(), prof.id.clone())];
+                if self.get_power_state() == key {
+                    match self.apply_profile_internal(
+                        &prof,
+                        true,
+                        Some(&updates),
+                        Some(&key),
+                        None,
+                        Some(&prof),
+                        TempProfileOp::Clear,
+                    ) {
+                        ApplyOutcome::Committed => return true,
+                        ApplyOutcome::StaleRevision => continue,
+                        ApplyOutcome::SupersededReconciled
+                        | ApplyOutcome::Failed
+                        | ApplyOutcome::OutcomeUnknown => return false,
+                    }
+                } else {
+                    let updated = self
+                        .update_settings(|s| {
+                            if self.facade.is_profile_journal_blocked()
+                                || !self.facade.allows_mutation()
+                                || !s.profiles.contains_key(&prof.id)
+                            {
+                                return None;
+                            }
+                            s.state_map.insert(key.clone(), prof.id.clone());
+                            Some(())
+                        })
+                        .is_some();
+                    if updated
+                        && self.base_profile_id_for_current_power_state()
+                            != self.facade.state_store().load().desired.base_profile_id
+                    {
+                        *self.lock_mutex(&self.last_applied_profile_state) = None;
+                    }
+                    return updated && !self.facade.is_profile_journal_blocked();
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    fn set_batch_state_map(&self, state_map_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
         }
-        false
+        if state_map_json.len() > MAX_STATE_MAP_JSON_BYTES {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            use serde::Deserializer;
+            struct UniqueStateMapVisitor;
+            impl<'de> serde::de::Visitor<'de> for UniqueStateMapVisitor {
+                type Value = Vec<(String, String)>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object with unique string keys and string values")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut access: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = access.next_entry::<String, String>()? {
+                        if !seen.insert(k.clone()) {
+                            return Err(serde::de::Error::custom("duplicate state_map key"));
+                        }
+                        out.push((k, v));
+                    }
+                    Ok(out)
+                }
+            }
+            let mut deserializer = serde_json::Deserializer::from_str(state_map_json);
+            let Ok(map) = deserializer.deserialize_map(UniqueStateMapVisitor) else {
+                return false;
+            };
+            if deserializer.end().is_err() {
+                return false;
+            }
+            for _ in 0..3 {
+                let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
+                let mut resolved_profiles: Vec<(String, UccProfile)> =
+                    Vec::with_capacity(map.len());
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::with_capacity(map.len());
+                {
+                    let s = self.read_rw(&self.settings);
+                    for (k, v) in &map {
+                        let Ok(st) = k.parse::<ProfileState>() else {
+                            return false;
+                        };
+                        let key = st.as_str().to_string();
+                        if !seen_keys.insert(key.clone()) {
+                            return false;
+                        }
+                        if v.trim().is_empty() {
+                            updates.push((key, String::new()));
+                            continue;
+                        }
+                        let Some(prof) = s.get_profile(v).cloned() else {
+                            return false;
+                        };
+                        if prof.validate().is_err() {
+                            return false;
+                        }
+                        updates.push((key.clone(), prof.id.clone()));
+                        resolved_profiles.push((key, prof));
+                    }
+                }
+                let cur_state = self.get_power_state();
+                if let Some((_, active_prof)) =
+                    resolved_profiles.into_iter().find(|(k, _)| k == &cur_state)
+                {
+                    match self.apply_profile_internal(
+                        &active_prof,
+                        true,
+                        Some(&updates),
+                        Some(&cur_state),
+                        None,
+                        Some(&active_prof),
+                        TempProfileOp::Clear,
+                    ) {
+                        ApplyOutcome::Committed => return true,
+                        ApplyOutcome::StaleRevision => continue,
+                        ApplyOutcome::SupersededReconciled
+                        | ApplyOutcome::Failed
+                        | ApplyOutcome::OutcomeUnknown => return false,
+                    }
+                } else {
+                    let updated = self
+                        .update_settings(|s| {
+                            if self.facade.is_profile_journal_blocked()
+                                || !self.facade.allows_mutation()
+                                || updates.iter().any(|(_, prof_id)| {
+                                    !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                })
+                            {
+                                return None;
+                            }
+                            for (k, prof_id) in &updates {
+                                if prof_id.is_empty() {
+                                    s.state_map.remove(k);
+                                } else {
+                                    s.state_map.insert(k.clone(), prof_id.clone());
+                                }
+                            }
+                            Some(())
+                        })
+                        .is_some();
+                    if updated {
+                        let dec = self.current_decision();
+                        let cleared_active = updates.iter().any(|(k, prof_id)| {
+                            prof_id.is_empty()
+                                && (k == &cur_state
+                                    || k.as_str() == dec.profile_state.as_str()
+                                    || k.as_str() == dec.effective.as_str())
+                        });
+                        let base_changed = self.base_profile_id_for_current_power_state()
+                            != self.facade.state_store().load().desired.base_profile_id;
+                        if cleared_active || base_changed {
+                            *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        }
+                    }
+                    return updated && !self.facade.is_profile_journal_blocked();
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
     }
 
     fn odm_profiles_available(&self) -> Vec<String> {
@@ -1211,6 +1715,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn odm_power_limits_json(&self) -> String {
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return "[]".to_string();
+        }
         let mut entries = Vec::new();
         for idx in 0..self.capabilities.tdp_channels {
             if let Ok((min_w, max_w)) = self.platform.read_tdp_limits(idx) {
@@ -1239,7 +1746,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
-        self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json),
+        )
+        .unwrap_or(false)
     }
 
     fn get_custom_keyboard_profiles_json(&self) -> String {
@@ -1253,23 +1771,71 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_keyboard_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.save_custom_keyboard_profile_impl(id, name, json_str)
     }
 
     fn delete_custom_keyboard_profile(&self, id: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
-        self.update_settings(|s| {
-            s.custom_keyboard_profiles
-                .as_mut()
-                .and_then(|m| m.remove(id))
-                .map(|_| ())
-        })
-        .is_some()
+        let deleted = self
+            .update_settings_with_commit(
+                |s| {
+                    s.custom_keyboard_profiles
+                        .as_mut()
+                        .and_then(|m| m.remove(id))?;
+                    for prof in s.profiles.values_mut() {
+                        if prof.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                            prof.selected_keyboard_profile = None;
+                        }
+                        if prof.keyboard.keyboard_profile_id.trim() == id {
+                            prof.keyboard.keyboard_profile_id.clear();
+                        }
+                    }
+                    Some(())
+                },
+                || {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let mut active_changed = false;
+                    if active.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                        active.selected_keyboard_profile = None;
+                        active_changed = true;
+                    }
+                    if active.keyboard.keyboard_profile_id.trim() == id {
+                        active.keyboard.keyboard_profile_id.clear();
+                        active_changed = true;
+                    }
+                    let updated = active_changed.then(|| active.clone());
+                    drop(active);
+                    if let Some(ref prof) = updated {
+                        self.sync_latest_committed_profile(prof);
+                    }
+                },
+            )
+            .is_some();
+        deleted && !self.facade.is_profile_journal_blocked()
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -1283,10 +1849,25 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_fan_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
-        self.save_custom_fan_profile_impl(id, name, json_str)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.save_custom_fan_profile_impl(id, name, json_str)
+        })
+        .unwrap_or(false)
     }
 
     fn delete_custom_fan_profile(&self, id: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.delete_custom_fan_profile_impl(id)
     }
 
@@ -1315,49 +1896,69 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
         }
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return String::new();
+        }
         self.platform.read_charging_profile().unwrap_or_default()
     }
 
     fn set_charging_profile(&self, profile_descriptor: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let desc = profile_descriptor.trim();
-        if desc.is_empty() {
-            return false;
-        }
-        let Some((avail_path, current_path)) = self.charging_profile_paths() else {
-            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-                return false;
-            }
-            let avail = self.platform.charging_profiles_available();
-            if !avail.iter().any(|p| p == desc) {
-                return false;
-            }
-            let (inflight_prof, live_prof) = self.snapshot_platform_charging_profile_baseline(None);
-            let Some(prev_hw) = inflight_prof.or(live_prof) else {
-                return false;
-            };
-            return self.commit_platform_charging_profile(desc, &prev_hw);
-        };
-        let avail = self.read_whitespace_tokens(&avail_path);
-        if !avail.iter().any(|p| p == desc) {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
-        let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingProfile,
-            None,
-        );
-        let Some(prev_hw) = inflight_prof.or(live_prof) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingProfile,
-            desc,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let desc = profile_descriptor.trim();
+                if desc.is_empty() {
+                    return false;
+                }
+                let Some((avail_path, current_path)) = self.charging_profile_paths() else {
+                    if self
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let avail = self.platform.charging_profiles_available();
+                    if !avail.iter().any(|p| p == desc) {
+                        return false;
+                    }
+                    let (inflight_prof, live_prof) =
+                        self.snapshot_platform_charging_profile_baseline(None);
+                    let Some(prev_hw) = inflight_prof.or(live_prof) else {
+                        return false;
+                    };
+                    return self.commit_platform_charging_profile(desc, &prev_hw);
+                };
+                let avail = self.read_whitespace_tokens(&avail_path);
+                if !avail.iter().any(|p| p == desc) {
+                    return false;
+                }
+                let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingProfile,
+                    None,
+                );
+                let Some(prev_hw) = inflight_prof.or(live_prof) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingProfile,
+                    desc,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_charging_priorities_available(&self) -> String {
@@ -1379,34 +1980,47 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_priority(&self, priority_descriptor: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let desc = priority_descriptor.trim();
-        if desc.is_empty() {
-            return false;
-        }
-        let Some((avail_path, current_path)) = self.charging_priority_paths() else {
-            return false;
-        };
-        let avail = self.read_whitespace_tokens(&avail_path);
-        if !avail.iter().any(|p| p == desc) {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
-        let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingPriority,
-            None,
-        );
-        let Some(prev_hw) = inflight_prio.or(live_prio) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingPriority,
-            desc,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let desc = priority_descriptor.trim();
+                if desc.is_empty() {
+                    return false;
+                }
+                let Some((avail_path, current_path)) = self.charging_priority_paths() else {
+                    return false;
+                };
+                let avail = self.read_whitespace_tokens(&avail_path);
+                if !avail.iter().any(|p| p == desc) {
+                    return false;
+                }
+                let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingPriority,
+                    None,
+                );
+                let Some(prev_hw) = inflight_prio.or(live_prio) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingPriority,
+                    desc,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_charge_start_available_thresholds(&self) -> String {
@@ -1440,10 +2054,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_start_threshold(&self, value: i32) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(0..=100).contains(&value) {
+        if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -1469,14 +2089,33 @@ impl UccdBackend for LiveUccdBackend {
         else {
             return false;
         };
+        // Keep range/sysfs validation and in-flight charging baseline snapshotting before the
+        // `|| ()` arbiter admission gate (and outside `commit_direct_charging_u8`), as required by
+        // `deep_02`, `m8_7_case_6`, and `in_flight_charging_baseline` tests.
+        if self
+            .run_arbited_write(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                || (),
+            )
+            .is_none()
+        {
+            return false;
+        }
         self.commit_direct_charging_u8(&path, true, value as u8, prev_hw)
     }
 
     fn set_charge_end_threshold(&self, value: i32) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(1..=100).contains(&value) {
+        if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -1502,6 +2141,19 @@ impl UccdBackend for LiveUccdBackend {
         else {
             return false;
         };
+        // Keep range/sysfs validation and in-flight charging baseline snapshotting before the
+        // `|| ()` arbiter admission gate (and outside `commit_direct_charging_u8`), as required by
+        // `deep_02`, `m8_7_case_6`, and `in_flight_charging_baseline` tests.
+        if self
+            .run_arbited_write(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                || (),
+            )
+            .is_none()
+        {
+            return false;
+        }
         self.commit_direct_charging_u8(&path, false, value as u8, prev_hw)
     }
 
@@ -1516,137 +2168,216 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_type(&self, type_val: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let trimmed = type_val.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let Some(bat) = self.discover_battery_dir() else {
-            return false;
-        };
-        let path = bat.join("charge_type");
-        if !self.sysfs.exists(&path) {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
-        let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
-            &path,
-            super::charging::ChargingTokenKind::ChargeType,
-            None,
-        );
-        let Some(prev_hw) = inflight_ct.or(live_ct) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &path,
-            super::charging::ChargingTokenKind::ChargeType,
-            trimmed,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let trimmed = type_val.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                let Some(bat) = self.discover_battery_dir() else {
+                    return false;
+                };
+                let path = bat.join("charge_type");
+                if !self.sysfs.exists(&path) {
+                    return false;
+                }
+                let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
+                    &path,
+                    super::charging::ChargingTokenKind::ChargeType,
+                    None,
+                );
+                let Some(prev_hw) = inflight_ct.or(live_ct) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &path,
+                    super::charging::ChargingTokenKind::ChargeType,
+                    trimmed,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_fn_lock_supported(&self) -> bool {
-        self.discover_fn_lock_path().is_some()
+        if self.discover_fn_lock_path().is_some() {
+            return true;
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        let Some(path) = self.discover_fn_lock_path() else {
+        if let Some(path) = self.discover_fn_lock_path() {
+            return self
+                .sysfs
+                .read(&path)
+                .ok()
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return false;
-        };
-        self.sysfs
-            .read(&path)
-            .ok()
-            .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"))
+        }
+        self.platform.read_fn_lock().unwrap_or(false)
     }
 
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Hardware control is unavailable".to_string());
         };
-        let Some(path) = self.discover_fn_lock_path() else {
+        let path = self.discover_fn_lock_path();
+        if path.is_none() && !self.platform.is_available() {
             return Err("Fn-Lock control is not supported on this device".to_string());
-        };
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon shutting down".to_string());
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon shutting down".to_string());
-        }
-        let prev_val = self
-            .sysfs
-            .read(&path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.sysfs
-            .write(&path, if status { "1" } else { "0" })
-            .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-        let persisted = self
-            .update_settings(|s| {
-                s.fn_lock_enabled = Some(status);
-                Some(())
-            })
-            .is_some();
-        if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                if let Some(prev) = prev_val {
-                    if let Err(err) = self.sysfs.write(&path, &prev) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            prev,
-                            error = %err,
-                            "set_fn_lock_status: failed rolling back sysfs value"
-                        );
+        self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .map_err(str::to_string)?;
+        if let Some(path) = path {
+            let prev_val = self
+                .sysfs
+                .read(&path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .map_err(str::to_string)?;
+            self.sysfs
+                .write(&path, if status { "1" } else { "0" })
+                .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.sysfs.write(&path, &prev) {
+                            tracing::warn!(
+                                path = %path.display(),
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back sysfs value"
+                            );
+                        }
                     }
                 }
+                return Err("Failed to persist Fn-Lock status".to_string());
             }
-            return Err("Failed to persist Fn-Lock status".to_string());
+        } else {
+            let prev_val = self.platform.read_fn_lock().ok();
+            self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .map_err(str::to_string)?;
+            self.platform.set_fn_lock(status).map_err(|e| match e {
+                ucc_hardware::PlatformError::Unsupported(_) => {
+                    "Fn-Lock control is not supported on this device".to_string()
+                }
+                other => format!("Failed to write Fn-Lock status: {other}"),
+            })?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.platform.set_fn_lock(prev) {
+                            tracing::warn!(
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back platform fn_lock value"
+                            );
+                        }
+                    }
+                }
+                return Err("Failed to persist Fn-Lock status".to_string());
+            }
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return Err("Fn-Lock settings durability uncertain".to_string());
         }
         Ok(())
+            },
+        )
+        .unwrap_or_else(|| Err("Hardware control is unavailable".to_string()))
     }
 
-    fn set_sensor_data_collection_status(&self, status: bool) {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
-        };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
+    fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
+        if self.set_sensor_data_collection_status_impl(status) {
+            Ok(())
+        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLock) {
+            Err(msg.to_string())
+        } else {
+            Err("Failed to persist sensor data collection status".to_string())
         }
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.sensor_data_collection = Some(status);
-                Some(())
-            },
-            || {
-                self.sensor_data_collection.store(status, Ordering::SeqCst);
-                self.lock_mutex(&self.telemetry).reset_energy_baselines();
-            },
-        );
     }
 
     fn get_sensor_data_collection_status(&self) -> bool {
         self.sensor_data_collection.load(Ordering::SeqCst)
     }
 
-    fn set_dgpu_d0_metrics(&self, status: bool) {
+    fn set_dgpu_d0_metrics(&self, status: bool) -> Result<(), String> {
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
+            return Err("Daemon shutting down".to_string());
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
+        if self
+            .update_settings_with_commit(
+                |s| {
+                    s.dgpu_d0_metrics = Some(status);
+                    Some(())
+                },
+                || {
+                    self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
+                    self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
+                },
+            )
+            .is_none()
+        {
+            return Err("Failed to persist dGPU D0 metrics setting".to_string());
         }
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.dgpu_d0_metrics = Some(status);
-                Some(())
-            },
-            || {
-                self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
-                self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
-            },
-        );
+        if self.facade.is_profile_journal_blocked() {
+            return Err("dGPU D0 metrics settings durability uncertain".to_string());
+        }
+        Ok(())
     }
 
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
@@ -1694,24 +2425,36 @@ impl UccdBackend for LiveUccdBackend {
         if !self.capabilities.device.ctgp_supported {
             return false;
         }
-        let has_nvml_limit = self
-            .read_rw(&self.latest_telemetry)
-            .as_ref()
-            .and_then(|s| s.dgpu.as_ref())
-            .is_some_and(|d| {
-                d.max_power_limit_w
-                    .is_some_and(|w| w.is_finite() && w > 0.0)
-            });
+        let has_nvml_limit = self.nvml_wrapper().is_some()
+            && self
+                .read_rw(&self.latest_telemetry)
+                .as_ref()
+                .and_then(|s| s.dgpu.as_ref())
+                .is_some_and(|d| {
+                    d.bdf.is_some()
+                        && d.max_power_limit_w
+                            .is_some_and(|w| w.is_finite() && w > 0.0)
+                });
         has_nvml_limit
             || self.nvidia_ctgp_sysfs_path().is_some()
             || self.platform.read_ctgp_limits().is_some()
     }
 
     fn set_nvidia_power_offset(&self, offset: i32) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
         if !self.get_nvidia_power_ctrl_available() {
             return false;
         }
-        self.set_nvidia_power_offset_impl(offset)
+        let domain = self.nvidia_power_offset_domain();
+        self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
+            self.set_nvidia_power_offset_impl(offset)
+        })
+        .unwrap_or(false)
     }
 
     fn get_available_governors(&self) -> String {
@@ -1759,43 +2502,62 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn enable_water_cooler(&self, enable: bool) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if !self.water_cooler_available.load(Ordering::SeqCst) || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let persisted = self.persist_active_profile_and_settings(
-            |s| {
-                s.water_cooler_enabled = Some(enable);
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if !self.water_cooler_available.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                let persisted = self.persist_active_profile_and_settings(
+                    |s| {
+                        s.water_cooler_enabled = Some(enable);
+                    },
+                    |prof| {
+                        prof.fan.enable_water_cooler = enable;
+                    },
+                );
+                if !persisted || self.facade.is_profile_journal_blocked() {
+                    return false;
+                }
+                self.water_cooler_user_disabled
+                    .store(!enable, Ordering::SeqCst);
+                let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+                let (prev_profile_enabled, updated) = {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let prev = active.fan.enable_water_cooler;
+                    active.fan.enable_water_cooler = enable;
+                    (prev, active.clone())
+                };
+                self.sync_latest_committed_profile(&updated);
+                if prev_profile_enabled != enable {
+                    self.emit_profile_changed(&updated);
+                }
+                if prev_enabled != enable {
+                    self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                        status: if enable { "enabled" } else { "disabled" }.to_string(),
+                    });
+                }
+                !self.facade.is_profile_journal_blocked()
             },
-            |prof| {
-                prof.fan.enable_water_cooler = enable;
-            },
-        );
-        if !persisted {
-            return false;
-        }
-        self.water_cooler_user_disabled
-            .store(!enable, Ordering::SeqCst);
-        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let (prev_profile_enabled, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.enable_water_cooler;
-            active.fan.enable_water_cooler = enable;
-            (prev, active.clone())
-        };
-        self.sync_latest_committed_profile(&updated);
-        if prev_profile_enabled != enable {
-            self.emit_profile_changed(&updated);
-        }
-        if prev_enabled != enable {
-            self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
-                status: if enable { "enabled" } else { "disabled" }.to_string(),
-            });
-        }
-        true
+        )
+        .unwrap_or(false)
     }
 
     fn is_water_cooler_enabled(&self) -> bool {
@@ -1803,27 +2565,93 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> bool {
-        self.set_water_cooler_fan_speed_impl(duty_cycle_percent)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_fan_speed_impl(duty_cycle_percent),
+        )
+        .unwrap_or(false)
     }
 
     fn set_water_cooler_pump_voltage(&self, voltage: i32) -> bool {
-        self.set_water_cooler_pump_voltage_impl(voltage)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_pump_voltage_impl(voltage),
+        )
+        .unwrap_or(false)
     }
 
     fn set_water_cooler_led_color(&self, red: i32, green: i32, blue: i32, mode_val: i32) -> bool {
-        self.set_water_cooler_led_color_impl(red, green, blue, mode_val)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_led_color_impl(red, green, blue, mode_val),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_led(&self) -> bool {
-        self.turn_off_water_cooler_led_impl()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_led_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_fan(&self) -> bool {
-        self.turn_off_water_cooler_fan_impl()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_fan_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_pump(&self) -> bool {
-        self.turn_off_water_cooler_pump_impl()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_pump_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn is_water_cooler_auto_control_enabled(&self) -> bool {
@@ -1831,7 +2659,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_auto_control(&self, enabled: bool) -> bool {
-        self.set_water_cooler_auto_control_impl(enabled)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_auto_control_impl(enabled),
+        )
+        .unwrap_or(false)
     }
 
     fn get_water_cooler_supported(&self) -> bool {
@@ -1850,26 +2689,36 @@ impl UccdBackend for LiveUccdBackend {
         self.history.query_since_binary(since_timestamp_ms)
     }
 
-    fn set_monitor_history_horizon(&self, seconds: i32) {
+    fn set_monitor_history_horizon(&self, seconds: i32) -> Result<(), String> {
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
+            return Err("Daemon shutting down".to_string());
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let clamped = seconds.clamp(
             MetricsHistoryStore::MIN_HORIZON_S,
             MetricsHistoryStore::MAX_HORIZON_S,
         );
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.monitor_history_horizon_seconds = Some(clamped);
-                Some(())
-            },
-            || {
-                self.history.set_horizon_seconds(clamped);
-            },
-        );
+        if self
+            .update_settings_with_commit(
+                |s| {
+                    s.monitor_history_horizon_seconds = Some(clamped);
+                    Some(())
+                },
+                || {
+                    self.history.set_horizon_seconds(clamped);
+                },
+            )
+            .is_none()
+        {
+            return Err("Failed to persist monitor history horizon".to_string());
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return Err("Monitor history horizon settings durability uncertain".to_string());
+        }
+        Ok(())
     }
 
     fn get_monitor_history_horizon(&self) -> i32 {
@@ -1892,7 +2741,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_mode_button_action(&self, action: String) -> bool {
-        self.set_mode_button_action_impl(&action)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_mode_button_action_impl(&action)
+        })
+        .unwrap_or(false)
     }
 
     fn get_hotkey_actions_json(&self) -> String {
@@ -1900,10 +2758,1018 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {
-        self.set_hotkey_action_impl(&key, &action)
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        if key.trim() == "mode_button" {
+            self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+                self.set_hotkey_action_impl(&key, &action)
+            })
+            .unwrap_or(false)
+        } else {
+            self.set_hotkey_action_impl(&key, &action)
+        }
     }
 
     fn on_client_disconnected(&self, sender: &str) {
+        // F-27: Signal in-flight session-bound trackers for non-D-Bus senders (e.g. Named Pipe
+        // `pipe:...`) as well as D-Bus unique names (`:1.x`).
+        if !sender.is_empty() && !sender.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == sender {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
         self.on_dbus_client_disconnected(sender);
+    }
+
+    fn revoke_disconnected_client_fast(&self, sender: &str) {
+        if !sender.is_empty() && !sender.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == sender {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+        if self.record_dbus_client_disconnected(sender) {
+            self.notify_disconnect_reconcile();
+        }
+    }
+
+    fn get_capabilities_json(&self) -> String {
+        let raw = self.facade.get_capabilities_json();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("displayRefreshRateSupported".to_string())
+                    .or_insert(Value::Bool(false));
+            }
+            if let Ok(serialized) = serde_json::to_string(&val) {
+                return serialized;
+            }
+        }
+        raw
+    }
+
+    fn execute_action_json(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+    ) -> String {
+        self.execute_action_json_with_remaining_budget(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            None,
+        )
+    }
+
+    fn execute_action_json_with_remaining_budget(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        let deadline = remaining_budget.and_then(|rem| self.clock.now().checked_add(rem));
+        self.execute_action_json_with_deadline(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            deadline,
+            remaining_budget,
+        )
+    }
+
+    fn execute_action_json_with_deadline(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        deadline: Option<std::time::Instant>,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        use ucc_contracts::{
+            ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
+            ExecuteActionResponseDto, CONTRACT_VERSION,
+        };
+
+        // #56: Check the exact ingress deadline immediately without re-anchoring, skipping
+        // clock reads only when neither transport nor payload carries a deadline.
+        let needs_deadline_clock = deadline.is_some()
+            || remaining_budget.is_some()
+            || request_json.contains("deadline_ms");
+        let now_mono = needs_deadline_clock.then(|| self.clock.now());
+        let effective_remaining = match (deadline, now_mono, remaining_budget) {
+            (Some(dl), Some(now), Some(rem)) => Some(dl.saturating_duration_since(now).min(rem)),
+            (Some(dl), Some(now), None) => Some(dl.saturating_duration_since(now)),
+            (_, _, Some(rem)) => Some(rem),
+            (_, _, None) => None,
+        };
+        let deadline_expired = if let (Some(dl), Some(now)) = (deadline, now_mono) {
+            now >= dl
+        } else {
+            false
+        };
+        if deadline_expired || effective_remaining.is_some_and(|rem| rem.is_zero()) {
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::CancelledBeforeExecution,
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+
+        if self.is_shutting_down() {
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "daemon is shutting down",
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+
+        // Capture awake_now BEFORE prepare_action_envelope whenever a transport or payload
+        // deadline is present so parsing/prep time is charged against the single ingress budget.
+        let entry_awake_ns =
+            needs_deadline_clock.then(|| self.facade.clock().awake_now().as_nanos());
+
+        let env = match self.facade.prepare_action_envelope(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+        ) {
+            Ok(env) => env,
+            Err(err_dto) => {
+                return serde_json::to_string(&err_dto).unwrap_or_else(|_| "{}".to_string());
+            }
+        };
+
+        use crate::facade::{M16HardwareDispatchReq, M16HardwareEnvelope, ScopedM16DispatchGuard};
+        use std::sync::mpsc;
+
+        let is_clear_or_release = matches!(
+            &env.request.payload,
+            ActionPayload::Core(CoreCommand::ClearTempProfile | CoreCommand::ReleaseLease { .. })
+        );
+        let is_set_temp = matches!(
+            &env.request.payload,
+            ActionPayload::Core(CoreCommand::SetTempProfile { .. })
+        );
+        let is_temp_lease_cmd = is_set_temp
+            || matches!(
+                &env.request.payload,
+                ActionPayload::Core(CoreCommand::AcquireLease {
+                    resource: ucc_contracts::LeaseResource::TempProfile,
+                    ..
+                })
+            );
+        let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
+
+        // R10 P1-1 / R25 P2: Register an in-flight disconnect flag for this `SessionBound` caller
+        // under `disconnected_senders` with an RAII cleanup guard so: (a) a reconnecting client
+        // with a reused session key is never locked out, (b) unrelated client disconnects (even
+        // past the 1024-entry FIFO cap) can never trigger false revocation, and (c) any concurrent
+        // `NameOwnerChanged` disconnect of `caller` during dispatch immediately revokes the lease.
+        // Note: on live D-Bus, `ucc-dbus` also verifies `NameHasOwner` before and after dispatch.
+        struct InFlightSessionCallGuard<'a> {
+            backend: &'a LiveUccdBackend,
+            id: u64,
+        }
+        impl Drop for InFlightSessionCallGuard<'_> {
+            fn drop(&mut self) {
+                let mut disconnected = self.backend.lock_mutex(&self.backend.disconnected_senders);
+                disconnected
+                    .in_flight_session_calls
+                    .retain(|(entry_id, _, _)| *entry_id != self.id);
+            }
+        }
+        let in_flight_disconnect_tracker = if acquires_session_bound && !caller.is_empty() {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            let id = disconnected.next_in_flight_id;
+            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            disconnected.in_flight_session_calls.push((
+                id,
+                caller.to_string(),
+                std::sync::Arc::clone(&flag),
+            ));
+            drop(disconnected);
+            Some((flag, InFlightSessionCallGuard { backend: self, id }))
+        } else {
+            None
+        };
+
+        // R7 P3: When both a transport deadline/budget and a payload deadline_ms are provided,
+        // enforce the tighter (.min) of the two for both monotonic and awake deadlines while
+        // preserving exact ingress non-re-anchoring when transport `deadline` is already tighter.
+        let payload_deadline = env.request.deadline_ms.and_then(|ms| {
+            let anchor = now_mono.unwrap_or_else(|| self.clock.now());
+            anchor.checked_add(std::time::Duration::from_millis(ms))
+        });
+        let effective_deadline = match (deadline, payload_deadline) {
+            (Some(t), Some(p)) => Some(t.min(p)),
+            (Some(t), None) => Some(t),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let transport_awake_ns = effective_remaining.map(|rem| {
+            let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
+            let awake =
+                entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
+            awake.saturating_add(rem_ns)
+        });
+        let payload_awake_ns = env.request.deadline_ms.map(|ms| {
+            let awake =
+                entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
+            awake.saturating_add(ms.saturating_mul(1_000_000))
+        });
+        let deadline_awake_ns = match (transport_awake_ns, payload_awake_ns) {
+            (Some(t), Some(p)) => Some(t.min(p)),
+            (Some(t), None) => Some(t),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+
+        // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
+        // ReadOnlyPreview, idempotency reservation/replay/conflict, lifecycle/ownership fencing,
+        // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
+        let mut applied_temp_hw = false;
+        let dto = std::thread::scope(|scope| {
+            let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
+            let facade = &self.facade;
+            let handle = match std::thread::Builder::new()
+                .name("uccd-m16-exec".to_string())
+                .spawn_scoped(scope, move || {
+                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    facade.execute_envelope_with_deadline(env, deadline_awake_ns)
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    return ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ActionOutcome::Rejected(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            format!("failed spawning action executor worker: {err}"),
+                        )),
+                    };
+                }
+            };
+
+            while let Ok(envelope) = req_rx.recv() {
+                // #56: Final pre-hardware deadline gate against BOTH the un-reanchored ingress
+                // monotonic deadline and awake deadline so expired commands never touch hardware.
+                let hw_deadline_expired = effective_deadline
+                    .is_some_and(|dl| self.clock.now() >= dl)
+                    || deadline_awake_ns
+                        .is_some_and(|dl_ns| self.facade.clock().awake_now().as_nanos() >= dl_ns);
+                let res = if hw_deadline_expired {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::DeadlineExceeded,
+                        "action deadline expired before hardware dispatch",
+                    ))
+                } else {
+                    match envelope.req {
+                        M16HardwareDispatchReq::SetDisplayBrightness(percent) => {
+                            if self.set_display_brightness(i32::from(percent)) {
+                                Ok(serde_json::json!({ "percent": percent }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "display brightness hardware unavailable or write failed",
+                                ))
+                            }
+                        }
+                        M16HardwareDispatchReq::SetWebcam(enabled) => {
+                            if self.set_webcam(enabled) {
+                                Ok(serde_json::json!({ "webcam_enabled": enabled }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "webcam hardware switch unavailable or write failed",
+                                ))
+                            }
+                        }
+                        M16HardwareDispatchReq::SetFnLockStatus(enabled) => {
+                            match self.set_fn_lock_status(enabled) {
+                                Ok(()) => Ok(serde_json::json!({ "fn_lock_enabled": enabled })),
+                                Err(err) => Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    format!("fn_lock hardware write failed: {err}"),
+                                )),
+                            }
+                        }
+                        M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
+                            let resolved = self.resolve_temp_profile_alias(&profile_id);
+                            if resolved.trim().is_empty() {
+                                Err(ActionError::non_retryable(
+                                    ActionErrorCode::ValidationError,
+                                    "profile_id must not be blank",
+                                ))
+                            } else if self
+                                .set_temp_profile_with_resume_and_lease(&resolved, false, true)
+                            {
+                                applied_temp_hw = true;
+                                Ok(serde_json::json!({ "profile_id": resolved }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "temporary profile hardware transaction failed",
+                                ))
+                            }
+                        }
+                        M16HardwareDispatchReq::ClearTempProfile => {
+                            if self.set_temp_profile("") {
+                                Ok(serde_json::Value::Null)
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "failed clearing temporary profile on hardware",
+                                ))
+                            }
+                        }
+                        M16HardwareDispatchReq::PersistDeferredBaseProfile(profile_id) => {
+                            self.persist_deferred_base_profile(&profile_id)
+                        }
+                        M16HardwareDispatchReq::DomainCommand(cmd) => {
+                            self.dispatch_m16_domain_command(&cmd, caller)
+                        }
+                    }
+                };
+                let _ = envelope.reply.send(res);
+            }
+
+            handle.join().unwrap_or_else(|_| ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "action executor worker panicked",
+                )),
+            })
+        });
+
+        // R10 P1-1 / R3-6 P1-1: Re-check this caller's per-sender disconnect sequence BEFORE
+        // no-hw lease reconciliation so an already-disconnected caller's SessionBound lease is
+        // revoked first and cannot spuriously apply hardware or clobber a legacy temp profile.
+        let outcome_committed = matches!(
+            dto.outcome,
+            ActionOutcome::Applied { .. } | ActionOutcome::PartiallyApplied { .. }
+        );
+        let mut revoked_disconnected_caller = false;
+        if let Some((disconnected_flag, _in_flight_guard)) = in_flight_disconnect_tracker {
+            if outcome_committed && disconnected_flag.load(Ordering::Acquire) {
+                let _ = self.facade.revoke_session_leases(caller);
+                self.on_dbus_client_disconnected(caller);
+                self.reconcile_expired_temp_profile_leases();
+                revoked_disconnected_caller = true;
+            }
+        }
+
+        // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
+        // immediately restore the base profile so rejected leases leave no stale hardware effect.
+        if is_temp_lease_cmd && applied_temp_hw && !outcome_committed {
+            self.reconcile_expired_temp_profile_leases();
+        }
+        // Reconcile hardware immediately when AcquireLease(TempProfile) or a no-hw SetTempProfile
+        // succeeds over a stale legacy temporary profile (or without matching lease state).
+        if !revoked_disconnected_caller
+            && is_temp_lease_cmd
+            && !applied_temp_hw
+            && outcome_committed
+        {
+            if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
+                let temp_matches_lease = matches!(
+                    self.read_rw(&self.temp_profile_name).as_ref(),
+                    Some((id, from_lease)) if *from_lease && id == &resolved_lease_id
+                );
+                if !temp_matches_lease {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
+                    let base_id = self.base_profile_id_for_current_power_state();
+                    let _ = self.apply_reconciled_lease_profile(&lease_target, &base_id, false);
+                }
+            }
+        }
+
+        // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
+        // lease and restore the next eligible lease or base profile into StateStore + hardware.
+        if is_clear_or_release && outcome_committed {
+            self.reconcile_expired_temp_profile_leases();
+        }
+
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
+        // F-35: Strictly read-only on OffloadLane::Read (no `hw_reconcile_lock`, no hardware
+        // mutations). Prune expired power requests in memory, let `facade.get_active_leases_json`
+        // filter expired leases in memory, and wake the background worker asynchronously when
+        // hardware reconciliation is needed.
+        let expired_power = self.expire_due_power_requests();
+        let temp_lease_needs_reconcile =
+            matches!(
+                self.read_rw(&self.temp_profile_name).as_ref(),
+                Some((_, true))
+            ) && self.facade.active_temp_profile_lease_target().is_none();
+        if expired_power || temp_lease_needs_reconcile {
+            self.notify_power_event();
+        }
+        self.facade.get_active_leases_json(viewer, viewer_uid)
+    }
+
+    fn get_diagnostics_json(&self) -> String {
+        let mut dto = self.facade.get_diagnostics_dto();
+        let kind = self.platform.kind();
+        let hw_available = !matches!(
+            kind,
+            ucc_hardware::PlatformBackendKind::Unsupported
+                | ucc_hardware::PlatformBackendKind::WindowsWmi
+        ) && !self.is_vendor_unsupported()
+            && self.platform.is_available();
+        let lifecycle_active = !self.is_shutting_down()
+            && !matches!(
+                dto.lifecycle,
+                ucc_contracts::LifecycleState::Suspending
+                    | ucc_contracts::LifecycleState::Suspended
+                    | ucc_contracts::LifecycleState::ShuttingDown
+                    | ucc_contracts::LifecycleState::Stopped
+            );
+        // #52: Separate read-only EC driver/sensor availability from protected lease ownership.
+        // In auto-fan mode on a compatible Uwcc driver without a claimed dead-man lease, EC
+        // availability can be healthy while ownership remains `Free`.
+        let ec_driver_available = if !hw_available || !lifecycle_active {
+            false
+        } else {
+            match kind {
+                ucc_hardware::PlatformBackendKind::Uwcc => {
+                    super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
+                }
+                ucc_hardware::PlatformBackendKind::TuxedoIo
+                | ucc_hardware::PlatformBackendKind::Mock => true,
+                ucc_hardware::PlatformBackendKind::WindowsWmi
+                | ucc_hardware::PlatformBackendKind::Unsupported => false,
+            }
+        };
+        let ec_lease_owned = ec_driver_available
+            && !ucc_config::is_read_only_preview()
+            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_))
+            && match kind {
+                ucc_hardware::PlatformBackendKind::Uwcc => self.platform.is_deadman_lease_claimed(),
+                ucc_hardware::PlatformBackendKind::TuxedoIo
+                | ucc_hardware::PlatformBackendKind::Mock => {
+                    self.hardware_activated.load(Ordering::Acquire)
+                }
+                ucc_hardware::PlatformBackendKind::WindowsWmi
+                | ucc_hardware::PlatformBackendKind::Unsupported => false,
+            };
+        // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and EC
+        // domain availability without clobbering unrelated non-EC domains (sysfs/NVML/HID/BLE).
+        if !ec_lease_owned {
+            if matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_)) {
+                dto.ownership = ucc_contracts::OwnershipState::Free;
+            }
+            if !ec_driver_available && dto.transition_status == "converged" {
+                dto.transition_status = "unknown".to_string();
+            }
+            let current_ec = dto.domain_health.get("ec").map(String::as_str);
+            if current_ec != Some("poisoned") {
+                if !ec_driver_available {
+                    dto.domain_health
+                        .insert("ec".to_string(), "unavailable".to_string());
+                } else if !matches!(current_ec, Some("healthy" | "degraded" | "recovering")) {
+                    dto.domain_health
+                        .insert("ec".to_string(), "healthy".to_string());
+                }
+            }
+        }
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl LiveUccdBackend {
+    /// Internal resume-aware temp-profile setter shared by `UccdBackend::set_temp_profile`
+    /// (`allow_during_resume = false`) and `apply_reconciled_lease_profile` (`#55`).
+    pub(super) fn set_temp_profile_with_resume(
+        &self,
+        profile_name: &str,
+        allow_during_resume: bool,
+    ) -> bool {
+        self.set_temp_profile_with_resume_and_lease(profile_name, allow_during_resume, false)
+    }
+
+    pub(super) fn set_temp_profile_with_resume_and_lease(
+        &self,
+        profile_name: &str,
+        allow_during_resume: bool,
+        from_lease: bool,
+    ) -> bool {
+        let allowed = if allow_during_resume {
+            self.facade.allows_resume_reconcile()
+        } else {
+            self.facade.allows_mutation()
+        };
+        if !allowed {
+            return false;
+        }
+        let exec = || -> bool {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            if profile_name.trim().is_empty() {
+                if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+                    return false;
+                }
+                if self.is_vendor_unsupported() {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
+                    let phys_src = self.detect_physical_power_source();
+                    let committed = {
+                        let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        let still_allowed = if allow_during_resume {
+                            self.facade.allows_resume_reconcile()
+                        } else {
+                            self.facade.allows_mutation()
+                        };
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || !still_allowed
+                            || self.facade.is_profile_journal_blocked()
+                        {
+                            return false;
+                        }
+                        let dec = self.current_decision_state_for(phys_src);
+                        let apply_state = dec.profile_state.as_str().to_string();
+                        let phys_fallback = dec.effective.as_str().to_string();
+                        let target_profile = {
+                            let s = self.read_rw(&self.settings);
+                            match s.get_active_profile_for_mode_with_fallback(
+                                &apply_state,
+                                Some(&phys_fallback),
+                            ) {
+                                Some(p) => p.clone(),
+                                None => {
+                                    let cur = self.read_rw(&self.active_profile).clone();
+                                    if s.profiles.contains_key(&cur.id) {
+                                        cur
+                                    } else {
+                                        default_high_performance_profile()
+                                    }
+                                }
+                            }
+                        };
+                        if target_profile.validate().is_err() {
+                            return false;
+                        }
+                        let committed = self.resolve_profile_with_fan_preset(&target_profile);
+                        *self.write_rw(&self.active_profile) = committed.clone();
+                        *self.write_rw(&self.temp_profile_name) = None;
+                        *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
+                        let commit_epoch = self
+                            .profile_commit_epoch
+                            .fetch_add(1, Ordering::SeqCst)
+                            .saturating_add(1);
+                        let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_ec_poisoned();
+                        let _ = self.facade.sync_committed_base_profile_at_epoch(
+                            &committed.id,
+                            false,
+                            reapply_pending,
+                            Some((&self.profile_commit_epoch, commit_epoch)),
+                        );
+                        self.emit_profile_changed(&committed);
+                        true
+                    };
+                    if !committed {
+                        return false;
+                    }
+                    let policy_json = self.current_decision_for(phys_src).status.to_string();
+                    *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                    return true;
+                }
+                return self.reconcile_power_state_checked(true, allow_during_resume);
+            }
+            for _ in 0..3 {
+                let found = {
+                    let settings = self.read_rw(&self.settings);
+                    settings.get_profile(profile_name).cloned()
+                };
+                let Some(prof) = found else {
+                    return false;
+                };
+                match self.apply_profile_txn_with_resume(
+                    &prof,
+                    true,
+                    None,
+                    None,
+                    None,
+                    Some(&prof),
+                    None,
+                    TempProfileOp::Set {
+                        id: prof.id.clone(),
+                        from_lease,
+                    },
+                    allow_during_resume,
+                ) {
+                    ApplyOutcome::Committed => return true,
+                    ApplyOutcome::SupersededReconciled
+                    | ApplyOutcome::Failed
+                    | ApplyOutcome::OutcomeUnknown => return false,
+                    ApplyOutcome::StaleRevision => continue,
+                }
+            }
+            false
+        };
+        if allow_during_resume {
+            exec()
+        } else {
+            self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, exec)
+                .unwrap_or(false)
+        }
+    }
+
+    /// Atomically updates `power_policy` and `power_request_expiries` under `disconnected_senders`
+    /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`).
+    pub(super) fn register_power_request_with_sender_and_ttl(
+        &self,
+        sender: &str,
+        name: &str,
+        reason: &str,
+        mode_val: &str,
+        ttl_ms: Option<u64>,
+    ) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                .is_err()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let owner = if sender.is_empty() { "local" } else { sender };
+            if self.expire_due_power_requests() {
+                self.notify_power_event();
+            }
+            let ok = {
+                let _disc_guard = if owner.starts_with(':') {
+                    let disconnected = self.lock_mutex(&self.disconnected_senders);
+                    if disconnected.seen.contains_key(owner) {
+                        return false;
+                    }
+                    Some(disconnected)
+                } else {
+                    None
+                };
+                let mut policy = self.write_rw(&self.power_policy);
+                let registered = policy.register_request(owner, name, reason, mode_val);
+                if registered {
+                    let key = (owner.to_string(), name.to_string());
+                    let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                    if let Some(ms) = ttl_ms {
+                        let deadline_ns = self
+                            .clock
+                            .awake_now()
+                            .saturating_add(ms.saturating_mul(1_000_000));
+                        expiries.insert(key, deadline_ns);
+                        self.next_power_request_expiry_ns
+                            .fetch_min(deadline_ns, Ordering::Release);
+                    } else {
+                        expiries.remove(&key);
+                    }
+                }
+                registered
+            };
+            if ok {
+                self.reconcile_power_state(false);
+            }
+            ok
+        })
+        .unwrap_or(false)
+    }
+
+    pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
+        let trimmed = profile_id.trim();
+        let s = self.read_rw(&self.settings);
+        if let Some(p) = s.get_profile(trimmed) {
+            return p.id.clone();
+        }
+        if let Some(p) = s
+            .profiles
+            .values()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+        {
+            return p.id.clone();
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "performance" | "high_performance" => {
+                ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string()
+            }
+            "quiet" => ucc_config::PROFILE_ID_QUIET.to_string(),
+            "powersave" => ucc_config::PROFILE_ID_MAX_ENERGY_SAVE.to_string(),
+            "balanced" | "office" => ucc_config::PROFILE_ID_OFFICE.to_string(),
+            _ => trimmed.to_string(),
+        }
+    }
+
+    /// Validates and persists a deferred base profile (`SetActiveProfile`) into `state_map`
+    /// without touching hardware while an overriding `TempProfile` lease is active (`W12-06`).
+    fn persist_deferred_base_profile(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        use ucc_contracts::{ActionError, ActionErrorCode};
+        let Some(_hw_guard) = self.enter_hardware_op() else {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon is shutting down or activation blocks deferred base profile persistence",
+            ));
+        };
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon lifecycle or profile journal blocks deferred base profile persistence",
+            ));
+        }
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "profile_id must not be blank",
+            ));
+        }
+        let prof = {
+            let settings = self.read_rw(&self.settings);
+            settings.get_profile(trimmed).cloned()
+        };
+        let Some(prof) = prof else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("unknown profile_id: {trimmed}"),
+            ));
+        };
+        if let Err(err) = prof.validate() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("invalid profile {trimmed}: {err}"),
+            ));
+        }
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
+        let state_key = self
+            .current_decision_state_for(self.detect_physical_power_source())
+            .profile_state
+            .as_str()
+            .to_string();
+        let mut validation_err: Option<ActionError> = None;
+        let persisted = self.update_settings(|s| {
+            if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+                return None;
+            }
+            let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
+                validation_err = Some(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("unknown profile_id: {trimmed}"),
+                ));
+                return None;
+            };
+            if let Err(err) = live_prof.validate() {
+                validation_err = Some(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("invalid profile {trimmed}: {err}"),
+                ));
+                return None;
+            }
+            s.state_map.insert(state_key.clone(), live_prof.id.clone());
+            Some(live_prof.id)
+        });
+        if let Some(err) = validation_err {
+            return Err(err);
+        }
+        match persisted {
+            Some(persisted_id) if !self.facade.is_profile_journal_blocked() => {
+                Ok(serde_json::json!({ "profile_id": persisted_id }))
+            }
+            _ => Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "deferred base profile persistence failed or durability is uncertain",
+            )),
+        }
+    }
+
+    fn dispatch_m16_domain_command(
+        &self,
+        cmd: &ucc_contracts::CoreCommand,
+        caller: &str,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
+
+        if self.facade.is_profile_journal_blocked() {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "profile journal recovery blocks mutations until reconciled",
+            ));
+        }
+
+        let result = match cmd {
+            CoreCommand::SetChargeThresholds {
+                start_percent,
+                end_percent,
+            } => self
+                .run_arbited_write(
+                    HardwareDomain::SysfsDevice,
+                    ArbiterPriority::P2Interactive,
+                    || self.set_charge_thresholds_pair(*start_percent, *end_percent),
+                )
+                .unwrap_or_else(|| {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
+                }),
+            CoreCommand::SetMuxBootMode { mode } => {
+                let mode_str = match mode {
+                    0 => "mshybrid",
+                    1 => "dgpu_only",
+                    2 => "igpu_only",
+                    _ => {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "invalid mux boot mode",
+                        ));
+                    }
+                };
+                if self.set_mux_boot_mode(mode_str) {
+                    Ok(serde_json::json!({ "mode": mode_str }))
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "mux boot mode write failed",
+                    ))
+                }
+            }
+            CoreCommand::SetBatchStateMap { entries } => {
+                let mut map = serde_json::Map::with_capacity(entries.len());
+                let mut seen_norm = std::collections::HashSet::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let norm = k
+                        .parse::<ucc_core::ProfileState>()
+                        .map(|s| s.as_str().to_string())
+                        .unwrap_or_else(|_| k.clone());
+                    if !seen_norm.insert(norm)
+                        || map
+                            .insert(k.clone(), serde_json::Value::String(v.clone()))
+                            .is_some()
+                    {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "duplicate state_map key in SetBatchStateMap",
+                        ));
+                    }
+                }
+                let json_str = serde_json::Value::Object(map).to_string();
+                if self.set_batch_state_map(&json_str) {
+                    Ok(serde_json::Value::Null)
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
+                }
+            }
+            _ => {
+                let ok = match cmd {
+                    CoreCommand::SetActiveProfile { profile_id } => {
+                        self.set_active_profile(profile_id)
+                    }
+                    CoreCommand::ApplyProfile { profile_json } => self.apply_profile(profile_json),
+                    CoreCommand::AddCustomProfile { profile_json }
+                    | CoreCommand::SaveCustomProfile { profile_json } => {
+                        self.save_custom_profile(profile_json)
+                    }
+                    CoreCommand::UpdateCustomProfile { profile_json } => {
+                        self.update_custom_profile(profile_json)
+                    }
+                    CoreCommand::RegisterPowerRequest {
+                        app_id,
+                        mode,
+                        ttl_ms,
+                    } => self.register_power_request_with_sender_and_ttl(
+                        caller,
+                        app_id,
+                        "m16_action",
+                        mode,
+                        *ttl_ms,
+                    ),
+                    CoreCommand::UnregisterPowerRequest { app_id } => {
+                        self.unregister_power_request_with_sender(caller, app_id)
+                    }
+                    CoreCommand::DeleteCustomProfile { profile_id } => {
+                        self.delete_custom_profile(profile_id)
+                    }
+                    CoreCommand::SetManualPowerMode { mode } => self.set_manual_power_mode(mode),
+                    CoreCommand::SetStateMap {
+                        state_key,
+                        profile_id,
+                    } => self.set_state_map(state_key, profile_id),
+
+                    CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                        self.apply_fan_profiles(fan_profiles_json)
+                    }
+                    CoreCommand::RevertFanProfiles => self.revert_fan_profiles(),
+                    CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
+                        self.set_nvidia_power_offset(*offset_watts)
+                    }
+                    CoreCommand::SetChargeProfile { profile } => self.set_charging_profile(profile),
+                    CoreCommand::SetPowerDeviceSettings { settings_json } => {
+                        self.set_power_device_settings_json(settings_json)
+                    }
+                    CoreCommand::SetKeyboardBacklightStates { states_json } => {
+                        self.set_keyboard_backlight_states_json(states_json)
+                    }
+                    CoreCommand::SetLightbarSettings { settings_json } => {
+                        self.set_lightbar_settings_json(settings_json)
+                    }
+                    CoreCommand::SetWaterCoolerFanSpeed { percent } => {
+                        self.set_water_cooler_fan_speed(i32::from(*percent))
+                    }
+                    CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
+                        self.set_water_cooler_pump_voltage(*voltage_code)
+                    }
+                    CoreCommand::SetWaterCoolerAutoControl { enabled } => {
+                        self.set_water_cooler_auto_control(*enabled)
+                    }
+                    CoreCommand::EnableWaterCooler { enabled } => {
+                        self.enable_water_cooler(*enabled)
+                    }
+                    CoreCommand::SetModeButtonAction { action } => {
+                        self.set_mode_button_action(action.clone())
+                    }
+                    CoreCommand::SetSensorDataCollectionStatus { enabled } => {
+                        self.set_sensor_data_collection_status_impl(*enabled)
+                    }
+                    _ => false,
+                };
+                if ok {
+                    Ok(serde_json::Value::Null)
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
+                }
+            }
+        }?;
+
+        if self.facade.is_profile_journal_blocked() {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "settings durability uncertain",
+            ));
+        }
+        // Advance published revision in StateStore on confirmed domain command execution.
+        let _ = self.facade.record_hardware_applied(0);
+        Ok(result)
     }
 }

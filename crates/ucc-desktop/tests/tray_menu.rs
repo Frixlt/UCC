@@ -2,7 +2,7 @@
 
 use ksni::MenuItem;
 use tokio::sync::{mpsc, watch};
-use ucc_desktop::tray::{TrayAction, UccTray};
+use ucc_desktop::tray::{TrayAction, UccTray, NO_ACTIVE_PROFILE};
 
 #[test]
 fn test_tray_menu_structure_and_actions() {
@@ -40,7 +40,7 @@ fn test_tray_menu_structure_and_actions() {
     }
 
     // Change profile
-    tray.set_active_profile(2);
+    tray.set_active_profile(Some(2), None);
     assert!(ksni::Tray::tool_tip(&tray).description.contains("Turbo"));
     // Change water cooler status
     tray.set_water_cooler_connected(true);
@@ -73,7 +73,7 @@ fn service_unavailable_item_has_constant_index_and_toggles_visibility_without_la
     let (quit_tx, _quit_rx) = watch::channel(false);
     let tray = UccTray::new_bounded_with_quit(
         vec!["Office".to_string(), "Gaming".to_string()],
-        0,
+        Some(0),
         false,
         tx,
         quit_tx,
@@ -111,7 +111,8 @@ fn service_unavailable_item_has_constant_index_and_toggles_visibility_without_la
 fn quit_action_uses_dedicated_channel_and_is_not_dropped_under_backpressure() {
     let (tx, _rx) = mpsc::channel(1);
     let (quit_tx, quit_rx) = watch::channel(false);
-    let mut tray = UccTray::new_bounded_with_quit(vec!["Office".to_string()], 0, true, tx, quit_tx);
+    let mut tray =
+        UccTray::new_bounded_with_quit(vec!["Office".to_string()], Some(0), true, tx, quit_tx);
 
     // Fill the bounded action channel to capacity so any further try_send() would be dropped.
     ksni::Tray::activate(&mut tray, 0, 0);
@@ -140,7 +141,7 @@ fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
     let (quit_tx, quit_rx) = watch::channel(false);
     let mut tray = UccTray::new_bounded_with_quit(
         vec!["Office".to_string(), "Gaming".to_string()],
-        0,
+        Some(0),
         true,
         tx,
         quit_tx,
@@ -204,5 +205,95 @@ fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
     assert!(
         rx.try_recv().is_err(),
         "disabled mutating controls in preview mode must not enqueue TrayAction"
+    );
+}
+
+#[test]
+fn r6_1_unapplied_or_none_active_profile_leaves_radio_unselected_and_displays_label() {
+    let (tx, _rx) = mpsc::channel(4);
+    let (quit_tx, _quit_rx) = watch::channel(false);
+    let profiles = vec!["Office".to_string(), "Gaming".to_string()];
+    let mut tray = UccTray::new_bounded_with_quit(profiles.clone(), None, true, tx, quit_tx)
+        .with_active_profile_label(Some("Hardware Baseline (Unapplied)".to_string()));
+
+    let tooltip = ksni::Tray::tool_tip(&tray);
+    assert!(
+        tooltip
+            .description
+            .contains("Profile: Hardware Baseline (Unapplied)"),
+        "expected unapplied label in tooltip, got: {}",
+        tooltip.description
+    );
+    assert!(
+        !tooltip.description.contains("Office"),
+        "tooltip must never fall back to profiles[0], got: {}",
+        tooltip.description
+    );
+
+    let radio = ksni::Tray::menu(&tray)
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::RadioGroup(rg) => Some(rg),
+            _ => None,
+        })
+        .expect("RadioGroup must exist in tray menu");
+    assert_eq!(radio.selected, NO_ACTIVE_PROFILE);
+    assert!(
+        radio.selected >= radio.options.len(),
+        "no radio item may be checked when active_idx is None"
+    );
+
+    // Out-of-range active index without label must fall back to "Unknown", never profiles[0].
+    tray.set_active_profile(Some(99), None);
+    let tooltip_unknown = ksni::Tray::tool_tip(&tray);
+    assert!(tooltip_unknown.description.contains("Profile: Unknown"));
+    assert!(!tooltip_unknown.description.contains("Office"));
+
+    // Updating profiles with active_idx = None and a label keeps RadioGroup unselected.
+    tray.set_profiles(
+        profiles,
+        None,
+        Some("Hardware Baseline (Unapplied)".to_string()),
+    );
+    let radio_after = ksni::Tray::menu(&tray)
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::RadioGroup(rg) => Some(rg),
+            _ => None,
+        })
+        .expect("RadioGroup must exist after set_profiles");
+    assert_eq!(radio_after.selected, NO_ACTIVE_PROFILE);
+    assert!(ksni::Tray::tool_tip(&tray)
+        .description
+        .contains("Profile: Hardware Baseline (Unapplied)"));
+}
+
+#[test]
+fn r6_1_select_profile_emits_profile_id_not_positional_index() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (quit_tx, _quit_rx) = tokio::sync::watch::channel(false);
+    let mut tray = UccTray::new_bounded_with_quit(
+        vec!["Quiet".into(), "Performance".into()],
+        Some(0),
+        true,
+        tx,
+        quit_tx,
+    )
+    .with_profile_ids(vec!["id-quiet".into(), "id-perf".into()]);
+
+    let menu = ksni::Tray::menu(&tray);
+    let radio = menu
+        .into_iter()
+        .find_map(|item| match item {
+            ksni::MenuItem::RadioGroup(rg) => Some(rg),
+            _ => None,
+        })
+        .expect("RadioGroup must exist");
+
+    (radio.select)(&mut tray, 1);
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(TrayAction::SelectProfile("id-perf".to_string())),
+        "SelectProfile must carry the concrete profile_id captured at click time"
     );
 }

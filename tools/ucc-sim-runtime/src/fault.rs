@@ -10,7 +10,7 @@
 //! Supports fault kinds:
 //! - `Timeout`, `AlreadyInFlight`, `OutcomeUnknown`, `EcThermalOverride`, `Enospc`, `TornTail`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,7 @@ pub enum FaultPoint {
 
 /// Fault classes injectable by `FaultEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FaultKind {
     Timeout,
     AlreadyInFlight,
@@ -36,6 +37,7 @@ pub enum FaultKind {
 
 /// A deterministic fault injection rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultRule {
     pub rule_id: u64,
     /// Optional resource label filter (`None` matches any resource).
@@ -48,6 +50,7 @@ pub struct FaultRule {
 
 /// Audit record of an injected fault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FiredFault {
     pub seq: u64,
     pub t_ns: u64,
@@ -57,12 +60,117 @@ pub struct FiredFault {
     pub kind: FaultKind,
 }
 
+/// Hard cap on retained `fired_log` entries.
+pub const MAX_FIRED_FAULT_LOG: usize = 16_384;
+
 /// Serializable state of `FaultEngine` stored in `WorldSnapshot::fault_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultState {
     pub rules: BTreeMap<u64, FaultRule>,
     pub next_rule_id: u64,
     pub fired_log: Vec<FiredFault>,
+}
+
+impl FaultState {
+    /// Fail-closed invariant validation for deserialized/restored `FaultState`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.fired_log.len() > MAX_FIRED_FAULT_LOG {
+            return Err(format!(
+                "invalid FaultState: fired_log length {} exceeds cap {MAX_FIRED_FAULT_LOG}",
+                self.fired_log.len()
+            ));
+        }
+        for (&k, rule) in &self.rules {
+            if k != rule.rule_id {
+                return Err(format!(
+                    "invalid FaultState: rules map key {k} != rule.rule_id {}",
+                    rule.rule_id
+                ));
+            }
+            if self.next_rule_id <= k {
+                return Err(format!(
+                    "invalid FaultState: next_rule_id {} <= existing rule_id {k}",
+                    self.next_rule_id
+                ));
+            }
+        }
+        let mut prev_seq: Option<u64> = None;
+        for entry in &self.fired_log {
+            if let Some(prev) = prev_seq {
+                if entry.seq <= prev {
+                    return Err(format!(
+                        "invalid FaultState: fired_log seq {} is not strictly monotonic after {prev}",
+                        entry.seq
+                    ));
+                }
+            }
+            prev_seq = Some(entry.seq);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ActivePointIndex {
+    wildcard: BTreeSet<u64>,
+    by_resource: BTreeMap<String, BTreeSet<u64>>,
+}
+
+impl ActivePointIndex {
+    fn is_empty(&self) -> bool {
+        self.wildcard.is_empty() && self.by_resource.is_empty()
+    }
+
+    fn insert(&mut self, resource: Option<&str>, rule_id: u64) {
+        match resource {
+            None => {
+                self.wildcard.insert(rule_id);
+            }
+            Some(res) => {
+                if let Some(set) = self.by_resource.get_mut(res) {
+                    set.insert(rule_id);
+                } else {
+                    let mut set = BTreeSet::new();
+                    set.insert(rule_id);
+                    self.by_resource.insert(res.to_owned(), set);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, resource: Option<&str>, rule_id: u64) {
+        match resource {
+            None => {
+                self.wildcard.remove(&rule_id);
+            }
+            Some(res) => {
+                let empty = if let Some(set) = self.by_resource.get_mut(res) {
+                    set.remove(&rule_id);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_resource.remove(res);
+                }
+            }
+        }
+    }
+
+    fn first_matching(&self, resource: &str) -> Option<u64> {
+        let wild = self.wildcard.first().copied();
+        let exact = self
+            .by_resource
+            .get(resource)
+            .and_then(|s| s.first().copied());
+        match (wild, exact) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Deterministic fault injection engine strictly backed by `BTreeMap`.
@@ -71,6 +179,8 @@ pub struct FaultEngine {
     rules: BTreeMap<u64, FaultRule>,
     next_rule_id: u64,
     fired_log: Vec<FiredFault>,
+    next_fired_seq: u64,
+    active_by_point: [ActivePointIndex; 4],
 }
 
 impl FaultEngine {
@@ -78,16 +188,25 @@ impl FaultEngine {
         Self::default()
     }
 
-    /// Registers a fault rule and returns its deterministic `rule_id`.
-    pub fn add_rule(
+    /// Registers a fault rule fail-closed without overwriting existing rules on `u64::MAX` exhaustion.
+    pub fn try_add_rule(
         &mut self,
         resource: Option<String>,
         point: FaultPoint,
         kind: FaultKind,
         remaining_triggers: Option<u32>,
-    ) -> u64 {
+    ) -> Result<u64, String> {
         let rule_id = self.next_rule_id;
-        self.next_rule_id = self.next_rule_id.saturating_add(1);
+        let next_id = rule_id
+            .checked_add(1)
+            .ok_or_else(|| "FaultEngine rule_id sequence exhausted at u64::MAX".to_owned())?;
+        if self.rules.contains_key(&rule_id) {
+            return Err(format!("FaultEngine duplicate rule_id {rule_id}"));
+        }
+        self.next_rule_id = next_id;
+        if remaining_triggers != Some(0) {
+            self.active_by_point[point as usize].insert(resource.as_deref(), rule_id);
+        }
         self.rules.insert(
             rule_id,
             FaultRule {
@@ -98,40 +217,65 @@ impl FaultEngine {
                 remaining_triggers,
             },
         );
-        rule_id
+        Ok(rule_id)
+    }
+
+    /// Registers a fault rule and returns its deterministic `rule_id`.
+    pub fn add_rule(
+        &mut self,
+        resource: Option<String>,
+        point: FaultPoint,
+        kind: FaultKind,
+        remaining_triggers: Option<u32>,
+    ) -> u64 {
+        self.try_add_rule(resource, point, kind, remaining_triggers)
+            .unwrap_or(u64::MAX)
     }
 
     /// Removes a fault rule by `rule_id`.
     pub fn remove_rule(&mut self, rule_id: u64) -> Option<FaultRule> {
-        self.rules.remove(&rule_id)
+        let removed = self.rules.remove(&rule_id)?;
+        self.active_by_point[removed.point as usize].remove(removed.resource.as_deref(), rule_id);
+        Some(removed)
     }
 
-    /// Evaluates rules in canonical `rule_id` order for `(resource, point)`.
-    /// Returns the first matching `FaultKind` and logs the firing in a single `BTreeMap` pass.
+    /// Evaluates active rules in canonical `rule_id` order for `(resource, point)`.
+    /// Returns the first matching `FaultKind` and logs the firing in `O(1)` when empty or `O(log R)`.
     pub fn check_fault(
         &mut self,
         resource: &str,
         point: FaultPoint,
         t_ns: u64,
     ) -> Option<FaultKind> {
-        for (&rule_id, rule) in &mut self.rules {
-            if rule.point != point {
-                continue;
-            }
-            if let Some(ref target_res) = rule.resource {
-                if target_res != resource {
-                    continue;
-                }
-            }
-            if rule.remaining_triggers == Some(0) {
-                continue;
-            }
-
+        let bucket = &self.active_by_point[point as usize];
+        if bucket.is_empty() {
+            return None;
+        }
+        let rule_id = bucket.first_matching(resource)?;
+        let (kind, exhausted_resource) = {
+            let rule = self.rules.get_mut(&rule_id)?;
             if let Some(ref mut rem) = rule.remaining_triggers {
                 *rem = rem.saturating_sub(1);
             }
-            let kind = rule.kind;
-            let seq = self.fired_log.len() as u64;
+            let exhausted = rule.remaining_triggers == Some(0);
+            (
+                rule.kind,
+                if exhausted {
+                    Some(rule.resource.clone())
+                } else {
+                    None
+                },
+            )
+        };
+        if let Some(res_opt) = exhausted_resource {
+            self.active_by_point[point as usize].remove(res_opt.as_deref(), rule_id);
+        }
+        if let Some(next_seq) = self.next_fired_seq.checked_add(1) {
+            let seq = self.next_fired_seq;
+            self.next_fired_seq = next_seq;
+            if self.fired_log.len() >= MAX_FIRED_FAULT_LOG {
+                self.fired_log.drain(..4_096);
+            }
             self.fired_log.push(FiredFault {
                 seq,
                 t_ns,
@@ -140,9 +284,8 @@ impl FaultEngine {
                 point,
                 kind,
             });
-            return Some(kind);
         }
-        None
+        Some(kind)
     }
 
     pub fn fired_log(&self) -> &[FiredFault] {
@@ -158,10 +301,22 @@ impl FaultEngine {
     }
 
     pub fn from_state(state: &FaultState) -> Self {
+        let mut active_by_point: [ActivePointIndex; 4] = Default::default();
+        for (&rule_id, rule) in &state.rules {
+            if rule.remaining_triggers != Some(0) {
+                active_by_point[rule.point as usize].insert(rule.resource.as_deref(), rule_id);
+            }
+        }
+        let next_fired_seq = state
+            .fired_log
+            .last()
+            .map_or(0, |last| last.seq.saturating_add(1));
         Self {
             rules: state.rules.clone(),
             next_rule_id: state.next_rule_id,
             fired_log: state.fired_log.clone(),
+            next_fired_seq,
+            active_by_point,
         }
     }
 }

@@ -115,10 +115,17 @@ description = "Upstream Uniwill TDP limits (PL1/PL2/PL4)"
 
 [[ec_write_range]]
 start = 0x0786
+end = 0x0786
+manual_fan = false
+evidence = "E5"
+description = "TCC/fan default (0x0786)"
+
+[[ec_write_range]]
+start = 0x0787
 end = 0x0787
 manual_fan = true
 evidence = "E5"
-description = "TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787)"
+description = "FAN_SWITCH_SPEED (0x0787)"
 
 [[ec_write_range]]
 start = 0x078C
@@ -351,6 +358,12 @@ addr = 0x0751
 clear_mask = 0xF0
 evidence = "E6"
 notes = "Clearing all writable control bits 0xF0 restores EC auto fan control safely"
+
+[[safe_fan_auto_rule]]
+addr = 0x0786
+clear_mask = 0xFF
+evidence = "E5"
+notes = "Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease"
 
 [[safe_fan_auto_rule]]
 addr = 0x07C6

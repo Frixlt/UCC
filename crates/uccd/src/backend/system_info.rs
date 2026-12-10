@@ -6,10 +6,22 @@ use super::LiveUccdBackend;
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 static HOST_KERNEL_RELEASE: OnceLock<String> = OnceLock::new();
-use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json, igpu_to_legacy_json};
+
+struct ModinfoCacheEntry {
+    cached_at_ns: u64,
+    kernel: String,
+    module: &'static str,
+    srcversion: Option<String>,
+}
+
+static MODINFO_CACHE: OnceLock<Mutex<Option<ModinfoCacheEntry>>> = OnceLock::new();
+const MODINFO_CACHE_TTL_NS: u64 = 60 * 1_000_000_000;
+const MODINFO_TIMEOUT: Duration = Duration::from_secs(2);
+use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json_string, igpu_to_legacy_json_string};
 
 impl LiveUccdBackend {
     fn read_dmi_field(&self, field: &str) -> String {
@@ -228,8 +240,7 @@ impl LiveUccdBackend {
             return (String::new(), String::new());
         };
         entries.sort();
-        let mut igpu_model = String::new();
-        let mut dgpu_model = String::new();
+        let mut gpus: Vec<(u32, u32, u32, bool, String)> = Vec::new();
 
         for entry in entries {
             let Some(class) = self
@@ -303,9 +314,77 @@ impl LiveUccdBackend {
                 .sysfs
                 .read(&entry.join("boot_vga"))
                 .is_ok_and(|s| s.trim() == "1");
+            gpus.push((vendor, base_class, bus, is_boot_vga, model));
+        }
+
+        let is_amd_dgpu_name = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            [
+                "radeon rx",
+                "radeon pro",
+                "navi",
+                "firepro",
+                "instinct",
+                "radeon vii",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+        };
+        let is_amd_apu_name = |name: &str| {
+            if is_amd_dgpu_name(name) {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            [
+                "radeon graphics",
+                "phoenix",
+                "rembrandt",
+                "raphael",
+                "hawk point",
+                "strix",
+                "cezanne",
+                "lucienne",
+                "renoir",
+                "vega",
+                "610m",
+                "660m",
+                "680m",
+                "740m",
+                "760m",
+                "780m",
+                "880m",
+                "890m",
+                "apu",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+        };
+        let has_intel_igpu = gpus
+            .iter()
+            .any(|(vendor, _, bus, _, _)| *vendor == 0x8086 && *bus == 0);
+        let has_non_amd_dgpu = gpus
+            .iter()
+            .any(|(vendor, _, bus, _, _)| *vendor == 0x10de || (*vendor == 0x8086 && *bus != 0));
+        let has_named_amd_apu = gpus.iter().any(|(vendor, base_class, bus, _, model)| {
+            *vendor == 0x1002 && (*bus == 0 || (*base_class == 0x030000 && is_amd_apu_name(model)))
+        });
+
+        let mut igpu_model = String::new();
+        let mut dgpu_model = String::new();
+        for (vendor, base_class, bus, is_boot_vga, model) in gpus {
             let is_igpu = match vendor {
                 0x8086 => bus == 0,
-                0x1002 => bus == 0 || (is_boot_vga && base_class == 0x030000),
+                0x1002 => {
+                    if bus == 0 {
+                        true
+                    } else if has_intel_igpu || is_amd_dgpu_name(&model) {
+                        false
+                    } else {
+                        base_class == 0x030000
+                            && (is_amd_apu_name(&model)
+                                || (!has_named_amd_apu && (is_boot_vga || has_non_amd_dgpu)))
+                    }
+                }
                 _ => false,
             };
             if is_igpu {
@@ -329,48 +408,44 @@ impl LiveUccdBackend {
             cpu_model,
             pci_igpu,
             pci_dgpu,
-        ) = {
-            let mut cache = self.lock_mutex(&self.cached_system_info);
-            if let Some(ref c) = *cache {
-                c.clone()
-            } else {
-                let sv = self.read_dmi_field("sys_vendor");
-                let bv = self.read_dmi_field("board_vendor");
-                let bn = self.read_dmi_field("board_name");
-                let sku = self.read_dmi_field("product_sku");
-                let mfg = classify_manufacturer(&sv, &bv);
-                let cpu = self.read_cpu_model();
-                let (igpu, dgpu) = self.detect_pci_gpus();
-                let tuple = (sv, bv, bn, sku, mfg, cpu, igpu, dgpu);
-                *cache = Some(tuple.clone());
-                tuple
-            }
-        };
+        ) = self.cached_system_info.get_or_init(|| {
+            let sv = self.read_dmi_field("sys_vendor");
+            let bv = self.read_dmi_field("board_vendor");
+            let bn = self.read_dmi_field("board_name");
+            let sku = self.read_dmi_field("product_sku");
+            let mfg = classify_manufacturer(&sv, &bv);
+            let cpu = self.read_cpu_model();
+            let (igpu, dgpu) = self.detect_pci_gpus();
+            (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
+        });
 
-        let latest = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
-            self.read_rw(&self.latest_telemetry).clone()
-        } else {
-            None
-        };
-        let dgpu_model = if !pci_dgpu.is_empty() {
-            pci_dgpu
-        } else {
-            latest
+        let (fallback_dgpu, fallback_igpu) = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
+            let guard = self.read_rw(&self.latest_telemetry);
+            let dgpu = guard
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref())
-                .map(|d| d.vendor.as_str().to_string())
-                .filter(|v| v != "unknown")
-                .unwrap_or_default()
-        };
-        let igpu_model = if !pci_igpu.is_empty() {
-            pci_igpu
-        } else {
-            latest
+                .map(|d| d.vendor.as_str())
+                .filter(|&v| v != "unknown")
+                .unwrap_or("");
+            let igpu = guard
                 .as_ref()
                 .and_then(|s| s.igpu.as_ref())
-                .map(|g| g.vendor.as_str().to_string())
-                .filter(|v| v != "unknown")
-                .unwrap_or_default()
+                .map(|g| g.vendor.as_str())
+                .filter(|&v| v != "unknown")
+                .unwrap_or("");
+            (dgpu, igpu)
+        } else {
+            ("", "")
+        };
+        let dgpu_model: &str = if !pci_dgpu.is_empty() {
+            pci_dgpu.as_str()
+        } else {
+            fallback_dgpu
+        };
+        let igpu_model: &str = if !pci_igpu.is_empty() {
+            pci_igpu.as_str()
+        } else {
+            fallback_igpu
         };
         let laptop_model = self.get_device_name_impl();
         let mut payload = json!({
@@ -395,7 +470,12 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            let tcc_offset_res = self.platform.read_tcc_offset();
+            let tcc_offset_res =
+                if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+                    Err(ucc_hardware::PlatformError::Unavailable)
+                } else {
+                    self.platform.read_tcc_offset()
+                };
             let tcc_supported = !matches!(
                 tcc_offset_res,
                 Err(ucc_hardware::PlatformError::Unsupported(_)
@@ -413,27 +493,117 @@ impl LiveUccdBackend {
                     json!(i32::from(105u8.saturating_sub(off))),
                 );
             }
-            let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
-            let rpms = if cached_rpms.is_empty() {
-                self.sample_fan_rpms(self.capabilities.device.number_of_fans)
-            } else {
-                cached_rpms
+            let cached_rpm_json = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.is_empty() {
+                    None
+                } else if rpms.iter().any(Option::is_some) {
+                    Some(Some(json!(&*rpms)))
+                } else {
+                    Some(None)
+                }
             };
-            if rpms.iter().any(Option::is_some) {
-                obj.insert("realRpm".to_string(), json!(rpms));
+            match cached_rpm_json {
+                Some(Some(val)) => {
+                    obj.insert("realRpm".to_string(), val);
+                }
+                Some(None) => {}
+                None if !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst) =>
+                {
+                    let rpms = self.sample_fan_rpms(self.capabilities.device.number_of_fans);
+                    if rpms.iter().any(Option::is_some) {
+                        obj.insert("realRpm".to_string(), json!(rpms));
+                    }
+                }
+                None => {}
             }
-            if let Ok(mux) = self.platform.read_mux_state() {
-                obj.insert(
-                    "mux".to_string(),
-                    json!({
-                        "supported": true,
-                        "activeGpu": mux.active_gpu.as_str(),
-                        "bootMode": mux.boot_mode.as_str(),
-                    }),
-                );
+            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
+                if let Ok(mux) = self.platform.read_mux_state() {
+                    obj.insert(
+                        "mux".to_string(),
+                        json!({
+                            "supported": true,
+                            "activeGpu": mux.active_gpu.as_str(),
+                            "bootMode": mux.boot_mode.as_str(),
+                        }),
+                    );
+                }
             }
         }
         payload.to_string()
+    }
+
+    fn query_modinfo_srcversion_cached(
+        &self,
+        kernel: &str,
+        module_name: &'static str,
+    ) -> Option<String> {
+        const MODINFO_BINS: [&str; 3] = ["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"];
+
+        let now_ns = self.facade.clock().awake_now().as_nanos();
+        let cache = MODINFO_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = self.lock_mutex(cache);
+            if let Some(ref entry) = *guard {
+                if entry.kernel == kernel
+                    && entry.module == module_name
+                    && now_ns >= entry.cached_at_ns
+                    && now_ns.saturating_sub(entry.cached_at_ns) < MODINFO_CACHE_TTL_NS
+                {
+                    return entry.srcversion.clone();
+                }
+            }
+        }
+
+        let mut result = None;
+        if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(["-k", kernel, "-F", "srcversion", module_name])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let deadline = self.clock.now() + MODINFO_TIMEOUT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            if let Ok(output) = child.wait_with_output() {
+                                if output.status.success() {
+                                    result = String::from_utf8(output.stdout)
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                }
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if self.clock.now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cached_at_ns = self.facade.clock().awake_now().as_nanos();
+        *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
+            cached_at_ns,
+            kernel: kernel.to_string(),
+            module: module_name,
+            srcversion: result.clone(),
+        });
+        result
     }
 
     pub(super) fn get_driver_health_json_impl(&self) -> String {
@@ -450,7 +620,7 @@ impl LiveUccdBackend {
         };
         let is_windows_wmi = kind == ucc_hardware::PlatformBackendKind::WindowsWmi
             || (cfg!(windows) && kind == ucc_hardware::PlatformBackendKind::Unsupported);
-        let (is_uwcc, uwcc_module_exists, uwcc_dev_exists) = if !is_windows_wmi
+        let (is_uwcc, uwcc_module_exists, uwcc_dev_exists, uwcc_module_name) = if !is_windows_wmi
             && matches!(
                 kind,
                 ucc_hardware::PlatformBackendKind::Uwcc
@@ -458,10 +628,12 @@ impl LiveUccdBackend {
             ) {
             let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
             let uwcc_dir = self.sys_root.join("sys/module/uwcc");
-            let module_exists = self.sysfs.exists(&uwcc_rs_dir)
-                || self.sysfs.read_dir(&uwcc_rs_dir).is_ok()
+            let uwcc_rs_exists =
+                self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok();
+            let module_exists = uwcc_rs_exists
                 || self.sysfs.exists(&uwcc_dir)
                 || self.sysfs.read_dir(&uwcc_dir).is_ok();
+            let module_name = if uwcc_rs_exists { "uwcc_rs" } else { "uwcc" };
             let dev_exists = dev_node_exists("dev/uwcc");
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
                 true
@@ -475,9 +647,9 @@ impl LiveUccdBackend {
                     ) == ucc_hardware::PlatformBackendSelection::Uwcc
                 }
             };
-            (uwcc_active, module_exists, dev_exists)
+            (uwcc_active, module_exists, dev_exists, module_name)
         } else {
-            (false, false, false)
+            (false, false, false, "uwcc_rs")
         };
         if is_windows_wmi {
             if !self.platform.is_available() {
@@ -535,34 +707,39 @@ impl LiveUccdBackend {
                         .to_string(),
                 );
             }
+        }
 
-            let cached_board_name = self
-                .lock_mutex(&self.cached_system_info)
-                .as_ref()
-                .map(|c| c.2.clone());
-            let board_name = cached_board_name.unwrap_or_else(|| self.read_dmi_field("board_name"));
+        if !is_windows_wmi {
+            let board_name: std::borrow::Cow<'_, str> = match self.cached_system_info.get() {
+                Some(c) => std::borrow::Cow::Borrowed(c.2.as_str()),
+                None => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+            };
             if matches!(
-                board_name.as_str(),
+                board_name.as_ref(),
                 "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
             ) {
                 let leds_dir = self.sys_root.join("sys/class/leds");
-                let has_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
+                let has_sysfs_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
                     entries.iter().any(|p| {
                         p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.starts_with("rgb:kbd_backlight"))
                     })
                 });
+                let has_kbd = has_sysfs_kbd
+                    || (is_uwcc && self.lock_mutex(&self.keyboard_ctrl).is_available());
                 if !has_kbd {
                     issues.push("Не обнаружен драйвер RGB-клавиатуры ITE 8291.".to_string());
                 }
-                if !self
+                let has_sysfs_lightbar = self
                     .sysfs
                     .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
-                    && !self
+                    || self
                         .sysfs
-                        .exists(&leds_dir.join("lightbar/multi_intensity"))
-                {
+                        .exists(&leds_dir.join("lightbar/multi_intensity"));
+                let has_lightbar = has_sysfs_lightbar
+                    || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
+                if !has_lightbar {
                     issues.push("Не обнаружен аппаратный интерфейс Lightbar.".to_string());
                 }
             }
@@ -587,6 +764,76 @@ impl LiveUccdBackend {
             );
             kernel_owned.as_deref().unwrap_or_default()
         };
+        // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
+        let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
+        let installed_uccd_version = self
+            .sysfs
+            .read(&self.sys_root.join("usr/share/ucc/installed_version"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let exe_deleted = is_host_root
+            && std::fs::read_link("/proc/self/exe")
+                .ok()
+                .is_some_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
+        let version_mismatch = installed_uccd_version
+            .as_deref()
+            .is_some_and(|inst| inst != running_uccd_version);
+        let pending_restart = exe_deleted || version_mismatch;
+        if pending_restart {
+            if let Some(inst_ver) = installed_uccd_version
+                .as_deref()
+                .filter(|_| version_mismatch)
+            {
+                issues.push(format!(
+                    "Запущена устаревшая версия uccd ({running_uccd_version}, установлена {inst_ver}). Перезапустите uccd.service."
+                ));
+            } else {
+                issues.push(format!(
+                    "Исполняемый файл uccd ({running_uccd_version}) был обновлён на диске. Перезапустите uccd.service."
+                ));
+            }
+        }
+
+        let loaded_driver_srcversion = if is_uwcc {
+            self.sysfs
+                .read(
+                    &self
+                        .sys_root
+                        .join(format!("sys/module/{uwcc_module_name}/srcversion")),
+                )
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let installed_driver_srcversion = if is_uwcc {
+            self.sysfs
+                .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if is_host_root && uwcc_module_exists && !kernel.is_empty() {
+                        self.query_modinfo_srcversion_cached(kernel, uwcc_module_name)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let pending_reboot = matches!(
+            (&loaded_driver_srcversion, &installed_driver_srcversion),
+            (Some(loaded), Some(installed)) if loaded != installed
+        );
+        if pending_reboot {
+            issues.push(format!(
+                "Загруженный модуль ядра {uwcc_module_name} отличается от установленной версии пакета. Перезагрузите систему или перезагрузите модуль."
+            ));
+        }
+
         let healthy = issues.is_empty();
         let message = if healthy {
             String::new()
@@ -598,31 +845,18 @@ impl LiveUccdBackend {
                 issues.join("\n")
             )
         };
-        let deadman_supported = if is_uwcc {
-            match self.uwcc_info {
-                Some(info) => {
-                    info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
-                        && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN) != 0
-                }
-                None => false,
-            }
-        } else {
-            !is_windows_wmi && self.platform.capabilities().device.fan_control
-        };
-        let (deadman_status, deadman_warning) = if deadman_supported {
-            ("supported", "")
-        } else if is_uwcc {
-            (
-                "unsupported_dkms_upgrade_required",
-                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed).",
-            )
+        let (deadman_supported, deadman_status, deadman_warning) = if is_uwcc {
+            classify_uwcc_deadman_health(self.uwcc_info)
         } else if is_windows_wmi {
             (
+                false,
                 "unsupported_windows_preview_fail_closed",
                 "Windows preview fail-closed: manual fan control disabled until signed KMDF driver / HIL G-WIN-FAN.",
             )
+        } else if self.platform.capabilities().device.fan_control {
+            (true, "supported", "")
         } else {
-            ("not_applicable", "")
+            (false, "not_applicable", "")
         };
         json!({
             "healthy": healthy,
@@ -634,77 +868,195 @@ impl LiveUccdBackend {
             "deadman_supported": deadman_supported,
             "deadman_status": deadman_status,
             "deadman_warning": deadman_warning,
+            "runningUccdVersion": running_uccd_version,
+            "installedUccdVersion": installed_uccd_version.as_deref().unwrap_or("unknown"),
+            "loadedDriverSrcversion": loaded_driver_srcversion.as_deref().unwrap_or("unknown"),
+            "installedDriverSrcversion": installed_driver_srcversion.as_deref().unwrap_or("unknown"),
+            "pendingRestart": pending_restart,
+            "pendingReboot": pending_reboot,
         })
         .to_string()
     }
 
     pub(super) fn get_dgpu_info_values_json_impl(&self) -> String {
+        const UNKNOWN_DGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0,"perfLimitReason":"","grClockOffsetMHz":-999}"#;
+
+        #[derive(serde::Serialize)]
+        struct UnknownDGpuDto {
+            vendor: &'static str,
+            temp: f64,
+            #[serde(rename = "coreFrequency")]
+            core_frequency: f64,
+            #[serde(rename = "maxCoreFrequency")]
+            max_core_frequency: f64,
+            #[serde(rename = "powerDraw")]
+            power_draw: f64,
+            #[serde(rename = "perfLimitReason")]
+            perf_limit_reason: &'static str,
+            #[serde(rename = "grClockOffsetMHz")]
+            gr_clock_offset_mhz: i64,
+            #[serde(rename = "ctgpW", skip_serializing_if = "Option::is_none")]
+            ctgp_w: Option<i32>,
+            #[serde(rename = "dynamicBoostW", skip_serializing_if = "Option::is_none")]
+            dynamic_boost_w: Option<i32>,
+        }
+
         if !self.sensor_data_collection.load(Ordering::SeqCst) {
-            return json!({
-                "vendor": "unknown",
-                "temp": -1.0,
-                "coreFrequency": -1.0,
-                "maxCoreFrequency": -1.0,
-                "powerDraw": -1.0,
-                "perfLimitReason": "",
-                "grClockOffsetMHz": -999,
-            })
-            .to_string();
+            return UNKNOWN_DGPU_JSON.to_string();
         }
-        let mut val = if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-            if let Some(ref dgpu) = snap.dgpu {
-                dgpu_to_legacy_json(dgpu)
-            } else {
-                json!({
-                    "vendor": "unknown",
-                    "temp": -1.0,
-                    "coreFrequency": -1.0,
-                    "maxCoreFrequency": -1.0,
-                    "powerDraw": -1.0,
-                    "perfLimitReason": "",
-                    "grClockOffsetMHz": -999,
-                })
-            }
-        } else {
-            // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
-            json!({
-                "vendor": "unknown",
-                "temp": -1.0,
-                "coreFrequency": -1.0,
-                "maxCoreFrequency": -1.0,
-                "powerDraw": -1.0,
-                "perfLimitReason": "",
-                "grClockOffsetMHz": -999,
-            })
+
+        let dgpu_snapshot = {
+            let guard = self.read_rw(&self.latest_telemetry);
+            guard.as_ref().and_then(|snap| snap.dgpu.clone())
         };
-        if let Some(obj) = val.as_object_mut() {
-            if self.platform.is_available() {
-                if let Ok(ctgp_w) = self.platform.read_ctgp_watts() {
-                    obj.insert("ctgpW".to_string(), json!(ctgp_w));
-                }
-                if let Ok(db_w) = self.read_platform_dynamic_boost() {
-                    obj.insert("dynamicBoostW".to_string(), json!(i32::from(db_w)));
-                }
-            }
+
+        let (ctgp_w, dynamic_boost_w) = if self.platform.is_available()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            (
+                self.platform.read_ctgp_watts().ok(),
+                self.read_platform_dynamic_boost().ok().map(i32::from),
+            )
+        } else {
+            (None, None)
+        };
+
+        if let Some(ref sample) = dgpu_snapshot {
+            return dgpu_to_legacy_json_string(sample, ctgp_w, dynamic_boost_w);
         }
-        val.to_string()
+
+        if ctgp_w.is_none() && dynamic_boost_w.is_none() {
+            return UNKNOWN_DGPU_JSON.to_string();
+        }
+        // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
+        let unknown = UnknownDGpuDto {
+            vendor: "unknown",
+            temp: -1.0,
+            core_frequency: -1.0,
+            max_core_frequency: -1.0,
+            power_draw: -1.0,
+            perf_limit_reason: "",
+            gr_clock_offset_mhz: -999,
+            ctgp_w,
+            dynamic_boost_w,
+        };
+        serde_json::to_string(&unknown).unwrap_or_else(|_| UNKNOWN_DGPU_JSON.to_string())
     }
 
     pub(super) fn get_igpu_info_values_json_impl(&self) -> String {
+        const UNKNOWN_IGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0}"#;
+
         if self.sensor_data_collection.load(Ordering::SeqCst) {
-            if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-                if let Some(ref igpu) = snap.igpu {
-                    return igpu_to_legacy_json(igpu).to_string();
-                }
+            let igpu_snapshot = {
+                let guard = self.read_rw(&self.latest_telemetry);
+                guard.as_ref().and_then(|snap| snap.igpu.clone())
+            };
+            if let Some(ref sample) = igpu_snapshot {
+                return igpu_to_legacy_json_string(sample);
             }
         }
-        json!({
-            "vendor": "unknown",
-            "temp": -1.0,
-            "coreFrequency": -1.0,
-            "maxCoreFrequency": -1.0,
-            "powerDraw": -1.0,
-        })
-        .to_string()
+        UNKNOWN_IGPU_JSON.to_string()
+    }
+}
+
+pub(super) fn classify_uwcc_deadman_health(
+    uwcc_info: Option<ucc_hardware::uwcc::UwccInfo>,
+) -> (bool, &'static str, &'static str) {
+    match uwcc_info {
+        Some(info)
+            if info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_EC) != 0
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
+        {
+            (true, "supported", "")
+        }
+        Some(info)
+            if info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN) != 0 =>
+        {
+            (
+                false,
+                "unsupported_legacy_deadman_upgrade_required",
+                "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 kernel-issued token support (manual fan control disabled fail-closed).",
+            )
+        }
+        _ => (
+            false,
+            "unsupported_dkms_upgrade_required",
+            "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed).",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod deadman_health_tests {
+    use super::classify_uwcc_deadman_health;
+    use ucc_hardware::uwcc::{
+        UwccInfo, UWCC_API_VERSION, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        UWCC_FLAG_HAS_EC,
+    };
+
+    #[test]
+    fn uwcc_deadman_health_distinguishes_c03_legacy_and_missing() {
+        let matched = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        assert_eq!(
+            classify_uwcc_deadman_health(Some(matched)),
+            (true, "supported", "")
+        );
+
+        let legacy = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN,
+        };
+        let (supported, status, warning) = classify_uwcc_deadman_health(Some(legacy));
+        assert!(!supported);
+        assert_eq!(status, "unsupported_legacy_deadman_upgrade_required");
+        assert!(warning.contains("C03"));
+
+        let missing = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC,
+        };
+        let (supported, status, warning) = classify_uwcc_deadman_health(Some(missing));
+        assert!(!supported);
+        assert_eq!(status, "unsupported_dkms_upgrade_required");
+        assert!(!warning.is_empty());
+
+        let version_mismatch = UwccInfo {
+            api_version: UWCC_API_VERSION + 1,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        let (vm_sup, vm_status, vm_warn) = classify_uwcc_deadman_health(Some(version_mismatch));
+        assert!(!vm_sup);
+        assert_eq!(vm_status, "unsupported_dkms_upgrade_required");
+        assert!(!vm_warn.is_empty());
+
+        let no_ec = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        let (ne_sup, ne_status, ne_warn) = classify_uwcc_deadman_health(Some(no_ec));
+        assert!(!ne_sup);
+        assert_eq!(ne_status, "unsupported_dkms_upgrade_required");
+        assert!(!ne_warn.is_empty());
+
+        let (none_sup, none_status, none_warn) = classify_uwcc_deadman_health(None);
+        assert!(!none_sup);
+        assert_eq!(none_status, "unsupported_dkms_upgrade_required");
+        assert!(!none_warn.is_empty());
     }
 }

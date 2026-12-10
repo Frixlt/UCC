@@ -3,6 +3,8 @@
 //! D-Bus proxies and helper functions for desktop notifications, compositor
 //! refresh-rate planning, and login1/UPower lid display management.
 
+use crate::refresh_advisor::{hyprland_configuration, is_internal_panel, valid_output_name};
+use crate::{RefreshBackend, RefreshPlan};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,10 +16,6 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::warn;
-use ucc_session_agent::refresh_advisor::{
-    hyprland_configuration, is_internal_panel, valid_output_name,
-};
-use ucc_session_agent::{RefreshBackend, RefreshPlan};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
 
@@ -192,13 +190,42 @@ pub async fn close_notify(
     }
 }
 
+/// Queries the desktop notification daemon's `Inhibited` DND property on
+/// `org.freedesktop.Notifications` via `org.freedesktop.DBus.Properties.Get`.
+///
+/// Defaults to `false` when no proxy is available, the daemon does not expose
+/// `Inhibited`, the call errors or times out, or shutdown is triggered.
+pub async fn notifications_inhibited(
+    proxy: Option<&NotificationsProxy<'_>>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> bool {
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return false;
+    }
+    let Some(proxy) = proxy else {
+        return false;
+    };
+    let res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return false,
+        res = tokio::time::timeout(
+            Duration::from_millis(500),
+            proxy.inner().get_property::<bool>("Inhibited"),
+        ) => res,
+    };
+    matches!(res, Ok(Ok(true)))
+}
+
 fn compositor_cmd_timeout() -> std::time::Duration {
-    let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|ms| ms.max(50))
-        .unwrap_or(1500);
-    std::time::Duration::from_millis(ms)
+    static CACHED: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.max(50))
+            .unwrap_or(1500);
+        std::time::Duration::from_millis(ms)
+    })
 }
 
 async fn run_compositor_command(
@@ -330,8 +357,17 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
 pub fn parse_policy_source_value(val: &Value) -> &str {
     val.get("effective_source")
         .and_then(Value::as_str)
-        .or_else(|| val.get("real_power_source").and_then(Value::as_str))
-        .or_else(|| val.get("current_mode").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("real_power_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            val.get("current_mode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("ac")
 }
 

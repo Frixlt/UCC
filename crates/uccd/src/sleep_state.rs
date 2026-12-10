@@ -5,15 +5,25 @@
 //! Ported from `uccd/inc/SleepState.hpp`. The directory (`0700`) and file (`0600`) must be owned
 //! by `owner_uid` (`0` in production); `uccd` never trusts a user-owned snapshot.
 
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{openat, renameat, OFlag};
+#[cfg(unix)]
 use nix::libc;
+#[cfg(unix)]
 use nix::sys::stat::{fchmod, fstat, Mode};
+#[cfg(unix)]
 use nix::unistd::{unlinkat, UnlinkatFlags};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(not(unix))]
+use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +67,7 @@ struct SleepStatePayload {
 #[derive(Debug, Clone)]
 pub struct SleepStateStore {
     path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     owner_uid: u32,
 }
 
@@ -78,12 +89,44 @@ impl SleepStateStore {
         &self.path
     }
 
+    pub fn load(&self) -> Result<Option<SleepState>, String> {
+        self.load_with_dir_create(false)
+    }
+
+    fn load_for_prepare(&self) -> Result<Option<SleepState>, String> {
+        self.load_with_dir_create(true)
+    }
+
+    fn decode_snapshot(file: File) -> Result<SleepState, String> {
+        let mut buf = Vec::new();
+        file.take(MAX_SLEEP_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "Cannot read sleep snapshot".to_string())?;
+        if buf.len() as u64 > MAX_SLEEP_SNAPSHOT_BYTES {
+            return Err("Sleep snapshot exceeds maximum size".to_string());
+        }
+
+        let payload: SleepStatePayload =
+            serde_json::from_slice(&buf).map_err(|_| "Invalid sleep snapshot".to_string())?;
+        if payload.version != 1 || !SleepState::valid_mode(&payload.manual_mode) {
+            return Err("Invalid sleep snapshot".to_string());
+        }
+
+        Ok(SleepState {
+            was_active: payload.was_active,
+            manual_mode: payload.manual_mode,
+            cooler_enabled: payload.cooler_enabled,
+        })
+    }
+
+    #[cfg(unix)]
     fn file_name(&self) -> Result<&OsStr, String> {
         self.path
             .file_name()
             .ok_or_else(|| "Invalid sleep snapshot path".to_string())
     }
 
+    #[cfg(unix)]
     fn open_verified_file_in_dir(&self, dir_file: &File) -> Result<Option<File>, String> {
         let name = self.file_name()?;
         let owned_fd = match openat(
@@ -107,35 +150,42 @@ impl SleepStateStore {
         Ok(Some(File::from(owned_fd)))
     }
 
-    pub fn load(&self) -> Result<Option<SleepState>, String> {
-        let Some(dir_file) = self.open_verified_directory(false)? else {
+    #[cfg(unix)]
+    fn load_with_dir_create(&self, create_dir: bool) -> Result<Option<SleepState>, String> {
+        let Some(dir_file) = self.open_verified_directory(create_dir)? else {
             return Ok(None);
         };
         let Some(file) = self.open_verified_file_in_dir(&dir_file)? else {
             return Ok(None);
         };
-
-        let mut buf = Vec::new();
-        file.take(MAX_SLEEP_SNAPSHOT_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|_| "Cannot read sleep snapshot".to_string())?;
-        if buf.len() as u64 > MAX_SLEEP_SNAPSHOT_BYTES {
-            return Err("Sleep snapshot exceeds maximum size".to_string());
-        }
-
-        let payload: SleepStatePayload =
-            serde_json::from_slice(&buf).map_err(|_| "Invalid sleep snapshot".to_string())?;
-        if payload.version != 1 || !SleepState::valid_mode(&payload.manual_mode) {
-            return Err("Invalid sleep snapshot".to_string());
-        }
-
-        Ok(Some(SleepState {
-            was_active: payload.was_active,
-            manual_mode: payload.manual_mode,
-            cooler_enabled: payload.cooler_enabled,
-        }))
+        Self::decode_snapshot(file).map(Some)
     }
 
+    #[cfg(not(unix))]
+    fn load_with_dir_create(&self, create_dir: bool) -> Result<Option<SleepState>, String> {
+        if create_dir {
+            if let Some(dir) = self.path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    fs::create_dir_all(dir)
+                        .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
+                }
+            }
+        }
+        let file = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Cannot open sleep snapshot".to_string()),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| "Cannot stat sleep snapshot".to_string())?;
+        if !meta.is_file() || meta.len() > MAX_SLEEP_SNAPSHOT_BYTES {
+            return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+        }
+        Self::decode_snapshot(file).map(Some)
+    }
+
+    #[cfg(unix)]
     pub fn save(&self, state: &SleepState) -> Result<(), String> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if !SleepState::valid_mode(&state.manual_mode) {
@@ -204,13 +254,78 @@ impl SleepStateStore {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    pub fn save(&self, state: &SleepState) -> Result<(), String> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if !SleepState::valid_mode(&state.manual_mode) {
+            return Err("Invalid manual power mode".to_string());
+        }
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)
+                .map_err(|_| "Cannot create sleep snapshot directory".to_string())?;
+        }
+
+        let payload = SleepStatePayload {
+            version: 1,
+            was_active: state.was_active,
+            manual_mode: state.manual_mode.clone(),
+            cooler_enabled: state.cooler_enabled,
+        };
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
+
+        let (tmp_path, mut tmp_file) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(
+                ".sleep-state.tmp.{}.{}.{}",
+                std::process::id(),
+                seq,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err("Cannot create private sleep snapshot".to_string()),
+            }
+        };
+
+        let write_res: Result<(), String> = (|| {
+            tmp_file
+                .write_all(&bytes)
+                .and_then(|_| tmp_file.sync_all())
+                .map_err(|e| format!("Cannot save sleep snapshot: {e}"))?;
+            Ok(())
+        })();
+        drop(tmp_file);
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Cannot commit sleep snapshot: {err}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub fn clear(&self) -> Result<(), String> {
         let Some(dir_file) = self.open_verified_directory(false)? else {
             return Ok(());
         };
-        if self.open_verified_file_in_dir(&dir_file)?.is_none() {
-            return Ok(());
-        }
         let name = self.file_name()?;
         match unlinkat(&dir_file, name, UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(Errno::ENOENT) => Ok(()),
@@ -218,6 +333,16 @@ impl SleepStateStore {
         }
     }
 
+    #[cfg(not(unix))]
+    pub fn clear(&self) -> Result<(), String> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Cannot remove sleep snapshot".to_string()),
+        }
+    }
+
+    #[cfg(unix)]
     fn open_verified_directory(&self, create: bool) -> Result<Option<File>, String> {
         let dir = self
             .path
@@ -271,7 +396,7 @@ pub trait SleepOperations {
 }
 
 pub fn prepare_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Result<(), String> {
-    let previous = match store.load() {
+    let previous = match store.load_for_prepare() {
         Ok(state) => state,
         Err(err) if err == "Invalid sleep snapshot" => {
             tracing::warn!(

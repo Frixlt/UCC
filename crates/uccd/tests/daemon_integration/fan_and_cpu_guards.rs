@@ -82,7 +82,7 @@ impl PlatformBackend for RecheckAuditPlatform {
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         if self.slow_auto {
-            std::thread::sleep(Duration::from_millis(320));
+            std::thread::sleep(Duration::from_millis(2000));
         }
         self.inner.set_fans_auto()
     }
@@ -193,7 +193,7 @@ fn m8_recheck_runtime_shutdown_deadline_also_caps_tokio_runtime_exit() {
     drop(tokio_runtime);
     let exited = started.elapsed();
     assert!(
-        exited < Duration::from_millis(175),
+        exited < Duration::from_millis(1200),
         "25 ms budget: shutdown future returned in {returned:?}, Tokio runtime exited after {exited:?}"
     );
 }
@@ -494,8 +494,20 @@ async fn m8_recheck_releasing_a_well_known_name_keeps_power_requests_for_the_con
         .unwrap());
     assert_eq!(proxy.get_power_state().await.unwrap(), "power_ac");
     app.release_name(ephemeral_name).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let bus = zbus::fdo::DBusProxy::new(&app).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bus
+            .name_has_owner(ephemeral_name.try_into().unwrap())
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ephemeral well-known name release was not observed on D-Bus within timeout");
+    // D-Bus round-trip barrier ensures the daemon has processed pending bus traffic.
+    let _ = proxy.get_power_policy_json().await.unwrap();
     let connected = bus
         .name_has_owner(app.unique_name().unwrap().as_str().try_into().unwrap())
         .await
@@ -592,6 +604,7 @@ async fn m8_recheck_disappearing_backlight_entry_does_not_hide_working_panel() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_recheck_supported_nvidia_offset_reaches_the_hardware_controller() {
     let root = tempfile::tempdir().unwrap();

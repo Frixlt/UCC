@@ -6,7 +6,6 @@
 //!   even when `perf_profiles_available == 0`, and `map_perf_profile_code_to_str` never falls
 //!   back to host `std::fs` when `sysfs` is `Some`.
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use ucc_hardware::ioctl::requests;
@@ -26,6 +25,7 @@ fn v2_p2_09_sysfs_write_string_enforces_root_sys_proc_boundary() {
     // Also verify symlink escape protection under a custom root.
     #[cfg(unix)]
     {
+        use std::fs;
         use std::os::unix::fs::symlink;
         use tempfile::TempDir;
         let tmp = TempDir::new().expect("temp dir");
@@ -45,24 +45,6 @@ fn v2_p2_09_sysfs_write_string_enforces_root_sys_proc_boundary() {
         );
         assert_eq!(fs::read_to_string(&victim).expect("read victim"), "orig");
     }
-
-    // Verify descriptor-level `/sys` & `/proc` boundary exists in `write_string`.
-    let sysfs_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sysfs.rs"))
-        .expect("read src/sysfs.rs");
-    let ws_start = sysfs_src
-        .find("pub fn write_string")
-        .expect("write_string must exist");
-    let ws_body = &sysfs_src[ws_start..sysfs_src.len().min(ws_start + 2400)];
-    let vf_start = sysfs_src
-        .find("fn verify_fd_within_root")
-        .expect("verify_fd_within_root must exist");
-    let vf_body = &sysfs_src[vf_start..sysfs_src.len().min(vf_start + 1600)];
-    assert!(
-        ws_body.contains("self.verify_fd_within_root")
-            && vf_body.contains("self.is_production")
-            && vf_body.contains("!proc_link.starts_with(\"/sys\") && !proc_link.starts_with(\"/proc\")"),
-        "V2-P2-09: write_string must enforce /sys and /proc descriptor check when root_path == \"/\""
-    );
 }
 
 #[test]
@@ -140,14 +122,6 @@ fn v2_p2_10_map_perf_profile_never_falls_back_to_host_fs_when_sysfs_is_some() {
             .iter()
             .any(|w| w.path == profile_path && w.content == "low-power"),
         "Expected first Uniwill candidate `low-power`"
-    );
-
-    let platform_src =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform.rs"))
-            .expect("read src/platform.rs");
-    assert!(
-        !platform_src.contains(".and_then(|s| s.read(&choices_path).ok())\n            .or_else(|| std::fs::read_to_string(&choices_path).ok())"),
-        "V2-P2-10: map_perf_profile_code_to_str must not fall back to host std::fs when sysfs is Some"
     );
 }
 

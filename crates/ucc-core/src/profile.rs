@@ -7,8 +7,20 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = 1000;
 const MAX_DISPLAY_RESOLUTION_PX: i32 = 16384;
-const NVIDIA_CTGP_OFFSET_MIN: i32 = 0;
-const NVIDIA_CTGP_OFFSET_MAX: i32 = 1000;
+/// Minimum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
+pub const NVIDIA_CTGP_OFFSET_MIN: i32 = -50;
+/// Maximum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
+pub const NVIDIA_CTGP_OFFSET_MAX: i32 = 100;
+
+/// Validates an NVIDIA cTGP offset in Watts against the SSOT bounds (`-50..=100`).
+pub fn validate_nvidia_ctgp_offset(offset: i32) -> Result<(), ValidationError> {
+    if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset) {
+        return Err(ValidationError::Custom(format!(
+            "nvidiaCTGPOffset {offset} out of range (must be {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX})"
+        )));
+    }
+    Ok(())
+}
 const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
 
 /// Display resolution and refresh rate settings for a profile.
@@ -83,6 +95,19 @@ impl ProfileDisplay {
                 "invalid display resolution {}x{} (must be 1..={MAX_DISPLAY_RESOLUTION_PX} when useResolution is true)",
                 self.x_resolution, self.y_resolution
             )));
+        }
+        if let Some(ref action) = self.lid_close_action {
+            let trimmed = action.trim();
+            if !trimmed.is_empty()
+                && !matches!(
+                    trimmed,
+                    "screen_off" | "ignore" | "suspend" | "hibernate" | "poweroff" | "lock"
+                )
+            {
+                return Err(ValidationError::Custom(format!(
+                    "invalid display lidCloseAction '{action}'"
+                )));
+            }
         }
         Ok(())
     }
@@ -171,6 +196,28 @@ mod manual_pump_voltage_serde {
 }
 
 /// Fan and water cooler control settings within a profile.
+fn deserialize_validated_fan_points<'de, D>(deserializer: D) -> Result<Vec<FanPoint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pts = Option::<Vec<FanPoint>>::deserialize(deserializer)?.unwrap_or_default();
+    for pt in &pts {
+        pt.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(pts)
+}
+
+fn deserialize_validated_pump_points<'de, D>(deserializer: D) -> Result<Vec<PumpPoint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pts = Option::<Vec<PumpPoint>>::deserialize(deserializer)?.unwrap_or_default();
+    for pt in &pts {
+        pt.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(pts)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileFanControl {
@@ -208,25 +255,25 @@ pub struct ProfileFanControl {
     #[serde(
         rename = "tableCPU",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_cpu: Vec<FanPoint>,
     #[serde(
         rename = "tableGPU",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_gpu: Vec<FanPoint>,
     #[serde(
         rename = "tablePump",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_pump_points"
     )]
     pub table_pump: Vec<PumpPoint>,
     #[serde(
         rename = "tableWaterCoolerFan",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_water_cooler_fan: Vec<FanPoint>,
 }
@@ -344,7 +391,7 @@ pub struct ProfileLidLighting {
     pub turn_off_water_cooler_led_on_lid_close: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum OdmPowerLimitsSerde {
     Object {
@@ -384,7 +431,7 @@ fn is_empty_u32_slice(slice: &&[u32]) -> bool {
     slice.is_empty()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum OdmProfileSerde {
     Object {
@@ -400,7 +447,10 @@ where
 {
     let opt = Option::<OdmProfileSerde>::deserialize(deserializer)?;
     match opt {
-        Some(OdmProfileSerde::Object { name }) => Ok(name),
+        Some(OdmProfileSerde::Object { name }) => Ok(name.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })),
         Some(OdmProfileSerde::String(s)) => {
             let trimmed = s.trim();
             Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
@@ -485,25 +535,16 @@ struct UccProfileWire {
     selected_keyboard_profile: Option<String>,
     #[serde(default)]
     charging: Option<ChargingPolicy>,
-    #[serde(default)]
-    charging_profile: Option<String>,
-    #[serde(default)]
-    charging_priority: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_charge_type"
-    )]
-    charge_type: Option<ChargeType>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_threshold"
-    )]
-    charge_start_threshold: Option<u8>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_threshold"
-    )]
-    charge_end_threshold: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_string")]
+    charging_profile: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_string")]
+    charging_priority: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_charge_type")]
+    charge_type: Option<Option<ChargeType>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_threshold")]
+    charge_start_threshold: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_threshold")]
+    charge_end_threshold: Option<Option<u8>>,
     #[serde(flatten, default)]
     extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -559,6 +600,33 @@ struct UccProfileWireRef<'a> {
     extra: &'a std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+fn deserialize_present_opt_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_opt_charge_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ChargeType>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::charging::deserialize_opt_charge_type(deserializer).map(Some)
+}
+
+fn deserialize_present_opt_threshold<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::charging::deserialize_opt_threshold(deserializer).map(Some)
+}
+
 impl<'de> Deserialize<'de> for UccProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -566,22 +634,28 @@ impl<'de> Deserialize<'de> for UccProfile {
     {
         let wire = UccProfileWire::deserialize(deserializer)?;
         let mut charging = wire.charging.unwrap_or_default();
-        if wire.charging_profile.is_some() {
-            charging.charging_profile = wire.charging_profile;
+        if let Some(cp) = wire.charging_profile {
+            charging.charging_profile = cp;
         }
-        if wire.charging_priority.is_some() {
-            charging.charging_priority = wire.charging_priority;
+        if let Some(cp) = wire.charging_priority {
+            charging.charging_priority = cp;
         }
-        if wire.charge_type.is_some() {
-            charging.charge_type = wire.charge_type;
+        if let Some(ct) = wire.charge_type {
+            charging.charge_type = ct;
         }
-        if wire.charge_start_threshold.is_some() {
-            charging.start_threshold = wire.charge_start_threshold;
+        if let Some(start) = wire.charge_start_threshold {
+            charging.start_threshold = start;
         }
-        if wire.charge_end_threshold.is_some() {
-            charging.end_threshold = wire.charge_end_threshold;
+        if let Some(end) = wire.charge_end_threshold {
+            charging.end_threshold = end;
         }
-        Ok(Self {
+        let mut keyboard = wire.keyboard;
+        if let Some(ref sel) = wire.selected_keyboard_profile {
+            if !sel.is_empty() {
+                keyboard.keyboard_profile_id = sel.clone();
+            }
+        }
+        let profile = Self {
             id: wire.id,
             name: wire.name,
             description: wire.description,
@@ -589,7 +663,7 @@ impl<'de> Deserialize<'de> for UccProfile {
             cpu: wire.cpu,
             webcam: wire.webcam,
             fan: wire.fan,
-            keyboard: wire.keyboard,
+            keyboard,
             lid: wire.lid,
             odm_profile_name: wire.odm_profile_name,
             odm_power_limits: wire.odm_power_limits,
@@ -598,7 +672,11 @@ impl<'de> Deserialize<'de> for UccProfile {
             selected_keyboard_profile: wire.selected_keyboard_profile,
             charging,
             extra: wire.extra,
-        })
+        };
+        profile
+            .validate_serde_invariants()
+            .map_err(serde::de::Error::custom)?;
+        Ok(profile)
     }
 }
 
@@ -607,6 +685,11 @@ impl Serialize for UccProfile {
     where
         S: serde::Serializer,
     {
+        let selected_keyboard_profile = if !self.keyboard.keyboard_profile_id.is_empty() {
+            Some(self.keyboard.keyboard_profile_id.as_str())
+        } else {
+            self.selected_keyboard_profile.as_deref()
+        };
         let wire = UccProfileWireRef {
             id: &self.id,
             name: &self.name,
@@ -621,7 +704,7 @@ impl Serialize for UccProfile {
             odm_power_limits: &self.odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
             nvidia_dynamic_boost_w: self.nvidia_dynamic_boost_w,
-            selected_keyboard_profile: self.selected_keyboard_profile.as_deref(),
+            selected_keyboard_profile,
             charging_profile: self.charging.charging_profile.as_deref(),
             charging_priority: self.charging.charging_priority.as_deref(),
             charge_type: self.charging.charge_type,
@@ -655,15 +738,18 @@ impl UccProfile {
         }
     }
 
-    /// Validates the profile against all domain invariants:
-    /// - Non-empty profile `id` and `name`
-    /// - Display brightness, refresh rate, and resolution when enabled
-    /// - CPU limits, frequency bounds, core selection, governor/EPP charset, TCC `max_temp_c`
-    /// - ODM power limits (TDP range and monotonicity)
-    /// - NVIDIA cTGP offset (`0..=1000`) and Dynamic Boost (`0..=25`)
-    /// - Fan speed, pump voltage, and curve/pump monotonicity
-    /// - Charging policy thresholds
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    /// Enforces hard structural and safety invariants during `UccProfile::deserialize` (`F-07`):
+    /// - Non-empty `id` and `name`
+    /// - NVIDIA cTGP offset (`-50..=100` SSOT) and Dynamic Boost (`0..=25`)
+    /// - No reserved key shadowing in `extra` / `keyboard.extra`
+    /// - Display bounds (`ProfileDisplay::validate`)
+    /// - CPU scalar bounds (`ProfileCpu::validate` without legacy TDP monotonicity)
+    /// - Per-point fan/pump safety bounds and forbidden `PumpVoltage::V12` rejection
+    ///
+    /// Legacy cross-entry monotonicity (TDP/fan curves) and charging threshold bounds remain
+    /// enforced by [`Self::validate`] so `ucc-config` can quarantine a single quirky v1.x
+    /// legacy profile without rejecting the entire `settings.json` file.
+    fn validate_serde_invariants(&self) -> Result<(), ValidationError> {
         if self.id.trim().is_empty() {
             return Err(ValidationError::Custom(
                 "profile id must not be empty".to_string(),
@@ -675,11 +761,7 @@ impl UccProfile {
             ));
         }
         if let Some(offset) = self.nvidia_ctgp_offset {
-            if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset) {
-                return Err(ValidationError::Custom(format!(
-                    "nvidiaCTGPOffset {offset} out of range (must be {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX})"
-                )));
-            }
+            validate_nvidia_ctgp_offset(offset)?;
         }
         if let Some(boost_w) = self.nvidia_dynamic_boost_w {
             if boost_w > NVIDIA_DYNAMIC_BOOST_MAX_W {
@@ -729,6 +811,40 @@ impl UccProfile {
             }
         }
         self.display.validate()?;
+        self.cpu.validate(&[])?;
+        if let Some(speed) = self.fan.manual_fan_speed {
+            if speed > 100 {
+                return Err(ValidationError::InvalidFanSpeed { speed });
+            }
+        }
+        if let Some(voltage) = self.fan.manual_pump_voltage {
+            PumpVoltage::from_discrete_code(voltage)?;
+        }
+        for pt in self
+            .fan
+            .table_cpu
+            .iter()
+            .chain(self.fan.table_gpu.iter())
+            .chain(self.fan.table_water_cooler_fan.iter())
+        {
+            pt.validate()?;
+        }
+        for pt in &self.fan.table_pump {
+            pt.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Validates the profile against all domain invariants:
+    /// - Non-empty profile `id` and `name`
+    /// - Display brightness, refresh rate, and resolution when enabled
+    /// - CPU limits, frequency bounds, core selection, governor/EPP charset, TCC `max_temp_c`
+    /// - ODM power limits (TDP range and monotonicity)
+    /// - NVIDIA cTGP offset (`-50..=100`) and Dynamic Boost (`0..=25`)
+    /// - Fan speed, pump voltage, and curve/pump monotonicity
+    /// - Charging policy thresholds (`20..=95` / `20..=100`, `start < end`)
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_serde_invariants()?;
         self.cpu.validate(&self.odm_power_limits)?;
         self.fan.validate()?;
         self.charging.validate()?;

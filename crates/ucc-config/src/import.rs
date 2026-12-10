@@ -75,124 +75,8 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
-#[cfg(unix)]
-fn open_proc_fd(fd: &std::os::unix::io::OwnedFd, write: bool) -> std::io::Result<File> {
-    use std::os::unix::io::AsRawFd;
-    let raw_fd = fd.as_raw_fd();
-    let mut opts = OpenOptions::new();
-    if write {
-        opts.write(true);
-    } else {
-        opts.read(true);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match opts.open(format!("/proc/self/fd/{raw_fd}")) {
-            Ok(f) => Ok(f),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                opts.open(format!("/dev/fd/{raw_fd}"))
-            }
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        opts.open(format!("/dev/fd/{raw_fd}"))
-    }
-}
-
-fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_name = path.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Path has no file name: {}", path.display()),
-            )
-        })?;
-        let parent_fd = nix::fcntl::open(
-            parent,
-            nix::fcntl::OFlag::O_RDONLY
-                | nix::fcntl::OFlag::O_DIRECTORY
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|e| match e {
-            nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Refusing to traverse symlink or non-directory parent {}",
-                    parent.display()
-                ),
-            ),
-            other => std::io::Error::from_raw_os_error(other as i32),
-        })?;
-        let fd = nix::fcntl::openat(
-            &parent_fd,
-            file_name,
-            nix::fcntl::OFlag::O_RDONLY
-                | nix::fcntl::OFlag::O_NONBLOCK
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_NOCTTY
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|e| match e {
-            nix::errno::Errno::ELOOP => std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read symlink {}", path.display()),
-            ),
-            other => std::io::Error::from_raw_os_error(other as i32),
-        })?;
-        let st =
-            nix::sys::stat::fstat(&fd).map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-        let ftype = nix::sys::stat::SFlag::from_bits_truncate(st.st_mode);
-        if ftype != nix::sys::stat::SFlag::S_IFREG {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read non-regular file {}", path.display()),
-            ));
-        }
-        open_proc_fd(&fd, false)
-    }
-    #[cfg(not(unix))]
-    {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let pmeta = fs::symlink_metadata(parent)?;
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to traverse symlink or non-directory parent {}",
-                        parent.display()
-                    ),
-                ));
-            }
-        }
-        let lmeta = fs::symlink_metadata(path)?;
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Refusing to read symlink or non-regular file {}",
-                    path.display()
-                ),
-            ));
-        }
-        let file = OpenOptions::new().read(true).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read non-regular file {}", path.display()),
-            ));
-        }
-        Ok(file)
-    }
+fn open_regular_nonblocking(path: &Path) -> Result<File, ConfigError> {
+    crate::persistence::open_nofollow_read(path)
 }
 
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
@@ -234,6 +118,7 @@ pub fn validate_tcc_fan_points(points: &[Value]) -> Result<Vec<TccFanPoint>, Con
         ));
     }
     let mut previous = -1_i64;
+    let mut prev_speed = 0_i64;
     let mut validated = Vec::with_capacity(points.len());
     for point in points {
         let obj = require_object(point, "Invalid TCC fan point")?;
@@ -249,12 +134,13 @@ pub fn validate_tcc_fan_points(points: &[Value]) -> Result<Vec<TccFanPoint>, Con
             speed_val,
             "Invalid TCC fan temperature/speed or point order",
         )?;
-        if !(previous < temp && temp <= 120) || !(0..=100).contains(&speed) {
+        if !(previous < temp && temp <= 120) || !(0..=100).contains(&speed) || speed < prev_speed {
             return Err(ConfigError::Validation(
                 "Invalid TCC fan temperature/speed or point order".to_string(),
             ));
         }
         previous = temp;
+        prev_speed = speed;
         validated.push(TccFanPoint { temp, speed });
     }
     Ok(validated)
@@ -268,13 +154,18 @@ pub fn validate_fan_points_slice(points: &[TccFanPoint]) -> Result<(), ConfigErr
         ));
     }
     let mut previous = -1_i64;
+    let mut prev_speed = 0_i64;
     for point in points {
-        if !(previous < point.temp && point.temp <= 120) || !(0..=100).contains(&point.speed) {
+        if !(previous < point.temp && point.temp <= 120)
+            || !(0..=100).contains(&point.speed)
+            || point.speed < prev_speed
+        {
             return Err(ConfigError::Validation(
                 "Invalid TCC fan temperature/speed or point order".to_string(),
             ));
         }
         previous = point.temp;
+        prev_speed = point.speed;
     }
     Ok(())
 }
@@ -498,13 +389,7 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 
 /// Reads named TCC fan presets from an ASAR package without executing any JavaScript.
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
-    let mut file = open_regular_nonblocking(archive).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            ConfigError::PermissionDenied(err.to_string())
-        } else {
-            ConfigError::Io(err)
-        }
-    })?;
+    let mut file = open_regular_nonblocking(archive)?;
     let mut prefix = [0_u8; 16];
     file.read_exact(&mut prefix)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
@@ -787,6 +672,7 @@ pub fn merge_tcc(
         let table_gpu_val = serde_json::to_value(&table_gpu)?;
 
         let mut new_fan = Map::new();
+        validate_merge_tcc_pump_safety(fan)?;
         for key in [
             "useControl",
             "sameSpeed",
@@ -833,30 +719,16 @@ pub fn merge_tcc(
         );
 
         if let Some(Value::Object(display)) = profile.get_mut("display") {
-            match display.get("refreshRate") {
-                None | Some(Value::Null) => {
-                    display.insert("refreshRate".to_string(), json!(-1));
-                }
-                Some(Value::Number(num)) if num.as_i64().is_none() => {
-                    let rate = num
-                        .as_f64()
-                        .filter(|r| r.is_finite() && (-1.0..=1000.0).contains(r))
-                        .ok_or_else(|| {
-                            ConfigError::Validation("Invalid display refreshRate".to_string())
-                        })?;
-                    display.insert(
-                        "refreshRate".to_string(),
-                        json!((rate + 0.5).floor() as i64),
-                    );
-                }
-                _ => {}
-            }
+            validate_and_normalize_display_refresh_rate(display)?;
         }
 
         if let Some(Value::Object(nvidia_obj)) = profile.remove("nvidiaPowerCTRLProfile") {
             if let Some(offset_val) = nvidia_obj.get("cTGPOffset").filter(|v| !v.is_null()) {
                 let ctgp = require_strict_int(offset_val, "Invalid TCC cTGP offset")?;
-                if !(0..=1000).contains(&ctgp) {
+                if !(i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MIN)
+                    ..=i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MAX))
+                    .contains(&ctgp)
+                {
                     return Err(ConfigError::Validation(
                         "Invalid TCC cTGP offset".to_string(),
                     ));
@@ -887,19 +759,109 @@ pub fn merge_tcc(
     }
 
     // Explicit exported UCC profiles and their cooler settings take precedence.
-    if let Some(Value::Object(explicit_profiles)) = settings_obj.get("profiles") {
-        for (k, v) in explicit_profiles {
-            merged_profiles.insert(k.clone(), v.clone());
+    match settings_obj.get("profiles") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(explicit_profiles)) => {
+            for (k, v) in explicit_profiles {
+                let mut prof_obj = require_object(v, "Invalid explicit profile")?.clone();
+                if let Some(fan_val) = prof_obj.get("fan").filter(|fv| !fv.is_null()) {
+                    let fan_obj = require_object(fan_val, "Invalid explicit profile fan settings")?;
+                    validate_merge_tcc_pump_safety(fan_obj)?;
+                }
+                if let Some(display_val) = prof_obj.get_mut("display").filter(|dv| !dv.is_null()) {
+                    let display_obj = display_val.as_object_mut().ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Invalid explicit profile display settings".to_string(),
+                        )
+                    })?;
+                    validate_and_normalize_display_refresh_rate(display_obj)?;
+                }
+                merged_profiles.insert(k.clone(), Value::Object(prof_obj));
+            }
+        }
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid settings.profiles: expected JSON object".to_string(),
+            ));
         }
     }
-    if let Some(Value::Object(explicit_fans)) = settings_obj.get("customFanProfiles") {
-        for (k, v) in explicit_fans {
-            custom_fans.insert(k.clone(), v.clone());
+    match settings_obj.get("customFanProfiles") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(explicit_fans)) => {
+            for (k, v) in explicit_fans {
+                if k.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "customFanProfiles object key cannot be empty".to_string(),
+                    ));
+                }
+                let entry_obj = require_object(v, "Invalid customFanProfiles entry")?;
+                if let Some(id_val) = entry_obj.get("id").filter(|id| !id.is_null()) {
+                    let id = id_val.as_str().ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Invalid customFanProfiles entry id: expected string".to_string(),
+                        )
+                    })?;
+                    if !id.is_empty() && id != k {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles entry id '{id}' does not match object key '{k}'"
+                        )));
+                    }
+                }
+                validate_merge_tcc_custom_fan_entry(v)?;
+                custom_fans.insert(k.clone(), v.clone());
+            }
+        }
+        Some(Value::Array(explicit_fans)) => {
+            for v in explicit_fans {
+                let entry_obj = require_object(v, "Invalid customFanProfiles array entry")?;
+                let id = entry_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Missing id in customFanProfiles array entry".to_string(),
+                        )
+                    })?;
+                validate_merge_tcc_custom_fan_entry(v)?;
+                let mut cloned_obj = entry_obj.clone();
+                cloned_obj.insert("id".to_string(), Value::String(id.to_string()));
+                custom_fans.insert(id.to_string(), Value::Object(cloned_obj));
+            }
+        }
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid settings.customFanProfiles: expected JSON object or array".to_string(),
+            ));
         }
     }
 
     result_map.insert("profiles".to_string(), Value::Object(merged_profiles));
     result_map.insert("customFanProfiles".to_string(), Value::Object(custom_fans));
+
+    let global_start = parse_merge_tcc_threshold(
+        &result_map,
+        "chargeStartThreshold",
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+        "global",
+    )?;
+    let global_end = parse_merge_tcc_threshold(
+        &result_map,
+        "chargeEndThreshold",
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+        "global",
+    )?;
+    validate_merge_tcc_charging_pair(global_start, global_end, "global")?;
+
+    if let Some(Value::Object(profiles_map)) = result_map.get("profiles") {
+        for (key, prof_val) in profiles_map {
+            let prof_obj = require_object(prof_val, "Invalid merged profile object")?;
+            validate_merge_tcc_profile_bounds(key, prof_obj)?;
+        }
+    }
 
     let report = json!({
         "profiles": Value::Object(report_profiles),
@@ -907,6 +869,303 @@ pub fn merge_tcc(
     });
 
     Ok((Value::Object(result_map), report))
+}
+
+fn parse_merge_tcc_threshold(
+    map: &Map<String, Value>,
+    key: &str,
+    min: i64,
+    max: i64,
+    context: &str,
+) -> Result<Option<i64>, ConfigError> {
+    let Some(val) = map.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let n = require_strict_int(val, &format!("Invalid {context} {key}"))?;
+    if n == -1 {
+        return Ok(None);
+    }
+    if !(min..=max).contains(&n) {
+        return Err(ConfigError::Validation(format!(
+            "Invalid {context} {key}: {n} not in {min}..={max}"
+        )));
+    }
+    Ok(Some(n))
+}
+
+fn validate_merge_tcc_charging_pair(
+    start: Option<i64>,
+    end: Option<i64>,
+    context: &str,
+) -> Result<(), ConfigError> {
+    if let (Some(s), Some(e)) = (start, end) {
+        if s >= e {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {context} charge thresholds: start ({s}) >= end ({e})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_tcc_profile_bounds(
+    profile_key: &str,
+    profile: &Map<String, Value>,
+) -> Result<(), ConfigError> {
+    let ctx = format!("profile '{profile_key}'");
+    let flat_start = parse_merge_tcc_threshold(
+        profile,
+        "chargeStartThreshold",
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+        &ctx,
+    )?;
+    let flat_end = parse_merge_tcc_threshold(
+        profile,
+        "chargeEndThreshold",
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+        &ctx,
+    )?;
+    validate_merge_tcc_charging_pair(flat_start, flat_end, &ctx)?;
+
+    if let Some(charging_val) = profile.get("charging").filter(|v| !v.is_null()) {
+        let charging_obj =
+            require_object(charging_val, &format!("Invalid {ctx} charging section"))?;
+        let nested_start = parse_merge_tcc_threshold(
+            charging_obj,
+            "startThreshold",
+            i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+            i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+            &ctx,
+        )?;
+        let nested_end = parse_merge_tcc_threshold(
+            charging_obj,
+            "endThreshold",
+            i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+            i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+            &ctx,
+        )?;
+        validate_merge_tcc_charging_pair(nested_start, nested_end, &ctx)?;
+        let eff_start = flat_start.or(nested_start);
+        let eff_end = flat_end.or(nested_end);
+        validate_merge_tcc_charging_pair(eff_start, eff_end, &ctx)?;
+    }
+
+    if let Some(val) = profile.get("nvidiaCTGPOffset").filter(|v| !v.is_null()) {
+        let ctgp = require_strict_int(val, &format!("Invalid {ctx} nvidiaCTGPOffset"))?;
+        if !(i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MIN)
+            ..=i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MAX))
+            .contains(&ctgp)
+        {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {ctx} nvidiaCTGPOffset: {ctgp} not in {}..={}",
+                ucc_core::NVIDIA_CTGP_OFFSET_MIN,
+                ucc_core::NVIDIA_CTGP_OFFSET_MAX
+            )));
+        }
+    }
+    if let Some(val) = profile.get("nvidiaDynamicBoostW").filter(|v| !v.is_null()) {
+        let boost = require_strict_int(val, &format!("Invalid {ctx} nvidiaDynamicBoostW"))?;
+        if !(0..=25).contains(&boost) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid {ctx} nvidiaDynamicBoostW: {boost} not in 0..=25"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_normalize_display_refresh_rate(
+    display: &mut Map<String, Value>,
+) -> Result<(), ConfigError> {
+    match display.get("refreshRate") {
+        None | Some(Value::Null) => {
+            display.insert("refreshRate".to_string(), json!(-1));
+        }
+        Some(Value::Number(num)) => {
+            if let Some(i) = num.as_i64() {
+                if i != -1 && !(1..=1000).contains(&i) {
+                    return Err(ConfigError::Validation(
+                        "Invalid display refreshRate".to_string(),
+                    ));
+                }
+            } else {
+                let rate = num
+                    .as_f64()
+                    .filter(|r| r.is_finite() && (*r == -1.0 || (1.0..=1000.0).contains(r)))
+                    .ok_or_else(|| {
+                        ConfigError::Validation("Invalid display refreshRate".to_string())
+                    })?;
+                let rounded = if rate == -1.0 {
+                    -1_i64
+                } else {
+                    (rate + 0.5).floor() as i64
+                };
+                display.insert("refreshRate".to_string(), json!(rounded));
+            }
+        }
+        _ => {
+            return Err(ConfigError::Validation(
+                "Invalid display refreshRate".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError> {
+    let entry_obj = require_object(entry, "Invalid customFanProfiles entry")?;
+    let raw = entry_obj.get("json").ok_or_else(|| {
+        ConfigError::Validation("Missing customFanProfiles.json field".to_string())
+    })?;
+    let owned_parsed;
+    let fan_obj = match raw {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            owned_parsed = serde_json::from_str::<Value>(s).map_err(|e| {
+                ConfigError::Validation(format!("Invalid customFanProfiles.json string: {e}"))
+            })?;
+            require_object(&owned_parsed, "Invalid customFanProfiles.json object")?
+        }
+        _ => {
+            return Err(ConfigError::Validation(
+                "Invalid customFanProfiles.json value".to_string(),
+            ));
+        }
+    };
+    validate_merge_tcc_pump_safety(fan_obj)
+}
+
+fn parse_curve_coord(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+            .map(|f| f.round() as i64)
+    })
+}
+
+fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
+    if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
+        let code = require_strict_int(v, "Invalid manualPumpVoltage")?;
+        if !matches!(code, -1 | 0 | 2 | 3 | 4) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid or forbidden manualPumpVoltage={code} (V12=1 is forbidden)"
+            )));
+        }
+    }
+    if let Some(v) = fan.get("manualFanSpeed").filter(|v| !v.is_null()) {
+        let speed = require_strict_int(v, "Invalid manualFanSpeed")?;
+        if speed != -1 && !(0..=100).contains(&speed) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid manualFanSpeed={speed} (expected -1 or 0..=100)"
+            )));
+        }
+    }
+    for key in ["tablePump", "pump"] {
+        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
+            for point in arr {
+                let obj = require_object(point, "Invalid tablePump point")?;
+                let temp = parse_curve_coord(
+                    obj.get("temp")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
+                )
+                .ok_or_else(|| ConfigError::Validation("Invalid tablePump temp".to_string()))?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} temp={temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(pt) = prev_temp {
+                    if temp <= pt {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+                let speed = require_strict_int(
+                    obj.get("speed")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
+                    "Invalid tablePump speed",
+                )?;
+                if !(0..=3).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid or forbidden {key} speed={speed} (expected 0..=3; V12 is forbidden)"
+                    )));
+                }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
+            }
+        }
+    }
+    for key in [
+        "tableCPU",
+        "cpu",
+        "tableGPU",
+        "gpu",
+        "tableWaterCoolerFan",
+        "waterCoolerFan",
+    ] {
+        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
+            for point in arr {
+                let obj = require_object(point, "Invalid fan curve point")?;
+                let temp = parse_curve_coord(
+                    obj.get("temp")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
+                )
+                .ok_or_else(|| ConfigError::Validation("Invalid fan curve temp".to_string()))?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} temp={temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(pt) = prev_temp {
+                    if temp <= pt {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+                let speed = require_strict_int(
+                    obj.get("speed")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
+                    "Invalid fan curve speed",
+                )?;
+                if !(0..=100).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} speed={speed} out of range 0..=100"
+                    )));
+                }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cpu_policy(name: &str) -> Result<(&'static str, &'static str), ConfigError> {
@@ -972,11 +1231,15 @@ pub fn convert_offline_import(
         ));
     }
 
-    let old_states = settings_obj
-        .get("keyboardBacklightStates")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let old_states = match settings_obj.get("keyboardBacklightStates") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid keyboardBacklightStates: expected array".to_string(),
+            ));
+        }
+    };
 
     let effective_brightness = match brightness {
         Some(b) => b,
@@ -1032,8 +1295,10 @@ pub fn convert_offline_import(
         } else {
             None
         };
-    let full_by_physical_index =
-        !old_states.is_empty() && leds.iter().all(|&led| (led as usize) < old_states.len());
+    let full_by_physical_index = !old_states.is_empty()
+        && leds
+            .iter()
+            .all(|&led| usize::try_from(led).is_ok_and(|idx| idx < old_states.len()));
     if !old_states.is_empty()
         && states_by_led.is_none()
         && old_states.len() != zones as usize
@@ -1061,8 +1326,9 @@ pub fn convert_offline_import(
                     .cloned()
                     .unwrap_or_else(blank_zone)
             } else {
-                old_states
-                    .get(led as usize)
+                usize::try_from(led)
+                    .ok()
+                    .and_then(|idx| old_states.get(idx))
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_else(blank_zone)
@@ -1124,10 +1390,15 @@ pub fn convert_offline_import(
     );
     result_map.insert("keyboardBacklightStates".to_string(), states_value.clone());
 
-    let mut custom_kbd = result_map
-        .remove("customKeyboardProfiles")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut custom_kbd = match result_map.remove("customKeyboardProfiles") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid customKeyboardProfiles: expected JSON object".to_string(),
+            ));
+        }
+    };
     custom_kbd.insert(
         keyboard_id.to_string(),
         json!({
@@ -1144,14 +1415,24 @@ pub fn convert_offline_import(
         Value::Object(custom_kbd),
     );
 
-    let mut profiles = result_map
-        .remove("profiles")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    let mut mappings = result_map
-        .remove("stateMap")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut profiles = match result_map.remove("profiles") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid profiles: expected JSON object".to_string(),
+            ));
+        }
+    };
+    let mut mappings = match result_map.remove("stateMap") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid stateMap: expected JSON object".to_string(),
+            ));
+        }
+    };
 
     let config_obj = require_object(&data.config, "Missing config in Data/")?;
     let config_settings = require_object(
@@ -1280,7 +1561,11 @@ pub fn convert_offline_import(
         }),
     );
 
-    let mut lightbar_obj = data.lightbar.as_object().cloned().unwrap_or_default();
+    let mut lightbar_obj = if data.lightbar.is_null() {
+        Map::new()
+    } else {
+        require_object(&data.lightbar, "Invalid lightbar settings")?.clone()
+    };
     lightbar_obj.insert("managed".to_string(), Value::Bool(true));
     result_map.insert("lightbar".to_string(), Value::Object(lightbar_obj));
 
@@ -1301,7 +1586,7 @@ pub fn convert_offline_import(
 
     let settings_val = Value::Object(result_map);
     let parsed =
-        serde_json::from_value::<crate::UccSettings>(settings_val.clone()).map_err(|err| {
+        <crate::UccSettings as serde::Deserialize>::deserialize(&settings_val).map_err(|err| {
             ConfigError::Validation(format!(
                 "Converted settings failed schema validation: {err}"
             ))
@@ -1407,10 +1692,13 @@ pub fn convert_mechrevo_tcc(
             u8::MAX
         )));
     }
-    serde_json::from_value::<Vec<ucc_core::KeyboardBacklightState>>(Value::Array(states.clone()))
-        .map_err(|err| {
-        ConfigError::Validation(format!("Invalid keyboardBacklightStates entries: {err}"))
-    })?;
+    for state in states {
+        <ucc_core::KeyboardBacklightState as serde::Deserialize>::deserialize(state).map_err(
+            |err| {
+                ConfigError::Validation(format!("Invalid keyboardBacklightStates entries: {err}"))
+            },
+        )?;
+    }
 
     result_map.insert(
         "customKeyboardProfiles".to_string(),
@@ -1574,9 +1862,7 @@ pub fn convert_mechrevo_tcc(
         p.insert("name".to_string(), json!(format!("{old_name} (imported)")));
 
         if let Some(Value::Object(display)) = p.get_mut("display") {
-            if display.get("refreshRate").is_none_or(Value::is_null) {
-                display.insert("refreshRate".to_string(), json!(-1));
-            }
+            validate_and_normalize_display_refresh_rate(display)?;
         }
 
         if let Some(Value::Object(cpu)) = p.get_mut("cpu") {
@@ -1639,6 +1925,11 @@ pub fn convert_mechrevo_tcc(
                     "Invalid fan speed bounds: min={min_f}, max={max_f}"
                 )));
             }
+            if !(-100..=100).contains(&off_f) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid offsetFanspeed: {off_f} (expected -100..=100)"
+                )));
+            }
 
             (min_f, max_f, off_f)
         };
@@ -1667,6 +1958,7 @@ pub fn convert_mechrevo_tcc(
             }
             let mut baked = Vec::with_capacity(entries.len());
             let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
             for entry in entries {
                 let entry_obj = require_object(entry, "Invalid fan curve entry")?;
                 let temp = require_strict_int(
@@ -1694,6 +1986,19 @@ pub fn convert_mechrevo_tcc(
                         .ok_or_else(|| ConfigError::Validation("Missing speed".to_string()))?,
                     "Invalid speed",
                 )?;
+                if !(0..=100).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid speed: {speed} (expected 0..=100)"
+                    )));
+                }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "Fan curve {key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
                 let clamped = speed
                     .saturating_add(off_fan)
                     .min(max_fan)
@@ -1892,9 +2197,9 @@ pub fn write_offline_import_bundle(
                 ConfigError::Io(err)
             }
         })?;
-        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        if crate::persistence::is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to write import bundle inside symlink or non-directory parent {}",
+                "Refusing to write import bundle inside symlink/reparse-point or non-directory parent {}",
                 parent.display()
             )));
         }
@@ -1902,13 +2207,19 @@ pub fn write_offline_import_bundle(
 
     #[cfg(unix)]
     {
-        if nix::sys::stat::fstatat(
+        if let Ok(st) = nix::sys::stat::fstatat(
             &parent_dir,
             target_name,
             nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-        )
-        .is_ok()
-        {
+        ) {
+            if (st.st_mode & nix::sys::stat::SFlag::S_IFMT.bits())
+                == nix::sys::stat::SFlag::S_IFLNK.bits()
+            {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write import bundle over symlink target {}",
+                    output_dir.display()
+                )));
+            }
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("Output directory already exists: {}", output_dir.display()),
@@ -1916,7 +2227,13 @@ pub fn write_offline_import_bundle(
         }
     }
     #[cfg(not(unix))]
-    if fs::symlink_metadata(output_dir).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(output_dir) {
+        if crate::persistence::is_reparse_point_or_symlink(&meta) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to write import bundle over symlink/reparse-point target {}",
+                output_dir.display()
+            )));
+        }
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("Output directory already exists: {}", output_dir.display()),
@@ -1991,10 +2308,16 @@ pub fn write_offline_import_bundle(
                 .map_err(|e| {
                     map_errno_perm(e, &format!("Permission denied creating staged file {name}"))
                 })?;
-                let mut file = open_proc_fd(&fd, true)?;
+                let mut file = File::from(fd);
                 file.write_all(serialized.as_bytes())?;
                 file.flush()?;
-                nix::unistd::fsync(&fd).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+                loop {
+                    match nix::unistd::fsync(&file) {
+                        Ok(()) => break,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(e) => return Err(ConfigError::Io(std::io::Error::from(e))),
+                    }
+                }
             }
             #[cfg(not(unix))]
             {
@@ -2028,7 +2351,7 @@ pub fn write_offline_import_bundle(
                 nix::sys::stat::Mode::empty(),
             )
             .map_err(|e| map_errno_perm(e, "Permission denied validating staged settings"))?;
-            let settings_file = open_proc_fd(&settings_fd, false)?;
+            let settings_file = File::from(settings_fd);
             let mut buf = Vec::new();
             settings_file
                 .take((limit as u64) + 1)
@@ -2057,8 +2380,29 @@ pub fn write_offline_import_bundle(
         }
 
         #[cfg(unix)]
-        nix::unistd::fsync(&staging_dir_fd)
-            .map_err(|e| map_errno_perm(e, "Permission denied syncing staging directory"))?;
+        loop {
+            match nix::unistd::fsync(&staging_dir_fd) {
+                Ok(()) => break,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(
+                    nix::errno::Errno::EINVAL
+                    | nix::errno::Errno::EOPNOTSUPP
+                    | nix::errno::Errno::ENOSYS,
+                ) => {
+                    tracing::debug!(
+                        path = %staging_dir.display(),
+                        "Staging directory fsync unsupported on underlying filesystem"
+                    );
+                    break;
+                }
+                Err(e) => {
+                    return Err(map_errno_perm(
+                        e,
+                        "Permission denied syncing staging directory",
+                    ));
+                }
+            }
+        }
 
         #[cfg(not(unix))]
         if fs::symlink_metadata(output_dir).is_ok() {
@@ -2190,12 +2534,38 @@ pub fn write_offline_import_bundle(
     }
 
     #[cfg(unix)]
-    if let Err(err) = parent_dir.sync_all() {
-        tracing::warn!(
-            path = %parent.display(),
-            error = %err,
-            "Failed to sync parent directory after writing offline import bundle"
-        );
+    loop {
+        match parent_dir.sync_all() {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.raw_os_error().map(nix::errno::Errno::from_raw),
+                    Some(
+                        nix::errno::Errno::EINVAL
+                            | nix::errno::Errno::EOPNOTSUPP
+                            | nix::errno::Errno::ENOSYS
+                    )
+                ) =>
+            {
+                tracing::debug!(
+                    path = %parent.display(),
+                    "Parent directory fsync unsupported on underlying filesystem"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %err,
+                    "Failed to sync parent directory after writing offline import bundle"
+                );
+                return Err(ConfigError::DurabilityUncertain {
+                    path: parent.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
     }
     Ok(())
 }

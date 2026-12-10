@@ -190,145 +190,344 @@ pub fn verify_bug_case(id: BugId, inject_bug: bool) -> Result<(), String> {
     }
 }
 
-/// BUG-01: `0x07A6` mask `0x38` instead of `0x30` clobbers `BIT(3)` (touchpad LED).
+/// BUG-01: `0x07A6` mask `0x38` instead of `0x30` clobbers `BIT(3)` (touchpad LED) —
+/// backed by real production `ucc_hardware::UwccBackend::set_charging_profile` + `MockUwccTransport`.
 fn check_bug_01_07a6_mask(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, UwccBackend, UwccTransport,
+    };
+
     let initial = 0x89u8; // BIT(7)=1, BIT(3)=1 (touchpad LED), BIT(0)=1
     let written = if inject_bug {
         // Buggy v1.0 mask 0x38 clears BIT(3)!
         (initial & !0x38) | ChargeMode07A6::Balanced.bits()
     } else {
-        rmw_charge_mode_07a6(initial, ChargeMode07A6::Balanced)
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::BATTERY_CHARGE_MODE, initial);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_charging_profile("balanced")
+            .map_err(|e| format!("production UwccBackend::set_charging_profile failed: {e}"))?;
+        let hw_val = transport
+            .ec_read(uwcc_ec_reg::BATTERY_CHARGE_MODE)
+            .map_err(|e| format!("MockUwccTransport::ec_read(0x07A6) failed: {e}"))?;
+        let rmw_val = rmw_charge_mode_07a6(initial, ChargeMode07A6::Balanced);
+        if hw_val != rmw_val {
+            return Err(format!(
+                "production 0x07A6 write 0x{hw_val:02X} diverged from expected 0x{rmw_val:02X}"
+            ));
+        }
+        hw_val
     };
     validate_charge_mode_07a6_transition(initial, written)
         .map(|_| ())
         .map_err(|e| format!("BUG-01 caught: {e:?} (touchpad BIT(3) leaked)"))
 }
 
-/// BUG-02: `0x07B9` accepting invalid charge limits `1..=19`.
+/// BUG-02: `0x07B9` accepting invalid charge limits `1..=19` — backed by real production
+/// `ucc_hardware::WindowsWmiEcBackend::set_charge_thresholds`, `ucc_contracts::ActionPayload::validate_pre_auth`,
+/// and `ec_regs::validate_charge_end_07b9`.
 fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
-    let candidate = 15u8; // Invalid (< 20 and != 0)
-    let accepted = if inject_bug {
-        // Buggy validator allowed 0..=100 without checking >= 20.
-        candidate <= 100
+    use std::sync::Arc;
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
+
+    let (start_cand, candidate) = if inject_bug {
+        // Keep start_cand in the valid 20..=95 range so production validators
+        // reject on end_percent = 15 (< 20), not short-circuiting on start_percent.
+        (20u8, 15u8)
     } else {
-        validate_charge_end_07b9(candidate).is_ok()
+        (20u8, 80u8)
     };
-    if accepted {
-        return Err(format!(
-            "BUG-02 caught: invalid 0x07B9 charge limit {candidate}% was accepted"
-        ));
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    let backend = WindowsWmiEcBackend::new(transport, WmiPlatformLimits::default());
+    let hw_res = backend.set_charge_thresholds(start_cand, candidate);
+    let contract_res = ActionPayload::Core(CoreCommand::SetChargeThresholds {
+        start_percent: start_cand,
+        end_percent: candidate,
+    })
+    .validate_pre_auth();
+    let reg_res = validate_charge_end_07b9(candidate);
+
+    if inject_bug {
+        if hw_res.is_err() && contract_res.is_err() && reg_res.is_err() {
+            return Err(format!(
+                "BUG-02 caught by production hardware + contract + EC validators for {candidate}%"
+            ));
+        }
+        return Ok(());
     }
+    hw_res
+        .map_err(|e| format!("WindowsWmiEcBackend rejected valid threshold {candidate}%: {e}"))?;
+    contract_res
+        .map_err(|e| format!("ActionPayload rejected valid threshold {candidate}%: {e:?}"))?;
+    reg_res.map_err(|e| format!("EC validator rejected valid threshold {candidate}%: {e:?}"))?;
     Ok(())
 }
 
-/// BUG-03: `0x0743` cTGP-only writing `0x05` (`BIT(2)|BIT(0)`) instead of `0x04` (`BIT(2)`).
+/// BUG-03: `0x0743` cTGP-only writing `0x05` (`BIT(2)|BIT(0)`) instead of `0x04` (`BIT(2)`) —
+/// backed by real production `ucc_hardware::WindowsWmiEcBackend::set_ctgp_offset_watts`.
 fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_hardware::{
+        ec_reg, MockWmiEcTransport, WindowsWmiEcBackend, WmiEcTransport, WmiPlatformLimits,
+    };
+
     let initial = 0x00u8;
     let written = if inject_bug {
         0x05u8 // Buggy: sets BIT(0) DB apply trigger alongside BIT(2)
     } else {
-        rmw_ctgp_only_0743(initial, true)
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, initial);
+        let transport_dyn: Arc<dyn WmiEcTransport> = transport.clone();
+        let backend = WindowsWmiEcBackend::new(transport_dyn, WmiPlatformLimits::default());
+        backend
+            .set_ctgp_offset_watts(15)
+            .map_err(|e| format!("production set_ctgp_offset_watts failed: {e}"))?;
+        let reg_val = transport.get_reg(ec_reg::CTGP_DB_CTRL).unwrap_or(0);
+        let rmw_val = rmw_ctgp_only_0743(initial, true);
+        if reg_val != rmw_val {
+            return Err(format!(
+                "production 0x0743 write 0x{reg_val:02X} diverged from expected 0x{rmw_val:02X}"
+            ));
+        }
+        // Also verify cTGP-only preserves active Dynamic Boost (0x03 -> 0x07)
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, 0x03);
+        backend
+            .set_ctgp_offset_watts(15)
+            .map_err(|e| format!("production set_ctgp_offset_watts (DB active) failed: {e}"))?;
+        let active_val = transport.get_reg(ec_reg::CTGP_DB_CTRL).unwrap_or(0);
+        let expected_active = rmw_ctgp_only_0743(0x03, true);
+        validate_ctgp_only_0743(0x03, active_val)
+            .map_err(|e| format!("BUG-03 active-DB check failed: {e:?}"))?;
+        if active_val != expected_active {
+            return Err(format!(
+                "production 0x0743 active-DB write 0x{active_val:02X} != expected 0x{expected_active:02X}"
+            ));
+        }
+        reg_val
     };
     validate_ctgp_only_0743(initial, written)
         .map(|_| ())
         .map_err(|e| format!("BUG-03 caught: cTGP-only wrote 0x{written:02X}: {e:?}"))
 }
 
-/// BUG-04: `UWCC_PWBT_MAX_WATTS` 300 W without `1/8 W` scale check (`> 2400`).
+/// BUG-04: `UWCC_PWBT_MAX_WATTS` 300 W without `1/8 W` scale check (`> 2400`) —
+/// backed by real production `ucc_hardware::UwccBackend::set_ctgp` (`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`)
+/// + `ec_regs::validate_pwbt_eighth_watts`.
 fn check_bug_04_pwbt_eighth_watts(inject_bug: bool) -> Result<(), String> {
-    let raw_eighth_watts = 2500u16; // 312.5 W > 2400 (300 W * 8)
-    let accepted = if inject_bug {
-        // Buggy code forgot 1/8 W upper bound (2400) or compared against u16::MAX / 3000.
-        raw_eighth_watts <= 3000
-    } else {
-        validate_pwbt_eighth_watts(raw_eighth_watts).is_ok()
+    use std::sync::Arc;
+    use ucc_hardware::{
+        MockUwccTransport, UwccBackend, UwccTransport, UwccTransportWrite,
+        UWCC_GPU_POWER_OP_BASE_TGP,
     };
-    if accepted {
+
+    let transport = Arc::new(MockUwccTransport::new());
+    let backend = UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+    let (min_w, max_w) = backend.read_ctgp_limits();
+
+    if inject_bug {
+        // Out-of-bounds wattage (> 300 W / > 2400 eighth-watts) must be rejected by production
+        // UwccBackend, UwccTransport::set_gpu_power (1/8 W ceiling 2400), AND ec_regs validator.
+        let prod_rejected = backend.set_ctgp(301).is_err();
+        let transport_rejected = transport
+            .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, 2500)
+            .is_err();
+        let reg_res = validate_pwbt_eighth_watts(2500u16);
+        if let Err(err) = reg_res {
+            if prod_rejected && transport_rejected {
+                return Err(format!(
+                    "BUG-04 caught by UwccBackend::set_ctgp(301), UwccTransport::set_gpu_power(2500), and PWBT validator: {err:?}"
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    backend
+        .set_ctgp(max_w)
+        .map_err(|e| format!("production UwccBackend::set_ctgp({max_w}) failed: {e}"))?;
+    let writes = transport.journal();
+    let pwbt_eighth = writes
+        .iter()
+        .rev()
+        .find_map(|w| match w {
+            UwccTransportWrite::GpuPower { op, value } if *op == UWCC_GPU_POWER_OP_BASE_TGP => {
+                u16::try_from(*value).ok()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "production UwccBackend::set_ctgp did not emit PWBT ioctl".to_string())?;
+    let expected_eighth = u16::try_from((max_w - min_w) * 8)
+        .map_err(|_| "expected 1/8 W offset overflowed u16".to_string())?;
+    if pwbt_eighth != expected_eighth {
         return Err(format!(
-            "BUG-04 caught: PWBT value {raw_eighth_watts} (> 2400 eighth-watts) accepted"
+            "BUG-04 caught: UwccBackend emitted PWBT {pwbt_eighth} != expected 1/8 W value {expected_eighth}"
         ));
     }
-    Ok(())
+    validate_pwbt_eighth_watts(pwbt_eighth)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-04 caught: PWBT value {pwbt_eighth}: {e:?}"))?;
+    // Verify production transport accepts the exact 300 W (2400 eighth-watts) boundary.
+    transport
+        .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, 2400)
+        .map_err(|e| {
+            format!("production UwccTransport rejected valid 2400 (300 W) boundary: {e}")
+        })?;
+    validate_pwbt_eighth_watts(2400u16)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-04 boundary 2400 (300 W) failed: {e:?}"))
 }
 
-/// BUG-05: `0x07C5 BIT(4)` disabling EC hardware thermal protection.
+/// BUG-05: `0x07C5 BIT(4)` disabling EC hardware thermal protection —
+/// backed by real production `ucc_hardware::RamFanController` and `UwccBackend::set_lid_logo_ec`
+/// (verifying production `0x07C5` RMW never sets `BIT(4)`) + `ec_regs::validate_oem_byte5_07c5`.
 fn check_bug_05_07c5_thermal_disable(inject_bug: bool) -> Result<(), String> {
-    let proposed = 0x08u8 | mask::THERMAL_DISABLE_07C5_BIT4; // Attempts to set BIT(4)
-    let accepted = if inject_bug {
-        // Buggy write path did not guard BIT(4).
-        true
-    } else {
-        validate_oem_byte5_07c5(proposed).is_ok()
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, RamFanController, RamFanCurve,
+        RamFanPoint, UwccBackend, UwccTransport,
     };
-    if accepted {
-        return Err(format!(
-            "BUG-05 caught: 0x07C5 write 0x{proposed:02X} cleared hardware thermal protection (BIT(4))"
-        ));
-    }
-    Ok(())
+
+    let proposed = if inject_bug {
+        0x08u8 | mask::THERMAL_DISABLE_07C5_BIT4
+    } else {
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::OEM_BYTE5, 0x08);
+        transport.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x01);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_lid_logo_ec(true, 100, 150, 200, 128)
+            .map_err(|e| format!("production set_lid_logo_ec failed: {e}"))?;
+        let ramfan = RamFanController::new(Arc::clone(&transport) as Arc<dyn UwccTransport>);
+        let pts = [
+            RamFanPoint::new(40, 20),
+            RamFanPoint::new(50, 30),
+            RamFanPoint::new(60, 40),
+            RamFanPoint::new(70, 55),
+            RamFanPoint::new(80, 70),
+            RamFanPoint::new(85, 80),
+            RamFanPoint::new(90, 90),
+            RamFanPoint::new(95, 100),
+        ];
+        let curve = RamFanCurve::from_points(&pts, &pts)
+            .map_err(|e| format!("RamFanCurve::from_points failed: {e}"))?;
+        ramfan
+            .apply_curve(&curve)
+            .map_err(|e| format!("production RamFanController::apply_curve failed: {e}"))?;
+        transport
+            .ec_read(uwcc_ec_reg::OEM_BYTE5)
+            .map_err(|e| format!("MockUwccTransport::ec_read(0x07C5) failed: {e}"))?
+    };
+    validate_oem_byte5_07c5(proposed)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-05 caught: 0x07C5 write 0x{proposed:02X}: {e:?}"))
 }
 
-/// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by `domain_guards::validate_ramfan_curve`.
+/// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by real production
+/// `ucc_hardware::RamFanCurve::from_points` + `domain_guards::validate_ramfan_curve`.
 fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::validate_ramfan_curve;
+    use ucc_hardware::{RamFanCurve, RamFanPoint};
 
-    let curve: [(u8, u8); 8] = [
-        (40, 0),
-        (50, 0),
-        (60, 0),
-        (70, 0),
-        (80, 0),
-        (85, 0),
-        (90, 0),
-        (95, 0),
-    ];
-    let accepted = if inject_bug {
-        // Buggy validator only checked duty <= 100, permitting all-zero fan curve!
-        curve.iter().all(|&(_, duty)| duty <= 100)
+    let curve: [(u8, u8); 8] = if inject_bug {
+        [
+            (40, 0),
+            (50, 0),
+            (60, 0),
+            (70, 0),
+            (80, 0),
+            (85, 0),
+            (90, 0),
+            (95, 0),
+        ]
     } else {
-        validate_ramfan_curve(&curve).is_ok()
+        [
+            (40, 20),
+            (50, 30),
+            (60, 40),
+            (70, 50),
+            (80, 65),
+            (85, 75),
+            (90, 85),
+            (95, 100),
+        ]
     };
-    if accepted {
-        return Err("BUG-06 caught: all-zero RamFan curve (0% duty at 95 C) accepted".to_string());
+    let prod_pts: Vec<RamFanPoint> = curve.iter().map(|&(t, d)| RamFanPoint::new(t, d)).collect();
+    let prod_res = RamFanCurve::from_points(&prod_pts, &prod_pts);
+    let guard_res = validate_ramfan_curve(&curve);
+
+    if inject_bug {
+        if prod_res.is_err() && guard_res.is_err() {
+            return Err(
+                "BUG-06 caught by production ucc_hardware::RamFanCurve::from_points and guard"
+                    .to_string(),
+            );
+        }
+        return Ok(());
     }
+    prod_res.map_err(|e| format!("production RamFanCurve rejected valid curve: {e}"))?;
+    guard_res.map_err(|e| format!("guard rejected valid curve: {e}"))?;
     Ok(())
 }
 
-/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real `ucc_core::fan::{PumpVoltage, PumpPoint}`.
+/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real production
+/// `ucc_core::fan::{PumpVoltage, PumpPoint}` + `ucc_contracts::validate_pump_voltage_code`.
 fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
+    use ucc_contracts::validate_pump_voltage_code;
     use ucc_core::fan::{PumpPoint, PumpVoltage};
 
-    // Exercise real production validators in ucc-core on the clean path;
-    // route both branches through the shared detector assertions.
-    let discrete_accepted = if inject_bug {
-        true
-    } else {
-        PumpVoltage::from_discrete_code(1).is_ok()
-    };
-    let point_accepted = if inject_bug {
-        true
-    } else {
-        PumpPoint::new(60, 4).validate().is_ok()
-    };
+    let code = if inject_bug { 1i32 } else { 0i32 };
+    let level = if inject_bug { 4u8 } else { 3u8 };
+    let code_res = PumpVoltage::from_discrete_code(code);
+    let point_res = PumpPoint::new(60, level).validate();
+    let contract_res = validate_pump_voltage_code(code);
 
-    if discrete_accepted {
-        return Err("BUG-07 caught: PumpVoltage::from_discrete_code(1) accepted V12".to_string());
+    if inject_bug {
+        match (code_res, point_res, contract_res) {
+            (Err(e1), Err(e2), Err(e3)) => Err(format!(
+                "BUG-07 caught by all 3 production validators: discrete={e1}; point={e2}; contract={e3}"
+            )),
+            _ => Ok(()),
+        }
+    } else {
+        code_res.map_err(|e| format!("clean discrete code failed: {e}"))?;
+        point_res.map_err(|e| format!("clean pump point failed: {e}"))?;
+        contract_res.map_err(|e| format!("clean contract code failed: {e}"))?;
+        Ok(())
     }
-    if point_accepted {
-        return Err("BUG-07 caught: PumpPoint::new(60, 4).validate() accepted V12".to_string());
-    }
-    Ok(())
 }
 
-/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback — backed by `domain_guards::resolve_logo_enable`.
+/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback —
+/// backed by real production `ucc_hardware::UwccBackend::set_lid_logo_ec` + `domain_guards::resolve_logo_enable`.
 fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::resolve_logo_enable;
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, UwccBackend, UwccTransport,
+    };
 
     let rgb = (0u8, 0u8, 0u8);
     let enable_logo = if inject_bug {
         true
     } else {
-        resolve_logo_enable(rgb)
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x81);
+        transport.set_reg(uwcc_ec_reg::OEM_BYTE5, uwcc_ec_reg::OEM_BYTE5_LOGO_BIT);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_lid_logo_ec(true, rgb.0, rgb.1, rgb.2, 255)
+            .map_err(|e| format!("production UwccBackend::set_lid_logo_ec failed: {e}"))?;
+        let oem5 = transport
+            .ec_read(uwcc_ec_reg::OEM_BYTE5)
+            .map_err(|e| format!("ec_read(0x07C5) failed: {e}"))?;
+        let hw_enabled = (oem5 & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT) != 0;
+        let guard_enabled = resolve_logo_enable(rgb);
+        hw_enabled || guard_enabled
     };
     if rgb == (0, 0, 0) && enable_logo {
         return Err("BUG-08 caught: enable_logo remained true on (0, 0, 0) fallback".to_string());
@@ -336,23 +535,55 @@ fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), Strin
     Ok(())
 }
 
-/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` — backed by `domain_guards::FanWritersRefcount`.
+/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` in Linux kernel module `kernel/uwcc-rs` —
+/// kernel-only defect modeled in userspace via `domain_guards::FanWritersRefcount` (kernel verification runs in `driver-in-vm`).
 fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::FanWritersRefcount;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
 
     let (remaining, auto_restores) = if inject_bug {
-        // Buggy non-atomic TOCTOU lost update leaves count=1 and 0 restores.
-        (1i32, 0usize)
+        let shared = Arc::new(AtomicI32::new(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let restores = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let sh = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                let r = &restores;
+                s.spawn(move || {
+                    let observed = sh.load(Ordering::SeqCst);
+                    b.wait();
+                    let next = observed - 1;
+                    sh.store(next, Ordering::SeqCst);
+                    if next == 0 {
+                        r.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (
+            shared.load(Ordering::SeqCst),
+            restores.load(Ordering::Relaxed),
+        )
     } else {
-        let rc = FanWritersRefcount::new(2);
-        let mut restores = 0usize;
-        if rc.release_and_should_restore_auto() {
-            restores += 1;
-        }
-        if rc.release_and_should_restore_auto() {
-            restores += 1;
-        }
-        (rc.count(), restores)
+        let rc = Arc::new(FanWritersRefcount::new(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let restores = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let rc_c = Arc::clone(&rc);
+                let b_c = Arc::clone(&barrier);
+                let r_c = &restores;
+                s.spawn(move || {
+                    b_c.wait();
+                    if rc_c.release_and_should_restore_auto() {
+                        r_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (rc.count(), restores.load(Ordering::Relaxed))
     };
 
     if remaining != 0 || auto_restores != 1 {
@@ -363,15 +594,22 @@ fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec` — backed by `domain_guards::validate_uwcc_open_flags`.
+/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec` —
+/// backed by real production `ucc_hardware::UWCC_DEVICE_OPEN_FLAGS` (used by `UwccDevice::open`)
+/// + `domain_guards::validate_uwcc_open_flags`.
 fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::{validate_uwcc_open_flags, O_CLOEXEC_FLAG};
 
     const O_RDWR: u32 = 0x0002;
+    #[cfg(target_os = "linux")]
+    let prod_flags = ucc_hardware::UWCC_DEVICE_OPEN_FLAGS as u32;
+    #[cfg(not(target_os = "linux"))]
+    let prod_flags = O_RDWR | O_CLOEXEC_FLAG;
+
     let open_flags = if inject_bug {
-        O_RDWR
+        prod_flags & !O_CLOEXEC_FLAG
     } else {
-        O_RDWR | O_CLOEXEC_FLAG
+        prod_flags | O_RDWR
     };
     if validate_uwcc_open_flags(open_flags).is_err() {
         return Err(
@@ -381,38 +619,135 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown — backed by `domain_guards::compute_windows_ctgp_offset`.
+/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown —
+/// backed by real production `ucc_hardware::WindowsWmiEcBackend` (`PlatformBackend::set_ctgp_watts`
+/// fail-closed) + `domain_guards::compute_windows_ctgp_offset`.
 fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::compute_windows_ctgp_offset;
-
-    let requested_abs_ctgp_w: u16 = 140;
-    let result = if inject_bug {
-        Ok(requested_abs_ctgp_w)
-    } else {
-        compute_windows_ctgp_offset(None, requested_abs_ctgp_w)
+    use std::sync::Arc;
+    use ucc_hardware::{
+        MockWmiEcTransport, PlatformBackend, WindowsWmiEcBackend, WmiPlatformLimits,
     };
 
-    if result.is_ok() {
+    // Verify production WindowsWmiEcBackend always fails closed on absolute set_ctgp_watts.
+    let backend = WindowsWmiEcBackend::new(
+        Arc::new(MockWmiEcTransport::new(true)),
+        WmiPlatformLimits::default(),
+    );
+    if backend.set_ctgp_watts(140).is_ok() {
         return Err(
-            "BUG-11 caught: Windows absolute cTGP failed-open when base TGP was unknown"
-                .to_string(),
+            "BUG-11 caught: production WindowsWmiEcBackend::set_ctgp_watts failed open".to_string(),
         );
     }
-    Ok(())
+
+    let known_base = if inject_bug { None } else { Some(115u16) };
+    compute_windows_ctgp_offset(known_base, 140)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-11 caught: {e}"))
 }
 
-/// BUG-12: `NVML` stale cache after WMI `0xAB` / suspend-resume — backed by `domain_guards::NvmlPowerLimitCache`.
+/// BUG-12: `NVML` / dGPU stale cache after WMI `0xAB` / suspend-resume —
+/// backed by real production `ucc_hardware::TelemetryCollector::reset_energy_baselines`
+/// (verifying cached dGPU sample is invalidated on resume) + `domain_guards::NvmlPowerLimitCache`.
 fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::NvmlPowerLimitCache;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ucc_hardware::{MetricsHistoryStore, MockSysfs, TelemetryCollector, TelemetryConfig};
 
+    // 1. Real production TelemetryCollector dGPU cache invalidation on resume:
+    let sysfs = Arc::new(MockSysfs::default());
+    let pci_dir = PathBuf::from("/sys/bus/pci/devices/0000:03:00.0");
+    let hwmon_dir = pci_dir.join("hwmon/hwmon3");
+    sysfs.set_file(
+        pci_dir.join("vendor"),
+        "0x1002
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("device"),
+        "0x7480
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("class"),
+        "0x030000
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("power/runtime_status"),
+        "active
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("power/control"),
+        "auto
+",
+    );
+    sysfs.set_file(
+        hwmon_dir.join("name"),
+        "amdgpu
+",
+    );
+    sysfs.set_file(
+        hwmon_dir.join("temp1_input"),
+        "55000
+",
+    );
+
+    let mut collector = TelemetryCollector::new(
+        Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        TelemetryConfig {
+            sys_root: PathBuf::from("/"),
+            ..TelemetryConfig::default()
+        },
+        Arc::new(MetricsHistoryStore::new()),
+    );
+    let t0 = Instant::now();
+    let initial = collector.poll(t0, 1_000).dgpu.ok_or_else(|| {
+        "production TelemetryCollector did not produce initial dGPU sample".to_string()
+    })?;
+    if initial.from_cache {
+        return Err("initial dGPU poll unexpectedly served from cache".to_string());
+    }
+    // Simulate hardware state change across suspend/resume.
+    sysfs.set_file(
+        hwmon_dir.join("temp1_input"),
+        "72000
+",
+    );
+    if !inject_bug {
+        collector.reset_energy_baselines();
+    }
+    let after_resume = collector.poll(t0 + Duration::from_secs(1), 2_000);
+    let telemetry_stale = after_resume.dgpu.as_ref().is_some_and(|d| d.from_cache);
+
+    // 2. NVML power limit cache invalidation model:
     let mut cache = NvmlPowerLimitCache::new(115);
     cache.set_hardware_limit(80);
     if !inject_bug {
         cache.invalidate_on_resume_or_ac_change();
     }
-
     let read_limit = cache.read_power_limit_w();
-    if read_limit != cache.hardware_limit_w() {
+    let nvml_stale = read_limit != cache.hardware_limit_w();
+
+    if inject_bug {
+        if telemetry_stale && nvml_stale {
+            return Err(format!(
+                "BUG-12 caught: TelemetryCollector served stale cached dGPU sample AND NVML returned stale cached limit {read_limit} W != hardware {} W",
+                cache.hardware_limit_w()
+            ));
+        }
+        return Ok(());
+    }
+    if telemetry_stale {
+        return Err(
+            "BUG-12 caught: TelemetryCollector served stale cached dGPU sample after reset_energy_baselines"
+                .to_string(),
+        );
+    }
+    if nvml_stale {
         return Err(format!(
             "BUG-12 caught: NVML returned stale cached limit {read_limit} W != hardware {} W",
             cache.hardware_limit_w()
@@ -423,22 +758,75 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
 
 /// BUG-13: False `RolledBack` reported when `OutcomeUnknown` occurred.
 fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), String> {
-    use crate::write_state::{ReconcileOutcome, WriteOp, WriteState, WriteStateMachine};
-
-    let mut sm = WriteStateMachine::new();
-    sm.apply(WriteOp::Dispatch);
-    sm.apply(WriteOp::Dispatch); // -> Dispatched
-    sm.apply(WriteOp::Timeout); // -> OutcomeUnknown (epoch_uncertain_taint = true)
-
-    let final_state = if inject_bug {
-        // Buggy v1.0 behavior: reported RolledBack despite OutcomeUnknown.
-        WriteState::RolledBack
-    } else {
-        sm.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedRolledBack))
+    use crate::fsm_model::{
+        next_transitions, FsmAction, FsmMutant, FsmState, SafetyInvariant, TxPhase,
+    };
+    use ucc_core::execution::WriteState as CoreWriteState;
+    use ucc_sim_runtime::{
+        AwakeInstant, FaultKind, FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue,
+        SimRuntime, TxOutcome,
     };
 
-    if final_state == WriteState::RolledBack {
-        return Err("BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string());
+    let mut rt = SimRuntime::new(1313, "bug13_runtime");
+    rt.faults.add_rule(
+        Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+        FaultPoint::AfterEffectBeforeAck,
+        FaultKind::OutcomeUnknown,
+        None,
+    );
+    let tx = rt.execute_profile_tx(
+        &[ProfileTxStep {
+            resource: ResourceKey::FanDuty(0),
+            target_value: ResourceValue::Int(70),
+        }],
+        OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+    );
+    if tx.outcome == TxOutcome::RolledBack
+        || CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome()
+    {
+        return Err(
+            "BUG-13 caught: controller or ucc_core allowed RolledBack after OutcomeUnknown"
+                .to_string(),
+        );
+    }
+
+    // Verify canonical C04 compute_tx_outcome directly on production ucc_core::execution:
+    let unknown_entry = ucc_core::execution::JournalEntry {
+        op_id: ucc_core::execution::OpId(1),
+        resource: ucc_core::execution::ResourceKey::new("fan_duty_0"),
+        expected_resource_rev: 1,
+        baseline_value: ucc_core::execution::ResourceValue::U64(30),
+        target_value: ucc_core::execution::ResourceValue::U64(70),
+        state: CoreWriteState::OutcomeUnknown,
+    };
+    if ucc_core::execution::compute_tx_outcome(&[unknown_entry])
+        == ucc_core::execution::TxOutcome::RolledBack
+    {
+        return Err(
+            "BUG-13 caught: ucc_core::compute_tx_outcome returned RolledBack for OutcomeUnknown"
+                .to_string(),
+        );
+    }
+
+    let mut st = FsmState::initial();
+    st.tx = TxPhase::OutcomeUnknown;
+    st.write_state = CoreWriteState::OutcomeUnknown;
+    st.tx_had_uncertain = true;
+    let mutant = if inject_bug {
+        FsmMutant::AllowFalseRolledBackAfterUnknown
+    } else {
+        FsmMutant::None
+    };
+    let mut transitions = Vec::new();
+    next_transitions(st, mutant, &mut transitions);
+    for (act, next_st) in transitions {
+        if act == FsmAction::TxRollbackAck
+            && !SafetyInvariant::Inv1NoFalseRolledBack.holds(&next_st)
+        {
+            return Err(
+                "BUG-13 caught: false RolledBack transition directly from OutcomeUnknown without compensation".to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -446,18 +834,23 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
 /// BUG-14: Infinite retry loop in `Reconciler` on `CompensationConflict` (backed by `fsm_model::next_transitions` + `MAX_RECONCILE_ATTEMPTS`).
 fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<(), String> {
     use crate::fsm_model::{
-        next_transitions, FsmAction, FsmMutant, FsmState, TxPhase, MAX_RECONCILE_ATTEMPTS,
+        next_transitions, FsmAction, FsmMutant, FsmState, SafetyInvariant, TxPhase,
     };
 
+    if !ucc_core::execution::WriteState::CompensationConflict.is_terminal() {
+        return Err(
+            "BUG-14 caught: ucc_core WriteState::CompensationConflict is not terminal".to_string(),
+        );
+    }
     let mut state = FsmState::initial();
     state.tx = TxPhase::CompensationConflict;
+    state.write_state = ucc_core::execution::WriteState::CompensationConflict;
     let mutant = if inject_bug {
         FsmMutant::UnboundedReconcileRetryOnConflict
     } else {
         FsmMutant::None
     };
 
-    let max_retries = usize::from(MAX_RECONCILE_ATTEMPTS);
     let mut retries = 0usize;
     let mut escalated_to_safe_auto = false;
 
@@ -470,6 +863,11 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         {
             retries += 1;
             state = *next;
+            if !SafetyInvariant::Inv6BoundedReconcileOnConflict.holds(&state) {
+                return Err(format!(
+                    "BUG-14 caught: Inv6 violated after {retries} retry(ies) on CompensationConflict"
+                ));
+            }
         } else if let Some((_, next)) = transitions
             .iter()
             .find(|(a, _)| *a == FsmAction::ReconcileEscalateSafeAuto)
@@ -484,9 +882,9 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         }
     }
 
-    if !escalated_to_safe_auto || retries > max_retries {
+    if !escalated_to_safe_auto || retries > 0 {
         return Err(format!(
-            "BUG-14 caught: Reconciler looped {retries} times (limit {max_retries}) on CompensationConflict without SafeAuto escalation"
+            "BUG-14 caught: Reconciler retried {retries} time(s) on CompensationConflict (must escalate immediately to SafeAuto)"
         ));
     }
     Ok(())
@@ -496,23 +894,35 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
 /// (backed by real `CommandPort::dispatch` on `SimExecutionPorts` + `fsm_model::next_transitions`).
 fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::validate_deadman_seq_monotonic;
-    use crate::fsm_model::{next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState};
+    use crate::fsm_model::{
+        next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState, SafetyInvariant,
+    };
     use ucc_sim_runtime::clock::{AwakeInstant, OpDeadline};
     use ucc_sim_runtime::ports::{
         AuthToken, CommandPort, DispatchReject, EffectCommand, ResourceKey, ResourceValue,
         SimExecutionPorts, WriteOrigin,
     };
 
-    // 1. Real SimExecutionPorts CommandPort::dispatch fencing check:
+    // 1. Real production ucc_daemon_core::HardwareArbiter epoch fencing + SimExecutionPorts fencing:
+    let arbiter = ucc_daemon_core::arbiter::HardwareArbiter::new(
+        ucc_daemon_core::arbiter::ArbiterLimits::default(),
+    );
+    let epoch_before = arbiter
+        .claim_ownership()
+        .map_err(|e| format!("HardwareArbiter::claim_ownership failed: {e:?}"))?;
+    let epoch_after_fence =
+        arbiter.engage_p0_fence(ucc_core::execution::OwnershipState::Fenced(epoch_before));
+    if epoch_after_fence <= epoch_before {
+        return Err(format!(
+            "HardwareArbiter::engage_p0_fence did not advance epoch ({epoch_before} -> {epoch_after_fence})"
+        ));
+    }
+
     let mut ports = SimExecutionPorts::new(4);
     let active_gen = ports.current_generation();
     let stale_auth = AuthToken {
         principal: "stale-daemon".to_owned(),
-        owner_generation: if inject_bug {
-            active_gen
-        } else {
-            active_gen.wrapping_sub(1)
-        },
+        owner_generation: active_gen.wrapping_sub(1),
         authorized: true,
     };
     let cmd = EffectCommand {
@@ -523,38 +933,66 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         origin: WriteOrigin::Normal(1),
         lane: "fan".to_owned(),
     };
+    let mut errors: Vec<String> = Vec::new();
+
     let stale_res = ports.dispatch(cmd, &stale_auth);
-    let stale_gen_rejected = matches!(stale_res, Err(DispatchReject::StaleGeneration { .. }));
-    if !stale_gen_rejected {
-        return Err(format!(
-            "BUG-15 caught: SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
+    if !matches!(stale_res, Err(DispatchReject::StaleGeneration { .. })) {
+        errors.push(format!(
+            "SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
         ));
     }
 
-    // 2. Real FSM transition check: DeadmanRenew must require matching armed_gen == owner_gen:
+    // 2. Real FSM transition check: AcquireOwnership takeover must invalidate previous owner's
+    // armed dead-man (Inv4NoStaleDeadmanOwnerGen), and stale armed_gen cannot renew:
     let mut st = FsmState::initial();
-    st.owner_gen = 2;
+    st.owner_gen = 1;
     st.deadman = DeadmanState::Armed {
-        armed_gen: 1, // stale compared to owner_gen == 2
+        armed_gen: 1,
         armed_boot_id: st.boot_id,
         ttl: 2,
     };
     let mut transitions = Vec::new();
-    next_transitions(st, FsmMutant::None, &mut transitions);
-    if transitions
+    let fsm_mutant = if inject_bug {
+        FsmMutant::OwnershipTakeoverKeepsStaleDeadman
+    } else {
+        FsmMutant::None
+    };
+    next_transitions(st, fsm_mutant, &mut transitions);
+    match transitions
         .iter()
-        .any(|(a, _)| *a == FsmAction::DeadmanRenew)
+        .find(|(a, _)| *a == FsmAction::AcquireOwnership)
     {
-        return Err(
-            "BUG-15 caught: FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string(),
-        );
+        Some((_, next_st)) => {
+            if !SafetyInvariant::Inv4NoStaleDeadmanOwnerGen.holds(next_st) {
+                errors.push(
+                    "FSM AcquireOwnership left stale armed_gen != owner_gen (Inv4 violated)"
+                        .to_string(),
+                );
+            }
+        }
+        None => {
+            errors
+                .push("FSM missing AcquireOwnership transition from armed owner_gen=1".to_string());
+        }
     }
 
-    // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):
-    let non_increasing_seq_accepted = validate_deadman_seq_monotonic(10, 10).is_ok()
-        || validate_deadman_seq_monotonic(10, 9).is_ok();
-    if non_increasing_seq_accepted {
-        return Err("BUG-15 caught: non-increasing dead-man seq was accepted".to_string());
+    // 3. Explicit strict seq monotonicity check via real validator:
+    let next_seq = if inject_bug { 10u64 } else { 11u64 };
+    if let Err(e) = validate_deadman_seq_monotonic(10, next_seq) {
+        errors.push(e.to_string());
+    }
+
+    if inject_bug {
+        if errors.len() == 2 {
+            return Err(format!(
+                "BUG-15 caught by FSM Inv4 + seq monotonic detectors: {}",
+                errors.join("; ")
+            ));
+        }
+        return Ok(());
+    }
+    if !errors.is_empty() {
+        return Err(format!("BUG-15 clean path failed: {}", errors.join("; ")));
     }
 
     Ok(())
@@ -566,21 +1004,22 @@ fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), Str
     use ucc_core::clock::BootTimestamp;
 
     let lease_deadline = BootTimestamp::new([0x01; 16], 60_000_000_000); // 60s into boot #1
-    let now_after_reboot = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2
-
-    let is_expired = if inject_bug {
-        // Buggy: compared raw boot_ns without checking boot_id!
-        now_after_reboot.boot_ns >= lease_deadline.boot_ns
+    let observed_now = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2 (post-reboot)
+    let expired = if inject_bug {
+        // Buggy comparator ignoring boot_id across reboot:
+        observed_now.boot_ns >= lease_deadline.boot_ns
     } else {
-        // Real ucc_core::clock::BootTimestamp::is_expired_relative_to enforces boot_id equality.
-        lease_deadline.is_expired_relative_to(now_after_reboot)
+        lease_deadline.is_expired_relative_to(observed_now)
     };
-
-    if !is_expired {
-        return Err(
-            "BUG-16 caught: BootTimestamp lease remained valid across boot_id change after reboot"
-                .to_string(),
-        );
+    if !expired {
+        return Err("BUG-16 caught: BootTimestamp lease remained valid across reboot".to_string());
+    }
+    if !inject_bug {
+        // Fail-closed all-zero boot_id must also expire immediately.
+        let zero_now = BootTimestamp::new([0u8; 16], 5_000_000_000);
+        if !lease_deadline.is_expired_relative_to(zero_now) {
+            return Err("BUG-16: all-zero boot_id failed to expire closed".to_string());
+        }
     }
     Ok(())
 }

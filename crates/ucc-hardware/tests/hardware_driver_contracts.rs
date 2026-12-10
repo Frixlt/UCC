@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_core::{FanPoint, FanProfile, PumpPoint};
@@ -332,15 +332,10 @@ fn cooler_auto_and_manual_modes_keep_separate_targets_and_follow_curves_in_auto(
             [0xfe, 0x1c, 0x01, 60, 0x02, 0x00, 0x00, 0xef],
         ]
     );
-
-    // Unused helper check to ensure AtomicBool stays exercised cleanly
-    let flag = AtomicBool::new(false);
-    flag.store(true, Ordering::SeqCst);
-    let _ = RgbState::Static;
 }
 
 #[test]
-fn entering_auto_never_drains_pending_manual_commands() {
+fn entering_auto_drops_pending_manual_fan_commands_and_preserves_rgb() {
     let mut cooler = CoolerController::new();
     cooler.on_connected();
     cooler.set_mode(CoolerMode::Manual);

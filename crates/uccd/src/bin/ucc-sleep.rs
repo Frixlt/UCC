@@ -4,69 +4,122 @@
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
-use nix::unistd::geteuid;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
-use ucc_config::{is_read_only_preview, ConfigManager};
-use ucc_dbus::{DBUS_INTERFACE, DBUS_PATH};
-use ucc_hardware::traits::Clock;
-use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
-use uccd::{
-    prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend, SleepOperations,
-    SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
-};
+#[cfg(unix)]
+mod unix_impl {
+    use nix::unistd::geteuid;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ucc_config::{is_read_only_preview, ConfigManager};
+    use ucc_dbus::{
+        DBUS_INTERFACE, DBUS_INTERFACE_ALT, DBUS_PATH, DBUS_PATH_ALT, DBUS_SERVICE,
+        DBUS_SERVICE_ALT,
+    };
+    use ucc_hardware::traits::Clock;
+    use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
+    use uccd::{
+        prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend,
+        SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
+    };
 
-const DBUS_SERVICE_NAME: &str = "com.uniwill.uccd";
-const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
-
-fn systemctl_bin() -> String {
-    let env_override = std::env::var("UCC_SYSTEMCTL").ok();
-    resolve_systemctl_bin(env_override.as_deref(), cfg!(test))
-}
-
-fn spawn_pipe_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    name: &'static str,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    let mut reader = pipe?;
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = reader
-                .by_ref()
-                .take(MAX_CHILD_OUTPUT_BYTES)
-                .read_to_end(&mut buf);
-            buf
-        })
-        .ok()
-}
-
-fn run_systemctl(verb: &str) -> Result<String, String> {
-    let mut cmd = Command::new(systemctl_bin());
-    cmd.arg(verb).arg("uccd.service");
-    if verb == "show" {
-        cmd.arg("--property=ActiveState").arg("--value");
+    fn parse_env_bool(raw: &str) -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
     }
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "Cannot start systemctl".to_string())?;
 
-    // Drain stdout/stderr concurrently on dedicated threads so large child output can never
-    // fill the OS pipe buffer and deadlock while waiting for exit.
-    let stdout_handle = spawn_pipe_reader(child.stdout.take(), "ucc-sleep-stdout");
-    let stderr_handle = spawn_pipe_reader(child.stderr.take(), "ucc-sleep-stderr");
+    fn resolve_dbus_targets(
+        service_env: Option<&str>,
+        session_env: Option<&str>,
+    ) -> (bool, Vec<(String, &'static str, &'static str)>) {
+        let custom_service = service_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let use_session = session_env
+            .and_then(parse_env_bool)
+            .unwrap_or(custom_service.is_some());
+        let targets = match custom_service {
+            Some(svc) if svc == DBUS_SERVICE_ALT => vec![
+                (svc.clone(), DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
+                (svc, DBUS_PATH, DBUS_INTERFACE),
+            ],
+            Some(svc) => vec![(svc, DBUS_PATH, DBUS_INTERFACE)],
+            None => vec![
+                (DBUS_SERVICE.to_string(), DBUS_PATH, DBUS_INTERFACE),
+                (
+                    DBUS_SERVICE_ALT.to_string(),
+                    DBUS_PATH_ALT,
+                    DBUS_INTERFACE_ALT,
+                ),
+            ],
+        };
+        (use_session, targets)
+    }
+    const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
 
-    let deadline = ucc_hardware::traits::RealClock.now() + Duration::from_secs(20);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if ucc_hardware::traits::RealClock.now() >= deadline {
+    fn systemctl_bin() -> String {
+        let env_override = std::env::var("UCC_SYSTEMCTL").ok();
+        resolve_systemctl_bin(env_override.as_deref(), cfg!(test))
+    }
+
+    fn spawn_pipe_reader<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        name: &'static str,
+    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        let mut reader = pipe?;
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader
+                    .by_ref()
+                    .take(MAX_CHILD_OUTPUT_BYTES)
+                    .read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    }
+
+    fn run_systemctl(verb: &str) -> Result<String, String> {
+        let mut cmd = Command::new(systemctl_bin());
+        cmd.arg(verb).arg("uccd.service");
+        if verb == "show" {
+            cmd.arg("--property=ActiveState").arg("--value");
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| "Cannot start systemctl".to_string())?;
+
+        // Drain stdout/stderr concurrently on dedicated threads so large child output can never
+        // fill the OS pipe buffer and deadlock while waiting for exit.
+        let stdout_handle = spawn_pipe_reader(child.stdout.take(), "ucc-sleep-stdout");
+        let stderr_handle = spawn_pipe_reader(child.stderr.take(), "ucc-sleep-stderr");
+
+        let deadline = ucc_hardware::traits::RealClock.now() + Duration::from_secs(20);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if ucc_hardware::traits::RealClock.now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err("systemctl timed out".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {
@@ -75,208 +128,259 @@ fn run_systemctl(verb: &str) -> Result<String, String> {
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
-                    return Err("systemctl timed out".to_string());
+                    return Err(format!("systemctl wait failed: {e}"));
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err(format!("systemctl wait failed: {e}"));
-            }
-        }
-    };
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if status.success() {
-        return Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string());
-    }
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-    Err(format!("systemctl {verb} failed: {}", stderr.trim()))
-}
-
-/// Ensures firmware automatic fan control (`RamFan 1.5` auto on `uwcc` or EC auto on `tuxedo_io`),
-/// clears `0x0741 BIT(0)` (`set_mode_enable(false)`), and disables `PWUP` safely across
-/// suspend/resume transitions.
-fn restore_platform_safe_sleep_state(settings_choice: Option<&str>) {
-    let sysfs: Arc<dyn Sysfs> = Arc::new(RealSysfs);
-    let dmi = DmiInfo::read_from_sysfs(sysfs.as_ref());
-    let env_override = std::env::var(ENV_PLATFORM_BACKEND).ok();
-    let backend = select_platform_backend(env_override.as_deref(), settings_choice, &dmi, &sysfs);
-    if !backend.is_available() {
-        return;
-    }
-    if let Err(err) = backend.set_pwup(false, 0) {
-        eprintln!("ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}");
-    }
-    if let Err(err) = backend.set_mode_enable(false) {
-        eprintln!(
-            "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
-        );
-    }
-    if let Err(err) = backend.set_fans_auto() {
-        eprintln!(
-            "ucc-sleep: warning: failed to restore firmware fan auto control during sleep transition: {err}"
-        );
-    }
-}
-
-struct SystemdSleepOps;
-
-impl SleepOperations for SystemdSleepOps {
-    fn is_daemon_active(&self) -> Result<bool, String> {
-        let state = run_systemctl("show")?;
-        match state.as_str() {
-            "active" | "activating" | "reloading" => Ok(true),
-            "inactive" | "failed" => Ok(false),
-            other => Err(format!("Daemon state is unstable: {other}")),
-        }
-    }
-
-    fn capture_runtime_state(&self) -> Result<SleepState, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("ucc-sleep-dbus".to_string())
-            .spawn(move || {
-                let res = (|| -> Result<SleepState, String> {
-                    let conn = zbus::blocking::Connection::system()
-                        .map_err(|e| format!("Cannot connect to system D-Bus: {e}"))?;
-                    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
-                        .destination(DBUS_SERVICE_NAME)
-                        .map_err(|e| format!("Invalid D-Bus destination: {e}"))?
-                        .path(DBUS_PATH)
-                        .map_err(|e| format!("Invalid D-Bus path: {e}"))?
-                        .interface(DBUS_INTERFACE)
-                        .map_err(|e| format!("Invalid D-Bus interface: {e}"))?
-                        .cache_properties(zbus::proxy::CacheProperties::No)
-                        .build()
-                        .map_err(|e| format!("Cannot build uccd D-Bus proxy: {e}"))?;
-                    let policy_json: String = proxy
-                        .call("GetPowerPolicyJSON", &())
-                        .map_err(|e| format!("Cannot capture GetPowerPolicyJSON: {e}"))?;
-                    let cooler_enabled: bool = proxy
-                        .call("IsWaterCoolerEnabled", &())
-                        .map_err(|e| format!("Cannot capture IsWaterCoolerEnabled: {e}"))?;
-                    let parsed: serde_json::Value = serde_json::from_str(&policy_json)
-                        .map_err(|e| format!("Invalid GetPowerPolicyJSON: {e}"))?;
-                    let manual_mode = parsed
-                        .get("manual_mode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !SleepState::valid_mode(&manual_mode) {
-                        return Err("Invalid daemon runtime state".to_string());
-                    }
-                    Ok(SleepState {
-                        was_active: true,
-                        manual_mode,
-                        cooler_enabled,
-                    })
-                })();
-                let _ = tx.send(res);
-            })
-            .map_err(|e| format!("Cannot spawn D-Bus state capture thread: {e}"))?;
-        rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "Timed out capturing daemon runtime state over D-Bus".to_string())?
-    }
-
-    fn stop_daemon(&self) -> Result<(), String> {
-        run_systemctl("stop").map(|_| ())
-    }
-
-    fn start_daemon(&self) -> Result<(), String> {
-        run_systemctl("start").map(|_| ())
-    }
-}
-
-fn load_sleep_config() -> (bool, Option<String>) {
-    let mut wake_only = true;
-    let mut platform_choice: Option<String> = None;
-    if let Some(read_path) = ConfigManager::new().resolve_read_path() {
-        if let Ok((settings, _)) = ConfigManager::load_with_recovery(&read_path) {
-            platform_choice = settings.platform_backend;
-            if let Some(pd) = settings.power_devices {
-                if let Some(w) = pd
-                    .get("lid")
-                    .and_then(|l| l.get("wakeOnlyLidAndKeyboard"))
-                    .and_then(|v| v.as_bool())
-                {
-                    wake_only = w;
-                }
-            }
-        }
-    }
-    (wake_only, platform_choice)
-}
-
-fn run() -> Result<(), String> {
-    if is_read_only_preview() {
-        return Err("Sleep integration is disabled in read-only previews".to_string());
-    }
-    let args: Vec<String> = std::env::args().collect();
-    if geteuid().as_raw() != 0 || args.len() != 2 || (args[1] != "prepare" && args[1] != "resume") {
-        return Err("Usage (root only): ucc-sleep prepare|resume".to_string());
-    }
-
-    let store = SleepStateStore::default();
-    let ops = SystemdSleepOps;
-
-    if args[1] == "prepare" {
-        let (wake_only, platform_choice) = load_sleep_config();
-        let wakeup_res = WakeupPolicy::default().apply(wake_only, &RealSysfs);
-        tracing::debug!(?wakeup_res, "Applied wakeup policy before sleep");
-        prepare_sleep_with_ec_handoff(&store, &ops, || {
-            restore_platform_safe_sleep_state(platform_choice.as_deref());
-        })
-    } else {
-        let restore_if_inactive = || {
-            if matches!(ops.is_daemon_active(), Ok(false)) {
-                let (_, platform_choice) = load_sleep_config();
-                restore_platform_safe_sleep_state(platform_choice.as_deref());
             }
         };
-        match store.load() {
-            Ok(Some(state)) if state.was_active => {
-                let res = ops.start_daemon();
-                if res.is_err() {
-                    restore_if_inactive();
-                }
-                res
-            }
-            Ok(Some(_)) => {
-                let res = store.clear();
-                restore_if_inactive();
-                res
-            }
-            Ok(None) => {
-                restore_if_inactive();
-                Ok(())
-            }
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if status.success() {
+            return Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string());
+        }
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        Err(format!("systemctl {verb} failed: {}", stderr.trim()))
+    }
+
+    /// Ensures firmware automatic fan control (`RamFan 1.5` auto on `uwcc` or EC auto on `tuxedo_io`),
+    /// clears `0x0741 BIT(0)` (`set_mode_enable(false)`), and disables `PWUP` safely across
+    /// suspend/resume transitions.
+    fn restore_platform_safe_sleep_state(settings_choice: Option<&str>) {
+        let sysfs: Arc<dyn Sysfs> = Arc::new(RealSysfs);
+        let dmi = DmiInfo::read_from_sysfs(sysfs.as_ref());
+        let env_override = std::env::var(ENV_PLATFORM_BACKEND).ok();
+        let backend =
+            select_platform_backend(env_override.as_deref(), settings_choice, &dmi, &sysfs);
+        if !backend.is_available() {
+            return;
+        }
+        match backend.set_pwup(false, 0) {
+            Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!("ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}");
-                let _ = store.clear();
-                restore_if_inactive();
-                Err(err)
+                eprintln!(
+                    "ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}"
+                );
             }
+        }
+        match backend.set_mode_enable(false) {
+            Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+            Err(err) => {
+                eprintln!(
+                    "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
+                );
+            }
+        }
+        if let Err(err) = backend.set_fans_auto() {
+            eprintln!(
+                "ucc-sleep: warning: failed to restore firmware fan auto control during sleep transition: {err}"
+            );
+        }
+    }
+
+    struct SystemdSleepOps;
+
+    impl SleepOperations for SystemdSleepOps {
+        fn is_daemon_active(&self) -> Result<bool, String> {
+            let state = run_systemctl("show")?;
+            match state.as_str() {
+                "active" | "activating" | "reloading" => Ok(true),
+                "inactive" | "failed" => Ok(false),
+                other => Err(format!("Daemon state is unstable: {other}")),
+            }
+        }
+
+        fn capture_runtime_state(&self) -> Result<SleepState, String> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("ucc-sleep-dbus".to_string())
+                .spawn(move || {
+                    let res = (|| -> Result<SleepState, String> {
+                        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
+                        let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
+                        let (use_session, targets) =
+                            resolve_dbus_targets(service_env.as_deref(), session_env.as_deref());
+                        let conn = if use_session {
+                            zbus::blocking::Connection::session()
+                                .map_err(|e| format!("Cannot connect to session D-Bus: {e}"))?
+                        } else {
+                            zbus::blocking::Connection::system()
+                                .map_err(|e| format!("Cannot connect to system D-Bus: {e}"))?
+                        };
+                        let mut last_err =
+                            "No D-Bus target candidates available for uccd".to_string();
+                        let mut captured: Option<(String, bool)> = None;
+                        for (service, path, iface) in targets {
+                            let proxy =
+                                match zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(
+                                    &conn,
+                                )
+                                .destination(service.as_str())
+                                .map_err(|e| format!("Invalid D-Bus destination: {e}"))
+                                .and_then(|b| {
+                                    b.path(path).map_err(|e| format!("Invalid D-Bus path: {e}"))
+                                })
+                                .and_then(|b| {
+                                    b.interface(iface)
+                                        .map_err(|e| format!("Invalid D-Bus interface: {e}"))
+                                })
+                                .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                                .and_then(|b| {
+                                    b.build()
+                                        .map_err(|e| format!("Cannot build uccd D-Bus proxy: {e}"))
+                                }) {
+                                    Ok(p) => p,
+                                    Err(err) => {
+                                        last_err = err;
+                                        continue;
+                                    }
+                                };
+                            let policy_json: String = match proxy.call("GetPowerPolicyJSON", &()) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    last_err = format!("Cannot capture GetPowerPolicyJSON: {e}");
+                                    continue;
+                                }
+                            };
+                            let cooler_enabled: bool = match proxy.call("IsWaterCoolerEnabled", &())
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    last_err = format!("Cannot capture IsWaterCoolerEnabled: {e}");
+                                    continue;
+                                }
+                            };
+                            captured = Some((policy_json, cooler_enabled));
+                            break;
+                        }
+                        let (policy_json, cooler_enabled) = captured.ok_or(last_err)?;
+                        let parsed: serde_json::Value = serde_json::from_str(&policy_json)
+                            .map_err(|e| format!("Invalid GetPowerPolicyJSON: {e}"))?;
+                        let manual_mode = parsed
+                            .get("manual_mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !SleepState::valid_mode(&manual_mode) {
+                            return Err("Invalid daemon runtime state".to_string());
+                        }
+                        Ok(SleepState {
+                            was_active: true,
+                            manual_mode,
+                            cooler_enabled,
+                        })
+                    })();
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| format!("Cannot spawn D-Bus state capture thread: {e}"))?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "Timed out capturing daemon runtime state over D-Bus".to_string())?
+        }
+
+        fn stop_daemon(&self) -> Result<(), String> {
+            run_systemctl("stop").map(|_| ())
+        }
+
+        fn start_daemon(&self) -> Result<(), String> {
+            run_systemctl("start").map(|_| ())
+        }
+    }
+
+    fn load_sleep_config() -> (bool, Option<String>) {
+        let mut wake_only = true;
+        let mut platform_choice: Option<String> = None;
+        if let Some(read_path) = ConfigManager::new().resolve_read_path() {
+            if let Ok((settings, _)) = ConfigManager::load_with_recovery(&read_path) {
+                platform_choice = settings.platform_backend;
+                if let Some(pd) = settings.power_devices {
+                    if let Some(w) = pd
+                        .get("lid")
+                        .and_then(|l| l.get("wakeOnlyLidAndKeyboard"))
+                        .and_then(|v| v.as_bool())
+                    {
+                        wake_only = w;
+                    }
+                }
+            }
+        }
+        (wake_only, platform_choice)
+    }
+
+    fn run() -> Result<(), String> {
+        if is_read_only_preview() {
+            return Err("Sleep integration is disabled in read-only previews".to_string());
+        }
+        let args: Vec<String> = std::env::args().collect();
+        if geteuid().as_raw() != 0
+            || args.len() != 2
+            || (args[1] != "prepare" && args[1] != "resume")
+        {
+            return Err("Usage (root only): ucc-sleep prepare|resume".to_string());
+        }
+
+        let store = SleepStateStore::default();
+        let ops = SystemdSleepOps;
+
+        if args[1] == "prepare" {
+            let (wake_only, platform_choice) = load_sleep_config();
+            let wakeup_res = WakeupPolicy::default().apply(wake_only, &RealSysfs);
+            tracing::debug!(?wakeup_res, "Applied wakeup policy before sleep");
+            prepare_sleep_with_ec_handoff(&store, &ops, || {
+                restore_platform_safe_sleep_state(platform_choice.as_deref());
+            })
+        } else {
+            let restore_if_inactive = || {
+                if matches!(ops.is_daemon_active(), Ok(false)) {
+                    let (_, platform_choice) = load_sleep_config();
+                    restore_platform_safe_sleep_state(platform_choice.as_deref());
+                }
+            };
+            match store.load() {
+                Ok(Some(state)) if state.was_active => {
+                    let res = ops.start_daemon();
+                    if res.is_err() {
+                        restore_if_inactive();
+                    }
+                    res
+                }
+                Ok(Some(_)) => {
+                    let res = store.clear();
+                    restore_if_inactive();
+                    res
+                }
+                Ok(None) => {
+                    restore_if_inactive();
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}");
+                    let _ = store.clear();
+                    restore_if_inactive();
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub fn main() {
+        if let Err(err) = run() {
+            eprintln!("{err}");
+            std::process::exit(1);
         }
     }
 }
 
+#[cfg(unix)]
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("{err}");
-        std::process::exit(1);
-    }
+    unix_impl::main();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ucc-sleep is only supported on Unix platforms");
+    std::process::exit(1);
 }

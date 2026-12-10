@@ -25,10 +25,11 @@ pub use clock::{default_clock, MonotonicClock, RealDbusClock};
 pub use interface::{UccdInterface, UccdLegacyInterface};
 pub use ipc::{
     decode_frame, decode_frame_bounded, dispatch_json_rpc_authorized,
-    dispatch_json_rpc_with_identity, encode_frame, is_valid_hotkey_action, is_valid_hotkey_id,
-    is_valid_mode_button_action, is_valid_pump_voltage_code, required_access_level,
-    validate_profile_json, CallerIdentity, IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse,
-    IpcTransportKind, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
+    dispatch_json_rpc_with_identity, dispatch_json_rpc_with_identity_and_clock, encode_frame,
+    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
+    is_valid_pump_voltage_code, method_privilege, required_access_level, validate_profile_json,
+    CallerIdentity, IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse, IpcTransportKind,
+    PrivilegeLevel, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
     WINDOWS_NAMED_PIPE_PATH,
 };
 pub use named_pipe::{
@@ -40,7 +41,27 @@ pub use named_pipe::{
 pub use named_pipe::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedPipeTransport};
 pub use proxy::{UccdLegacyProxy, UccdProxy};
 
+/// Single source of truth for the maximum JSON payload / IPC frame size in bytes (256 KiB).
+pub const MAX_JSON_PAYLOAD_BYTES: usize = ucc_contracts::MAX_ACTION_REQUEST_BYTES;
+/// Single source of truth for the maximum byte length of short D-Bus / IPC identifiers (64 bytes).
+pub const MAX_IDENTIFIER_BYTES: usize = 64;
+/// Single source of truth for the allowed NVIDIA cTGP power offset range in watts (`-50..=100`),
+/// re-exported from [`ucc_core`].
+pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = ucc_core::NVIDIA_CTGP_OFFSET_MIN;
+pub const NVIDIA_POWER_OFFSET_MAX_W: i32 = ucc_core::NVIDIA_CTGP_OFFSET_MAX;
+pub const NVIDIA_POWER_OFFSET_RANGE: std::ops::RangeInclusive<i32> =
+    NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W;
+/// Single source of truth for the allowed battery charge start threshold range (`20..=95`),
+/// derived from [`ucc_core`].
+pub const CHARGE_START_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
+    (ucc_core::CHARGE_START_THRESHOLD_MIN as i32)..=(ucc_core::CHARGE_START_THRESHOLD_MAX as i32);
+/// Single source of truth for the allowed battery charge end threshold range (`20..=100`),
+/// derived from [`ucc_core`].
+pub const CHARGE_END_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
+    (ucc_core::CHARGE_END_THRESHOLD_MIN as i32)..=(ucc_core::CHARGE_END_THRESHOLD_MAX as i32);
+
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
+pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";
 pub const DBUS_PATH: &str = "/com/uniwill/uccd";
 pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
@@ -77,6 +98,31 @@ pub async fn register_uccd_service<B: UccdBackend>(
         .object_server()
         .at(DBUS_PATH_ALT, legacy_alt)
         .await?;
+
+    // zbus::Connection::object_server() lazily spawns the ObjectServer dispatch
+    // task without waiting for it to register its MethodCall match rule. Probe
+    // org.freedesktop.DBus.Peer.Ping on our own unique name with bounded retries
+    // so callers (and request_name in uccd) never race a dropped first method call.
+    if let Some(unique_name) = connection.unique_name().map(|n| n.to_owned()) {
+        tokio::task::yield_now().await;
+        for _ in 0..40 {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                connection.call_method(
+                    Some(unique_name.as_str()),
+                    DBUS_PATH,
+                    Some("org.freedesktop.DBus.Peer"),
+                    "Ping",
+                    &(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => break,
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+    }
 
     Ok(())
 }

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarAnimation, LightbarCapabilities,
@@ -22,6 +24,7 @@ fn mechrevo_physical_led_constants_match_calibrated_layout() {
     assert_eq!(MECHREVO_PHYSICAL_KEY_COUNT, 101);
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_transport_discovers_per_key_kbd_with_numeric_led_ids_and_lightbar_excluding_kbd() {
     let tmp = tempfile::tempdir().unwrap();
@@ -202,19 +205,16 @@ fn lightbar_controller_lifecycle_flash_silent_and_auto_majority_color() {
 
     // 4. Power mode transition + managed true -> false turn-off
     mock.clear_ops();
-    lb.set_power_mode(LightbarPowerMode::Bat); // disabled on bat by default -> black color + brightness 50
-    assert_eq!(
-        mock.ops(),
-        vec![
-            LightingOp::WriteLightbarColor(RgbColor::BLACK),
-            LightingOp::WriteLightbarBrightness(50),
-        ]
-    );
+    lb.set_power_mode(LightbarPowerMode::Bat); // disabled on bat by default -> brightness 0
+    assert_eq!(mock.ops(), vec![LightingOp::WriteLightbarBrightness(0)]);
     mock.clear_ops();
     lb.configure(&json!({ "managed": false })).unwrap();
     assert_eq!(
         mock.ops(),
-        vec![LightingOp::WriteLightbarColor(RgbColor::BLACK)]
+        vec![
+            LightingOp::WriteLightbarColor(RgbColor::BLACK),
+            LightingOp::WriteLightbarBrightness(0),
+        ]
     );
 
     // 5. Validation rejects bad brightness or animation
@@ -348,7 +348,10 @@ fn lightbar_welcome_skip_shutdown_and_keyboard_changed_guards() {
     assert_eq!(lb.status_json()["managed"], false);
     assert_eq!(
         mock.ops(),
-        vec![LightingOp::WriteLightbarColor(RgbColor::BLACK)]
+        vec![
+            LightingOp::WriteLightbarColor(RgbColor::BLACK),
+            LightingOp::WriteLightbarBrightness(0),
+        ]
     );
 
     // Guard: second shutdown() and keyboard_changed() after shutdown are no-ops.
@@ -461,6 +464,7 @@ fn lightbar_settings_normalize_json_invalid_types_and_roundtrip() {
             enabled: true,
             brightness: 180,
             color: RgbColor::new(0, 200, 255),
+            ..LidLogoSettings::default()
         })
     );
     assert_eq!(

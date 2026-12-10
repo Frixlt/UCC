@@ -52,8 +52,21 @@ fn strip_repo_root_eq(arg: &OsString) -> Option<OsString> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
+    fn starts_with_dash(path: &std::ffi::OsStr) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_bytes().starts_with(b"-")
+        }
+        #[cfg(not(unix))]
+        {
+            path.to_str().is_some_and(|s| s.starts_with('-'))
+        }
+    }
+
     let mut repo_root: Option<PathBuf> = None;
     let mut mode: Option<Mode> = None;
+    let mut help = false;
 
     while let Some(arg) = args.next() {
         if let Some(val) = strip_repo_root_eq(&arg) {
@@ -71,8 +84,11 @@ fn main() -> ExitCode {
 
         match arg.to_str() {
             Some("-h" | "--help") => {
-                print_usage();
-                return ExitCode::SUCCESS;
+                if help {
+                    eprintln!("ucc-spec-gen: duplicate `--help` flag");
+                    return ExitCode::FAILURE;
+                }
+                help = true;
             }
             Some("--check") => {
                 if mode.is_some() {
@@ -97,7 +113,7 @@ fn main() -> ExitCode {
                     eprintln!("ucc-spec-gen: --repo-root requires a path argument");
                     return ExitCode::FAILURE;
                 };
-                if path.is_empty() || path.to_str().is_some_and(|s| s.starts_with('-')) {
+                if path.is_empty() || starts_with_dash(&path) {
                     eprintln!(
                         "ucc-spec-gen: invalid --repo-root path `{}` (use --repo-root=<PATH> for leading `-`)",
                         path.to_string_lossy()
@@ -114,6 +130,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if help {
+        if mode.is_some() || repo_root.is_some() {
+            eprintln!("ucc-spec-gen: `--help` cannot be combined with other flags");
+            return ExitCode::FAILURE;
+        }
+        print_usage();
+        return ExitCode::SUCCESS;
     }
 
     let repo_root = repo_root.unwrap_or_else(default_repo_root);

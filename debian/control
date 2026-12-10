@@ -2,11 +2,12 @@ Source: ucc
 Section: utils
 Priority: optional
 Maintainer: frixit <05mba0622@gmail.com>
-Build-Depends: debhelper (>= 13),
+Build-Depends: debhelper-compat (= 13),
                cargo,
                rustc (>= 1.89),
                cmake (>= 3.20),
-               g++ (>= 9),
+               ninja-build,
+               g++ (>= 10),
                qt6-base-dev (>= 6.0),
                qt6-charts-dev,
                libxcb1-dev,
@@ -23,6 +24,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          hicolor-icon-theme,
          systemd,
          qt6-qpa-plugins,
+         qt6-svg-plugins | libqt6svg6,
          polkitd | policykit-1
 Recommends: uwcc-dkms (>= 1.1.3) | tuxedo-drivers
 Description: ucc-rusted (Uniwill Control Center)

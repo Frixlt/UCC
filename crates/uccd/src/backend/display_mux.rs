@@ -13,6 +13,9 @@ const BACKLIGHT_RAMP_MAX_WAIT_MS: usize = 250;
 const BACKLIGHT_RAMP_POLL_STEP: Duration = Duration::from_millis(5);
 const BACKLIGHT_RAMP_MAX_STEP: Duration = Duration::from_millis(40);
 const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum internal eDP refresh rate exposed during raw EDID fallback when the Display MUX
+/// routes the panel through the iGPU / MSHybrid path (`#65`).
+const IGPU_EDID_MAX_REFRESH_HZ: i32 = 240;
 const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
 impl LiveUccdBackend {
@@ -81,14 +84,13 @@ impl LiveUccdBackend {
     }
 
     /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
-    /// Standard Linux `amdgpu_bl` is non-inverted, so `is_amdgpu` inversion is disabled.
-    pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32, bool)> {
+    pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32)> {
         let bl_dir = self.sys_root.join("sys/class/backlight");
         let Ok(mut entries) = self.sysfs.read_dir(&bl_dir) else {
             return None;
         };
         entries.sort();
-        let mut best: Option<(i32, PathBuf, i32, bool)> = None;
+        let mut best: Option<(i32, PathBuf, i32)> = None;
         for entry in entries {
             let Ok(max_raw) = self.sysfs.read(&entry.join("max_brightness")) else {
                 continue;
@@ -110,19 +112,18 @@ impl LiveUccdBackend {
                 _ => 0,
             };
             let score = topo * 10 + type_bonus;
-            let is_amdgpu = false;
 
             match best {
-                Some((best_score, _, _, _)) if score <= best_score => {}
+                Some((best_score, _, _)) if score <= best_score => {}
                 _ => {
-                    best = Some((score, entry, max_val, is_amdgpu));
+                    best = Some((score, entry, max_val));
                 }
             }
         }
-        best.map(|(_, path, max_val, is_amdgpu)| (path, max_val, is_amdgpu))
+        best.map(|(_, path, max_val)| (path, max_val))
     }
 
-    fn read_backlight_percent(&self, dev: &Path, max_val: i32, is_amdgpu: bool) -> i32 {
+    fn read_backlight_percent(&self, dev: &Path, max_val: i32) -> i32 {
         let raw = self
             .sysfs
             .read(&dev.join("actual_brightness"))
@@ -131,11 +132,7 @@ impl LiveUccdBackend {
             .and_then(|s| s.trim().parse::<i32>().ok());
         match raw {
             Some(v) if v >= 0 => {
-                let adjusted = if is_amdgpu {
-                    (max_val - v).clamp(0, max_val)
-                } else {
-                    v.clamp(0, max_val)
-                };
+                let adjusted = v.clamp(0, max_val);
                 ((f64::from(adjusted) / f64::from(max_val)) * 100.0)
                     .round()
                     .clamp(0.0, 100.0) as i32
@@ -145,10 +142,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
-        let Some((dev, max_val, is_amdgpu)) = self.discover_backlight_device() else {
+        let Some((dev, max_val)) = self.discover_backlight_device() else {
             return -1;
         };
-        self.read_backlight_percent(&dev, max_val, is_amdgpu)
+        self.read_backlight_percent(&dev, max_val)
     }
 
     pub(super) fn set_display_brightness_internal(&self, brightness: i32) -> bool {
@@ -161,16 +158,17 @@ impl LiveUccdBackend {
         allow_during_shutdown_rollback: bool,
     ) -> bool {
         let aborted = || {
-            if allow_during_shutdown_rollback {
+            let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
             } else {
                 self.write_aborted_by_shutdown()
-            }
+            };
+            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if !(0..=100).contains(&brightness) || aborted() {
             return false;
         }
-        let Some((dev, max_val, is_amdgpu)) = self.discover_backlight_device() else {
+        let Some((dev, max_val)) = self.discover_backlight_device() else {
             return false;
         };
         let brightness_path = dev.join("brightness");
@@ -178,12 +176,9 @@ impl LiveUccdBackend {
         if aborted() {
             return false;
         }
-        let mut raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
+        let raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
             .round()
             .clamp(0.0, f64::from(max_val)) as i32;
-        if is_amdgpu {
-            raw = (max_val - raw).clamp(0, max_val);
-        }
         let actual_path = dev.join("actual_brightness");
         let mut has_actual = true;
         if prev_raw
@@ -207,11 +202,7 @@ impl LiveUccdBackend {
             return false;
         }
         let raw_to_percent = |v: i32| -> i32 {
-            let adjusted = if is_amdgpu {
-                (max_val - v).clamp(0, max_val)
-            } else {
-                v.clamp(0, max_val)
-            };
+            let adjusted = v.clamp(0, max_val);
             ((f64::from(adjusted) / f64::from(max_val)) * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as i32
@@ -241,7 +232,7 @@ impl LiveUccdBackend {
             if aborted() {
                 break;
             }
-            if actual < 0 && !dev.exists() {
+            if actual < 0 && !self.sysfs.exists(&dev) {
                 break;
             }
             if actual >= 0 && (actual - brightness).abs() <= tol {
@@ -255,7 +246,10 @@ impl LiveUccdBackend {
             std::thread::sleep(step.min(remaining));
             step = (step * 2).min(BACKLIGHT_RAMP_MAX_STEP);
         }
-        if !allow_during_shutdown_rollback && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if !allow_during_shutdown_rollback
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             if let Some(prev) = prev_raw {
                 self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
@@ -288,6 +282,149 @@ impl LiveUccdBackend {
         Some((w, h, hz))
     }
 
+    fn parse_edid_dtd(dtd: &[u8]) -> Option<(i32, i32, i32)> {
+        if dtd.len() < 18 {
+            return None;
+        }
+        let pclk_10khz = u32::from(u16::from_le_bytes([dtd[0], dtd[1]]));
+        if pclk_10khz == 0 {
+            return None;
+        }
+        let h_active = u32::from(dtd[2]) | (u32::from(dtd[4] >> 4) << 8);
+        let h_blank = u32::from(dtd[3]) | (u32::from(dtd[4] & 0x0f) << 8);
+        let v_active = u32::from(dtd[5]) | (u32::from(dtd[7] >> 4) << 8);
+        let v_blank = u32::from(dtd[6]) | (u32::from(dtd[7] & 0x0f) << 8);
+        let total = u64::from(h_active.checked_add(h_blank)?)
+            .checked_mul(u64::from(v_active.checked_add(v_blank)?))?;
+        if h_active == 0 || v_active == 0 || total == 0 {
+            return None;
+        }
+        let hz = ((f64::from(pclk_10khz) * 10_000.0) / total as f64).round() as i32;
+        if (20..=1000).contains(&hz) {
+            Some((h_active as i32, v_active as i32, hz))
+        } else {
+            None
+        }
+    }
+
+    fn parse_displayid_detailed_timing(d: &[u8], pclk_unit_hz: f64) -> Option<(i32, i32, i32)> {
+        if d.len() < 20 {
+            return None;
+        }
+        let pclk_raw = u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16);
+        let pclk = u64::from(pclk_raw) + 1;
+        let h_active = u32::from(u16::from_le_bytes([d[4], d[5]])) + 1;
+        let h_blank = u32::from(u16::from_le_bytes([d[6], d[7]])) + 1;
+        let v_active = u32::from(u16::from_le_bytes([d[12], d[13]])) + 1;
+        let v_blank = u32::from(u16::from_le_bytes([d[14], d[15]])) + 1;
+        let total = u64::from(h_active + h_blank).checked_mul(u64::from(v_active + v_blank))?;
+        if total == 0 {
+            return None;
+        }
+        let hz = ((pclk as f64 * pclk_unit_hz) / total as f64).round() as i32;
+        if (20..=1000).contains(&hz) {
+            Some((h_active as i32, v_active as i32, hz))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn parse_edid_refresh_rates(edid: &[u8]) -> Vec<(i32, i32, i32)> {
+        let mut out = Vec::new();
+        if edid.len() < 128 {
+            return out;
+        }
+        // Base EDID 1.3/1.4: 4 Detailed Timing Descriptors at offsets 54, 72, 90, 108.
+        for off in [54usize, 72, 90, 108] {
+            if let Some(m) = Self::parse_edid_dtd(&edid[off..off + 18]) {
+                out.push(m);
+            }
+        }
+        // Extension blocks (128 bytes each).
+        let mut blk_start = 128usize;
+        while blk_start + 128 <= edid.len() {
+            let blk = &edid[blk_start..blk_start + 128];
+            match blk[0] {
+                // CEA-861 extension block
+                0x02 => {
+                    let dtd_start = usize::from(blk[2]);
+                    if (4..=127).contains(&dtd_start) {
+                        let mut off = dtd_start;
+                        while off + 18 <= 127 {
+                            if blk[off] == 0 && blk[off + 1] == 0 {
+                                break;
+                            }
+                            if let Some(m) = Self::parse_edid_dtd(&blk[off..off + 18]) {
+                                out.push(m);
+                            }
+                            off += 18;
+                        }
+                    }
+                }
+                // DisplayID 1.3 / 2.0 extension block
+                0x70 => {
+                    let payload_len = usize::from(blk[2]).min(121);
+                    let payload_end = (5 + payload_len).min(127);
+                    let mut off = 5usize;
+                    while off + 3 <= payload_end {
+                        let tag = blk[off];
+                        let len = usize::from(blk[off + 2]);
+                        let data_start = off + 3;
+                        let data_end = data_start.saturating_add(len).min(payload_end);
+                        match tag {
+                            // Type I Detailed Timing (DisplayID 1.3: 10 kHz units, 20 bytes/entry)
+                            0x03 => {
+                                let mut p = data_start;
+                                while p + 20 <= data_end {
+                                    if let Some(m) = Self::parse_displayid_detailed_timing(
+                                        &blk[p..p + 20],
+                                        10_000.0,
+                                    ) {
+                                        out.push(m);
+                                    }
+                                    p += 20;
+                                }
+                            }
+                            // Type VII Detailed Timing (DisplayID 2.0: 1 kHz units, 20 bytes/entry)
+                            0x22 => {
+                                let mut p = data_start;
+                                while p + 20 <= data_end {
+                                    if let Some(m) = Self::parse_displayid_detailed_timing(
+                                        &blk[p..p + 20],
+                                        1_000.0,
+                                    ) {
+                                        out.push(m);
+                                    }
+                                    p += 20;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if data_end <= off {
+                            break;
+                        }
+                        off = data_end;
+                    }
+                }
+                _ => {}
+            }
+            blk_start += 128;
+        }
+        out
+    }
+
+    fn read_connector_edid_bytes(path: &Path) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(4096).read_to_end(&mut buf).ok()?;
+        if buf.len() >= 128 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn get_display_modes_json_impl(&self) -> String {
         let drm_dir = self.sys_root.join("sys/class/drm");
         let Ok(mut entries) = self.sysfs.read_dir(&drm_dir) else {
@@ -295,7 +432,8 @@ impl LiveUccdBackend {
         };
         entries.sort();
 
-        let mut candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+        let mut internal: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut external: Vec<(String, String, PathBuf)> = Vec::new();
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -303,85 +441,317 @@ impl LiveUccdBackend {
             if !name.starts_with("card") {
                 continue;
             }
-            let Some((_, conn_name)) = name.split_once('-') else {
+            let Some((card_name, conn_name)) = name.split_once('-') else {
                 continue;
             };
             let is_internal = conn_name.starts_with("eDP")
                 || conn_name.starts_with("LVDS")
                 || conn_name.starts_with("DSI");
-            candidates.push((!is_internal, conn_name.to_string(), entry));
+            let item = (card_name.to_string(), conn_name.to_string(), entry);
+            if is_internal {
+                internal.push(item);
+            } else {
+                external.push(item);
+            }
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (_, display_name, entry) in candidates {
-            let Ok(status) = self.sysfs.read(&entry.join("status")) else {
+        for (not_internal, tier) in [(false, internal), (true, external)] {
+            let ordered: Vec<(String, String, PathBuf)> = if tier.len() > 1 {
+                let mut keyed: Vec<(bool, String, String, PathBuf)> = tier
+                    .into_iter()
+                    .map(|(card_name, conn_name, entry)| {
+                        let is_disabled = self
+                            .sysfs
+                            .read(&entry.join("enabled"))
+                            .ok()
+                            .is_some_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
+                        (is_disabled, card_name, conn_name, entry)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                keyed
+                    .into_iter()
+                    .map(|(_, card, name, entry)| (card, name, entry))
+                    .collect()
+            } else {
+                tier
+            };
+
+            for (card_name, display_name, entry) in ordered {
+                let Ok(status) = self.sysfs.read(&entry.join("status")) else {
+                    continue;
+                };
+                if status.trim() != "connected" {
+                    continue;
+                }
+
+                // #65: Prefer authoritative compositor-enumerated modes (e.g., Hyprland) if staged,
+                // then live non-probing Linux DRM KMS connector/CRTC modes, then sysfs `modes` +
+                // Display-MUX-filtered EDID fallback so rates unavailable on the active GPU are never offered.
+                let compositor_info = self.query_compositor_modes(&display_name);
+                let mut mode_source = "drm";
+                let mut active = self
+                    .sysfs
+                    .read(&entry.join("mode"))
+                    .ok()
+                    .and_then(|m| Self::parse_drm_mode_line(&m));
+
+                let mut order: Vec<(i32, i32)> = Vec::new();
+                let mut grouped: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+                let mut resolved_from_compositor = false;
+
+                if let Some((comp_active, comp_modes)) = compositor_info {
+                    if !comp_modes.is_empty() {
+                        mode_source = "compositor";
+                        resolved_from_compositor = true;
+                        for ((w, h), mut rates) in comp_modes {
+                            rates.sort_unstable_by(|a, b| b.cmp(a));
+                            rates.dedup();
+                            order.push((w, h));
+                            grouped.insert((w, h), rates);
+                        }
+                        order.sort_unstable_by(|a, b| {
+                            (i64::from(b.0) * i64::from(b.1))
+                                .cmp(&(i64::from(a.0) * i64::from(a.1)))
+                                .then_with(|| b.0.cmp(&a.0))
+                        });
+                    }
+                    if let Some((cw, ch, chz)) = comp_active {
+                        active = Some((cw, ch, Some(chz)));
+                    }
+                }
+
+                if !resolved_from_compositor {
+                    let kms_info = ucc_hardware::drm_kms::query_drm_kms_connector_modes(
+                        &self.sys_root,
+                        self.sysfs.as_ref(),
+                        &card_name,
+                        &display_name,
+                    );
+                    if let Some(kms) = kms_info {
+                        if let Some(am) = kms.active_mode {
+                            active = Some((am.width, am.height, Some(am.refresh_hz)));
+                        }
+                        if !kms.modes.is_empty() {
+                            let (kms_order, kms_grouped) =
+                                ucc_hardware::drm_kms::group_drm_kms_modes(&kms.modes);
+                            order = kms_order;
+                            grouped = kms_grouped;
+                            mode_source = "drm";
+                        }
+                    }
+                }
+
+                if order.is_empty() {
+                    if let Ok(modes_raw) = self.sysfs.read(&entry.join("modes")) {
+                        for line in modes_raw.lines() {
+                            if let Some((w, h, hz_opt)) = Self::parse_drm_mode_line(line) {
+                                let rates = grouped.entry((w, h)).or_insert_with(|| {
+                                    order.push((w, h));
+                                    Vec::new()
+                                });
+                                if let Some(hz) = hz_opt {
+                                    if !rates.contains(&hz) {
+                                        rates.push(hz);
+                                    }
+                                }
+                            }
+                        }
+                        if !order.is_empty() {
+                            let missing_resolutions: std::collections::BTreeSet<(i32, i32)> =
+                                grouped
+                                    .iter()
+                                    .filter(|(_, rates)| rates.is_empty())
+                                    .map(|(res, _)| *res)
+                                    .collect();
+                            if !missing_resolutions.is_empty() {
+                                if let Some(edid_bytes) =
+                                    Self::read_connector_edid_bytes(&entry.join("edid"))
+                                {
+                                    let mux_state = if !not_internal
+                                        && !self.is_ec_poisoned()
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                    {
+                                        self.platform.read_mux_state().ok()
+                                    } else {
+                                        None
+                                    };
+                                    let edid_rates = Self::filter_edid_refresh_rates_for_mux(
+                                        Self::parse_edid_refresh_rates(&edid_bytes),
+                                        mux_state,
+                                    );
+                                    let mut used_edid = false;
+                                    for (ew, eh, ehz) in edid_rates {
+                                        if missing_resolutions.contains(&(ew, eh)) {
+                                            if let Some(rates) = grouped.get_mut(&(ew, eh)) {
+                                                if !rates.contains(&ehz) {
+                                                    rates.push(ehz);
+                                                    used_edid = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if used_edid {
+                                        mode_source = "edid_fallback";
+                                    }
+                                }
+                            }
+                            for rates in grouped.values_mut() {
+                                rates.sort_unstable_by(|a, b| b.cmp(a));
+                            }
+                        }
+                    }
+                }
+
+                if order.is_empty() {
+                    continue;
+                }
+                let active_json = match active {
+                    Some((aw, ah, Some(ahz))) => json!({
+                        "xResolution": aw,
+                        "yResolution": ah,
+                        "refreshRates": [ahz],
+                    }),
+                    Some((aw, ah, None)) => json!({
+                        "xResolution": aw,
+                        "yResolution": ah,
+                        "refreshRates": [],
+                    }),
+                    None => json!({
+                        "xResolution": 0,
+                        "yResolution": 0,
+                        "refreshRates": [],
+                    }),
+                };
+                let display_modes: Vec<Value> = order
+                    .into_iter()
+                    .map(|(w, h)| {
+                        let rates = grouped.remove(&(w, h)).unwrap_or_default();
+                        json!({
+                            "xResolution": w,
+                            "yResolution": h,
+                            "refreshRates": rates,
+                        })
+                    })
+                    .collect();
+                return json!({
+                    "displayName": display_name,
+                    "activeMode": active_json,
+                    "displayModes": display_modes,
+                    "modeSource": mode_source,
+                })
+                .to_string();
+            }
+        }
+        EMPTY_DISPLAY_MODES_JSON.to_string()
+    }
+
+    /// Parses compositor monitor JSON (e.g., `hyprctl monitors -j` or fixture file
+    /// `/run/ucc/compositor_modes.json`) for `connector_name`, returning
+    /// `(active_mode, grouped_modes)` (`#65`).
+    #[allow(clippy::type_complexity)]
+    fn parse_compositor_modes_json(
+        raw: &str,
+        connector_name: &str,
+    ) -> Option<(Option<(i32, i32, i32)>, BTreeMap<(i32, i32), Vec<i32>>)> {
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let monitors = val.as_array()?;
+        for mon in monitors {
+            let Some(name) = mon.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if status.trim() != "connected" {
+            if !name.eq_ignore_ascii_case(connector_name) {
                 continue;
             }
-            let Ok(modes_raw) = self.sysfs.read(&entry.join("modes")) else {
-                continue;
+            let active = match (
+                mon.get("width").and_then(Value::as_i64),
+                mon.get("height").and_then(Value::as_i64),
+                mon.get("refreshRate").and_then(Value::as_f64),
+            ) {
+                (Some(w), Some(h), Some(hz)) if w > 0 && h > 0 && hz > 0.5 => {
+                    Some((w as i32, h as i32, hz.round() as i32))
+                }
+                _ => None,
             };
-            let mut order: Vec<(i32, i32)> = Vec::new();
             let mut grouped: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
-            for line in modes_raw.lines() {
-                if let Some((w, h, hz_opt)) = Self::parse_drm_mode_line(line) {
-                    let rates = grouped.entry((w, h)).or_insert_with(|| {
-                        order.push((w, h));
-                        Vec::new()
-                    });
-                    if let Some(hz) = hz_opt {
-                        if !rates.contains(&hz) {
-                            rates.push(hz);
+            if let Some(avail) = mon.get("availableModes").and_then(Value::as_array) {
+                for item in avail {
+                    if let Some(s) = item.as_str() {
+                        // Format: "2560x1600@240.00Hz" or "2560x1600@60Hz"
+                        let cleaned = s.trim().trim_end_matches(['H', 'h', 'Z', 'z', ' ']);
+                        if let Some((res, hz_part)) = cleaned.split_once('@') {
+                            if let Some((w_s, h_s)) = res.split_once('x') {
+                                if let (Ok(w), Ok(h), Ok(hz_f)) = (
+                                    w_s.parse::<i32>(),
+                                    h_s.parse::<i32>(),
+                                    hz_part.parse::<f64>(),
+                                ) {
+                                    if hz_f.is_finite() {
+                                        let hz = hz_f.round() as i32;
+                                        if w > 0 && h > 0 && (20..=1000).contains(&hz) {
+                                            let rates = grouped.entry((w, h)).or_default();
+                                            if !rates.contains(&hz) {
+                                                rates.push(hz);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if order.is_empty() {
-                continue;
-            }
-            let active = self
-                .sysfs
-                .read(&entry.join("mode"))
-                .ok()
-                .and_then(|m| Self::parse_drm_mode_line(&m));
-            let active_json = match active {
-                Some((aw, ah, Some(ahz))) => json!({
-                    "xResolution": aw,
-                    "yResolution": ah,
-                    "refreshRates": [ahz],
-                }),
-                Some((aw, ah, None)) => json!({
-                    "xResolution": aw,
-                    "yResolution": ah,
-                    "refreshRates": [],
-                }),
-                None => json!({
-                    "xResolution": 0,
-                    "yResolution": 0,
-                    "refreshRates": [],
-                }),
-            };
-            let display_modes: Vec<Value> = order
-                .into_iter()
-                .map(|(w, h)| {
-                    let rates = grouped.remove(&(w, h)).unwrap_or_default();
-                    json!({
-                        "xResolution": w,
-                        "yResolution": h,
-                        "refreshRates": rates,
-                    })
-                })
-                .collect();
-            return json!({
-                "displayName": display_name,
-                "activeMode": active_json,
-                "displayModes": display_modes,
-            })
-            .to_string();
+            return Some((active, grouped));
         }
-        EMPTY_DISPLAY_MODES_JSON.to_string()
+        None
+    }
+
+    /// Returns the maximum EDID fallback refresh rate allowed for the active Display MUX route,
+    /// filtering dGPU-only high refresh rates (e.g., 300 Hz) while iGPU / MSHybrid is active (`#65`).
+    fn edid_max_refresh_hz_for_mux(mux: Option<ucc_hardware::MuxState>) -> Option<i32> {
+        let mux = mux?;
+        let igpu_limited = mux.active_gpu == ucc_hardware::MuxActiveGpu::Igpu
+            || (mux.active_gpu != ucc_hardware::MuxActiveGpu::Dgpu
+                && matches!(
+                    mux.boot_mode,
+                    ucc_hardware::MuxBootMode::MsHybrid | ucc_hardware::MuxBootMode::IgpuOnly
+                ));
+        if igpu_limited {
+            Some(IGPU_EDID_MAX_REFRESH_HZ)
+        } else {
+            None
+        }
+    }
+
+    fn filter_edid_refresh_rates_for_mux(
+        rates: Vec<(i32, i32, i32)>,
+        mux: Option<ucc_hardware::MuxState>,
+    ) -> Vec<(i32, i32, i32)> {
+        let Some(max_hz) = Self::edid_max_refresh_hz_for_mux(mux) else {
+            return rates;
+        };
+        rates
+            .into_iter()
+            .filter(|&(_, _, hz)| hz <= max_hz)
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn query_compositor_modes(
+        &self,
+        connector_name: &str,
+    ) -> Option<(Option<(i32, i32, i32)>, BTreeMap<(i32, i32), Vec<i32>>)> {
+        let fixture_path = self.sys_root.join("run/ucc/compositor_modes.json");
+        if let Ok(raw) = self.sysfs.read(&fixture_path) {
+            if let Some(parsed) = Self::parse_compositor_modes_json(&raw, connector_name) {
+                return Some(parsed);
+            }
+        }
+        None
     }
 
     pub(super) fn get_is_x11_impl(&self) -> bool {
@@ -536,18 +906,54 @@ impl LiveUccdBackend {
         };
         let writable = !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
+            && !self.is_ec_poisoned()
             && self.platform.is_available();
-        match self.platform.read_mux_state() {
-            Ok(mux) => serde_json::json!({
-                "available": true,
-                "activeGpu": mux.active_gpu.as_str(),
-                "bootMode": mux.boot_mode.as_str(),
-                "supportsDds": supports_dds,
-                "writable": writable,
-                "firmwareManaged": false,
-                "supportedModes": supported_modes,
-            })
-            .to_string(),
+        let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            Err(ucc_hardware::PlatformError::Unavailable)
+        } else {
+            self.platform.read_mux_state()
+        };
+        match mux_res {
+            Ok(mux) => {
+                let pending = {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    if guard.is_some_and(|p| p.mode == mux.boot_mode) {
+                        *guard = None;
+                    }
+                    let tracked = *guard;
+                    drop(guard);
+                    // Keep GetMuxStateJSON read-only with respect to `pending_mux_boot_mode` so an
+                    // unverified OEM byte never poisons `prev_pending` in `set_mux_boot_mode_impl`.
+                    tracked.or_else(|| {
+                        ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root).and_then(
+                            |oem_mode| {
+                                (!ucc_hardware::oem_mux_mode_matches_boot_mode(
+                                    oem_mode,
+                                    mux.boot_mode,
+                                ))
+                                .then_some(
+                                    super::PendingMuxChange {
+                                        mode: oem_mode,
+                                        cold_reboot_required: false,
+                                    },
+                                )
+                            },
+                        )
+                    })
+                };
+                serde_json::json!({
+                    "available": true,
+                    "activeGpu": mux.active_gpu.as_str(),
+                    "bootMode": mux.boot_mode.as_str(),
+                    "pendingBootMode": pending.map(|p| p.mode.as_str()),
+                    "coldRebootRequired": pending.is_some_and(|p| p.cold_reboot_required),
+                    "supportsDds": supports_dds,
+                    "writable": writable,
+                    "firmwareManaged": false,
+                    "supportedModes": supported_modes,
+                })
+                .to_string()
+            }
             Err(_) => serde_json::json!({
                 "available": false,
                 "supportsDds": supports_dds,
@@ -563,6 +969,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -582,11 +989,67 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.write_aborted_by_shutdown() {
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
+        let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+        let prev_pending = self.lock_mutex(&self.pending_mux_boot_mode).map(|p| p.mode);
+
+        match ucc_hardware::try_write_uniwill_oem_mux_mode(
+            &self.sys_root,
+            parsed,
+            prev_boot_mode,
+            prev_pending,
+        ) {
+            Ok(
+                ucc_hardware::UniwillOemMuxWriteOutcome::Written
+                | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged,
+            ) => {
+                tracing::info!(
+                    mode = %parsed.as_str(),
+                    "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
+                );
+                {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    *guard = match prev_boot_mode {
+                        Some(prev) if prev == parsed => None,
+                        _ => Some(super::PendingMuxChange {
+                            mode: parsed,
+                            cold_reboot_required: false,
+                        }),
+                    };
+                }
+                *self.lock_mutex(&self.prime_state_cache) = None;
+                return true;
+            }
+            Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
+            Err(err) => {
+                tracing::warn!(
+                    mode = %parsed.as_str(),
+                    error = %err,
+                    "Uniwill OemMagicVariable MUX write failed; falling back to platform backend"
+                );
+            }
+        }
+
         match self.platform.set_mux_boot_mode(parsed) {
             Ok(()) => {
+                {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    *guard = match prev_boot_mode {
+                        Some(prev) if prev == parsed => None,
+                        _ => Some(super::PendingMuxChange {
+                            mode: parsed,
+                            cold_reboot_required: true,
+                        }),
+                    };
+                }
                 *self.lock_mutex(&self.prime_state_cache) = None;
                 true
             }
@@ -654,7 +1117,11 @@ impl LiveUccdBackend {
                             }
                             std::thread::sleep(Duration::from_millis(15));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
                     }
                 }
             }
@@ -674,5 +1141,114 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod edid_tests {
+    use super::*;
+
+    #[test]
+    fn parses_base_edid_60hz_and_displayid_240hz_for_2560x1600() {
+        let mut edid = vec![0u8; 256];
+        // Base EDID DTD at offset 54: 2560x1600 @ 60 Hz (hblank=160 -> 2720, vblank=52 -> 1652, pclk=269.61 MHz -> 26961)
+        let dtd = &mut edid[54..72];
+        dtd[0..2].copy_from_slice(&26961u16.to_le_bytes());
+        dtd[2] = (2560 & 0xff) as u8;
+        dtd[3] = (160 & 0xff) as u8;
+        dtd[4] = (((2560 >> 8) as u8) << 4) | ((160 >> 8) as u8);
+        dtd[5] = (1600 & 0xff) as u8;
+        dtd[6] = (52 & 0xff) as u8;
+        dtd[7] = (((1600 >> 8) as u8) << 4) | ((52 >> 8) as u8);
+
+        // Extension block 1: DisplayID 2.0 (tag 0x70) with Type VII Detailed Timing (tag 0x22) for 2560x1600 @ 240 Hz
+        // total = 2720 * 1652 = 4_493_440; 240 Hz => pclk = 1_078_426 kHz (stored as pclk - 1)
+        let ext = &mut edid[128..256];
+        ext[0] = 0x70;
+        ext[1] = 0x20;
+        ext[2] = 23; // payload len (3-byte block header + 20-byte descriptor)
+        ext[5] = 0x22; // Type VII Detailed Timing (1 kHz units)
+        ext[6] = 0x00;
+        ext[7] = 20;
+        let desc = &mut ext[8..28];
+        let pclk_val: u32 = 1_078_426 - 1;
+        desc[0] = (pclk_val & 0xff) as u8;
+        desc[1] = ((pclk_val >> 8) & 0xff) as u8;
+        desc[2] = ((pclk_val >> 16) & 0xff) as u8;
+        desc[4..6].copy_from_slice(&(2560u16 - 1).to_le_bytes());
+        desc[6..8].copy_from_slice(&(160u16 - 1).to_le_bytes());
+        desc[12..14].copy_from_slice(&(1600u16 - 1).to_le_bytes());
+        desc[14..16].copy_from_slice(&(52u16 - 1).to_le_bytes());
+
+        let parsed = LiveUccdBackend::parse_edid_refresh_rates(&edid);
+        assert!(parsed.contains(&(2560, 1600, 60)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 240)), "got {parsed:?}");
+    }
+
+    #[test]
+    fn filters_edid_300hz_when_mux_is_mshybrid_or_igpu_active_and_keeps_in_dgpu_only() {
+        let mut edid = vec![0u8; 256];
+        edid[126] = 1;
+        let blk = &mut edid[128..256];
+        blk[0] = 0x70;
+        blk[1] = 0x12;
+        blk[2] = 63;
+        blk[5] = 0x03;
+        blk[7] = 60;
+        let encode_dtd = |dst: &mut [u8], hz: u32| {
+            let pclk_10khz = (4_356_000u64 * u64::from(hz) / 10_000) as u32;
+            let pclk_raw = pclk_10khz - 1;
+            dst[0] = (pclk_raw & 0xff) as u8;
+            dst[1] = ((pclk_raw >> 8) & 0xff) as u8;
+            dst[2] = ((pclk_raw >> 16) & 0xff) as u8;
+            dst[4..6].copy_from_slice(&(2560u16 - 1).to_le_bytes());
+            dst[6..8].copy_from_slice(&(80u16 - 1).to_le_bytes());
+            dst[12..14].copy_from_slice(&(1600u16 - 1).to_le_bytes());
+            dst[14..16].copy_from_slice(&(50u16 - 1).to_le_bytes());
+        };
+        encode_dtd(&mut blk[8..28], 300);
+        encode_dtd(&mut blk[28..48], 240);
+        encode_dtd(&mut blk[48..68], 60);
+
+        let parsed = LiveUccdBackend::parse_edid_refresh_rates(&edid);
+        assert!(parsed.contains(&(2560, 1600, 300)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 240)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 60)), "got {parsed:?}");
+
+        let mshybrid_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Igpu,
+                boot_mode: ucc_hardware::MuxBootMode::MsHybrid,
+            }),
+        );
+        assert!(!mshybrid_rates.contains(&(2560, 1600, 300)));
+        assert!(mshybrid_rates.contains(&(2560, 1600, 240)));
+        assert!(mshybrid_rates.contains(&(2560, 1600, 60)));
+
+        let igpu_only_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Unknown,
+                boot_mode: ucc_hardware::MuxBootMode::IgpuOnly,
+            }),
+        );
+        assert!(!igpu_only_rates.contains(&(2560, 1600, 300)));
+        assert!(igpu_only_rates.contains(&(2560, 1600, 240)));
+        assert!(igpu_only_rates.contains(&(2560, 1600, 60)));
+
+        let dgpu_only_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Dgpu,
+                boot_mode: ucc_hardware::MuxBootMode::DgpuOnly,
+            }),
+        );
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 300)));
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 240)));
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 60)));
+
+        let no_mux_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(parsed, None);
+        assert!(no_mux_rates.contains(&(2560, 1600, 300)));
     }
 }
