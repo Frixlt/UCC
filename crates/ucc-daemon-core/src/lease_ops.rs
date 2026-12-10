@@ -414,7 +414,9 @@ impl LeaseManager {
             if st.leases.contains_key(&lease_id) {
                 continue;
             }
-            if snap.handle.scope == ucc_contracts::LeaseScope::SessionBound {
+            if snap.handle.scope == ucc_contracts::LeaseScope::SessionBound
+                && snap.handle.priority != LeasePriority::Safety
+            {
                 if let Some(ref sess) = snap.handle.session {
                     if let Some(&(revoked_gen, _)) =
                         st.revoked_sessions.get(sess.connection_id.as_str())

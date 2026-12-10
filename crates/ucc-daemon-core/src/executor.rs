@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,6 +64,7 @@ pub struct ActionExecutor {
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
     pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
+    pub(crate) reconcile_degrade_epoch: AtomicU64,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
@@ -96,6 +97,7 @@ impl ActionExecutor {
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             applied_temp_fan_lease: Mutex::new((None, 0)),
+            reconcile_degrade_epoch: AtomicU64::new(0),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -131,6 +133,7 @@ impl ActionExecutor {
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             applied_temp_fan_lease: Mutex::new((None, 0)),
+            reconcile_degrade_epoch: AtomicU64::new(0),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -561,11 +564,7 @@ impl ActionExecutor {
         if !needs_fan {
             return Ok(());
         }
-        let res = self.reconcile_temp_fan_curves_io(true);
-        if res.is_err() {
-            self.mark_reconcile_partial_degraded();
-        }
-        res
+        self.reconcile_temp_fan_curves_io(true)
     }
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
@@ -589,6 +588,7 @@ impl ActionExecutor {
     /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
     /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn mark_reconcile_partial_degraded(&self) {
+        self.reconcile_degrade_epoch.fetch_add(1, Ordering::AcqRel);
         let (rev, _) = self.state_store.commit_transition(|st| {
             if matches!(
                 *st.transition_status,

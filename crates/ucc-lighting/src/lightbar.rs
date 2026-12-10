@@ -1922,8 +1922,10 @@ impl LightbarController {
         let lid_logo_probe_err = (self.lid_logo_probe_failed
             && (self.config.lid_logo.is_some() || self.pending_lid_logo_off))
             .then(|| self.last_error.clone());
-        self.last_ok = true;
-        self.last_error.clear();
+        if !self.lid_logo_animating {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
 
         let idle_color = if prof.enabled && !self.flash_off {
             pre_resolved.unwrap_or_else(|| self.resolve_color())

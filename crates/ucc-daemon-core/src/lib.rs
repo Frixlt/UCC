@@ -15,6 +15,7 @@ pub mod event_bus;
 pub mod executor;
 mod executor_dispatch;
 mod executor_helpers;
+mod executor_reconcile;
 pub mod idempotency;
 pub mod journal;
 pub mod journal_guard;
