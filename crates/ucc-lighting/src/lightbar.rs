@@ -989,13 +989,17 @@ impl LightbarController {
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
         let mut front_err = None;
-        if self.config.managed {
+        if self.config.managed || self.pending_front_off {
             self.config.managed = false;
             if self.caps.is_some() {
                 if let Err(e) = self.write_color_result(RgbColor::BLACK) {
+                    self.pending_front_off = true;
                     front_err = Some(e);
                 } else if let Err(e) = self.write_brightness_result(0) {
+                    self.pending_front_off = true;
                     front_err = Some(e);
+                } else {
+                    self.pending_front_off = false;
                 }
             }
         }
@@ -2610,5 +2614,40 @@ mod tests {
         assert!(!ctrl.pending_lid_logo_off);
         assert_eq!(ctrl.status_json()["ok"], json!(true));
         assert_eq!(ctrl.status_json()["error"], json!(""));
+    }
+
+    #[test]
+    fn shutdown_flushes_pending_front_off_in_unmanaged_mode() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        ctrl.configure(&json!({ "managed": true })).unwrap();
+        transport
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl.pending_front_off);
+
+        // First shutdown still fails while front write fails and keeps pending_front_off armed.
+        assert!(ctrl.shutdown().is_err());
+        assert!(ctrl.pending_front_off);
+
+        // Once front write recovers, shutdown turns off the front lightbar and clears pending_front_off.
+        transport
+            .fail_front_color
+            .store(false, std::sync::atomic::Ordering::Release);
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_front_off);
+        assert_eq!(
+            *transport.color_writes.lock().unwrap(),
+            vec![RgbColor::BLACK]
+        );
+
+        // Second shutdown is a no-op.
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(transport.color_writes.lock().unwrap().is_empty());
     }
 }
