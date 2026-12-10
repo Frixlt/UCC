@@ -294,20 +294,43 @@ impl ActionExecutor {
     /// hardware, or `None` when hardware is reverted/unmodified (`W4-03`).
     #[inline]
     pub(crate) fn applied_temp_fan_key(&self) -> Option<(u64, u64)> {
-        *self
-            .applied_temp_fan_lease
+        self.applied_temp_fan_lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    #[inline]
+    pub(crate) fn applied_temp_fan_clear_epoch(&self) -> u64 {
+        self.applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
     }
 
     /// Records the `(lease_id, acquired_seq)` of the `TempFanCurves` lease actually applied to
     /// hardware after successful `ApplyFanProfiles` (`Some`) or `RevertFanProfiles` (`None`) (`W4-03`).
+    /// Returns `false` if an external `clear_applied_temp_fan_lease()` advanced the clear epoch
+    /// while hardware I/O was in flight, preventing a lost-clear race.
     #[inline]
-    pub(crate) fn set_applied_temp_fan_key(&self, key: Option<(u64, u64)>) {
-        *self
+    pub(crate) fn set_applied_temp_fan_key_if_epoch(
+        &self,
+        key: Option<(u64, u64)>,
+        expected_epoch: u64,
+    ) -> bool {
+        let mut guard = self
             .applied_temp_fan_lease
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = key;
+            .unwrap_or_else(|e| e.into_inner());
+        if key.is_none() {
+            guard.0 = None;
+            return true;
+        }
+        if guard.1 != expected_epoch {
+            return false;
+        }
+        guard.0 = key;
+        true
     }
 
     /// Determines whether `TempProfile` hardware/desired state must be reconciled, catching both
@@ -428,6 +451,7 @@ impl ActionExecutor {
                 granted: PrivilegeLevel::ManageHardware,
                 trust_zone: TrustZone::Zone1Core,
             };
+            let clear_epoch = self.applied_temp_fan_clear_epoch();
             if let Err(err) =
                 port.execute_domain_command(&cmd, &internal_auth, None, None, cur_now_ns)
             {
@@ -440,7 +464,7 @@ impl ActionExecutor {
                     Err(err)
                 };
             }
-            self.set_applied_temp_fan_key(target_key);
+            let committed_key = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
             applied_any = true;
 
             let post_io_now_ns = self.clock.awake_now().as_nanos();
@@ -450,7 +474,7 @@ impl ActionExecutor {
                 post_io_now_ns,
                 post_io_now_boot,
             );
-            if temp_fan_lease_key(post_eff.as_ref()) != target_key {
+            if !committed_key || temp_fan_lease_key(post_eff.as_ref()) != target_key {
                 cur_now_ns = post_io_now_ns;
                 cur_now_boot = post_io_now_boot;
                 continue;
@@ -475,7 +499,9 @@ impl ActionExecutor {
             self.clock.awake_now().as_nanos(),
             self.clock.boot_now(),
         );
-        if temp_fan_lease_key(post_eff.as_ref()) == target_key {
+        if temp_fan_lease_key(post_eff.as_ref()) == target_key
+            && self.applied_temp_fan_key() == target_key
+        {
             return false;
         }
         let err = self.reconcile_temp_fan_curves_io_locked(true).is_err();
@@ -568,7 +594,7 @@ impl ActionExecutor {
             now_ns,
         ) {
             Ok(data) => {
-                self.set_applied_temp_fan_key(None);
+                self.clear_applied_temp_fan_lease();
                 let post_snap = self.state_store.load();
                 ActionOutcome::Applied {
                     generation: post_snap.published_revision,

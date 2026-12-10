@@ -62,7 +62,7 @@ pub struct ActionExecutor {
     pub(crate) dispatch_cv: Condvar,
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
-    pub(crate) applied_temp_fan_lease: Mutex<Option<(u64, u64)>>,
+    pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
@@ -94,7 +94,7 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
-            applied_temp_fan_lease: Mutex::new(None),
+            applied_temp_fan_lease: Mutex::new((None, 0)),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -129,7 +129,7 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
-            applied_temp_fan_lease: Mutex::new(None),
+            applied_temp_fan_lease: Mutex::new((None, 0)),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -445,7 +445,12 @@ impl ActionExecutor {
     /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
     /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
     pub fn clear_applied_temp_fan_lease(&self) {
-        self.set_applied_temp_fan_key(None);
+        let mut guard = self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = None;
+        guard.1 = guard.1.wrapping_add(1);
     }
 
     /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective

@@ -953,6 +953,16 @@ impl LightbarController {
         if self.config.managed {
             self.apply_idle_result()
         } else {
+            if self.pending_front_off && self.caps.is_some() {
+                self.write_color_result(RgbColor::BLACK)?;
+                self.write_brightness_result(0)?;
+                self.pending_front_off = false;
+            }
+            if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
+                return Err(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            }
             self.apply_unmanaged_lid_logo_result()
         }
     }
@@ -1697,9 +1707,6 @@ impl LightbarController {
             prof.mode,
             LightbarAnimation::Flash | LightbarAnimation::PulseOff
         );
-        self.last_ok = true;
-        self.last_error.clear();
-
         if self.caps.is_none() {
             self.discover();
         }
@@ -1708,6 +1715,18 @@ impl LightbarController {
             self.last_error = "Lightbar hardware unavailable".into();
             return Err(LightingError::Unavailable);
         }
+        if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
+            self.last_ok = false;
+            let err_msg = if self.last_error.is_empty() {
+                "lid logo probe failed".to_string()
+            } else {
+                self.last_error.clone()
+            };
+            self.last_error = err_msg.clone();
+            return Err(LightingError::Io(std::io::Error::other(err_msg)));
+        }
+        self.last_ok = true;
+        self.last_error.clear();
 
         let idle_color = if prof.enabled && !self.flash_off {
             pre_resolved.unwrap_or_else(|| self.resolve_color())

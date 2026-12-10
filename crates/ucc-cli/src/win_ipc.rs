@@ -52,14 +52,17 @@ fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
 
 fn map_ipc_failure(msg: String) -> zbus::Error {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("unauthorized")
+    // Check unknown-method patterns BEFORE authorization-denied patterns because `ucc-dbus`
+    // formats unknown methods on the ACL gate as `"authorization denied: unknown IPC method '...'"`.
+    if lower.contains("unknown ipc method") || lower.contains("unknown method") {
+        zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(msg)))
+    } else if lower.contains("authorization denied")
+        || lower.contains("unauthorized")
         || lower.contains("access denied")
         || lower.contains("permission denied")
         || lower.contains("not authorized")
     {
         zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg)))
-    } else if lower.contains("unknown method") {
-        zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(msg)))
     } else {
         zbus::Error::Failure(msg)
     }
@@ -114,6 +117,7 @@ fn json_to_fan_data(val: Value) -> zbus::Result<HashMap<String, OwnedValue>> {
 #[derive(Clone)]
 pub struct Win32IpcProxy {
     client: Arc<Mutex<Win32NamedPipeClient>>,
+    pipe_path: Option<Arc<str>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -121,6 +125,18 @@ impl Win32IpcProxy {
     pub fn from_client(client: Win32NamedPipeClient) -> Self {
         Self {
             client: Arc::new(Mutex::new(client)),
+            pipe_path: None,
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn from_client_with_path(
+        client: Win32NamedPipeClient,
+        pipe_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: Arc::new(Mutex::new(client)),
+            pipe_path: Some(Arc::from(pipe_path.into())),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -133,9 +149,28 @@ impl Win32IpcProxy {
             params,
         };
         let client = Arc::clone(&self.client);
+        let pipe_path = self.pipe_path.clone();
+        let allow_reconnect_retry = method.starts_with("Get");
         let resp = tokio::task::spawn_blocking(move || {
             let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
-            guard.call(&req)
+            match guard.call(&req) {
+                Ok(resp) => Ok(resp),
+                Err(err @ (NamedPipeError::Disconnected | NamedPipeError::Io(_)))
+                    if allow_reconnect_retry =>
+                {
+                    let Some(path) = pipe_path.as_deref() else {
+                        return Err(err);
+                    };
+                    match Win32NamedPipeClient::connect(path) {
+                        Ok(reconnected) => {
+                            *guard = reconnected;
+                            guard.call(&req)
+                        }
+                        Err(_) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
         })
         .await
         .map_err(|err| zbus::Error::Failure(format!("IPC worker task failed: {err}")))?
@@ -442,5 +477,21 @@ mod tests {
         assert_eq!(extract_variant_i32(map.get("temp").unwrap()), Some(62));
         assert_eq!(extract_variant_i32(map.get("speed").unwrap()), Some(45));
         assert_eq!(extract_variant_i32(map.get("realRpm").unwrap()), Some(3200));
+    }
+
+    #[test]
+    fn map_ipc_failure_classifies_ucc_dbus_unknown_method_and_auth_denied() {
+        assert!(matches!(
+            map_ipc_failure("authorization denied: unknown IPC method 'ExecuteActionJSON'".into()),
+            zbus::Error::FDO(err) if matches!(*err, zbus::fdo::Error::UnknownMethod(_))
+        ));
+        assert!(matches!(
+            map_ipc_failure("unknown IPC method 'LegacyMethod'".into()),
+            zbus::Error::FDO(err) if matches!(*err, zbus::fdo::Error::UnknownMethod(_))
+        ));
+        assert!(matches!(
+            map_ipc_failure("authorization denied: method 'SetActiveProfile' requires control privilege".into()),
+            zbus::Error::FDO(err) if matches!(*err, zbus::fdo::Error::AccessDenied(_))
+        ));
     }
 }

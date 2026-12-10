@@ -725,7 +725,7 @@ impl CliClient {
                 ));
             }
         };
-        let proxy = crate::win_ipc::Win32IpcProxy::from_client(client);
+        let proxy = crate::win_ipc::Win32IpcProxy::from_client_with_path(client, pipe_path);
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, proxy.get_device_name()).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {

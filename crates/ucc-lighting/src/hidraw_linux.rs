@@ -568,46 +568,58 @@ impl HidrawDeviceTransport {
                 }
                 break false;
             };
-            if got_size && desc_size > 0 && (desc_size as usize) <= 4096 {
-                let mut rdesc = HidrawReportDescriptor {
-                    size: desc_size as u32,
-                    value: [0u8; 4096],
+            if !got_size || desc_size <= 0 || (desc_size as usize) > 4096 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID report descriptor size verification failed on {path} (expected usage page 0x{exp_up:04X})"
+                    ),
+                )));
+            }
+            let mut rdesc = HidrawReportDescriptor {
+                size: desc_size as u32,
+                value: [0u8; 4096],
+            };
+            let mut rd_attempt = 0usize;
+            let got_desc = loop {
+                // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
+                let ret = unsafe {
+                    libc::ioctl(
+                        file.as_raw_fd(),
+                        HIDIOCGRDESC as libc::Ioctl,
+                        &mut rdesc as *mut HidrawReportDescriptor,
+                    )
                 };
-                let mut rd_attempt = 0usize;
-                let got_desc = loop {
-                    // SAFETY: `file` is a validated `/dev/hidraw*` char device and `rdesc.size <= 4096`.
-                    let ret = unsafe {
-                        libc::ioctl(
-                            file.as_raw_fd(),
-                            HIDIOCGRDESC as libc::Ioctl,
-                            &mut rdesc as *mut HidrawReportDescriptor,
-                        )
-                    };
-                    if ret >= 0 {
-                        break true;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if (err.kind() == std::io::ErrorKind::Interrupted
-                        || err.raw_os_error() == Some(libc::EINTR))
-                        && rd_attempt < MAX_IOCTL_EINTR_RETRIES
-                    {
-                        rd_attempt += 1;
-                        continue;
-                    }
-                    break false;
-                };
-                if got_desc {
-                    let len = (rdesc.size as usize).min(4096);
-                    let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
-                    if actual_up != Some(exp_up) {
-                        return Err(LightingError::Io(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!(
-                                "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
-                            ),
-                        )));
-                    }
+                if ret >= 0 {
+                    break true;
                 }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && rd_attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    rd_attempt += 1;
+                    continue;
+                }
+                break false;
+            };
+            if !got_desc {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID report descriptor read failed on {path} (expected usage page 0x{exp_up:04X})"
+                    ),
+                )));
+            }
+            let len = (rdesc.size as usize).min(4096);
+            let actual_up = parse_hid_report_descriptor_usage_page(&rdesc.value[..len]);
+            if actual_up != Some(exp_up) {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID usage page mismatch on {path}: expected 0x{exp_up:04X}, got {actual_up:?}"
+                    ),
+                )));
             }
         }
         Ok(file)
