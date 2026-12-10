@@ -839,8 +839,16 @@ impl SimExecutionPorts {
                     self.persistence.torn_tail_hits =
                         self.persistence.torn_tail_hits.saturating_add(1);
                     self.persistence.journal_corrupted = true;
+                    let next_seq = self
+                        .persistence
+                        .records
+                        .last()
+                        .map_or(0, |r| r.seq.saturating_add(1));
+                    if self.persistence.records.len() >= 4_096 {
+                        self.persistence.records.remove(0);
+                    }
                     self.persistence.records.push(DurableJournalRecord {
-                        seq: self.persistence.records.len() as u64,
+                        seq: next_seq,
                         tx_id: op.command.tx_id,
                         op_id,
                         resource: op.command.resource,
@@ -863,8 +871,16 @@ impl SimExecutionPorts {
                 }
             }
         } else {
+            let next_seq = self
+                .persistence
+                .records
+                .last()
+                .map_or(0, |r| r.seq.saturating_add(1));
+            if self.persistence.records.len() >= 4_096 {
+                self.persistence.records.remove(0);
+            }
             self.persistence.records.push(DurableJournalRecord {
-                seq: self.persistence.records.len() as u64,
+                seq: next_seq,
                 tx_id: op.command.tx_id,
                 op_id,
                 resource: op.command.resource,

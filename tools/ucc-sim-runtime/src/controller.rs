@@ -291,6 +291,24 @@ impl ProfileTxController {
             };
         }
 
+        // Reject duplicate ResourceKey within the same transaction up front (R6-P2-3).
+        {
+            let mut seen_keys = std::collections::BTreeSet::new();
+            for step in steps {
+                if !seen_keys.insert(&step.resource) {
+                    return ProfileTxReport {
+                        tx_id,
+                        outcome: TxOutcome::RolledBack,
+                        entries: Vec::new(),
+                        diagnostics: vec![TxDiagnostic::DispatchRejected {
+                            resource: step.resource.clone(),
+                            reason: "duplicate resource key in profile transaction".to_owned(),
+                        }],
+                    };
+                }
+            }
+        }
+
         let mut entries: Vec<JournalEntry> = steps
             .iter()
             .map(|step| {
@@ -389,7 +407,13 @@ impl ProfileTxController {
             let has_durability_unknown = diagnostics
                 .iter()
                 .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
-            // Never clear Poisoned or an unresolved Degraded compensation conflict on commit.
+            // Never clear Poisoned, an unresolved Degraded compensation conflict, or
+            // mode_reapply_pending unless the transaction covers all tracked desired_state keys (R6-P2-2).
+            let covers_all_desired = self
+                .state
+                .desired_state
+                .keys()
+                .all(|k| entries.iter().any(|e| &e.resource == k));
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
                 ControllerHealth::Degraded {
@@ -407,6 +431,10 @@ impl ProfileTxController {
                         mode_reapply_pending: true,
                     };
                 }
+                ControllerHealth::Degraded {
+                    mode_reapply_pending: true,
+                    ..
+                } if !covers_all_desired => {}
                 _ => {
                     if !entries.is_empty() {
                         self.state.health = ControllerHealth::Healthy;
