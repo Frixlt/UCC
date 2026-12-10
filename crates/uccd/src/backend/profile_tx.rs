@@ -2864,6 +2864,9 @@ impl LiveUccdBackend {
                 let src = if attempt == 0 {
                     phys_src
                 } else {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     self.detect_physical_power_source()
                 };
                 let dec = self.current_decision_state_for(src);
@@ -2923,6 +2926,9 @@ impl LiveUccdBackend {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
                         let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.expire_due_power_requests() {
+                            self.notify_power_event();
+                        }
                         let dec_now =
                             self.current_decision_state_for(self.detect_physical_power_source());
                         let decision_matches = dec_now.profile_state.as_str() == apply_state;
@@ -3351,7 +3357,9 @@ impl LiveUccdBackend {
                 {
                     return false;
                 }
-                let _ = self.expire_due_power_requests();
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
+                }
                 let decision = self.current_decision();
                 let apply_state = decision.profile_state.as_str().to_string();
                 let (fallback_profile, fallback_from_settings) = {
@@ -3530,7 +3538,9 @@ impl LiveUccdBackend {
                         *temp = None;
                     }
                 }
-                let _ = self.expire_due_power_requests();
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
+                }
                 if self.base_profile_id_for_current_power_state()
                     != self.facade.state_store().load().desired.base_profile_id
                 {

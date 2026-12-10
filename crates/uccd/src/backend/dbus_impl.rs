@@ -3445,7 +3445,9 @@ impl LiveUccdBackend {
                 return false;
             }
             let owner = if sender.is_empty() { "local" } else { sender };
-            let _ = self.expire_due_power_requests();
+            if self.expire_due_power_requests() {
+                self.notify_power_event();
+            }
             let ok = {
                 let _disc_guard = if owner.starts_with(':') {
                     let disconnected = self.lock_mutex(&self.disconnected_senders);
