@@ -645,7 +645,18 @@ fn validate_legacy_fan_profile_pump_safety(
             }
             Ok(())
         }
+        serde_json::Value::String(raw_json) => {
+            let parsed_nested: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+                ConfigError::Validation(format!("Invalid {context} JSON string: {e}"))
+            })?;
+            validate_legacy_fan_profile_pump_safety(context, &parsed_nested, depth + 1)
+        }
         serde_json::Value::Array(arr) => {
+            if depth == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid fan profile entry in {context}: expected JSON object or JSON string"
+                )));
+            }
             for item in arr {
                 if item.is_object() || item.is_array() {
                     validate_legacy_fan_profile_pump_safety(context, item, depth + 1)?;
@@ -653,6 +664,14 @@ fn validate_legacy_fan_profile_pump_safety(
             }
             Ok(())
         }
-        _ => Ok(()),
+        _ => {
+            if depth == 0 {
+                Err(ConfigError::Validation(format!(
+                    "Invalid fan profile entry in {context}: expected JSON object or JSON string"
+                )))
+            } else {
+                Ok(())
+            }
+        }
     }
 }

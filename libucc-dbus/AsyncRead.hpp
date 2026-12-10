@@ -22,6 +22,7 @@
 namespace ucc {
 namespace detail {
 inline constexpr qsizetype kMaxGlobalAsyncReadsInFlight = 6;
+inline constexpr std::size_t kMaxQueuedAsyncReads = 128;
 
 struct PendingAsyncRead {
   QPointer<QObject> consumer;
@@ -42,8 +43,32 @@ struct AsyncReadScheduler {
     return scheduler;
   }
 
+  void cancelQueued()
+  {
+    std::deque<PendingAsyncRead> cancelled;
+    cancelled.swap(queue);
+    for (auto &req : cancelled) {
+      if (req.hasConsumer && !req.consumer) continue;
+      if (req.ready) req.ready(std::nullopt);
+    }
+  }
+
   void enqueue(PendingAsyncRead req)
   {
+    for (auto it = queue.begin(); it != queue.end();) {
+      if (it->hasConsumer && !it->consumer) {
+        it = queue.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (queue.size() >= kMaxQueuedAsyncReads) {
+      PendingAsyncRead dropped = std::move(queue.front());
+      queue.pop_front();
+      if ((!dropped.hasConsumer || dropped.consumer) && dropped.ready) {
+        dropped.ready(std::nullopt);
+      }
+    }
     queue.push_back(std::move(req));
     pump();
   }
@@ -142,47 +167,40 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
   }
   // Limit per-batch concurrent D-Bus calls below the daemon's 8-per-sender Polkit read cap
   // so multi-metric refreshes do not trigger spurious transient auth rejections (`TA-16`).
-  static constexpr qsizetype kMaxBatchInFlight = 4;
-  struct BatchState : std::enable_shared_from_this<BatchState> {
-    QPointer<QObject> consumer;
-    bool hasConsumer = false;
-    QStringList methods;
-    std::function<void(QVariantMap)> ready;
+  static constexpr qsizetype kMaxInFlight = 4;
+  struct BatchState {
     QVariantMap values;
+    QStringList methods;
     qsizetype nextIndex = 0;
     qsizetype remaining = 0;
-    qsizetype inFlight = 0;
-    bool pumping = false;
+    bool hasConsumer = false;
+    QPointer<QObject> guard;
+    std::function<void(QVariantMap)> ready;
 
-    void pump() {
-      if (pumping) return;
-      pumping = true;
-      while (inFlight < kMaxBatchInFlight && nextIndex < methods.size()) {
-        if (hasConsumer && !consumer) {
-          pumping = false;
+    void launchNext(const std::shared_ptr<BatchState> &self)
+    {
+      if (hasConsumer && !guard) return;
+      if (nextIndex >= methods.size()) return;
+      const QString method = methods.at(nextIndex++);
+      readUccdAsync(guard.data(), method, {}, [self, method](std::optional<QVariant> value) {
+        if (self->hasConsumer && !self->guard) return;
+        if (value) self->values.insert(method, *value);
+        if (--self->remaining == 0) {
+          if (self->ready) self->ready(self->values);
           return;
         }
-        const QString method = methods.at(nextIndex++);
-        ++inFlight;
-        readUccdAsync(consumer.data(), method, {}, [self = shared_from_this(), method](std::optional<QVariant> value) {
-          --self->inFlight;
-          if (value) self->values.insert(method, std::move(*value));
-          if (--self->remaining == 0) {
-            if (self->ready) self->ready(std::move(self->values));
-          } else if (!self->pumping) {
-            self->pump();
-          }
-        });
-      }
-      pumping = false;
+        self->launchNext(self);
+      });
     }
   };
   auto state = std::make_shared<BatchState>();
-  state->consumer = consumer;
-  state->hasConsumer = (consumer != nullptr);
   state->methods = methods;
-  state->ready = std::move(ready);
   state->remaining = methods.size();
-  state->pump();
+  state->hasConsumer = (consumer != nullptr);
+  state->guard = QPointer<QObject>(consumer);
+  state->ready = std::move(ready);
+  const qsizetype initial = qMin<qsizetype>(kMaxInFlight, methods.size());
+  for (qsizetype i = 0; i < initial; ++i)
+    state->launchNext(state);
 }
-}
+} // namespace ucc

@@ -48,6 +48,7 @@
 #include <QJsonArray>
 #include <QDBusConnection>
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <optional>
 
@@ -3773,9 +3774,15 @@ void MainWindow::fetchStartupCapabilities()
         auto collectRates = [&uniqueRates]( const QJsonArray &arr ) {
           for ( const auto &v : arr )
           {
-            const int hz = qRound( v.toDouble() );
-            if ( hz > 0 )
-              uniqueRates.insert( hz );
+            if ( !v.isDouble() )
+              continue;
+            const double d = v.toDouble();
+            if ( std::isfinite( d ) && d >= 1.0 && d <= 1000.0 )
+            {
+              const int hz = qRound( d );
+              if ( hz > 0 )
+                uniqueRates.insert( hz );
+            }
           }
         };
         collectRates( activeMode.value( QStringLiteral( "refreshRates" ) ).toArray() );

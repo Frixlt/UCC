@@ -3311,6 +3311,15 @@ impl LiveUccdBackend {
                         self.notify_power_event();
                     }
                     let phys_src = self.detect_physical_power_source();
+                    if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                        let dec = self.current_decision_state_for(phys_src);
+                        let base_id = self.base_profile_id_for_decision(&dec);
+                        return self.apply_reconciled_lease_profile(
+                            &lease_target,
+                            &base_id,
+                            allow_during_resume,
+                        );
+                    }
                     let committed = {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
