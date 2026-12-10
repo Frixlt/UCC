@@ -32,9 +32,25 @@ impl ActionExecutor {
     /// `profile_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
         &self,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+        degrade_on_error: bool,
+    ) -> Result<ReconcileProfileOutcome, ActionError> {
+        let mut switched = false;
+        self.reconcile_temp_profile_io_locked_tracked(
+            now_ns,
+            now_boot,
+            degrade_on_error,
+            &mut switched,
+        )
+    }
+
+    pub(crate) fn reconcile_temp_profile_io_locked_tracked(
+        &self,
         mut now_ns: u64,
         mut now_boot: BootTimestamp,
         degrade_on_error: bool,
+        switched: &mut bool,
     ) -> Result<ReconcileProfileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut applied_any: Option<String> = None;
@@ -144,6 +160,7 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
             });
+            *switched = true;
             applied_any = Some(target_profile.clone());
             if committed {
                 self.publish_profile_applied(target_profile.clone(), rev);
@@ -626,6 +643,20 @@ impl ActionExecutor {
             let prev_unknown_persist = self.snapshot_unknown_cursor();
             if let Err(err) = port.persist_deferred_base_profile(&profile_id) {
                 if self.is_outcome_unknown(&err, prev_unknown_persist) {
+                    if needs_hw_apply {
+                        let post_ns = self.clock.awake_now().as_nanos();
+                        let _ = self.state_store.commit_transition(|st| {
+                            st.desired.active_profile_id = temp_id.clone();
+                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                        });
+                        drop(_profile_io);
+                        let _ = self.reconcile_temp_fan_after_profile_switch(
+                            pre_switch_applied_fan_key,
+                            pre_switch_clear_epoch,
+                            false,
+                        );
+                    }
                     return ActionOutcome::OutcomeUnknown {
                         correlation_id: ctx.correlation_id,
                     };
@@ -651,6 +682,7 @@ impl ActionExecutor {
                 let _ = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
+                    false,
                 );
                 let post_snap = self.state_store.load();
                 return ActionOutcome::PartiallyApplied {
@@ -710,6 +742,7 @@ impl ActionExecutor {
                 self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
+                    !reconcile_failed,
                 )
             } else {
                 false
@@ -764,6 +797,7 @@ impl ActionExecutor {
                 let fan_reconcile_degraded = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
+                    true,
                 );
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_reconcile_degraded)

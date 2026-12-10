@@ -160,6 +160,7 @@ impl ActionExecutor {
             self.reconcile_temp_fan_after_profile_switch(
                 pre_switch_applied_fan_key,
                 pre_switch_clear_epoch,
+                !reconcile_failed,
             )
         } else {
             false
@@ -327,7 +328,11 @@ impl ActionExecutor {
             Ok(rec_out) => {
                 drop(_profile_io);
                 let fan_degraded = if rec_out.applied.is_some() {
-                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch)
+                    self.reconcile_temp_fan_after_profile_switch(
+                        pre_key,
+                        pre_epoch,
+                        !rec_out.degraded,
+                    )
                 } else {
                     false
                 };
@@ -689,7 +694,11 @@ impl ActionExecutor {
                     drop(_profile_io);
                     drop(_fan_io);
                     let fan_degraded = if rec_out.applied.is_some() {
-                        self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch)
+                        self.reconcile_temp_fan_after_profile_switch(
+                            pre_key,
+                            pre_epoch,
+                            !rec_out.degraded,
+                        )
                     } else {
                         false
                     };
