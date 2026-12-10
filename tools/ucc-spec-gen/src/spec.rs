@@ -102,7 +102,11 @@ pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
 }
 
 fn is_disallowed_spec_control_char(c: char) -> bool {
-    c != '\t' && c != '\n' && c != '\r' && c.is_control()
+    let is_bidi = matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    );
+    is_bidi || (c != '\t' && c != '\n' && c != '\r' && c.is_control())
 }
 
 fn validate_non_empty_clean_text(field: fmt::Arguments<'_>, value: &str) -> Result<(), SpecError> {

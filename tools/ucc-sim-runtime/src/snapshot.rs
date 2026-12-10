@@ -157,14 +157,42 @@ impl WorldSnapshot {
         }
         self.scheduler_state.validate()?;
         self.fault_state.validate()?;
-        if self
-            .execution_state
-            .pending_ops
-            .keys()
-            .any(|&op_id| op_id >= self.execution_state.next_op_id)
-        {
+        if self.execution_state.pending_ops.len() > self.execution_state.max_in_flight {
             return Err(
-                "invalid execution_state in WorldSnapshot: pending_ops contains op_id >= next_op_id"
+                "invalid execution_state in WorldSnapshot: pending_ops exceeds max_in_flight"
+                    .to_owned(),
+            );
+        }
+        for (&op_id, op) in &self.execution_state.pending_ops {
+            if op_id >= self.execution_state.next_op_id {
+                return Err(
+                    "invalid execution_state in WorldSnapshot: pending_ops contains op_id >= next_op_id"
+                        .to_owned(),
+                );
+            }
+            if op_id != op.op_id {
+                return Err(format!(
+                    "invalid execution_state in WorldSnapshot: map key {op_id} != op.op_id {}",
+                    op.op_id
+                ));
+            }
+        }
+        if self.persistence_state.records.len() > 4_096 {
+            return Err(
+                "invalid persistence_state in WorldSnapshot: records exceeds 4096 cap".to_owned(),
+            );
+        }
+        for win in self.persistence_state.records.windows(2) {
+            if win[1].seq <= win[0].seq {
+                return Err(
+                    "invalid persistence_state in WorldSnapshot: non-monotonic journal seq"
+                        .to_owned(),
+                );
+            }
+        }
+        if self.controller_state.last_tx_entries.len() > 1_024 {
+            return Err(
+                "invalid controller_state in WorldSnapshot: last_tx_entries exceeds 1024 cap"
                     .to_owned(),
             );
         }
@@ -248,12 +276,31 @@ impl WorldSnapshot {
             .map_err(|e| format!("WorldSnapshot deserialization failed: {e}"))?;
         match snap.schema_version {
             WORLD_SNAPSHOT_SCHEMA_VERSION => {
-                snap.validate_complete()?;
-                Ok(SnapshotInspection {
-                    snapshot: snap,
-                    completeness: CheckpointCompleteness::Complete,
-                    continuation_allowed: true,
-                })
+                match snap.validate_complete() {
+                    Ok(()) => Ok(SnapshotInspection {
+                        snapshot: snap,
+                        completeness: CheckpointCompleteness::Complete,
+                        continuation_allowed: true,
+                    }),
+                    Err(ref err)
+                        if matches!(
+                            snap.oracle_state.verdict,
+                            crate::Verdict::InfrastructureError { .. }
+                                | crate::Verdict::Violation { .. }
+                        ) =>
+                    {
+                        // Postmortem v2 snapshot (e.g. SolverNonConvergence/NaN): inspectable
+                        // read-only, never eligible for deterministic continuation (R6-P3-2).
+                        Ok(SnapshotInspection {
+                            snapshot: snap,
+                            completeness: CheckpointCompleteness::LegacyPartial {
+                                missing_sections: vec![format!("postmortem_invalid_state: {err}")],
+                            },
+                            continuation_allowed: false,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
             }
             WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION => {
                 snap.scheduler_state.validate()?;

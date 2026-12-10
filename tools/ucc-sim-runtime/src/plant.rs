@@ -1253,16 +1253,93 @@ impl AdversarialPlantEnvelope {
         }
         let max_steps = needed_steps as u64;
 
+        // Exact infinity-norm ||A||_inf of the 3-node Metzler thermal Jacobian.
+        let a_inf = (2.0 * g_cs / p.c_cpu_j_per_k)
+            .max(2.0 * g_gs / p.c_gpu_j_per_k)
+            .max((2.0 * g_cs + 2.0 * g_gs + g_sa) / p.c_sink_j_per_k);
+        if !a_inf.is_finite() || a_inf <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-positive or non-finite thermal Jacobian norm (a_inf={a_inf})"),
+                iter: 0,
+                residual: None,
+            });
+        }
+
+        // Rigorous 1-step RK4 local truncation + floating-point rounding error bound (R5-P1-1):
+        // For linear autonomous T' = A T + b with h * ||A||_inf <= 0.1 < 6,
+        // ||e^{hA} - sum_{k=0}^4 (hA)^k/k!|| * ||T(0)-T_eq|| <= (h*||A||_inf)^4 * h * ||T'(0)||_inf / 100.
+        let local_rk4_err = |c0: f64, g0: f64, s0: f64, h: f64| -> Result<f64, SolverError> {
+            let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
+            let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
+            let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0) - g_sa * (s0 - self.ambient_temp_c))
+                / p.c_sink_j_per_k;
+            let d1_inf = d1_c.abs().max(d1_g.abs()).max(d1_s.abs());
+            let q = h * a_inf;
+            let scale = 1.0_f64
+                .max(c0.abs())
+                .max(g0.abs())
+                .max(s0.abs())
+                .max(self.ambient_temp_c.abs());
+            let err = (q * q * q * q) * h * d1_inf / 60.0 + 1e-11 * scale;
+            if !err.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite RK4 local error bound".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+            Ok(err)
+        };
+
+        // Rigorous continuous-interval upper bound over [0, h] accounting for BOTH endpoint
+        // global error bounds (err0, err1) and Peano curvature ||T''_exact(0)||_inf <= ||T''_hat(0)||_inf + ||A||_inf^2 * err0.
+        let interval_upper = |c0: f64,
+                              g0: f64,
+                              s0: f64,
+                              err0: f64,
+                              c1: f64,
+                              g1: f64,
+                              err1: f64,
+                              h: f64|
+         -> Result<(f64, f64), SolverError> {
+            let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
+            let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
+            let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0) - g_sa * (s0 - self.ambient_temp_c))
+                / p.c_sink_j_per_k;
+
+            let d2_c = -g_cs * (d1_c - d1_s) / p.c_cpu_j_per_k;
+            let d2_g = -g_gs * (d1_g - d1_s) / p.c_gpu_j_per_k;
+            let d2_s =
+                (g_cs * (d1_c - d1_s) + g_gs * (d1_g - d1_s) - g_sa * d1_s) / p.c_sink_j_per_k;
+            let d2_inf = d2_c.abs().max(d2_g.abs()).max(d2_s.abs()) + a_inf * a_inf * err0;
+
+            let peano_pad = 0.125 * h * h * d2_inf;
+            let cu = (c0 + err0).max(c1 + err1) + peano_pad;
+            let gu = (g0 + err0).max(g1 + err1) + peano_pad;
+            if !cu.is_finite() || !gu.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite thermal interval upper bound".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+            Ok((cu, gu))
+        };
+
         let mut probe_cpu = self.cpu_temp_c;
         let mut probe_gpu = self.gpu_temp_c;
         let mut probe_sink = self.heatsink_temp_c;
+        let mut global_err_c = 0.0_f64;
         let mut elapsed_s = 0.0_f64;
         let mut critical_node = None;
+        let mut total_subdiv_nodes: usize = 0;
+        const MAX_TOTAL_SUBDIV_NODES: usize = 32_768;
 
         for step_idx in 0..max_steps {
             let prev_cpu = probe_cpu;
             let prev_gpu = probe_gpu;
             let prev_sink = probe_sink;
+            let prev_err = global_err_c;
             let next_elapsed = (((step_idx + 1) as f64) * eff_step_s).min(max_horizon_s);
             let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
@@ -1281,58 +1358,17 @@ impl AdversarialPlantEnvelope {
                 probe_sink,
                 dt,
             )?;
+            let step_err = local_rk4_err(prev_cpu, prev_gpu, prev_sink, dt)?;
+            let next_err = prev_err + step_err;
 
-            // UCC-17: Rigorous continuous-interval upper bound over [0, dt] using the
-            // Metzler-system contraction property (mu_inf(A) = 0 => ||e^{At}||_inf <= 1).
-            // For constant inputs on [0, h], sup_{[0,h]} ||T'(t)||_inf <= ||T'(0)||_inf and
-            // sup_{[0,h]} ||T''(t)||_inf <= ||T''(0)||_inf = ||A T'(0)||_inf. By the Peano
-            // kernel error bound for linear interpolation, any interior excursion on [0, h]
-            // satisfies T_i(t) <= max(T_i(0), T_i(h)) + (h^2 / 8) * ||T''(0)||_inf + eps_rk4.
-            // If this conservative envelope reaches or exceeds a ceiling, adaptive left-first
-            // binary branch-and-bound locates the earliest crossing (or fails closed).
-            let interval_upper = |c0: f64,
-                                  g0: f64,
-                                  s0: f64,
-                                  c1: f64,
-                                  g1: f64,
-                                  h: f64|
-             -> Result<(f64, f64), SolverError> {
-                let d1_c = (self.cpu_power_w - g_cs * (c0 - s0)) / p.c_cpu_j_per_k;
-                let d1_g = (self.gpu_power_w - g_gs * (g0 - s0)) / p.c_gpu_j_per_k;
-                let d1_s = (g_cs * (c0 - s0) + g_gs * (g0 - s0)
-                    - g_sa * (s0 - self.ambient_temp_c))
-                    / p.c_sink_j_per_k;
-                let d1_inf = d1_c.abs().max(d1_g.abs()).max(d1_s.abs());
-
-                let d2_c = -g_cs * (d1_c - d1_s) / p.c_cpu_j_per_k;
-                let d2_g = -g_gs * (d1_g - d1_s) / p.c_gpu_j_per_k;
-                let d2_s =
-                    (g_cs * (d1_c - d1_s) + g_gs * (d1_g - d1_s) - g_sa * d1_s) / p.c_sink_j_per_k;
-                let d2_inf = d2_c.abs().max(d2_g.abs()).max(d2_s.abs());
-
-                let h_ratio = h / min_tau;
-                let rk4_err = 1e-9 + (h_ratio * h_ratio * h_ratio * h_ratio) * h * d1_inf;
-                let pad = 0.125 * h * h * d2_inf + rk4_err;
-                let cu = c0.max(c1) + pad;
-                let gu = g0.max(g1) + pad;
-                if !cu.is_finite() || !gu.is_finite() {
-                    return Err(SolverError::SolverNonConvergence {
-                        reason: "non-finite thermal interval upper bound".to_owned(),
-                        iter: 0,
-                        residual: None,
-                    });
-                }
-                Ok((cu, gu))
-            };
-
-            let (step_cpu_upper, step_gpu_upper) =
-                interval_upper(prev_cpu, prev_gpu, prev_sink, next_cpu, next_gpu, dt)?;
+            let (step_cpu_upper, step_gpu_upper) = interval_upper(
+                prev_cpu, prev_gpu, prev_sink, prev_err, next_cpu, next_gpu, next_err, dt,
+            )?;
 
             if step_cpu_upper >= critical_cpu_c || step_gpu_upper >= critical_gpu_c {
-                // Iterative left-first branch-and-bound over [0, dt] so non-monotonic
-                // inter-step excursions are never missed and the earliest crossing is returned.
+                // Iterative left-first branch-and-bound over [0, dt] with recomputed right
+                // endpoints and tracked global error bounds (R5-P1-1, R5-P1-2).
                 const MAX_SUBDIV_DEPTH: u8 = 28;
-                const MAX_SUBDIV_NODES: usize = 8_192;
                 const MIN_SUBDIV_DT_S: f64 = 1e-7;
 
                 struct SubInterval {
@@ -1341,8 +1377,10 @@ impl AdversarialPlantEnvelope {
                     c0: f64,
                     g0: f64,
                     s0: f64,
+                    err0: f64,
                     c1: f64,
                     g1: f64,
+                    err1: f64,
                     depth: u8,
                 }
 
@@ -1353,18 +1391,19 @@ impl AdversarialPlantEnvelope {
                     c0: prev_cpu,
                     g0: prev_gpu,
                     s0: prev_sink,
+                    err0: prev_err,
                     c1: next_cpu,
                     g1: next_gpu,
+                    err1: next_err,
                     depth: 0,
                 });
 
                 let mut found: Option<(f64, ThermalNode)> = None;
-                let mut popped: usize = 0;
 
                 while let Some(seg) = stack.pop() {
-                    popped += 1;
-                    let c0_hit = seg.c0 >= critical_cpu_c;
-                    let g0_hit = seg.g0 >= critical_gpu_c;
+                    total_subdiv_nodes += 1;
+                    let c0_hit = seg.c0 + seg.err0 >= critical_cpu_c;
+                    let g0_hit = seg.g0 + seg.err0 >= critical_gpu_c;
                     if c0_hit || g0_hit {
                         let node = if c0_hit {
                             ThermalNode::Cpu
@@ -1375,7 +1414,9 @@ impl AdversarialPlantEnvelope {
                         break;
                     }
 
-                    let (cu, gu) = interval_upper(seg.c0, seg.g0, seg.s0, seg.c1, seg.g1, seg.h)?;
+                    let (cu, gu) = interval_upper(
+                        seg.c0, seg.g0, seg.s0, seg.err0, seg.c1, seg.g1, seg.err1, seg.h,
+                    )?;
                     let cpu_may_hit = cu >= critical_cpu_c;
                     let gpu_may_hit = gu >= critical_gpu_c;
                     if !cpu_may_hit && !gpu_may_hit {
@@ -1384,7 +1425,7 @@ impl AdversarialPlantEnvelope {
 
                     if seg.h <= MIN_SUBDIV_DT_S
                         || seg.depth >= MAX_SUBDIV_DEPTH
-                        || popped >= MAX_SUBDIV_NODES
+                        || total_subdiv_nodes >= MAX_TOTAL_SUBDIV_NODES
                     {
                         // Fail closed at the left endpoint of the unresolved straddling interval.
                         let node = match (cpu_may_hit, gpu_may_hit) {
@@ -1406,6 +1447,7 @@ impl AdversarialPlantEnvelope {
                     }
 
                     let half = 0.5 * seg.h;
+                    let right_h = seg.h - half;
                     let (mc, mg, ms) = Self::step_rk4_3node_precomputed(
                         p,
                         self.cpu_power_w,
@@ -1419,16 +1461,35 @@ impl AdversarialPlantEnvelope {
                         seg.s0,
                         half,
                     )?;
+                    let err_mid = seg.err0 + local_rk4_err(seg.c0, seg.g0, seg.s0, half)?;
+                    // Recompute right endpoint from midpoint at halved step so its error bound
+                    // shrinks rigorously instead of inheriting coarse outer-step error (R5-P1-2).
+                    let (rc, rg, _rs) = Self::step_rk4_3node_precomputed(
+                        p,
+                        self.cpu_power_w,
+                        self.gpu_power_w,
+                        self.ambient_temp_c,
+                        g_cs,
+                        g_gs,
+                        g_sa,
+                        mc,
+                        mg,
+                        ms,
+                        right_h,
+                    )?;
+                    let err_right = err_mid + local_rk4_err(mc, mg, ms, right_h)?;
 
                     // Push right half first so left half is popped and explored first.
                     stack.push(SubInterval {
                         t0: seg.t0 + half,
-                        h: seg.h - half,
+                        h: right_h,
                         c0: mc,
                         g0: mg,
                         s0: ms,
-                        c1: seg.c1,
-                        g1: seg.g1,
+                        err0: err_mid,
+                        c1: rc,
+                        g1: rg,
+                        err1: err_right,
                         depth: seg.depth + 1,
                     });
                     stack.push(SubInterval {
@@ -1437,33 +1498,27 @@ impl AdversarialPlantEnvelope {
                         c0: seg.c0,
                         g0: seg.g0,
                         s0: seg.s0,
+                        err0: seg.err0,
                         c1: mc,
                         g1: mg,
+                        err1: err_mid,
                         depth: seg.depth + 1,
                     });
                 }
 
                 if let Some((local_t_lo, hit_node)) = found {
+                    // Because `interval_upper` already includes the accumulated global RK4 error
+                    // bound `err0`/`err1` and curvature pad, `elapsed_s + local_t_lo` is a
+                    // rigorous lower bound on the true earliest crossing time even at flat peaks.
                     let t_lo = elapsed_s + local_t_lo;
-                    let ratio = eff_step_s / min_tau;
-                    let raw_guard = t_lo * ratio * ratio * ratio * ratio;
-                    if !t_lo.is_finite() || !ratio.is_finite() || !raw_guard.is_finite() {
-                        return Err(SolverError::SolverNonConvergence {
-                            reason: "non-finite RK4 thermal margin guard".to_owned(),
-                            iter: 0,
-                            residual: None,
-                        });
-                    }
-                    let rk4_guard_s = raw_guard.max(1e-6);
-                    let next_elapsed_hit = canonicalize_f64((t_lo - rk4_guard_s).max(0.0));
-                    if !next_elapsed_hit.is_finite() {
+                    if !t_lo.is_finite() {
                         return Err(SolverError::SolverNonConvergence {
                             reason: "non-finite thermal margin elapsed_s".to_owned(),
                             iter: 0,
                             residual: None,
                         });
                     }
-                    elapsed_s = next_elapsed_hit;
+                    elapsed_s = canonicalize_f64((t_lo - 1e-6).max(0.0));
                     critical_node = Some(hit_node);
                     break;
                 }
@@ -1472,6 +1527,7 @@ impl AdversarialPlantEnvelope {
             probe_cpu = next_cpu;
             probe_gpu = next_gpu;
             probe_sink = next_sink;
+            global_err_c = next_err;
 
             elapsed_s = canonicalize_f64(next_elapsed);
             if elapsed_s >= max_horizon_s {
@@ -1924,5 +1980,102 @@ mod tests {
         assert_eq!(coarse.critical_node, Some(ThermalNode::Gpu));
         assert!(!coarse.satisfied);
         assert!(coarse.thermal_margin_s < 0.05);
+    }
+
+    #[test]
+    fn round1_r5_p1_1_flat_peak_global_rk4_error_never_false_safe() {
+        let plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 200.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 25.0,
+            cpu_power_w: 0.0,
+            gpu_power_w: 0.0,
+            fan_duty_pct: 50,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+
+        // Find high-res peak CPU temperature (~65.966 C around t ~ 23.52 s) with fine step.
+        let fine = plant
+            .evaluate_thermal_margin(&solver, 1.0, 0.1, 0.05, 1000.0, 1000.0, 0.01, 60.0)
+            .expect("fine horizon");
+        assert!(fine.critical_node.is_none());
+
+        // Compute exact reference peak CPU temp via fine RK4 (dt = 0.01s).
+        let p = plant.params;
+        let r_sa = plant
+            .validate_state_and_sink_resistance(&solver)
+            .expect("r_sa");
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sa;
+        let (mut rc, mut rg, mut rs) = (plant.cpu_temp_c, plant.gpu_temp_c, plant.heatsink_temp_c);
+        let mut peak_cpu = rc;
+        for _ in 0..6000 {
+            (rc, rg, rs) = AdversarialPlantEnvelope::step_rk4_3node_precomputed(
+                p,
+                0.0,
+                0.0,
+                plant.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                rc,
+                rg,
+                rs,
+                0.01,
+            )
+            .expect("fine rk4 step");
+            if rc > peak_cpu {
+                peak_cpu = rc;
+            }
+        }
+        // Threshold slightly below the flat peak: must detect crossing (never return 60.0s / None).
+        let crit = peak_cpu - 1e-7;
+        let report = plant
+            .evaluate_thermal_margin(&solver, 1.0, 0.1, 0.05, crit, 1000.0, 0.27, 60.0)
+            .expect("margin evaluation");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "flat-peak threshold below true peak must trigger crossing, got {report:?}"
+        );
+        assert!(
+            report.thermal_margin_s < 60.0,
+            "margin must be strictly below horizon, got {}",
+            report.thermal_margin_s
+        );
+    }
+
+    #[test]
+    fn round1_r5_p1_2_right_subinterval_recomputed_endpoint_never_false_safe() {
+        let plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 25.0,
+            gpu_temp_c: 25.0,
+            heatsink_temp_c: 25.0,
+            ambient_temp_c: 42.0,
+            cpu_power_w: 150.0,
+            gpu_power_w: 0.0,
+            ..Default::default()
+        };
+        let solver = BackwardEulerSolver::default();
+        let report = plant
+            .evaluate_thermal_margin(
+                &solver,
+                0.05,
+                0.01,
+                0.01,
+                27.196395820225,
+                1000.0,
+                0.27,
+                0.27,
+            )
+            .expect("step 0 margin");
+        assert_eq!(
+            report.critical_node,
+            Some(ThermalNode::Cpu),
+            "right-half crossing near step-0 endpoint must not be missed, got {report:?}"
+        );
     }
 }

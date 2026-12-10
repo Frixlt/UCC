@@ -936,3 +936,42 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
         "Sync PKGBUILD must read SHA256 from verified candidate-manifest.json, not an unverified sidecar"
     );
 }
+
+#[test]
+fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let gitattributes = std::fs::read_to_string(root.join(".gitattributes")).unwrap();
+    assert!(
+        gitattributes
+            .lines()
+            .any(|l| l.trim() == "evidence/ export-ignore"),
+        ".gitattributes must exclude evidence/ from git archive to avoid SHA-256 circularity"
+    );
+    let rel = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap(),
+    );
+    let dist_pos = rel.find("\n  dist:\n").expect("dist job");
+    let pub_pos = rel.find("\n  publish:\n").expect("publish job");
+    let arch_pos = rel
+        .find("\n  publish-arch-repo:\n")
+        .expect("publish-arch-repo job");
+    let dist_block = &rel[dist_pos..pub_pos];
+    let pub_block = &rel[pub_pos..arch_pos];
+    let arch_block = &rel[arch_pos..];
+    assert!(
+        dist_block.contains("--evidence-dir") && !dist_block.contains("--require-payload-coverage"),
+        "dist stages candidate artifacts and must pass --evidence-dir without premature --require-payload-coverage deadlock"
+    );
+    assert!(
+        pub_block.contains("--evidence-dir") && pub_block.contains("--require-payload-coverage"),
+        "publish must enforce --require-payload-coverage with out-of-band --evidence-dir"
+    );
+    assert!(
+        arch_block.contains("--evidence-dir") && arch_block.contains("--require-payload-coverage"),
+        "publish-arch-repo must enforce --require-payload-coverage with out-of-band --evidence-dir"
+    );
+}

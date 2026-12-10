@@ -405,6 +405,7 @@ impl Tier1EcModel {
             (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
         let is_latched_factory_trigger = ramfan_latched
             && !completes_factory_reload
+            && (self.pending_ramfan_magic_0 || self.pending_ramfan_magic_1)
             && addr == ec_reg::RAMFAN_FACTORY_TRIGGER
             && (1..=7).contains(&effective_next);
         if ramfan_latched
@@ -584,6 +585,8 @@ impl Tier1EcModel {
                         let _ = self
                             .xram
                             .write(ec_reg::TCC_OFFSET_READ, effective_next & 0x7F);
+                    } else {
+                        let _ = self.xram.write(ec_reg::TCC_OFFSET_READ, 0x00);
                     }
                 }
                 ec_reg::FAN_MANUAL_MODE | ec_reg::AP_OEM_6 => {

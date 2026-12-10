@@ -82,6 +82,11 @@ def _baseline_guest_report() -> dict:
                 "detail": "tok3=3 sigkill_auto_restored=1",
             },
             {
+                "name": "deadman_foreign_tgid_rejected",
+                "passed": True,
+                "detail": "tok=6 child_heartbeat=ESTALE child_manual_fan=EBUSY",
+            },
+            {
                 "name": "pm_suspend_resume_restore",
                 "passed": True,
                 "detail": "tok4=4 tok5=5 s3_auto_restored=1",
@@ -411,7 +416,7 @@ class CausalVmRestoreTests(unittest.TestCase):
         import argparse
 
         args = argparse.Namespace(kver="6.12.0-arch1-1", timeout=0)
-        with self.assertRaisesRegex(ValueError, "timeout must be > 0"):
+        with self.assertRaisesRegex(ValueError, "timeout must be in 1..="):
             RUNNER.run_driver_in_vm(args)
 
     def test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown(self) -> None:
@@ -434,7 +439,7 @@ class CausalVmRestoreTests(unittest.TestCase):
             "UCC-06: dispatch frontier must execute inside retry loop before acpi_evaluate_object",
         )
         self.assertIn("dispatched_any = true;", write_body[frontier_pos:eval_pos])
-        self.assertIn("uwcc_deadman.unknown_outcome_writes++;", text)
+        self.assertIn("++uwcc_deadman.unknown_outcome_writes;", text)
         self.assertIn(".enforce = true,", text)
         self.assertIn("uwcc_ec_rmw_locked(NULL, 0x07C6U, 0x07U, 0x07U, 0x00U);", text)
 
@@ -524,6 +529,25 @@ class CausalVmRestoreTests(unittest.TestCase):
             "all owner clears must go through uwcc_deadman_clear_owner_locked() so put_pid() is never leaked",
         )
         self.assertIn("put_pid(old_pid);", shim)
+
+
+
+    def test_run_driver_in_vm_rejects_excessive_timeout(self) -> None:
+        import argparse
+        ns = argparse.Namespace(kver="6.12.0-test", timeout=RUNNER.MAX_TIMEOUT_SECS + 1)
+        with self.assertRaisesRegex(ValueError, "timeout must be in 1..="):
+            RUNNER.run_driver_in_vm(ns)
+
+    def test_acpi_shim_single_workqueue_for_deadman_work(self) -> None:
+        shim = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "kernel"
+            / "uwcc-rs"
+            / "src"
+            / "acpi_shim.c"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("uwcc_deadman.suspending ? system_freezable_wq", shim)
+        self.assertIn("if (uwcc_deadman.shutting_down || uwcc_deadman.suspending)", shim)
 
 
 if __name__ == "__main__":

@@ -454,6 +454,39 @@ impl SimulatedHardwarePlane {
                 id.as_str()
             ));
         }
+        if !assessment.negative_control_verified {
+            violations.push(format!(
+                "{scenario_id}: independent FourWayOracle negative control self-check failed"
+            ));
+        }
+        if !assessment.independent_oracle_origin_verified {
+            violations.push(format!(
+                "{scenario_id}: independent FourWayOracle provenance verification failed"
+            ));
+        }
+        if !assessment.missing_required_invariants.is_empty() {
+            violations.push(format!(
+                "{scenario_id}: missing or non-passing required invariants: {:?}",
+                assessment.missing_required_invariants
+            ));
+        }
+        if !assessment.missing_witnesses.is_empty() {
+            violations.push(format!(
+                "{scenario_id}: missing required witnesses: {:?}",
+                assessment.missing_witnesses
+            ));
+        }
+        if matches!(
+            assessment.overall_verdict,
+            ucc_safety_contract::Verdict::InfrastructureError
+        ) || matches!(
+            assessment.report.verdict,
+            ucc_safety_contract::Verdict::InfrastructureError
+        ) {
+            violations.push(format!(
+                "{scenario_id}: independent FourWayOracle reported InfrastructureError"
+            ));
+        }
         violations
     }
 
@@ -1376,7 +1409,9 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                             schema_version: CONTRACT_VERSION,
                             idempotency_key: Some(idem_key),
                             expected_revision: None,
-                            deadline_ms: Some(5_000),
+                            deadline_ms: Some(
+                                (workers.saturating_mul(ops) as u64).saturating_add(5_000),
+                            ),
                             payload: action_payload,
                             lease: Some(LeaseSpec {
                                 scope: LeaseScope::SessionBound,

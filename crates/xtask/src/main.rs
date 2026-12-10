@@ -128,7 +128,7 @@ where
             .iter()
             .map(|(rel, _)| {
                 let p = root.join(rel);
-                let orig = fs::read_to_string(&p)?;
+                let orig = xtask::read_regular_to_string_nofollow(&p)?;
                 Ok((p, orig))
             })
             .collect::<io::Result<Vec<_>>>()?
@@ -139,10 +139,14 @@ where
     let sha_updated = match resolved_sha {
         Some(digest) => {
             let mut any = false;
+            let mut sha_mutated_paths: Vec<PathBuf> = Vec::new();
             let mut sha_res: Result<(), String> = Ok(());
             for pkgbuild_path in pkgbuild_paths {
                 match update_pkgbuild_fn(pkgbuild_path, digest, dry_run) {
-                    Ok(true) => any = true,
+                    Ok(true) => {
+                        any = true;
+                        sha_mutated_paths.push(pkgbuild_path.to_path_buf());
+                    }
                     Ok(false) => {}
                     Err(err) => {
                         sha_res = Err(err);
@@ -153,6 +157,11 @@ where
             if let Err(err) = sha_res {
                 if !dry_run {
                     for (snap_path, snap_content) in pre_release_snapshots.iter().rev() {
+                        if !changed.iter().any(|p| p == snap_path)
+                            && !sha_mutated_paths.iter().any(|p| p == snap_path)
+                        {
+                            continue;
+                        }
                         if let Err(rb_err) =
                             xtask::atomic_write_bytes(snap_path, snap_content.as_bytes(), None)
                         {
@@ -337,9 +346,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(src) => {
                     let digest = release::resolve_release_sha256(src)?;
                     for pkgbuild_path in &pkgbuild_paths {
-                        let current_pkgbuild = fs::read_to_string(pkgbuild_path).map_err(|e| {
-                            format!("Failed reading {}: {e}", pkgbuild_path.display())
-                        })?;
+                        let current_pkgbuild =
+                            xtask::read_regular_to_string_nofollow(pkgbuild_path).map_err(|e| {
+                                format!("Failed reading {}: {e}", pkgbuild_path.display())
+                            })?;
                         let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
                     }
                     Some(digest)
@@ -1801,7 +1811,7 @@ fn current_git_short_sha_with_env(root: &Path, env_commit: Option<&str>) -> Stri
     {
         return git_sha;
     }
-    if let Ok(file_sha) = fs::read_to_string(root.join(".release-commit")) {
+    if let Ok(file_sha) = xtask::read_regular_to_string_nofollow(&root.join(".release-commit")) {
         let trimmed = file_sha.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -1815,7 +1825,7 @@ fn stage_release_metadata(
     dest: &Path,
     precomputed_hashes: Option<&[BinaryDigest]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cargo_raw = fs::read_to_string(root.join("Cargo.toml"))?;
+    let cargo_raw = xtask::read_regular_to_string_nofollow(&root.join("Cargo.toml"))?;
     let version = parse_manifest_version(ManifestKind::CargoToml, &cargo_raw)?;
     let commit = current_git_short_sha(root);
     let doc_dir = dest.join("share/doc/ucc");
@@ -1831,7 +1841,7 @@ fn stage_release_metadata(
                         s.spawn(move || -> io::Result<BinaryDigest> {
                             let filename = bin_filename(name);
                             let rel = format!("{subdir}/{filename}");
-                            let (file, _) = xtask::open_regular_file_nonblock(&dest.join(&rel))?;
+                            let (file, _) = xtask::open_regular_file_nofollow(&dest.join(&rel))?;
                             let (byte_len, digest) = sha256_reader(file)?;
                             Ok((rel, byte_len, digest))
                         })
@@ -1854,11 +1864,14 @@ fn stage_release_metadata(
     let mut includes_gui = all_entries.iter().any(|(p, _, _)| p == &gui_rel);
     if !includes_gui {
         let gui_path = dest.join(&gui_rel);
-        if gui_path.exists() {
-            let (file, _) = xtask::open_regular_file_nonblock(&gui_path)?;
-            let (byte_len, digest) = sha256_reader(file)?;
-            all_entries.push((gui_rel, byte_len, digest));
-            includes_gui = true;
+        match xtask::open_regular_file_nofollow(&gui_path) {
+            Ok((file, _)) => {
+                let (byte_len, digest) = sha256_reader(file)?;
+                all_entries.push((gui_rel, byte_len, digest));
+                includes_gui = true;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
     }
     let artifacts_scope = if includes_gui {
@@ -3007,7 +3020,7 @@ pub fn read_versions_in_root(
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let mut result = Vec::with_capacity(VERSIONED_MANIFESTS.len());
     for (rel, kind) in VERSIONED_MANIFESTS {
-        let content = fs::read_to_string(root.join(rel))?;
+        let content = xtask::read_regular_to_string_nofollow(&root.join(rel))?;
         let ver = parse_manifest_version(kind, &content)?;
         validate_semver(&ver)?;
         result.push((rel, ver));
@@ -3044,7 +3057,7 @@ pub fn bump_versions_in_root(
     let mut planned = Vec::with_capacity(VERSIONED_MANIFESTS.len());
     for (rel, kind) in VERSIONED_MANIFESTS {
         let path = root.join(rel);
-        let original = fs::read_to_string(&path)?;
+        let original = xtask::read_regular_to_string_nofollow(&path)?;
         let rewritten = rewrite_manifest_version(kind, &original, new_version)?;
         let changed = rewritten != original;
         planned.push((path, original, rewritten, changed));
@@ -4452,5 +4465,167 @@ mod tests {
             })
             .expect("staged ucc-gui binary must be listed in SBOM");
         assert_eq!(gui_bin["hashes"][0]["content"], "c".repeat(64));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_001_release_and_versions_reject_symlink_and_fifo_and_rollback_only_mutated() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::process::Command;
+        use std::time::Duration;
+
+        let copy_live_manifests = |dst: &Path| {
+            let live = repo_root();
+            for (rel, _) in VERSIONED_MANIFESTS {
+                let target = dst.join(rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::copy(live.join(rel), &target).unwrap();
+            }
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        copy_live_manifests(root);
+        let live_ver = read_versions_in_root(root).unwrap()[0].1.clone();
+
+        // 1. Symlink PKGBUILD must fail read_versions_in_root, bump_versions_in_root, and execute_release_transaction_with
+        let ext = root.join("external_pkgbuild");
+        fs::write(
+            &ext,
+            format!(
+                "pkgname=ucc\npkgver={live_ver}\n_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n"
+            ),
+        )
+        .unwrap();
+        let pkgbuild_path = root.join("PKGBUILD");
+        fs::remove_file(&pkgbuild_path).unwrap();
+        symlink(&ext, &pkgbuild_path).unwrap();
+
+        assert!(read_versions_in_root(root).is_err());
+        assert!(bump_versions_in_root(root, "9.9.9", true).is_err());
+        assert!(bump_versions_in_root(root, "9.9.9", false).is_err());
+        assert!(
+            fs::symlink_metadata(&pkgbuild_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "rejected symlink PKGBUILD must remain untouched"
+        );
+        let digest = "a".repeat(64);
+        assert!(execute_release_transaction_with(
+            root,
+            "9.9.9",
+            false,
+            Some(&digest),
+            std::slice::from_ref(&pkgbuild_path),
+            release::update_pkgbuild_sha256,
+        )
+        .is_err());
+        assert!(
+            fs::symlink_metadata(&pkgbuild_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "failed release transaction must not materialize symlink PKGBUILD"
+        );
+
+        // 2. FIFO PKGBUILD must fail immediately without blocking
+        fs::remove_file(&pkgbuild_path).unwrap();
+        let status = Command::new("mkfifo").arg(&pkgbuild_path).status().unwrap();
+        assert!(status.success());
+        let root_clone = root.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = read_versions_in_root(&root_clone).is_err()
+                && bump_versions_in_root(&root_clone, "9.9.9", true).is_err();
+            let _ = tx.send(res);
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO must not block"));
+
+        // 3. Rollback when version is unchanged must NOT rewrite untouched manifests (preserving inode)
+        fs::remove_file(&pkgbuild_path).unwrap();
+        copy_live_manifests(root);
+        let cargo_inode_before = fs::metadata(root.join("Cargo.toml")).unwrap().ino();
+        let res = execute_release_transaction_with(
+            root,
+            &live_ver,
+            false,
+            Some(&digest),
+            std::slice::from_ref(&pkgbuild_path),
+            |_p, _d, _dry| Err("injected sha failure".to_string()),
+        );
+        assert!(res.is_err());
+        let cargo_inode_after = fs::metadata(root.join("Cargo.toml")).unwrap().ino();
+        assert_eq!(
+            cargo_inode_before, cargo_inode_after,
+            "rollback must not rewrite untouched manifests"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_002_stage_release_metadata_rejects_symlinks_dangling_and_fifo_in_dest() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::create_dir_all(dest.join("bin")).unwrap();
+        fs::create_dir_all(dest.join("libexec")).unwrap();
+        for (name, subdir) in RUNTIME_BINARIES {
+            let p = dest.join(subdir).join(bin_filename(name));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, b"bin").unwrap();
+        }
+
+        // 1. Dangling symlink at dest/bin/ucc-gui must fail closed
+        let gui_path = dest.join("bin").join(bin_filename("ucc-gui"));
+        symlink(tmp.path().join("does-not-exist"), &gui_path).unwrap();
+        assert!(stage_release_metadata(&root, &dest, None).is_err());
+
+        // 2. Live symlink at dest/bin/ucc-gui must fail closed
+        fs::remove_file(&gui_path).unwrap();
+        let ext = tmp.path().join("outside_gui");
+        fs::write(&ext, b"outside").unwrap();
+        symlink(&ext, &gui_path).unwrap();
+        assert!(stage_release_metadata(&root, &dest, None).is_err());
+
+        // 3. FIFO at dest/bin/ucc-gui must fail closed without blocking
+        fs::remove_file(&gui_path).unwrap();
+        let status = Command::new("mkfifo").arg(&gui_path).status().unwrap();
+        assert!(status.success());
+        let root_c = root.clone();
+        let dest_c = dest.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stage_release_metadata(&root_c, &dest_c, None).is_err());
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO ucc-gui must not block"));
+        fs::remove_file(&gui_path).unwrap();
+
+        // 4. Symlink on a runtime binary in dest with precomputed_hashes = None must fail closed
+        let first_bin = dest
+            .join(RUNTIME_BINARIES[0].1)
+            .join(bin_filename(RUNTIME_BINARIES[0].0));
+        fs::remove_file(&first_bin).unwrap();
+        symlink(&ext, &first_bin).unwrap();
+        assert!(stage_release_metadata(&root, &dest, None).is_err());
     }
 }

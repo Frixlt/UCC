@@ -8022,5 +8022,208 @@ UNBLOCKED only here
             self.assertEqual(errs_pos, [], errs_pos)
 
 
+    def test_r5_aud_01_03_cli_rejects_orphan_candidate_flags_and_empty_paths(self) -> None:
+        # R5-AUD-01: candidate-manifest-only flags must fail with exit code 2 without --candidate-manifest
+        for extra in (
+            ["--enforce-suite-policy"],
+            ["--suite-policy", "/nonexistent/policy.json"],
+            ["--require-payload-coverage"],
+        ):
+            for mode_args in (
+                ["--mode", "design"],
+                ["--mode", "rc-gate"],
+                ["--mode", "release-gate", "--target-release", "1.2.0"],
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    with mock.patch("sys.stderr", new_callable=io.StringIO):
+                        check_arch_docs.main(["--repo-root", str(REPO_ROOT), *mode_args, *extra])
+                self.assertEqual(ctx.exception.code, 2, f"expected argparse exit 2 for {mode_args} {extra}")
+
+        # R5-AUD-03: empty/whitespace --trust-floor-file and --suite-policy must fail with exit code 2
+        for bad_args in (
+            ["--repo-root", str(REPO_ROOT), "--mode", "design", "--trust-floor-file", ""],
+            ["--repo-root", str(REPO_ROOT), "--mode", "design", "--trust-floor-file", "   "],
+            [
+                "--repo-root",
+                str(REPO_ROOT),
+                "--mode",
+                "rc-gate",
+                "--candidate-manifest",
+                "m.json",
+                "--suite-policy",
+                "",
+            ],
+            [
+                "--repo-root",
+                str(REPO_ROOT),
+                "--mode",
+                "rc-gate",
+                "--candidate-manifest",
+                "m.json",
+                "--suite-policy",
+                "   ",
+            ],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    check_arch_docs.main(bad_args)
+            self.assertEqual(ctx.exception.code, 2, f"expected argparse exit 2 for {bad_args}")
+
+    def test_r5_aud_02_in_repo_trust_anchors_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "evidence").mkdir()
+            (root / "other").mkdir()
+            real_ta = root / "other" / "anchors.json"
+            real_ta.write_text("{}", encoding="utf-8")
+            (root / "evidence" / "trust_anchors.json").symlink_to(Path("../other/anchors.json"))
+            self.assertIsNone(check_arch_docs._resolve_in_repo_trust_anchors(root))
+
+            # Even a symlink inside evidence/ must be rejected
+            (root / "evidence" / "trust_anchors.json").unlink()
+            local_ta = root / "evidence" / "real_anchors.json"
+            local_ta.write_text("{}", encoding="utf-8")
+            (root / "evidence" / "trust_anchors.json").symlink_to(Path("real_anchors.json"))
+            self.assertIsNone(check_arch_docs._resolve_in_repo_trust_anchors(root))
+
+    def test_r10_001_git_archive_payload_covered_by_out_of_band_evidence_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            (root / ".gitattributes").write_text("evidence/ export-ignore\n", encoding="utf-8")
+            (root / "src.txt").write_text("hello ucc 1.2.0\n", encoding="utf-8")
+            (root / "evidence").mkdir()
+            shutil.copy2(REPO_ROOT / "evidence" / "trust_anchors.json", root / "evidence" / "trust_anchors.json")
+            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            subprocess.run(["git", "init", "-q"], cwd=root, env=clean_git_env, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=clean_git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=clean_git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, env=clean_git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, env=clean_git_env, check=True)
+            rev_head = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            art_dir = Path(td) / "dist"
+            art_dir.mkdir()
+            tar_bytes = subprocess.check_output(
+                ["git", "-C", str(root), "archive", "--format=tar", "--prefix=ucc-1.2.0/", "HEAD"]
+            )
+            tarball = art_dir / "ucc-1.2.0.tar.gz"
+            tarball.write_bytes(tar_bytes)
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+            suite_names = (
+                "workspace-release-tests",
+                "sim-mode-a-tests",
+                "uwcc-kernel-no-std-tests",
+                "offline-tarball-smoke",
+            )
+            suite_report = art_dir / "verify-suite-counts.json"
+            suite_report.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_tree_sha": rev_head,
+                        "suites": [
+                            {"name": s, "passed": 5, "failed": 0, "skipped": 0}
+                            for s in suite_names
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            suite_sha = hashlib.sha256(suite_report.read_bytes()).hexdigest()
+
+            # Out-of-band evidence directory holds signed payload attestation referencing tar_sha
+            oob_dir = Path(td) / "oob-evidence"
+            oob_dir.mkdir()
+            report_file = oob_dir / "payload_report.json"
+            report_file.write_text(json.dumps({"tarball": tar_sha}), encoding="utf-8")
+            report_sha = hashlib.sha256(report_file.read_bytes()).hexdigest()
+
+            ta = json.loads((root / "evidence" / "trust_anchors.json").read_text(encoding="utf-8"))
+            signer = ta["signers"][0]
+            oob_ev = {
+                "schema_version": 3,
+                "requirement_id": "RELEASE.PAYLOAD",
+                "target_release": "1.2.0",
+                "workflow": signer["allowed_workflows"][0],
+                "status": "passed",
+                "release_revision": rev_head,
+                "tested_source_tree_sha": rev_head,
+                "tested_subject_sha256": tar_sha,
+                "subject_digests": [tar_sha],
+                "artifact_path": "payload_report.json",
+                "artifact_sha256": report_sha,
+                "signer_key_id": signer["key_id"],
+                "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                "ed25519_signature_hex": "11" * 64,
+                "ml_dsa_87_signature_hex": "22" * 4627,
+            }
+            (oob_dir / "RELEASE.PAYLOAD.evidence.json").write_text(
+                json.dumps(oob_ev), encoding="utf-8"
+            )
+
+            manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0",
+                "source_tree_sha": rev_head,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": ["default"],
+                "toolchain": {"rust": "1.99.1", "cmake_build_type": "Release"},
+                "suite_report_path": "verify-suite-counts.json",
+                "artifacts": [
+                    {
+                        "name": "ucc-1.2.0.tar.gz",
+                        "kind": "tarball",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": tar_sha,
+                        "path": "ucc-1.2.0.tar.gz",
+                    },
+                    {
+                        "name": "verify-suite-counts.json",
+                        "kind": "report",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": suite_sha,
+                        "path": "verify-suite-counts.json",
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": s,
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 5,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    }
+                    for s in suite_names
+                ],
+                "evidence_refs": ["evidence/RELEASE.PAYLOAD.evidence.json"],
+            }
+            mp = art_dir / "candidate-manifest.json"
+            mp.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, "")
+            ):
+                errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mp,
+                    artifacts_dir=art_dir,
+                    evidence_dir=oob_dir,
+                    release_version="1.2.0",
+                    expected_revision=rev_head,
+                    gate_mode="release-gate",
+                    enforce_suite_policy=True,
+                    require_payload_coverage=True,
+                    min_trust_floor_epoch=1,
+                    require_external_trust_floor=True,
+                )
+            self.assertEqual(errs, [], errs)
+
+
 if __name__ == "__main__":
     unittest.main()

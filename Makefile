@@ -88,7 +88,7 @@ dist:
 	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
 	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
 	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)" \
-	  bash -euo pipefail -c 'tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - -C "$(DIST_TMPDIR)" "ucc-$(VERSION)" | gzip -n > "dist/$(ARCHIVE)"'
+	  LC_ALL=C bash -euo pipefail -c 'tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - -C "$(DIST_TMPDIR)" "ucc-$(VERSION)" | gzip -n > "dist/$(ARCHIVE)"'
 	@rm -rf $(DIST_TMPDIR)
 	@echo "Created dist/$(ARCHIVE)"
 	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256

@@ -791,5 +791,15 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
         )
 
 
+    def test_r8_01_driver_in_vm_qemu_installs_all_required_dependencies(self) -> None:
+        raw = (Path(__file__).resolve().parent.parent / '.github' / 'workflows' / 'formal-and-assurance.yml').read_text(encoding='utf-8')
+        parsed = yaml.safe_load(raw)
+        qemu_job = parsed['jobs']['driver-in-vm-qemu']
+        qemu_text = yaml.safe_dump(qemu_job, width=4096)
+        for pkg in ('qemu-system-x86', 'busybox-static', 'acpica-tools', 'zstd', 'linux-headers-'):
+            self.assertIn(pkg, qemu_text, f'driver-in-vm-qemu must ensure package {pkg!r} is installed')
+        self.assertIn('missing_pkgs', qemu_text, 'driver-in-vm-qemu must check each dependency independently')
+
+
 if __name__ == '__main__':
     unittest.main()
