@@ -714,7 +714,10 @@ impl LightbarController {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
-                            if !self.pending_front_off && !self.pending_lid_logo_off {
+                            if !self.config.managed
+                                && !self.pending_front_off
+                                && !self.pending_lid_logo_off
+                            {
                                 self.last_ok = true;
                                 self.last_error.clear();
                             }
@@ -729,7 +732,8 @@ impl LightbarController {
                 } else {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
-                    if !self.pending_front_off && !self.pending_lid_logo_off {
+                    if !self.config.managed && !self.pending_front_off && !self.pending_lid_logo_off
+                    {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
@@ -953,8 +957,9 @@ impl LightbarController {
             )));
         }
         if !self.has_lid_logo {
+            let was_pending_lid_logo_off = self.pending_lid_logo_off;
             self.pending_lid_logo_off = false;
-            if !self.pending_front_off {
+            if !self.pending_front_off && (!self.config.managed || was_pending_lid_logo_off) {
                 self.last_ok = true;
                 self.last_error.clear();
             }
@@ -1148,7 +1153,7 @@ impl LightbarController {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
-                } else {
+                } else if self.pending_lid_logo_off {
                     self.pending_lid_logo_off = false;
                     if !self.pending_front_off {
                         self.last_ok = true;
@@ -1304,7 +1309,7 @@ impl LightbarController {
                             return Err(err);
                         }
                     }
-                } else {
+                } else if self.pending_lid_logo_off {
                     self.pending_lid_logo_off = false;
                     if !self.pending_front_off {
                         self.last_ok = true;

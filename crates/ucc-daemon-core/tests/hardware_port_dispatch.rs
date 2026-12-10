@@ -428,6 +428,7 @@ fn make_temp_fan_lease_env(corr: u64, ttl_ms: u64) -> ActionEnvelope {
 #[test]
 fn temp_fan_clear_epoch_reapplies_active_lease_after_concurrent_clear() {
     let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| st.observed.lifecycle = ucc_contracts::LifecycleState::Running);
     let leases = Arc::new(LeaseManager::default());
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().unwrap();
@@ -476,6 +477,7 @@ fn temp_fan_clear_epoch_reapplies_active_lease_after_concurrent_clear() {
 #[test]
 fn temp_fan_clear_epoch_forces_revert_when_lease_expires_during_apply() {
     let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| st.observed.lifecycle = ucc_contracts::LifecycleState::Running);
     let leases = Arc::new(LeaseManager::default());
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().unwrap();
@@ -629,6 +631,7 @@ fn build_selective_executor() -> (
     Arc<SelectiveFanHardwarePort>,
 ) {
     let store = Arc::new(StateStore::default());
+    store.commit_transition(|st| st.observed.lifecycle = ucc_contracts::LifecycleState::Running);
     let leases = Arc::new(LeaseManager::default());
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().unwrap();

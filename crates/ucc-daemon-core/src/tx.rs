@@ -820,7 +820,9 @@ impl ProfileTxEngine {
                         ) {
                             *st.transition_status = TransitionStatus::PartialDegraded;
                         }
-                    } else if !st.applied.mode_reapply_pending
+                    } else if st.observed.lifecycle == ucc_contracts::LifecycleState::Running
+                        && !st.applied.startup_degraded
+                        && !st.applied.mode_reapply_pending
                         && !st.has_latched_unknown()
                         && matches!(
                             *st.transition_status,

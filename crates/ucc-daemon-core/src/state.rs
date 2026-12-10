@@ -319,6 +319,7 @@ pub struct AppliedState {
     pub lighting_status: AppliedDomainStatus,
     pub mode_reapply_pending: bool,
     pub durability_unknown: bool,
+    pub startup_degraded: bool,
 }
 
 impl AppliedState {

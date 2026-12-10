@@ -424,6 +424,7 @@ impl LifecycleCoordinator {
                 blocked_reason = Some(format!("observed domain '{}' is {}", dom, h.as_str()));
                 return Err(());
             }
+            st.applied.startup_degraded = false;
             *st.transition_status = TransitionStatus::Converged;
             Ok(())
         });
@@ -783,6 +784,10 @@ impl LifecycleCoordinator {
             st.observed.lifecycle = lifecycle;
             st.observed.ownership = ownership;
             st.observed.arbiter_epoch = arbiter_epoch;
+            if lifecycle == LifecycleState::Running {
+                st.applied.startup_degraded =
+                    transition_status == Some(TransitionStatus::PartialDegraded);
+            }
             if let Some(h) = ec_health {
                 let effective_h = if h == HardwareHealth::Healthy {
                     self.arbiter.domain_health(HardwareDomain::Ec)

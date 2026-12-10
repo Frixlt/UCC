@@ -187,6 +187,8 @@ impl ProfileTxEngine {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
             } else if !force_durability_unknown
+                && st.observed.lifecycle == ucc_contracts::LifecycleState::Running
+                && !st.applied.startup_degraded
                 && !pending
                 && (!st.has_latched_unknown() || own_unknown_reconciled)
                 && (any_hw_applied
