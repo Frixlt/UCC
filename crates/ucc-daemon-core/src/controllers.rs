@@ -202,7 +202,7 @@ impl LightingController {
             st.applied.lighting_status = AppliedDomainStatus::Failed;
             st.observed
                 .set_domain_health_preserving_poison(domain.as_str(), HardwareHealth::Degraded);
-            degrade_transition_status(st.transition_status);
+            degrade_transition_status(&mut st.transition_status);
         });
     }
 
@@ -319,7 +319,7 @@ impl CpuDomainController {
                     st.applied.cpu_status = AppliedDomainStatus::Failed;
                     st.observed
                         .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Degraded);
-                    degrade_transition_status(st.transition_status);
+                    degrade_transition_status(&mut st.transition_status);
                 });
                 Err(err)
             }
@@ -430,7 +430,7 @@ impl DisplayDeviceController {
                         "sysfs_device",
                         HardwareHealth::Degraded,
                     );
-                    degrade_transition_status(st.transition_status);
+                    degrade_transition_status(&mut st.transition_status);
                 });
                 Err(err)
             }
@@ -584,7 +584,7 @@ impl CoolingController {
                             "ble_cooler",
                             HardwareHealth::Degraded,
                         );
-                        degrade_transition_status(st.transition_status);
+                        degrade_transition_status(&mut st.transition_status);
                     });
                 }
                 Err(err)
@@ -712,7 +712,7 @@ impl PowerThermalController {
                     st.applied.charging_status = AppliedDomainStatus::Failed;
                     st.observed
                         .set_domain_health_preserving_poison("ec", HardwareHealth::Degraded);
-                    degrade_transition_status(st.transition_status);
+                    degrade_transition_status(&mut st.transition_status);
                 });
                 Err(err)
             }

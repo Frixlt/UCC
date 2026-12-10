@@ -14,6 +14,22 @@ use crate::executor_helpers::{
 use crate::state::TransitionStatus;
 
 impl ActionExecutor {
+    fn commit_reconcile_profile_degraded(&self, applied_any: bool, now_ns: u64) {
+        if !applied_any {
+            self.mark_reconcile_partial_degraded();
+            return;
+        }
+        let mut active_id = String::new();
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            st.mark_reconcile_partial_degraded();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            active_id = st.desired.active_profile_id.clone();
+        });
+        self.publish_profile_applied(active_id, rev);
+    }
+
     /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain
     /// `profile_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
@@ -45,7 +61,7 @@ impl ActionExecutor {
             };
             if let Some(err) = pre_err {
                 if applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(true, now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -93,7 +109,7 @@ impl ActionExecutor {
                     "ActionHardwarePort is not bound on ActionExecutor",
                 );
                 if applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(true, now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -112,7 +128,7 @@ impl ActionExecutor {
             };
             if let Err(err) = io_res {
                 if degrade_on_error || applied_any.is_some() {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_profile_degraded(applied_any.is_some(), now_ns);
                 }
                 return if applied_any.is_some() && !degrade_on_error {
                     Ok(ReconcileProfileOutcome {
@@ -162,7 +178,7 @@ impl ActionExecutor {
             now_ns = post_io_now_ns;
             now_boot = post_io_now_boot;
         }
-        self.mark_reconcile_partial_degraded();
+        self.commit_reconcile_profile_degraded(applied_any.is_some(), now_ns);
         Ok(ReconcileProfileOutcome {
             applied: applied_any,
             degraded: true,

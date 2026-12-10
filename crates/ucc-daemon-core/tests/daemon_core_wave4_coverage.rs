@@ -560,7 +560,12 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 |_tok| 3u8,
             )
         });
-        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..2000 {
+            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P2Interactive) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Release blocker so worker pops aborted P0 (pruned_p0 > 0) and aborted P2 (pop_live),
         // then executes live P2.
@@ -586,7 +591,9 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         let _ = arbiter.claim_ownership().expect("claim");
 
         let started = Arc::new(Barrier::new(2));
+        let release_blk = Arc::new(AtomicBool::new(false));
         let s2 = Arc::clone(&started);
+        let r_blk = Arc::clone(&release_blk);
         let a_blk = Arc::clone(&arbiter);
         let blk_t = std::thread::spawn(move || {
             let _ = a_blk.execute_sync(
@@ -596,7 +603,12 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 Duration::from_secs(2),
                 move |_tok| {
                     s2.wait();
-                    std::thread::sleep(Duration::from_millis(70));
+                    for _ in 0..2000 {
+                        if r_blk.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 },
             );
         });
@@ -613,17 +625,29 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 |_tok| 99u8,
             )
         });
-        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..2000 {
+            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         let a_sd1 = Arc::clone(&arbiter);
         let a_sd2 = Arc::clone(&arbiter);
         let sd1 = std::thread::spawn(move || a_sd1.shutdown_workers());
-        std::thread::sleep(Duration::from_millis(10));
         let sd2 = std::thread::spawn(move || a_sd2.shutdown_workers());
 
+        let p0_res = p0_t.join().expect("p0_t");
+        assert!(
+            matches!(
+                p0_res,
+                Err(ArbiterError::WorkerStopped { .. } | ArbiterError::CancelledBeforeStart)
+            ),
+            "unexpected p0_t shutdown outcome: {p0_res:?}"
+        );
+        release_blk.store(true, Ordering::Release);
         sd1.join().expect("sd1");
         sd2.join().expect("sd2");
-        let _ = p0_t.join();
         let _ = blk_t.join();
     }
 
@@ -1642,7 +1666,12 @@ fn controllers_lease_state_event_bus_and_telemetry_coverage() {
         let c2 = Arc::clone(&cool_ref);
         let pump_t =
             std::thread::spawn(move || c2.set_water_cooler_pump_voltage(11, 2_000, |_v| Ok(())));
-        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..2000 {
+            if arbiter.queued_len(HardwareDomain::BleCooler, ArbiterPriority::P2Interactive) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _ = arbiter.engage_p0_fence(OwnershipState::Revoking(0));
         release.wait();
         let _ = blk_t.join();
@@ -1652,7 +1681,18 @@ fn controllers_lease_state_event_bus_and_telemetry_coverage() {
         // Reclaim ownership and poison EC, then call LightingController::apply_lightbar to hit
         // EC Poisoned ownership/epoch update (controllers_helpers 61-63).
         let _ = arbiter.release_ownership(OwnershipState::Free);
-        let _ = arbiter.claim_ownership().expect("reclaim");
+        let mut reclaimed = false;
+        for _ in 0..2000 {
+            if arbiter.claim_ownership().is_ok() {
+                reclaimed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            reclaimed,
+            "reclaim must succeed once ble_cooler worker finishes"
+        );
         let lighting = LightingController::new(Arc::clone(&arbiter), Arc::clone(&state));
         arbiter.mark_domain_poisoned(HardwareDomain::Ec);
 

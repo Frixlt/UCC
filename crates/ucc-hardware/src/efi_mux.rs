@@ -108,7 +108,7 @@ fn open_read_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::File
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -124,7 +124,7 @@ fn open_write_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::Fil
     let mut opts = OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(

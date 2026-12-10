@@ -349,8 +349,14 @@ impl SysfsRoot {
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let mut file = opts.open(full_path.as_ref())?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sysfs path is not a regular file",
+                ));
+            }
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;
@@ -424,8 +430,14 @@ impl SysfsRoot {
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let mut file = opts.open(full_path.as_ref())?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sysfs path is not a regular file",
+                ));
+            }
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;
@@ -467,8 +479,14 @@ impl SysfsRoot {
             let mut opts = OpenOptions::new();
             opts.write(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let mut file = opts.open(full_path.as_ref())?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sysfs path is not a regular file",
+                ));
+            }
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;

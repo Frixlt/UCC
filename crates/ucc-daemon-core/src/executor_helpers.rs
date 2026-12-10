@@ -416,6 +416,20 @@ impl ActionExecutor {
         Ok(out.did_io)
     }
 
+    fn commit_reconcile_fan_degraded(&self, applied_any: bool, now_ns: u64) {
+        if !applied_any {
+            self.mark_reconcile_partial_degraded();
+            return;
+        }
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            st.mark_reconcile_partial_degraded();
+            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+        });
+        self.event_bus.notify_stream(rev);
+    }
+
     /// Reconciles `TempFanCurves` under `fan_curves_io_lock`, reporting `degraded` and `did_io`.
     pub(crate) fn reconcile_temp_fan_curves_io_locked(
         &self,
@@ -455,7 +469,7 @@ impl ActionExecutor {
                     }
                 }
                 if applied_any {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_fan_degraded(true, cur_now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -509,7 +523,7 @@ impl ActionExecutor {
                     "ActionHardwarePort is not bound on ActionExecutor",
                 );
                 if applied_any {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_fan_degraded(true, cur_now_ns);
                     return if degrade_on_error {
                         Err(err)
                     } else {
@@ -534,7 +548,7 @@ impl ActionExecutor {
                     self.clear_applied_temp_fan_lease();
                 }
                 if degrade_on_error || applied_any {
-                    self.mark_reconcile_partial_degraded();
+                    self.commit_reconcile_fan_degraded(applied_any, cur_now_ns);
                 }
                 return if applied_any && !degrade_on_error {
                     Ok(FanReconcileOutcome {
@@ -576,7 +590,7 @@ impl ActionExecutor {
                 did_io: true,
             });
         }
-        self.mark_reconcile_partial_degraded();
+        self.commit_reconcile_fan_degraded(applied_any, cur_now_ns);
         Ok(FanReconcileOutcome {
             degraded: true,
             did_io: applied_any,
