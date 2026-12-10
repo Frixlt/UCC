@@ -2537,8 +2537,17 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
         TransitionStatus::PartialDegraded,
         "fan I/O succeeding after pre-I/O TempProfile failure must mark PartialDegraded"
     );
-    // Clean up fan lease before continuing
+    // If already PartialDegraded, a subsequent fan I/O after TempProfile failure must NOT
+    // commit a redundant mark_reconcile_partial_degraded() (only the fan cooling_gen commit).
+    let rev_before_second_fan_io = ss.load().published_revision;
     let _ = lm.release_authorized(fan_lease.lease_id, &auth, clock.awake_now().as_nanos());
+    let dur_err2 = exec.reconcile_expired_leases().unwrap_err();
+    assert_eq!(dur_err2.code, ActionErrorCode::HardwareUnavailable);
+    assert_eq!(
+        ss.load().published_revision,
+        rev_before_second_fan_io + 1,
+        "fan I/O while already PartialDegraded must not emit a redundant PartialDegraded commit"
+    );
     ss.commit_transition(|st| {
         st.applied.durability_unknown = false;
         *st.transition_status = TransitionStatus::Converged;

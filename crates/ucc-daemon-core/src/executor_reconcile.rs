@@ -318,7 +318,30 @@ impl ActionExecutor {
             Ok(())
         };
         if profile_degraded && !profile_switched && fan_did_io {
-            self.mark_reconcile_partial_degraded();
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            if let Ok((rev, _, ())) = self.state_store.try_commit_transition_result(None, |st| {
+                if !matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    return Err(());
+                }
+                let eff_temp = self.lease_manager.effective_lease_dual(
+                    &LeaseResource::TempProfile,
+                    now_ns,
+                    now_boot,
+                );
+                if effective_temp_or_base(eff_temp.as_ref(), &st.desired.base_profile_id)
+                    == st.desired.active_profile_id
+                {
+                    return Err(());
+                }
+                st.mark_reconcile_partial_degraded();
+                Ok(())
+            }) {
+                self.event_bus.notify_stream(rev);
+            }
         }
         if !profile_degraded && fan_res.is_ok() {
             self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
