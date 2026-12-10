@@ -2311,7 +2311,11 @@ fn w2_03_reconcile_and_set_base_profile_respect_cas_barrier_and_no_self_deadlock
     assert!(reconcile_done.load(Ordering::SeqCst));
     assert!(set_base_done.load(Ordering::SeqCst));
     assert_eq!(store.load().desired.base_profile_id, "base-after-cas");
-    assert_eq!(port.clear_calls.load(Ordering::SeqCst), 1);
+    let clear_calls = port.clear_calls.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&clear_calls),
+        "expected 1..=2 clear_temp_profile calls (2 when concurrent set_base_profile_id changes base mid-reconcile), got {clear_calls}"
+    );
 
     // Separately verify CAS SetActiveProfile does NOT self-deadlock on set_base_profile_id_inner.
     let rev_before_active = store.load().published_revision;
