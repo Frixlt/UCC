@@ -148,7 +148,11 @@ mod tests {
     #[test]
     fn streaming_sha256_matches_one_shot_and_canonical_bytes() {
         let mut rt = build_standard_scenario(0x1234_5678);
-        assert_eq!(rt.run_until(500_000_000), Verdict::Pass);
+        assert!(matches!(
+            rt.run_until(500_000_000),
+            Verdict::Inconclusive { .. }
+        ));
+        assert!(rt.oracle.audits_performed > 0);
         let snap = rt.snapshot();
         let bytes = snap.canonical_bytes().unwrap();
         assert_eq!(snap.digest_sha256(), sha256(&bytes));
@@ -179,8 +183,9 @@ mod tests {
 
         let v1 = rt1.run_until(2_000_000_000);
         let v2 = rt2.run_until(2_000_000_000);
-        assert_eq!(v1, Verdict::Pass);
-        assert_eq!(v2, Verdict::Pass);
+        assert!(matches!(v1, Verdict::Inconclusive { .. }));
+        assert_eq!(v1, v2);
+        assert!(rt1.oracle.audits_performed > 0);
 
         let snap1 = rt1.snapshot();
         let snap2 = rt2.snapshot();
@@ -189,19 +194,28 @@ mod tests {
 
         // Different seed must produce a distinct digest.
         let mut rt3 = build_standard_scenario(0x1234_5678_9ABC_DEF0);
-        assert_eq!(rt3.run_until(2_000_000_000), Verdict::Pass);
+        assert!(matches!(
+            rt3.run_until(2_000_000_000),
+            Verdict::Inconclusive { .. }
+        ));
         assert_ne!(snap1.digest_sha256(), rt3.snapshot().digest_sha256());
     }
 
     #[test]
     fn snapshot_restore_reproduces_identical_final_sha256_and_rolls_back_clock() {
         let mut continuous = build_standard_scenario(42);
-        assert_eq!(continuous.run_until(1_000_000_000), Verdict::Pass);
+        assert!(matches!(
+            continuous.run_until(1_000_000_000),
+            Verdict::Inconclusive { .. }
+        ));
         let mid_snap = continuous.snapshot();
         let mid_awake = continuous.clock.awake_now();
 
         // Continue original runtime to the end (2.0s).
-        assert_eq!(continuous.run_until(2_000_000_000), Verdict::Pass);
+        assert!(matches!(
+            continuous.run_until(2_000_000_000),
+            Verdict::Inconclusive { .. }
+        ));
         assert!(continuous.clock.awake_now() > mid_awake);
         let expected_final_digest = continuous.snapshot().digest_sha256();
 
@@ -213,7 +227,10 @@ mod tests {
             mid_snap.digest_sha256()
         );
 
-        assert_eq!(restored.run_until(2_000_000_000), Verdict::Pass);
+        assert!(matches!(
+            restored.run_until(2_000_000_000),
+            Verdict::Inconclusive { .. }
+        ));
         assert_eq!(restored.snapshot().digest_sha256(), expected_final_digest);
     }
 

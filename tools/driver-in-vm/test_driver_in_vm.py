@@ -414,6 +414,94 @@ class CausalVmRestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "timeout must be > 0"):
             RUNNER.run_driver_in_vm(args)
 
+    def test_ucc06_acpi_shim_dispatch_frontier_and_outcome_unknown(self) -> None:
+        """UCC-06: verify EC write dispatch frontier after RMW read and before every ACPICA retry."""
+        from pathlib import Path
+
+        shim_path = Path(__file__).resolve().parents[2] / "kernel" / "uwcc-rs" / "src" / "acpi_shim.c"
+        text = shim_path.read_text(encoding="utf-8")
+
+        # 1. Static structural verification on acpi_shim.c
+        write_start = text.index("static int uwcc_ec_write_locked(")
+        write_end = text.index("static bool uwcc_hwmon_cache_try_get(", write_start)
+        write_body = text[write_start:write_end]
+        loop_pos = write_body.index("for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++)")
+        frontier_pos = write_body.index("uwcc_ec_write_dispatch_frontier_locked(", loop_pos)
+        eval_pos = write_body.index("acpi_evaluate_object(uwcc_ecrw_handle", loop_pos)
+        self.assertLess(
+            frontier_pos,
+            eval_pos,
+            "UCC-06: dispatch frontier must execute inside retry loop before acpi_evaluate_object",
+        )
+        self.assertIn("dispatched_any = true;", write_body[frontier_pos:eval_pos])
+        self.assertIn("uwcc_deadman.unknown_outcome_writes++;", text)
+        self.assertIn(".enforce = true,", text)
+        self.assertIn("uwcc_ec_rmw_locked(NULL, 0x07C6U, 0x07U, 0x07U, 0x00U);", text)
+
+        # 2. Controlled barrier simulation of RMW read + retry dispatch frontier
+        def run_rmw_model(
+            *,
+            enforce: bool,
+            revoke_during_read: bool = False,
+            revoke_after_first_attempt: bool = False,
+            first_attempt_transient_err: bool = False,
+        ) -> tuple[int, int, int]:
+            authorized = True
+            dispatches = 0
+            unknown_outcomes = 0
+
+            def recheck() -> int:
+                return 0 if (not enforce or authorized) else -116  # -ESTALE
+
+            # Pre-read fast-fail
+            rc = recheck()
+            if rc:
+                return rc, dispatches, unknown_outcomes
+
+            # Blocking ECRR read during RMW
+            if revoke_during_read:
+                authorized = False
+
+            dispatched_any = False
+            for attempt in range(3):
+                rc = recheck()
+                if rc:
+                    if dispatched_any:
+                        unknown_outcomes += 1
+                    return rc, dispatches, unknown_outcomes
+                dispatched_any = True
+                dispatches += 1
+                if attempt == 0 and first_attempt_transient_err:
+                    if revoke_after_first_attempt:
+                        authorized = False
+                    continue
+                return 0, dispatches, unknown_outcomes
+            if dispatched_any:
+                unknown_outcomes += 1
+            return -5, dispatches, unknown_outcomes
+
+        # Valid token dispatches once cleanly.
+        self.assertEqual(run_rmw_model(enforce=True), (0, 1, 0))
+        # Revocation during blocking RMW read blocks ACPICA entry completely.
+        self.assertEqual(
+            run_rmw_model(enforce=True, revoke_during_read=True),
+            (-116, 0, 0),
+        )
+        # Revocation after attempt 0 transient failure prevents retry dispatch and records OutcomeUnknown.
+        self.assertEqual(
+            run_rmw_model(
+                enforce=True,
+                first_attempt_transient_err=True,
+                revoke_after_first_attempt=True,
+            ),
+            (-116, 1, 1),
+        )
+        # Internal kernel safe-auto restore (enforce=False) always completes.
+        self.assertEqual(
+            run_rmw_model(enforce=False, revoke_during_read=True),
+            (0, 1, 0),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
