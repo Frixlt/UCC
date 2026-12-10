@@ -944,7 +944,12 @@ fn execute_pinned_baseline(
                     }
                 }
             };
-            if pre_auth_ok {
+            if pre_auth_ok
+                && matches!(
+                    result.0,
+                    NormalizedOutcome::Committed | NormalizedOutcome::DegradedSafe
+                )
+            {
                 if let Some(key) = &spec.idempotency_key {
                     idem_cache
                         .entry(key.clone())
@@ -1009,7 +1014,14 @@ fn execute_m16_candidate(
             lease_spec,
             spec.idempotency_key.clone(),
         );
-        if pre_auth_ok {
+        if pre_auth_ok
+            && matches!(
+                resp.outcome,
+                ActionOutcome::Applied { .. }
+                    | ActionOutcome::PartiallyApplied { .. }
+                    | ActionOutcome::OutcomeUnknown { .. }
+            )
+        {
             if let Some(k) = &spec.idempotency_key {
                 seen_idem
                     .entry(k.clone())
@@ -1027,16 +1039,20 @@ fn execute_m16_candidate(
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let changed = !is_idem_replay
-                            && prev_active_profile.as_deref() != Some(profile_id.as_str());
-                        let write_ok = if changed {
-                            plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        if is_idem_replay {
+                            plane.step_profile_applied.is_none() && violations.is_empty()
                         } else {
-                            plane.step_profile_applied.is_none()
-                        };
-                        write_ok
-                            && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
-                            && obs.active_lease_count >= 1
+                            let changed =
+                                prev_active_profile.as_deref() != Some(profile_id.as_str());
+                            let write_ok = if changed {
+                                plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                            } else {
+                                plane.step_profile_applied.is_none()
+                            };
+                            write_ok
+                                && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                                && obs.active_lease_count >= 1
+                        }
                     }
                     ActionOutcome::Rejected(_) => plane.step_profile_applied.is_none(),
                     _ => false,
@@ -1067,12 +1083,13 @@ fn execute_m16_candidate(
                 }
                 DiffScenarioAction::ClearTempProfile => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let clear_ok = if is_idem_replay {
-                            !plane.step_profile_cleared
+                        if is_idem_replay {
+                            !plane.step_profile_cleared && violations.is_empty()
                         } else {
                             plane.step_profile_cleared
-                        };
-                        clear_ok && obs.active_temp_profile.is_none() && obs.active_lease_count == 0
+                                && obs.active_temp_profile.is_none()
+                                && obs.active_lease_count == 0
+                        }
                     }
                     ActionOutcome::Rejected(_) => !plane.step_profile_cleared,
                     _ => false,
@@ -1082,26 +1099,26 @@ fn execute_m16_candidate(
                     end_percent,
                 } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let write_ok = if is_idem_replay {
-                            plane.step_charge_thresholds_written.is_none()
+                        if is_idem_replay {
+                            plane.step_charge_thresholds_written.is_none() && violations.is_empty()
                         } else {
                             plane.step_charge_thresholds_written
                                 == Some((*start_percent, *end_percent))
-                        };
-                        write_ok
-                            && obs.applied_charge_thresholds == Some((*start_percent, *end_percent))
+                                && obs.applied_charge_thresholds
+                                    == Some((*start_percent, *end_percent))
+                        }
                     }
                     ActionOutcome::Rejected(_) => plane.step_charge_thresholds_written.is_none(),
                     _ => false,
                 },
                 DiffScenarioAction::ApplyFanProfiles { .. } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let write_ok = if is_idem_replay {
-                            plane.step_fan_profiles_written.is_none()
+                        if is_idem_replay {
+                            plane.step_fan_profiles_written.is_none() && violations.is_empty()
                         } else {
                             plane.step_fan_profiles_written.is_some_and(|n| n > 0)
-                        };
-                        write_ok && obs.applied_fan_profile_count > 0
+                                && obs.applied_fan_profile_count > 0
+                        }
                     }
                     ActionOutcome::Rejected(_) => plane.step_fan_profiles_written.is_none(),
                     _ => false,
@@ -1112,24 +1129,24 @@ fn execute_m16_candidate(
                     pl4_w,
                 } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let write_ok = if is_idem_replay {
-                            plane.step_tdp_limits_written.is_none()
+                        if is_idem_replay {
+                            plane.step_tdp_limits_written.is_none() && violations.is_empty()
                         } else {
                             plane.step_tdp_limits_written == Some((*pl1_w, *pl2_w, *pl4_w))
-                        };
-                        write_ok && obs.applied_tdp_limits_w == Some((*pl1_w, *pl2_w, *pl4_w))
+                                && obs.applied_tdp_limits_w == Some((*pl1_w, *pl2_w, *pl4_w))
+                        }
                     }
                     ActionOutcome::Rejected(_) => plane.step_tdp_limits_written.is_none(),
                     _ => false,
                 },
                 DiffScenarioAction::SetNvidiaPowerOffset { offset_watts } => match &resp.outcome {
                     ActionOutcome::Applied { .. } => {
-                        let write_ok = if is_idem_replay {
-                            plane.step_ctgp_offset_written.is_none()
+                        if is_idem_replay {
+                            plane.step_ctgp_offset_written.is_none() && violations.is_empty()
                         } else {
                             plane.step_ctgp_offset_written == Some(*offset_watts)
-                        };
-                        write_ok && obs.applied_ctgp_offset_w == Some(*offset_watts)
+                                && obs.applied_ctgp_offset_w == Some(*offset_watts)
+                        }
                     }
                     ActionOutcome::Rejected(_) => plane.step_ctgp_offset_written.is_none(),
                     _ => false,
@@ -1265,8 +1282,8 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                 let mut local_rejected = 0usize;
 
                 for seq in 0..ops {
-                    clk.advance_awake(Duration::from_millis(1));
                     clk.advance_boot(Duration::from_millis(1));
+                    clk.advance_awake(Duration::from_millis(1));
                     let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
                     let mut profile_id = String::with_capacity(profile_prefix.len() + 20);
                     profile_id.push_str(&profile_prefix);
