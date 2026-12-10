@@ -936,13 +936,16 @@ def _resolve_external_trust_floor(
             else:
                 resolved_epochs.append(parsed)
 
-    eff_file = trust_floor_file
-    if eff_file is None:
-        env_file = os.environ.get("UCC_TRUST_FLOOR_FILE", "").strip()
-        if env_file:
-            eff_file = Path(env_file)
+    floor_files: list[Path] = []
+    if trust_floor_file is not None:
+        floor_files.append(trust_floor_file)
+    env_file = os.environ.get("UCC_TRUST_FLOOR_FILE", "").strip()
+    if env_file:
+        env_path = Path(env_file)
+        if env_path not in floor_files:
+            floor_files.append(env_path)
 
-    if eff_file is not None:
+    for eff_file in floor_files:
         if not eff_file.is_file():
             errs.append(f"external trust floor file not found: `{eff_file}`.")
         else:
@@ -973,6 +976,21 @@ def _resolve_external_trust_floor(
             ]
         return None, []
     return max(resolved_epochs), []
+
+
+def _has_external_trust_floor_config(
+    min_trust_floor_epoch: int | None = None,
+    trust_floor_file: Path | None = None,
+    *,
+    require_external_trust_floor: bool = False,
+) -> bool:
+    return (
+        min_trust_floor_epoch is not None
+        or trust_floor_file is not None
+        or require_external_trust_floor
+        or bool(os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH", "").strip())
+        or bool(os.environ.get("UCC_TRUST_FLOOR_FILE", "").strip())
+    )
 
 
 def _load_trust_anchors(
@@ -2018,20 +2036,26 @@ def _verify_candidate_evidence_ref(
                     f"{prefix}: hybrid ML-DSA-87 + Ed25519 signature verification failed for signer `{signer_id}`{suffix}."
                 )
             elif attested_digests is not None:
-                if isinstance(art_sha, str) and HEX_64_RE.match(art_sha):
-                    attested_digests.add(art_sha)
-                ts_sha = rec.get("tested_subject_sha256")
-                if isinstance(ts_sha, str) and HEX_64_RE.match(ts_sha):
-                    attested_digests.add(ts_sha)
-                subj_digests = rec.get("subject_digests")
-                if isinstance(subj_digests, list):
-                    for sd in subj_digests:
-                        if isinstance(sd, str) and HEX_64_RE.match(sd):
-                            attested_digests.add(sd)
-                elif isinstance(subj_digests, dict):
-                    for sd in subj_digests.values():
-                        if isinstance(sd, str) and HEX_64_RE.match(sd):
-                            attested_digests.add(sd)
+                if expected_component_digest is not None:
+                    # A reused_components entry authorizes only its declared component_digest,
+                    # never unrelated subject_digests from the historical evidence record.
+                    if HEX_64_RE.match(expected_component_digest):
+                        attested_digests.add(expected_component_digest)
+                else:
+                    if isinstance(art_sha, str) and HEX_64_RE.match(art_sha):
+                        attested_digests.add(art_sha)
+                    ts_sha = rec.get("tested_subject_sha256")
+                    if isinstance(ts_sha, str) and HEX_64_RE.match(ts_sha):
+                        attested_digests.add(ts_sha)
+                    subj_digests = rec.get("subject_digests")
+                    if isinstance(subj_digests, list):
+                        for sd in subj_digests:
+                            if isinstance(sd, str) and HEX_64_RE.match(sd):
+                                attested_digests.add(sd)
+                    elif isinstance(subj_digests, dict):
+                        for sd in subj_digests.values():
+                            if isinstance(sd, str) and HEX_64_RE.match(sd):
+                                attested_digests.add(sd)
     return errs
 
 
@@ -2569,14 +2593,18 @@ def check_candidate_manifest(
                     )
                 else:
                     reasons = suite_skip_reasons_by_name.get(s_name, [])
-                    unique_reasons = list(dict.fromkeys(reasons))
+                    normalized_reasons = [r.strip() for r in reasons if isinstance(r, str) and r.strip()]
+                    unique_reasons = list(dict.fromkeys(normalized_reasons))
                     if len(unique_reasons) < s_skipped:
                         errors.append(
                             f"candidate manifest suite `{s_name}` has skipped={s_skipped} "
                             f"but only {len(unique_reasons)} unique skip_reasons (expected >= {s_skipped})."
                         )
                     for reason in reasons:
-                        if not any(isinstance(p, str) and p and reason.startswith(p) for p in prefixes):
+                        norm_reason = reason.strip() if isinstance(reason, str) else ""
+                        if not norm_reason or not any(
+                            isinstance(p, str) and p and norm_reason.startswith(p) for p in prefixes
+                        ):
                             errors.append(
                                 f"candidate manifest suite `{s_name}` skip reason `{reason}` is not permitted by suite policy."
                             )
@@ -2591,12 +2619,10 @@ def check_candidate_manifest(
         )
 
     needs_trust_anchors = bool(evidence_refs) or bool(reused_components)
-    has_external_floor_cfg = (
-        min_trust_floor_epoch is not None
-        or trust_floor_file is not None
-        or require_external_trust_floor
-        or bool(os.environ.get("UCC_MIN_TRUST_FLOOR_EPOCH", "").strip())
-        or bool(os.environ.get("UCC_TRUST_FLOOR_FILE", "").strip())
+    has_external_floor_cfg = _has_external_trust_floor_config(
+        min_trust_floor_epoch,
+        trust_floor_file,
+        require_external_trust_floor=require_external_trust_floor,
     )
     anchors: dict[str, dict] = {}
     anchors_ok = True
@@ -4268,11 +4294,10 @@ def check_repo_consistency(
                         )
             branch_ext_floor: int | None = None
             branch_floor_errs: list[str] = []
-            if (
-                mode == "rc-gate"
-                or min_trust_floor_epoch is not None
-                or trust_floor_file is not None
-                or require_external_trust_floor
+            if mode == "rc-gate" or _has_external_trust_floor_config(
+                min_trust_floor_epoch,
+                trust_floor_file,
+                require_external_trust_floor=require_external_trust_floor,
             ):
                 branch_ext_floor, branch_floor_errs = _resolve_external_trust_floor(
                     min_trust_floor_epoch,

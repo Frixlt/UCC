@@ -995,6 +995,12 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             &global_instant_aliases,
             &mut violations,
         );
+        scan_rust_source_for_direct_real_clock(
+            rel_str,
+            content,
+            preprocessed.as_deref(),
+            &mut violations,
+        );
     }
 
     let error = if !io_errors.is_empty() {
@@ -1016,6 +1022,66 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
 
 const MAX_DIR_DEPTH: usize = 64;
 const MAX_CFG_DEPTH: usize = 64;
+
+fn scan_rust_source_for_direct_real_clock(
+    rel_path: &str,
+    content: &str,
+    preprocessed_override: Option<&str>,
+    violations: &mut Vec<ClockViolation>,
+) {
+    if rel_path == REAL_CLOCK_TRAITS_REL_PATH {
+        return;
+    }
+    let is_deterministic_core = rel_path.starts_with("crates/ucc-core/src/")
+        || rel_path.starts_with("crates/ucc-contracts/src/")
+        || rel_path.starts_with("crates/ucc-daemon-core/src/");
+    if !content.contains("RealClock") {
+        return;
+    }
+    let owned_code;
+    let code = match preprocessed_override {
+        Some(p) => p,
+        None => {
+            owned_code = preprocess_rust_source(content, true, true);
+            owned_code.as_str()
+        }
+    };
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let code_lines: Vec<&str> = code.lines().collect();
+    for (idx, code_line) in code_lines.iter().enumerate() {
+        if !code_line.contains("RealClock") {
+            continue;
+        }
+        let line_no = idx + 1;
+        let has_marker = raw_lines
+            .get(idx)
+            .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER))
+            || (idx > 0
+                && raw_lines
+                    .get(idx - 1)
+                    .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER)));
+        if has_marker {
+            continue;
+        }
+        let compact: String = code_line.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_clock_now_realclock =
+            compact.contains("Clock::now(&") && compact.contains("RealClock");
+        if is_clock_now_realclock
+            || (is_deterministic_core && code_contains_ident(code_line, "RealClock"))
+        {
+            violations.push(ClockViolation {
+                file: rel_path.to_string(),
+                line: line_no,
+                snippet: raw_lines
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(code_line)
+                    .trim()
+                    .to_string(),
+            });
+        }
+    }
+}
 
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_prod_rs_files_inner(dir, 0, out)
@@ -1051,8 +1117,12 @@ fn collect_prod_rs_files_inner(
         }
         if ft.is_dir() {
             collect_prod_rs_files_inner(&path, depth + 1, out)?;
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+        } else if ft.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        } else {
+            return Err(format!("non-regular file is forbidden: {}", path.display()));
         }
     }
     Ok(())
@@ -3030,10 +3100,14 @@ fn expand_workspace_member_pattern_inner(
             let entry =
                 entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
             let p = entry.path();
-            if p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                name != "target" && name != ".git" && glob_segment_matches(seg, name)
-            }) && check_dir_not_symlink(&p)?
-            {
+            let is_dir = check_dir_not_symlink(&p)?;
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return Err(format!(
+                    "non-UTF-8 entry name is forbidden in workspace glob directory: {}",
+                    p.display()
+                ));
+            };
+            if is_dir && name != "target" && name != ".git" && glob_segment_matches(seg, name) {
                 subdirs.push(p);
             }
         }
@@ -3080,6 +3154,9 @@ fn collect_tools_manifest_dirs_inner(
             return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if !meta.is_dir() {
+            if !meta.is_file() {
+                return Err(format!("non-regular file is forbidden: {}", path.display()));
+            }
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str());
@@ -3089,8 +3166,26 @@ fn collect_tools_manifest_dirs_inner(
             continue;
         }
         let manifest = path.join("Cargo.toml");
-        if check_file_not_symlink(&manifest)? {
-            out.push(path.clone());
+        match fs::symlink_metadata(&manifest) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("symlink is forbidden: {}", manifest.display()));
+            }
+            Ok(m) if m.is_file() => {
+                out.push(path.clone());
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "non-regular file is forbidden: {}",
+                    manifest.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "symlink_metadata failed for {}: {e}",
+                    manifest.display()
+                ));
+            }
         }
         collect_tools_manifest_dirs_inner(tools_root, &path, depth + 1, out)?;
     }
@@ -3197,7 +3292,12 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
                 expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs)?;
             }
         }
-        Ok(_) => {}
+        Ok(_) => {
+            return Err(format!(
+                "non-regular file is forbidden: {}",
+                tools_manifest.display()
+            ));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
@@ -3923,6 +4023,7 @@ pub struct Phase2CheckReport {
 }
 
 struct PreloadedSafetyContractSrc {
+    path: PathBuf,
     rel: String,
     content: String,
     prod: String,
@@ -3952,6 +4053,7 @@ fn preload_safety_contract_src(repo_root: &Path) -> Option<Vec<PreloadedSafetyCo
         };
         let (prod, prod_masked) = preprocess_rust_source_pair(&content, true);
         preloaded.push(PreloadedSafetyContractSrc {
+            path: file,
             rel,
             content,
             prod,
@@ -4047,8 +4149,12 @@ fn collect_all_rs_files_inner(
                 continue;
             }
             collect_all_rs_files_inner(&path, skip_dir, depth + 1, out)?;
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+        } else if ft.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        } else {
+            return Err(format!("non-regular file is forbidden: {}", path.display()));
         }
     }
     Ok(())
@@ -5880,7 +5986,24 @@ fn check_safety_contract_isolation_with_preloaded(
         }
     }
 
-    // Reject any symlink (file or directory) and collect `.rs` files in a single walk.
+    // Explicitly reject any `build.rs` regardless of file type (regular, symlink, FIFO, dir).
+    let build_rs_path = crate_root.join("build.rs");
+    match fs::symlink_metadata(&build_rs_path) {
+        Ok(_) => {
+            violations.push(
+                "tools/ucc-safety-contract/build.rs: `build.rs` is forbidden inside `tools/ucc-safety-contract`"
+                    .to_string(),
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            violations.push(format!(
+                "tools/ucc-safety-contract/build.rs: failed symlink check: {err}"
+            ));
+        }
+    }
+
+    // Reject any symlink or non-regular file and collect `.rs` files in a single walk.
     let mut rs_files = Vec::new();
     if let Err(err) = check_no_symlinks_and_collect_rs_files(
         repo_root,
@@ -5916,7 +6039,7 @@ fn check_safety_contract_isolation_with_preloaded(
             .to_string_lossy()
             .replace('\\', "/");
         let preloaded_content = preloaded_contract_src
-            .and_then(|files| files.iter().find(|f| f.rel == rel))
+            .and_then(|files| files.iter().find(|f| f.path == file))
             .map(|f| f.content.as_str());
         let owned_src;
         let src_res: Result<&str, std::io::Error> = match preloaded_content {
@@ -6194,7 +6317,11 @@ fn check_no_symlinks_and_collect_rs_files_inner(
                     rs_files.push(path);
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                violations.push(format!(
+                    "{rel}: non-regular file is forbidden inside `tools/ucc-safety-contract`"
+                ));
+            }
             Err(err) => {
                 violations.push(format!("{rel}: failed symlink check: {err}"));
             }

@@ -655,7 +655,7 @@ fn sim_deps_prod_lock_tools_manifest_toml_and_fs_edge_cases() {
         "valid tools workspace should pass: {report:?}"
     );
 
-    // Case B: tools/Cargo.toml is a directory (ignored non-file Ok(_) branch).
+    // Case B: tools/Cargo.toml is a directory -> rejected fail-closed (R2-F1).
     let tmp_dir_manifest = TempDir::new().expect("tempdir");
     write_file(
         tmp_dir_manifest.path(),
@@ -666,8 +666,12 @@ fn sim_deps_prod_lock_tools_manifest_toml_and_fs_edge_cases() {
         .expect("mkdir tools/Cargo.toml");
     let report = check_no_sim_deps_in_prod_lock(tmp_dir_manifest.path());
     assert!(
-        report.passed && report.error.is_none(),
-        "directory at tools/Cargo.toml should be skipped: {report:?}"
+        !report.passed
+            && report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("non-regular file is forbidden")),
+        "directory at tools/Cargo.toml must fail closed (R2-F1): {report:?}"
     );
 
     #[cfg(unix)]
@@ -727,11 +731,15 @@ fn sim_deps_prod_lock_tools_manifest_toml_and_fs_edge_cases() {
 fn baseline_check_mismatch_and_unreadable_spec_paths() {
     // Perf baseline schema: negative/non-number budget check and valid crates map.
     let mut bad_budget = valid_perf_baseline_json();
-    bad_budget["budgets"]["max_rss_kib"] = json!(0.0);
+    bad_budget["metrics"]["rss_kib"] = json!(0.0);
+    bad_budget["budgets"]["max_rss_kib"] = json!(-1.0);
     let errs = validate_perf_baseline_schema(&bad_budget);
     assert!(
-        errs.iter().any(|e| e.contains("max_rss_kib")),
-        "expected budget > 0 error: {errs:?}"
+        errs.iter().any(
+            |e| e.contains("Missing or invalid non-negative numeric field")
+                && e.contains("budgets.max_rss_kib")
+        ),
+        "expected negative budget schema error: {errs:?}"
     );
 
     // run_baseline_check with matching workspace & mismatched spec counts.
