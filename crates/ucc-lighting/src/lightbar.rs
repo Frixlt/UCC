@@ -1726,7 +1726,9 @@ impl LightbarController {
             self.last_error = "Lightbar hardware unavailable".into();
             return Err(LightingError::Unavailable);
         }
-        if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
+        if self.lid_logo_probe_failed
+            && (self.config.lid_logo.is_some() || self.pending_lid_logo_off)
+        {
             self.last_ok = false;
             let err_msg = if self.last_error.is_empty() {
                 "lid logo probe failed".to_string()
@@ -1869,6 +1871,7 @@ mod tests {
         color_writes: Mutex<Vec<RgbColor>>,
         fail_lid_logo: std::sync::atomic::AtomicBool,
         fail_detect_lightbar: std::sync::atomic::AtomicBool,
+        fail_has_lid_logo: std::sync::atomic::AtomicBool,
         fail_front_color: std::sync::atomic::AtomicBool,
         shared_zone_logo: bool,
     }
@@ -1930,6 +1933,14 @@ mod tests {
             Ok(())
         }
         fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            if self
+                .fail_has_lid_logo
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected has_lid_logo probe failure",
+                )));
+            }
             Ok(true)
         }
         fn lid_logo_off_extinguishes_front(&self) -> bool {
@@ -2546,5 +2557,58 @@ mod tests {
         assert!(ctrl3
             .configure(&json!({ "managed": false, "lid_logo": null }))
             .is_err());
+    }
+
+    #[test]
+    fn managed_pending_lid_logo_off_propagates_probe_failure_and_recovers() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 50, "color": [10, 20, 30] }
+        }))
+        .unwrap();
+
+        // Removing lid_logo fails transiently, arming pending_lid_logo_off while config.lid_logo is None.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl
+            .configure(&json!({ "managed": true, "lid_logo": null }))
+            .is_err());
+        assert!(ctrl.pending_lid_logo_off);
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // Subsequent lid_logo probe failures in managed mode must fail closed and preserve error status
+        // while pending_lid_logo_off remains armed.
+        transport
+            .fail_has_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.on_resume().is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        assert!(ctrl.apply_current().is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        assert!(ctrl
+            .configure(&json!({ "managed": true, "lid_logo": null }))
+            .is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        // Once the lid_logo probe recovers, pending_lid_logo_off flushes and clears stale error state.
+        transport
+            .fail_has_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.on_resume().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(ctrl.status_json()["ok"], json!(true));
+        assert_eq!(ctrl.status_json()["error"], json!(""));
     }
 }
