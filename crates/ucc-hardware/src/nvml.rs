@@ -1388,14 +1388,48 @@ fn resolve_windows_program_files_dir() -> String {
 }
 
 impl NvmlWrapper {
+    /// Checks PCI runtime power status BEFORE invoking the native shared-library loader
+    /// (`C13` / `ADR-04`, `UCC-14`). Fails closed with `NoGpuFound` when no NVIDIA PCI
+    /// devices are enumerated and `GpuSuspended` when none are proven awake (`active`).
+    pub fn check_pre_load_power_guard(power_guard: &NvidiaPowerGuard) -> Result<(), NvmlError> {
+        if let Some(probe_res) = power_guard.probe_windows_gpus() {
+            return match probe_res {
+                Ok(entries) if entries.is_empty() => Err(NvmlError::NoGpuFound),
+                Ok(entries) if entries.iter().any(|e| e.status.is_awake()) => Ok(()),
+                Ok(_) | Err(_) => Err(NvmlError::GpuSuspended),
+            };
+        }
+        let devices = power_guard.find_nvidia_devices()?;
+        if devices.is_empty() {
+            return Err(NvmlError::NoGpuFound);
+        }
+        if devices
+            .into_iter()
+            .any(|mut dev| NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake())
+        {
+            Ok(())
+        } else {
+            Err(NvmlError::GpuSuspended)
+        }
+    }
+
+    #[cfg(unix)]
+    fn new_with_loader<F>(power_guard: NvidiaPowerGuard, load_lib: F) -> Result<Self, NvmlError>
+    where
+        F: FnOnce() -> Result<Library, libloading::Error>,
+    {
+        Self::check_pre_load_power_guard(&power_guard)?;
+        let lib = load_lib()?;
+        Self::from_library(power_guard, lib, None)
+    }
+
     /// Attempts to load `libnvidia-ml.so.1`/`libnvidia-ml.so` (Unix) or `nvml.dll` (Windows)
     pub fn new(power_guard: NvidiaPowerGuard) -> Result<Self, NvmlError> {
         #[cfg(unix)]
         {
-            let lib = unsafe {
-                Library::new("libnvidia-ml.so.1").or_else(|_| Library::new("libnvidia-ml.so"))?
-            };
-            Self::from_library(power_guard, lib, None)
+            Self::new_with_loader(power_guard, || unsafe {
+                Library::new("libnvidia-ml.so.1").or_else(|_| Library::new("libnvidia-ml.so"))
+            })
         }
         #[cfg(windows)]
         {
@@ -3653,5 +3687,91 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             0
         );
         assert_eq!(parse_pci_segment_from_location_info(""), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ucc_14_nvml_pre_load_power_guard_blocks_loader_when_suspended_unknown_or_absent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let make_spy = |counter: Arc<AtomicUsize>| {
+            move || -> Result<Library, libloading::Error> {
+                counter.fetch_add(1, Ordering::SeqCst);
+                unsafe { Library::new("/nonexistent/libnvidia-ml.so.ucc14-sentinel") }
+            }
+        };
+
+        // 1. No NVIDIA PCI device present -> NoGpuFound, loader_calls == 0.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let guard_empty = NvidiaPowerGuard::new(empty_dir.path());
+        let err_none =
+            NvmlWrapper::new_with_loader(guard_empty, make_spy(Arc::clone(&loader_calls)))
+                .err()
+                .expect("empty PCI bus must fail");
+        assert!(matches!(err_none, NvmlError::NoGpuFound));
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            0,
+            "UCC-14: loader must NOT be invoked when no NVIDIA PCI device exists"
+        );
+
+        // Helper to create a mock PCI NVIDIA VGA device with a given runtime_status.
+        let make_pci_dir = |status: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dev = dir.path().join("0000:01:00.0");
+            std::fs::create_dir_all(dev.join("power")).expect("mkdir power");
+            std::fs::write(dev.join("vendor"), "0x10de\n").expect("write vendor");
+            std::fs::write(dev.join("class"), "0x030000\n").expect("write class");
+            std::fs::write(dev.join("power/runtime_status"), format!("{status}\n"))
+                .expect("write runtime_status");
+            dir
+        };
+
+        // 2. NVIDIA GPU in D3cold (`suspended`) -> GpuSuspended, loader_calls == 0.
+        let susp_dir = make_pci_dir("suspended");
+        let err_susp = NvmlWrapper::new_with_loader(
+            NvidiaPowerGuard::new(susp_dir.path()),
+            make_spy(Arc::clone(&loader_calls)),
+        )
+        .err()
+        .expect("suspended GPU must fail");
+        assert!(matches!(err_susp, NvmlError::GpuSuspended));
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            0,
+            "UCC-14: loader must NOT be invoked when GPU is suspended (D3cold)"
+        );
+
+        // 3. NVIDIA GPU with `unknown`/`unsupported` runtime_status -> GpuSuspended, loader_calls == 0.
+        let unk_dir = make_pci_dir("unknown");
+        let err_unk = NvmlWrapper::new_with_loader(
+            NvidiaPowerGuard::new(unk_dir.path()),
+            make_spy(Arc::clone(&loader_calls)),
+        )
+        .err()
+        .expect("unknown runtime_status must fail closed");
+        assert!(matches!(err_unk, NvmlError::GpuSuspended));
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            0,
+            "UCC-14: loader must NOT be invoked when runtime_status is unknown"
+        );
+
+        // 4. NVIDIA GPU transitions to `active` -> loader IS invoked (loader_calls == 1).
+        let active_dir = make_pci_dir("active");
+        let err_active = NvmlWrapper::new_with_loader(
+            NvidiaPowerGuard::new(active_dir.path()),
+            make_spy(Arc::clone(&loader_calls)),
+        )
+        .err()
+        .expect("mock nonexistent sentinel library returns LibraryLoad");
+        assert!(matches!(err_active, NvmlError::LibraryLoad(_)));
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            1,
+            "UCC-14: loader must be invoked once PCI runtime_status is proven active"
+        );
     }
 }

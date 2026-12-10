@@ -1569,9 +1569,14 @@ fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change
 fn r5_6_sidecar_tmp_collision_retry_durability_unknown_and_pin_preserved_on_error() {
     struct AlwaysUnknownPort {
         store: Arc<StateStore>,
+        sabotage_sidecar: std::sync::Mutex<Option<std::path::PathBuf>>,
     }
     impl ActionHardwarePort for AlwaysUnknownPort {
         fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            if let Some(path) = self.sabotage_sidecar.lock().unwrap().take() {
+                let _ = std::fs::remove_file(&path);
+                std::fs::create_dir(&path).expect("create blocking dir during dispatch");
+            }
             self.store.commit_transition(|st| {
                 st.mark_unknown_outcome();
             });
@@ -1606,6 +1611,7 @@ fn r5_6_sidecar_tmp_collision_retry_durability_unknown_and_pin_preserved_on_erro
     ));
     let port = Arc::new(AlwaysUnknownPort {
         store: Arc::clone(&store),
+        sabotage_sidecar: std::sync::Mutex::new(None),
     });
     let exec = ActionExecutor::with_hardware_port(
         Arc::clone(&store),
@@ -1651,7 +1657,10 @@ fn r5_6_sidecar_tmp_collision_retry_durability_unknown_and_pin_preserved_on_erro
         "pin must NOT be removed from memory when sidecar write fails"
     );
 
-    // commit_completed MUST set durability_unknown = true when sidecar persist fails!
+    // Remove blocking dir so UCC-09 pre-dispatch reserve_in_flight succeeds, then re-sabotage
+    // inside mock hardware dispatch so post-IO commit_completed fails and sets durability_unknown = true!
+    std::fs::remove_dir(&sidecar).expect("remove blocking dir before r1");
+    *port.sabotage_sidecar.lock().unwrap() = Some(sidecar.clone());
     let r1 = exec.execute(make_env(
         2,
         ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 55 }),

@@ -682,6 +682,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
 
                     let mut read_only = false;
                     let mut ka_cached_percent: Option<u8> = None;
+                    let mut ka_evicted = false;
                     let mut corr = 1u64;
                     let mut fill_batch = 0usize;
                     let mut expected_hw_calls = 0usize;
@@ -707,7 +708,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                         out.outcome
                                     );
                                     assert_eq!(store.load().published_revision, rev_before);
-                                } else if ka_cached_percent.is_some() {
+                                } else if ka_cached_percent.is_some() || ka_evicted {
                                     assert!(matches!(
                                         out.outcome,
                                         ActionOutcome::Rejected(ref e)
@@ -742,7 +743,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                         out.outcome
                                     );
                                     assert_eq!(store.load().published_revision, rev_before);
-                                } else if ka_cached_percent.is_some() {
+                                } else if ka_cached_percent.is_some() || ka_evicted {
                                     assert!(matches!(
                                         out.outcome,
                                         ActionOutcome::Rejected(ref e)
@@ -775,6 +776,9 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                             ActionOutcome::Applied { .. }
                                         ));
                                         expected_hw_calls += 1;
+                                    }
+                                    if ka_cached_percent.is_some() {
+                                        ka_evicted = true;
                                     }
                                     ka_cached_percent = None;
                                 }

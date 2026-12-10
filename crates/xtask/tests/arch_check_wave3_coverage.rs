@@ -1017,12 +1017,6 @@ fn kernel_validation_content_and_bounds_edge_cases() {
         "pub const UWCC_MUX_MODE_MAX: u8 = 4;\n",
         "pub trait T { fn ec_write_clear_mask(addr: u16) -> u8; }\n",
         "pub const fn ec_write_clear_mask(addr: u16) -> u8 { match addr }\n",
-        "timeout_ms: 1;\n",
-        "pub fn deadman_noise() {\n",
-        "    let _ = my_timeout_ms;\n",
-        "    let _ = timeout_ms::Foo;\n",
-        "    let _ = 1 + { { let _ = 1; } timeout_ms: 100 };\n",
-        "}\n",
     );
     let violations = validate_kernel_validation_content(bad_src, bounds);
     assert!(
@@ -1030,6 +1024,74 @@ fn kernel_validation_content_and_bounds_edge_cases() {
             .iter()
             .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("outside")),
         "expected default_ms out-of-range violation: {violations:?}"
+    );
+
+    // R2-02: Verify deadman struct literal field tightening actually reaches parse_all_rust_field_u64
+    // via check_kernel_validation_bounds (ignoring unrelated structs like Other, tightening SafetyLimits).
+    let tmp_dm = tempfile::tempdir().unwrap();
+    let dm_root = tmp_dm.path();
+    write_file(
+        dm_root,
+        "tools/ucc-safety-contract/src/lib.rs",
+        concat!(
+            "pub struct Other { pub deadman_max_ms: u64 }
+",
+            "pub struct SafetyLimits { pub deadman_min_ms: u64, pub deadman_max_ms: u64 }
+",
+            "pub const NOISE: Other = Other { deadman_max_ms: 1 };
+",
+            "pub const LIMITS: SafetyLimits = SafetyLimits { deadman_min_ms: 6_000, deadman_max_ms: 20_000 };
+",
+        ),
+    );
+    write_file(
+        dm_root,
+        "kernel/uwcc-rs/src/validation.rs",
+        concat!(
+            "pub const UWCC_SMRW_MAX_LEN: usize = 64;
+",
+            "pub const UWCC_SMRW_TABLE_LIMIT: u16 = 0x0100;
+",
+            "pub const UWCC_PWUP_MAX_LEVEL: u8 = 7;
+",
+            "pub const UWCC_PWBT_MAX_WATTS: u16 = 2400;
+",
+            "pub const UWCC_PWDB_MAX_WATTS: u16 = 800;
+",
+            "pub const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
+",
+            "pub const UWCC_DEADMAN_MIN_MS: u32 = 6_000;
+",
+            "pub const UWCC_DEADMAN_MAX_MS: u32 = 25_000;
+",
+            "pub const UWCC_DEADMAN_DEFAULT_MS: u32 = 10_000;
+",
+            "pub const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+",
+            "pub const EC_READ_ADDR_MIN: u16 = 0x0400;
+",
+            "pub const EC_READ_ADDR_MAX: u16 = 0x18FF;
+",
+            "pub const UWCC_MUX_MODE_MIN: u8 = 1;
+",
+            "pub const UWCC_MUX_MODE_MAX: u8 = 4;
+",
+            "pub const fn ec_write_clear_mask(addr: u16) -> u8 { match addr { 0x07C5 => 0x10, 0x07B9 => 0x80, _ => 0 } }
+",
+        ),
+    );
+    write_file(dm_root, "kernel/uwcc-rs/src/validation_gen.rs", "");
+    let dm_rep = check_kernel_validation_bounds(dm_root);
+    assert!(
+        !dm_rep.passed,
+        "tightened SafetyLimits deadman_max_ms=20000 must reject 25000"
+    );
+    assert!(
+        dm_rep
+            .violations
+            .iter()
+            .any(|v| v.contains("UWCC_DEADMAN_MAX_MS") && v.contains("20000")),
+        "expected tightened bound 20000 (not noise 1): {dm_rep:?}"
     );
     assert!(
         violations

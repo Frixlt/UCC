@@ -2686,6 +2686,7 @@ fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already
 
     struct ExpiringFanCurvePort {
         clock: Arc<MockDeterministicClock>,
+        sabotage_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
     }
     impl ActionHardwarePort for ExpiringFanCurvePort {
         fn execute_domain_command(
@@ -2698,6 +2699,10 @@ fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already
         ) -> Result<serde_json::Value, ActionError> {
             match cmd {
                 CoreCommand::ApplyFanProfiles { .. } => {
+                    if let Some(dir) = self.sabotage_dir.lock().unwrap().take() {
+                        std::fs::remove_dir_all(&dir).expect("remove sidecar dir");
+                        std::fs::write(&dir, b"not a dir").expect("replace sidecar dir with file");
+                    }
                     self.clock.advance_awake(Duration::from_millis(25));
                     self.clock.advance_boot(Duration::from_millis(25));
                     Ok(json!({ "ok": true }))
@@ -2759,13 +2764,11 @@ fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already
         false,
         Arc::new(ExpiringFanCurvePort {
             clock: Arc::clone(&clock),
+            sabotage_dir: std::sync::Mutex::new(Some(sidecar_dir.clone())),
         }),
     )
     .with_idempotency_store(&sidecar_path)
     .expect("attach sidecar store");
-
-    std::fs::remove_dir_all(&sidecar_dir).expect("remove sidecar dir");
-    std::fs::write(&sidecar_dir, b"not a dir").expect("replace sidecar dir with file");
 
     let mut env = make_env(
         1901,
@@ -2912,6 +2915,7 @@ fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
         clock: Arc<MockDeterministicClock>,
         b_entered: Arc<Barrier>,
         a_done: Arc<Barrier>,
+        sabotage_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
     }
     impl ActionHardwarePort for DualThreadPort {
         fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
@@ -2932,6 +2936,10 @@ fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
         ) -> Result<serde_json::Value, ActionError> {
             match cmd {
                 CoreCommand::ApplyFanProfiles { .. } => {
+                    if let Some(dir) = self.sabotage_dir.lock().unwrap().take() {
+                        std::fs::remove_dir_all(&dir).expect("remove sidecar dir");
+                        std::fs::write(&dir, b"not a dir").expect("replace sidecar dir with file");
+                    }
                     self.clock.advance_awake(Duration::from_millis(25));
                     self.clock.advance_boot(Duration::from_millis(25));
                     Ok(json!({ "ok": true }))
@@ -2974,14 +2982,12 @@ fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
                 clock: Arc::clone(&clock),
                 b_entered: Arc::clone(&b_entered),
                 a_done: Arc::clone(&a_done),
+                sabotage_dir: std::sync::Mutex::new(Some(sidecar_dir.clone())),
             }),
         )
         .with_idempotency_store(&sidecar_path)
         .expect("attach sidecar"),
     );
-
-    std::fs::remove_dir_all(&sidecar_dir).expect("remove dir");
-    std::fs::write(&sidecar_dir, b"not a dir").expect("replace with file");
 
     let snap_epoch_before = store.load().unknown_outcome_epoch;
     let exec_b = Arc::clone(&exec);

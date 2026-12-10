@@ -259,7 +259,7 @@ impl LifecycleCoordinator {
             (LifecycleState::Starting, LifecycleState::Running)
                 | (LifecycleState::Starting, LifecycleState::ShuttingDown)
                 | (
-                    LifecycleState::Starting | LifecycleState::Running,
+                    LifecycleState::Starting | LifecycleState::Running | LifecycleState::Resuming,
                     LifecycleState::Suspending
                 )
                 | (LifecycleState::Running, LifecycleState::ShuttingDown)
@@ -495,6 +495,7 @@ impl LifecycleCoordinator {
             inner.phase = LifecycleState::Suspending;
             inner.p0_in_flight = true;
             inner.p0_report = None;
+            inner.resume_preconditions_verified = None;
             let _ = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
             let (own, epoch) = self.arbiter.ownership_and_epoch();
             self.publish_state_locked(LifecycleState::Suspending, own, epoch, None, None);
@@ -552,7 +553,7 @@ impl LifecycleCoordinator {
         impl Drop for ShutdownGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    self.coord.arbiter.shutdown_workers();
+                    let retire_report = self.coord.arbiter.shutdown_workers_report();
                     let ec_poisoned = self.coord.arbiter.domain_health(HardwareDomain::Ec)
                         == HardwareHealth::Poisoned;
                     let (own, epoch) = self
@@ -563,12 +564,19 @@ impl LifecycleCoordinator {
                     inner.phase = LifecycleState::Stopped;
                     inner.sleep_inhibitor_held = false;
                     if inner.shutdown_report.is_none() {
+                        let mut errors = vec!["shutdown panicked before completion".to_string()];
+                        if !retire_report.all_retired() {
+                            errors.push(format!(
+                                "unretired arbiter domains on panic shutdown: {:?}",
+                                retire_report.unretired_domains
+                            ));
+                        }
                         inner.shutdown_report = Some(P0TriadReport {
                             pwup_ok: false,
                             mode_enable_ok: false,
                             fans_auto_ok: false,
                             ec_poisoned,
-                            errors: vec!["shutdown panicked before completion".to_string()],
+                            errors,
                         });
                     }
                     let ec_health = if ec_poisoned {
@@ -657,19 +665,32 @@ impl LifecycleCoordinator {
         } else {
             self.execute_p0_triad(hw)
         };
-        self.arbiter.shutdown_workers();
+        let retire_report = self.arbiter.shutdown_workers_report();
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::sync_report_poison(&self.arbiter, &mut report);
-            let target_own = if report.all_ok() {
+            if !retire_report.all_retired() {
+                let unretired_names: Vec<&'static str> = HardwareDomain::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&d| retire_report.unretired_domains.contains(d))
+                    .map(HardwareDomain::as_str)
+                    .collect();
+                report.errors.push(format!(
+                    "unretired arbiter worker domains after shutdown budget: {}",
+                    unretired_names.join(", ")
+                ));
+            }
+            let shutdown_clean = report.all_ok() && retire_report.all_retired();
+            let target_own = if shutdown_clean {
                 OwnershipState::Free
             } else {
                 OwnershipState::Fenced(0)
             };
             let (own, epoch) = self.arbiter.release_ownership(target_own);
             let ec_health = Self::ec_health_for_report(&report);
-            let ts = if report.all_ok() {
+            let ts = if shutdown_clean && own == OwnershipState::Free {
                 None
             } else {
                 Some(TransitionStatus::Unknown)

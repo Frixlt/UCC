@@ -6,14 +6,16 @@
 //! (`O_NOFOLLOW` + atomic rename + parent directory fsync) so restarts never replay ambiguous
 //! hardware mutations (`F-08`, `A1-RC-006`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome, ActionPayload, LeaseSpec};
+use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome};
+
+pub(crate) use crate::idempotency_hash::{canonical_request_digest, Sha256};
 
 use crate::journal_guard::{ensure_parent_dir_durable, read_regular_file_bounded};
 
@@ -21,6 +23,9 @@ use crate::journal_guard::{ensure_parent_dir_durable, read_regular_file_bounded}
 pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
 /// Bounded global idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_GLOBAL: usize = 512;
+/// Bounded ring of evicted `(principal, key)` digests retained so historical IDs cannot be
+/// silently re-dispatched as fresh mutations after FIFO retention eviction (`UCC-09`, `C06`).
+pub const MAX_EVICTED_IDEMPOTENCY_TOMBSTONES: usize = 4096;
 
 const SIDECAR_SCHEMA_VERSION: u32 = 1;
 const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
@@ -45,13 +50,18 @@ struct PersistedIdempotencyRecord {
     principal: String,
     key: String,
     request_digest: [u8; 32],
-    outcome: ActionOutcome,
+    #[serde(default)]
+    in_flight: bool,
+    #[serde(default)]
+    outcome: Option<ActionOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedIdempotencySidecar {
     schema_version: u32,
     entries: Vec<PersistedIdempotencyRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evicted_tombstones: Vec<[u8; 16]>,
 }
 
 #[derive(Clone)]
@@ -78,6 +88,9 @@ pub(crate) struct IdempotencyCache {
     global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
     /// Per-principal FIFO eviction queue for resolved (non-pinned) entries only.
     per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
+    /// Bounded FIFO ring of evicted `(principal, key)` digests (`UCC-09`).
+    evicted_tombstones_order: VecDeque<[u8; 16]>,
+    evicted_tombstones_set: HashSet<[u8; 16]>,
     sidecar_path: Option<PathBuf>,
     tmp_counter: u64,
 }
@@ -112,10 +125,45 @@ impl IdempotencyCache {
     ///
     /// Stages and validates all entries before mutating `self` so any capacity or I/O error
     /// leaves the cache untouched (`W1-07`).
+    fn evicted_key_digest(principal: &str, key: &str) -> [u8; 16] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ucc.idempotency.evicted.v1\0");
+        hasher.update(&(principal.len() as u64).to_be_bytes());
+        hasher.update(principal.as_bytes());
+        hasher.update(&(key.len() as u64).to_be_bytes());
+        hasher.update(key.as_bytes());
+        let full = hasher.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    fn record_evicted(&mut self, principal: &str, key: &str) {
+        let digest = Self::evicted_key_digest(principal, key);
+        self.record_evicted_digest(digest);
+    }
+
+    fn record_evicted_digest(&mut self, digest: [u8; 16]) {
+        if self.evicted_tombstones_set.insert(digest) {
+            self.evicted_tombstones_order.push_back(digest);
+            while self.evicted_tombstones_order.len() > MAX_EVICTED_IDEMPOTENCY_TOMBSTONES {
+                if let Some(oldest) = self.evicted_tombstones_order.pop_front() {
+                    self.evicted_tombstones_set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_evicted(&self, principal: &str, key: &str) -> bool {
+        let digest = Self::evicted_key_digest(principal, key);
+        self.evicted_tombstones_set.contains(&digest)
+    }
+
     pub(crate) fn attach_sidecar(&mut self, path: PathBuf) -> io::Result<usize> {
-        let loaded = match Self::read_sidecar(&path) {
-            Ok(records) => records,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        let (loaded, loaded_evicted) = match Self::read_sidecar(&path) {
+            Ok(parsed) => (parsed.entries, parsed.evicted_tombstones),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
             Err(err) => return Err(err),
         };
         let mut staged_entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>> =
@@ -124,9 +172,23 @@ impl IdempotencyCache {
         let mut staged_pinned_global = 0usize;
         let mut restored = 0usize;
         for rec in loaded {
-            if !is_unresolved_outcome(&rec.outcome) {
-                continue;
-            }
+            // UCC-09: Any `InFlight` reservation persisted before a crash is recovered as a
+            // pinned `OutcomeUnknown` so retries can never re-execute an unconfirmed effect.
+            let outcome = if rec.in_flight || rec.outcome.is_none() {
+                let mut corr_bytes = [0u8; 8];
+                corr_bytes.copy_from_slice(&rec.request_digest[..8]);
+                ActionOutcome::OutcomeUnknown {
+                    correlation_id: u64::from_le_bytes(corr_bytes),
+                }
+            } else {
+                let Some(out) = rec.outcome else {
+                    continue;
+                };
+                if !is_unresolved_outcome(&out) {
+                    continue;
+                }
+                out
+            };
             if self
                 .entries
                 .get(rec.principal.as_str())
@@ -179,7 +241,7 @@ impl IdempotencyCache {
                     key_arc,
                     IdempotencyEntry::Completed {
                         request_digest: rec.request_digest,
-                        outcome: rec.outcome,
+                        outcome,
                     },
                 );
             staged_pinned_global += 1;
@@ -197,11 +259,14 @@ impl IdempotencyCache {
         for (principal_arc, count) in staged_pinned_per_principal {
             *self.pinned_per_principal.entry(principal_arc).or_insert(0) += count;
         }
+        for digest in loaded_evicted {
+            self.record_evicted_digest(digest);
+        }
         self.sidecar_path = Some(path);
         Ok(restored)
     }
 
-    fn read_sidecar(path: &Path) -> io::Result<Vec<PersistedIdempotencyRecord>> {
+    fn read_sidecar(path: &Path) -> io::Result<PersistedIdempotencySidecar> {
         let buf = read_regular_file_bounded(path, MAX_SIDECAR_BYTES, "idempotency sidecar")?;
         let parsed: PersistedIdempotencySidecar = serde_json::from_slice(&buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -214,7 +279,7 @@ impl IdempotencyCache {
                 ),
             ));
         }
-        Ok(parsed.entries)
+        Ok(parsed)
     }
 
     fn persist_sidecar_excluding(&mut self, exclude: Option<(&str, &str)>) -> io::Result<()> {
@@ -231,25 +296,35 @@ impl IdempotencyCache {
         let Some(ref target) = self.sidecar_path else {
             return Ok(());
         };
-        let mut records = Vec::with_capacity(self.pinned_global);
+        let mut records = Vec::with_capacity(self.pinned_global + self.in_flight_global);
         for (principal, map) in &self.entries {
             for (key, entry) in map {
                 if exclude == Some((principal.as_ref(), key.as_ref())) {
                     continue;
                 }
-                if let IdempotencyEntry::Completed {
-                    request_digest,
-                    outcome,
-                } = entry
-                {
-                    if is_unresolved_outcome(outcome) {
+                match entry {
+                    IdempotencyEntry::InFlight { request_digest } => {
                         records.push(PersistedIdempotencyRecord {
                             principal: principal.to_string(),
                             key: key.to_string(),
                             request_digest: *request_digest,
-                            outcome: outcome.clone(),
+                            in_flight: true,
+                            outcome: None,
                         });
                     }
+                    IdempotencyEntry::Completed {
+                        request_digest,
+                        outcome,
+                    } if is_unresolved_outcome(outcome) => {
+                        records.push(PersistedIdempotencyRecord {
+                            principal: principal.to_string(),
+                            key: key.to_string(),
+                            request_digest: *request_digest,
+                            in_flight: false,
+                            outcome: Some(outcome.clone()),
+                        });
+                    }
+                    IdempotencyEntry::Completed { .. } => {}
                 }
             }
         }
@@ -258,9 +333,12 @@ impl IdempotencyCache {
                 .cmp(&b.principal)
                 .then_with(|| a.key.cmp(&b.key))
         });
+        let evicted_tombstones: Vec<[u8; 16]> =
+            self.evicted_tombstones_order.iter().copied().collect();
         let payload = serde_json::to_vec(&PersistedIdempotencySidecar {
             schema_version: SIDECAR_SCHEMA_VERSION,
             entries: records,
+            evicted_tombstones,
         })
         .map_err(|e| (io::Error::new(io::ErrorKind::InvalidData, e), false))?;
         if (payload.len() as u64) > MAX_SIDECAR_BYTES {
@@ -398,6 +476,14 @@ impl IdempotencyCache {
                 "idempotency key already exists in cache",
             ));
         }
+        if self.is_evicted(principal, key.as_str()) {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::IdempotencyConflict,
+                format!(
+                    "idempotency_key '{key}' was already executed and evicted beyond retention window"
+                ),
+            ));
+        }
         if self.in_flight_global + self.pinned_global >= MAX_IDEMPOTENCY_GLOBAL {
             return Err(ActionError::retryable(
                 ActionErrorCode::QueueFull,
@@ -447,6 +533,7 @@ impl IdempotencyCache {
             if prune_p {
                 self.entries.remove(principal);
             }
+            self.record_evicted(principal, old_key.as_ref());
         }
         while self.in_flight_global + self.pinned_global + self.global_order.len()
             >= MAX_IDEMPOTENCY_GLOBAL
@@ -473,6 +560,7 @@ impl IdempotencyCache {
             if prune_order {
                 self.per_principal_order.remove(old_principal.as_ref());
             }
+            self.record_evicted(old_principal.as_ref(), old_key.as_ref());
         }
         let principal_arc = self
             .entries
@@ -492,6 +580,17 @@ impl IdempotencyCache {
                 Arc::clone(&key_arc),
                 IdempotencyEntry::InFlight { request_digest },
             );
+        // UCC-09: Durably persist the in-flight reservation BEFORE dispatch so a crash
+        // between hardware mutation and outcome commit recovers as pinned OutcomeUnknown.
+        if self.sidecar_path.is_some() {
+            if let Err(err) = self.persist_sidecar_excluding(None) {
+                self.abort_in_flight_in_memory(principal_arc.as_ref(), key_arc.as_ref());
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    format!("failed to durably reserve idempotency key before dispatch: {err}"),
+                ));
+            }
+        }
         Ok((principal_arc, key_arc))
     }
 
@@ -508,7 +607,7 @@ impl IdempotencyCache {
         }
     }
 
-    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) {
+    fn abort_in_flight_in_memory(&mut self, principal: &str, key: &str) -> bool {
         let mut removed_in_flight = false;
         let should_prune = if let Some(map) = self.entries.get_mut(principal) {
             if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
@@ -524,6 +623,14 @@ impl IdempotencyCache {
         }
         if should_prune {
             self.entries.remove(principal);
+        }
+        removed_in_flight
+    }
+
+    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) {
+        let removed_in_flight = self.abort_in_flight_in_memory(principal, key);
+        if removed_in_flight && self.sidecar_path.is_some() {
+            let _ = self.persist_sidecar_excluding(None);
         }
     }
 
@@ -553,6 +660,7 @@ impl IdempotencyCache {
             .copied()
             .unwrap_or(0);
 
+        let mut evicted_keys: Vec<(Arc<str>, Arc<str>)> = Vec::new();
         if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
             while p_pinned + p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
                 if let Some((old_seq, old_key)) = p_order.pop_first() {
@@ -560,6 +668,7 @@ impl IdempotencyCache {
                     if let Some(map) = self.entries.get_mut(principal.as_ref()) {
                         map.remove(old_key.as_ref());
                     }
+                    evicted_keys.push((Arc::clone(&principal), old_key));
                 } else {
                     break;
                 }
@@ -589,6 +698,10 @@ impl IdempotencyCache {
             if prune_order {
                 self.per_principal_order.remove(old_principal.as_ref());
             }
+            evicted_keys.push((old_principal, old_key));
+        }
+        for (ev_p, ev_k) in evicted_keys {
+            self.record_evicted(ev_p.as_ref(), ev_k.as_ref());
         }
 
         let Some(slot) = self
@@ -647,171 +760,12 @@ impl IdempotencyCache {
                 .entry(principal)
                 .or_default()
                 .insert(seq, key);
-        }
-        Ok(())
-    }
-}
-
-/// Streaming FIPS 180-4 SHA-256 hasher (zero dependencies, zero heap allocations).
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
-impl Sha256 {
-    #[rustfmt::skip]
-    const INIT: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    #[rustfmt::skip]
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
-        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
-        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
-        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
-        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: Self::INIT,
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (&wi, &ki) in w.iter().zip(Self::K.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
+            if self.sidecar_path.is_some() {
+                self.persist_sidecar_excluding(None)?;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
-impl std::io::Write for Sha256 {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-pub(crate) fn canonical_request_digest(
-    payload: &ActionPayload,
-    lease: &Option<LeaseSpec>,
-) -> Result<[u8; 32], ActionError> {
-    let mut hasher = Sha256::new();
-    serde_json::to_writer(&mut hasher, payload).map_err(|e| {
-        ActionError::non_retryable(
-            ActionErrorCode::ValidationError,
-            format!("failed to serialize action payload: {e}"),
-        )
-    })?;
-    hasher.update(&[0x1f]);
-    serde_json::to_writer(&mut hasher, lease).map_err(|e| {
-        ActionError::non_retryable(
-            ActionErrorCode::ValidationError,
-            format!("failed to serialize lease spec: {e}"),
-        )
-    })?;
-    Ok(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -938,14 +892,16 @@ mod tests {
                 principal: "uid:1000".to_string(),
                 key: format!("k-{i}"),
                 request_digest: [i as u8; 32],
-                outcome: ActionOutcome::OutcomeUnknown {
+                in_flight: false,
+                outcome: Some(ActionOutcome::OutcomeUnknown {
                     correlation_id: i as u64,
-                },
+                }),
             })
             .collect();
         let payload = serde_json::to_vec(&PersistedIdempotencySidecar {
             schema_version: SIDECAR_SCHEMA_VERSION,
             entries,
+            evicted_tombstones: Vec::new(),
         })
         .expect("serialize sidecar");
         std::fs::write(&sidecar, payload).expect("write sidecar");
@@ -984,11 +940,11 @@ mod tests {
                 ActionOutcome::OutcomeUnknown { correlation_id: 7 },
             )
             .expect("commit valid unresolved entry");
-        let valid_bytes = std::fs::read(&sidecar).expect("read valid sidecar");
-
         let (p_big, k_big) = cache
             .reserve_in_flight("uid:1000", "k-oversized".to_string(), [0x22; 32])
             .expect("reserve oversized");
+        // UCC-09: reserve_in_flight durably persists the InFlight marker before dispatch.
+        let valid_bytes = std::fs::read(&sidecar).expect("read valid sidecar with in-flight");
         let oversized_blob = "x".repeat(MAX_SIDECAR_BYTES as usize + 1024);
         let err = cache
             .commit_completed(
@@ -1012,7 +968,7 @@ mod tests {
             restarted
                 .attach_sidecar(sidecar)
                 .expect("subsequent attach_sidecar must succeed"),
-            1
+            2
         );
         assert!(matches!(
             restarted.get("uid:1000", "k-valid"),
@@ -1021,7 +977,13 @@ mod tests {
                 ..
             })
         ));
-        assert!(restarted.get("uid:1000", "k-oversized").is_none());
+        assert!(matches!(
+            restarted.get("uid:1000", "k-oversized"),
+            Some(IdempotencyEntry::Completed {
+                outcome: ActionOutcome::OutcomeUnknown { .. },
+                ..
+            })
+        ));
 
         // W10-01: live cache MUST retain a pinned compact tombstone for k-oversized so live
         // retries cannot replay the ambiguous mutation, while remaining functional for subsequent

@@ -97,6 +97,12 @@ impl DomainMask {
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
+
+    /// Returns `true` if no domain bits are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// Priority classes enforced by `HardwareArbiter` (`P0` highest urgency, `P4` lowest).
@@ -227,6 +233,7 @@ pub(crate) struct DomainQueue {
     pub(crate) p4: VecDeque<QueuedTask>,
     pub(crate) stopped: bool,
     pub(crate) worker_waiting: bool,
+    pub(crate) consecutive_p1: u8,
     pub(crate) consecutive_high_pri: u8,
     pub(crate) consecutive_above_p4: u8,
 }
@@ -242,6 +249,7 @@ impl DomainQueue {
             p4: VecDeque::new(),
             stopped: false,
             worker_waiting: false,
+            consecutive_p1: 0,
             consecutive_high_pri: 0,
             consecutive_above_p4: 0,
         }
@@ -342,7 +350,12 @@ impl DomainQueue {
         None
     }
 
-    /// Priority scheduling with anti-starvation budgets for P3 (after 8 P1/P2) and P4 (after 16 non-P4).
+    /// Maximum consecutive `P1ProfileTx` dispatches before a waiting `P2Interactive` task
+    /// must be served (`C02` / `M16.ARBITER`, `UCC-10`). `P0Safety` always preempts unconditionally.
+    pub(crate) const P1_BEFORE_P2_BUDGET: u8 = 4;
+
+    /// Priority scheduling with anti-starvation budgets for P2 (after 4 P1), P3 (after 8 P1/P2),
+    /// and P4 (after 16 non-P4). `P0Safety` always takes strict precedence.
     /// Returns `(pruned_p0_count, aborted_tasks_to_drop_outside_lock, next_live_task)`.
     pub(crate) fn pop_next(
         &mut self,
@@ -387,12 +400,26 @@ impl DomainQueue {
                 return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));
             }
         }
+        if self.consecutive_p1 >= Self::P1_BEFORE_P2_BUDGET {
+            if let Some(t) = Self::pop_live(&mut self.p2, &mut aborted) {
+                self.consecutive_p1 = 0;
+                self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
+                self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
+                return (
+                    pruned_p0,
+                    aborted,
+                    Some((ArbiterPriority::P2Interactive, t)),
+                );
+            }
+        }
         if let Some(t) = Self::pop_live(&mut self.p1, &mut aborted) {
+            self.consecutive_p1 = self.consecutive_p1.saturating_add(1);
             self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
             return (pruned_p0, aborted, Some((ArbiterPriority::P1ProfileTx, t)));
         }
         if let Some(t) = Self::pop_live(&mut self.p2, &mut aborted) {
+            self.consecutive_p1 = 0;
             self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
             return (
@@ -402,11 +429,13 @@ impl DomainQueue {
             );
         }
         if let Some(t) = Self::pop_live(&mut self.p3, &mut aborted) {
+            self.consecutive_p1 = 0;
             self.consecutive_high_pri = 0;
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
             return (pruned_p0, aborted, Some((ArbiterPriority::P3Periodic, t)));
         }
         if let Some(t) = Self::pop_live(&mut self.p4, &mut aborted) {
+            self.consecutive_p1 = 0;
             self.consecutive_high_pri = 0;
             self.consecutive_above_p4 = 0;
             return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));

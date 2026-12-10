@@ -517,15 +517,19 @@ impl HardwareArbiter {
         let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
         let (_, cur_latch, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
-        let (resolved, next_latch) =
-            if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
-                (OwnershipState::Fenced(cur_epoch), true)
-            } else {
-                match target {
-                    OwnershipState::Free => (OwnershipState::Free, cur_latch),
-                    _ => (OwnershipState::Fenced(cur_epoch), true),
-                }
-            };
+        let any_poisoned = HardwareDomain::ALL
+            .iter()
+            .any(|&d| self.domain_health(d) == HardwareHealth::Poisoned);
+        let unretired_on_shutdown = self.fence.shutting_down.load(Ordering::Acquire)
+            && !self.unretired_domains_mask().is_empty();
+        let (resolved, next_latch) = if any_poisoned || unretired_on_shutdown {
+            (OwnershipState::Fenced(cur_epoch), true)
+        } else {
+            match target {
+                OwnershipState::Free => (OwnershipState::Free, cur_latch),
+                _ => (OwnershipState::Fenced(cur_epoch), true),
+            }
+        };
         self.fence.ownership_epoch.store(
             pack_ownership_epoch(resolved, next_latch, cur_epoch),
             Ordering::SeqCst,
@@ -826,6 +830,7 @@ impl HardwareArbiter {
 #[path = "arbiter_shutdown.rs"]
 mod arbiter_shutdown;
 use arbiter_shutdown::drop_tasks_safely;
+pub use arbiter_shutdown::WorkerRetirementReport;
 
 #[cfg(test)]
 mod tests {

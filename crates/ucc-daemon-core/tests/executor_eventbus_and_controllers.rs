@@ -350,7 +350,8 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         replay_65.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::IdempotencyConflict
     ));
-    // Oldest key ("idem-1") must have been FIFO-evicted so a different payload succeeds.
+    // UCC-09: FIFO-evicted historical key ("idem-1") must be rejected with IdempotencyConflict
+    // via the bounded evicted-key tombstone ring rather than silently re-dispatched as a new mutation.
     let evicted_old = executor.execute(ActionEnvelope {
         correlation_id: 998,
         request: ActionRequest {
@@ -370,8 +371,11 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         session: Some(session.clone()),
     });
     assert!(
-        matches!(evicted_old.outcome, ActionOutcome::Applied { .. }),
-        "FIFO-evicted oldest key must not conflict, got {:?}",
+        matches!(
+            evicted_old.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::IdempotencyConflict
+        ),
+        "UCC-09: FIFO-evicted oldest key must return IdempotencyConflict, got {:?}",
         evicted_old.outcome
     );
 

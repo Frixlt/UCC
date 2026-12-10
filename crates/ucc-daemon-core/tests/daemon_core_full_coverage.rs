@@ -3248,10 +3248,12 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
         );
         ss.commit_transition(|st| st.observed.lifecycle = LifecycleState::Running);
 
-        // Make parent dir read-only so sidecar temp file creation fails with PermissionDenied
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        // Make parent dir read-only during dispatch (after UCC-09 pre-dispatch reserve_in_flight)
+        // so post-IO commit_completed sidecar temp file creation fails with PermissionDenied.
         let ss_cb = Arc::clone(&ss);
+        let ro_dir_cb = ro_dir.clone();
         *port.on_domain.lock().unwrap() = Some(Box::new(move |_| {
+            fs::set_permissions(&ro_dir_cb, fs::Permissions::from_mode(0o500)).unwrap();
             ss_cb.commit_transition(|st| st.mark_unknown_outcome());
             Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,

@@ -363,6 +363,34 @@ pub trait PlatformBackend: Send + Sync {
 /// `owner_generation` and monotonic `cycle_seq`, and is consumed by value by
 /// [`PlatformBackend::heartbeat_deadman_with_proof`]. Missing/stale/invalid samples,
 /// failed/unknown fan writes, and cancelled/late cycles never mint a proof.
+/// Default maximum thermal sample age (milliseconds) accepted for dead-man renewal (`UCC-02`, `C03`).
+pub const DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS: u64 = 3_000;
+
+/// Thermal safety policy verdict observed during a cooling control cycle (`UCC-02`, `C03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalPolicyVerdict {
+    /// Temperatures and thermal watchdog state are within normal operating bounds.
+    Normal,
+    /// Elevated thermal warning; dead-man manual lease renewal is blocked.
+    Warning,
+    /// Critical/emergency thermal state; dead-man manual lease renewal is blocked.
+    Emergency,
+    /// Thermal policy state could not be verified; dead-man renewal is blocked.
+    Unknown,
+}
+
+/// Verified evidence required before minting a [`ThermalCycleProof`] (`UCC-02`, `C03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalCycleEvidence {
+    pub owner_generation: u64,
+    pub cycle_seq: u64,
+    pub sample_age_ms: u64,
+    pub max_sample_age_ms: u64,
+    pub policy: ThermalPolicyVerdict,
+    pub actuator_readback_verified: bool,
+    pub sensor_fresh: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThermalCycleProof {
     owner_generation: u64,
@@ -380,6 +408,27 @@ impl ThermalCycleProof {
         Some(Self {
             owner_generation,
             cycle_seq,
+        })
+    }
+
+    /// Issues a single-use proof only when all `UCC-02` / `C03` invariants hold:
+    /// non-zero `(owner_generation, cycle_seq)`, fresh sensor sample within `max_sample_age_ms`,
+    /// [`ThermalPolicyVerdict::Normal`], and confirmed actuator readback on every active channel.
+    #[must_use]
+    pub const fn issue_verified(ev: ThermalCycleEvidence) -> Option<Self> {
+        if ev.owner_generation == 0
+            || ev.cycle_seq == 0
+            || !ev.sensor_fresh
+            || !ev.actuator_readback_verified
+            || ev.max_sample_age_ms == 0
+            || ev.sample_age_ms > ev.max_sample_age_ms
+            || !matches!(ev.policy, ThermalPolicyVerdict::Normal)
+        {
+            return None;
+        }
+        Some(Self {
+            owner_generation: ev.owner_generation,
+            cycle_seq: ev.cycle_seq,
         })
     }
 

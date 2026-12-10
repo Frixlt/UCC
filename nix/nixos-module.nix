@@ -149,17 +149,29 @@ in
           "/sys/devices"
           "-/proc/sys/kernel/nmi_watchdog"
           "-/proc/sys/vm/dirty_writeback_centisecs"
+          "-/proc/acpi/wakeup"
           "-/sys/module/snd_hda_intel/parameters/power_save"
           "-/sys/module/pcie_aspm/parameters/policy"
           "-/sys/firmware/acpi/platform_profile"
           "-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593"
         ];
-        # Hardware controls use writable device sysfs (CPU, LEDs and charging).
-        ProtectKernelTunables = false;
+        # Hardware controls use writable device sysfs (CPU, LEDs and charging) via explicit ReadWritePaths.
+        ProtectKernelTunables = true;
         ReadOnlyPaths = [
           "-/proc/sys"
           "-/proc/sysrq-trigger"
           "-/sys/firmware"
+          "-/sys/module"
+          "-/sys/kernel"
+          "-/sys/power"
+          "-/sys/fs"
+          "-/proc/acpi"
+          "-/proc/irq"
+          "-/sys/bus"
+          "-/sys/class"
+          "-/sys/block"
+          "-/proc/bus"
+          "-/proc/fs"
           "-/usr/lib/modules"
         ];
         ProtectKernelModules = true;
@@ -167,14 +179,30 @@ in
         ProtectControlGroups = true;
         ProtectClock = true;
         ProtectHostname = true;
+        PrivateIPC = true;
+        KeyringMode = "private";
+        TasksMax = 128;
+        MemoryMax = "512M";
+        DevicePolicy = "closed";
+        DeviceAllow = [
+          "char-misc rw"
+          "char-hidraw rw"
+          "char-drm r"
+          "char-nvidia-frontend rw"
+          "char-nvidia-caps rw"
+        ];
         RestrictNamespaces = true;
         RestrictSUIDSGID = true;
         RestrictRealtime = true;
         SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@mount @reboot @swap @clock @module @debug @obsolete @cpu-emulation"
+        ];
+        SystemCallErrorNumber = "EPERM";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         CapabilityBoundingSet = [
-          "CAP_SYS_RAWIO"
           "CAP_NET_ADMIN"
           "CAP_SYS_ADMIN"
           "CAP_LINUX_IMMUTABLE"

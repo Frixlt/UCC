@@ -220,6 +220,36 @@ impl FanController {
         timestamp_ms: i64,
         is_cancelled: impl Fn() -> bool,
     ) -> FanTickSnapshot {
+        self.tick_cancellable_verified(
+            backend,
+            fan_control_enabled,
+            timestamp_ms,
+            0,
+            crate::platform::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+            crate::platform::ThermalPolicyVerdict::Normal,
+            is_cancelled,
+        )
+    }
+
+    /// Runs one periodic cooling tick with explicit `UCC-02` / `C03` dead-man verification inputs:
+    /// `sample_age_ms`, `max_sample_age_ms`, and `policy` (`ThermalPolicyVerdict`).
+    ///
+    /// Dead-man renewal via [`ThermalCycleProof::issue_verified`] is strictly blocked unless:
+    /// - all active fan writes succeed,
+    /// - all active fan actuator readbacks succeed (never substituting the commanded target),
+    /// - `sample_age_ms <= max_sample_age_ms` and sensors are fresh,
+    /// - `policy == ThermalPolicyVerdict::Normal`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_cancellable_verified(
+        &mut self,
+        backend: &dyn PlatformBackend,
+        fan_control_enabled: bool,
+        timestamp_ms: i64,
+        sample_age_ms: u64,
+        max_sample_age_ms: u64,
+        policy: crate::platform::ThermalPolicyVerdict,
+        is_cancelled: impl Fn() -> bool,
+    ) -> FanTickSnapshot {
         let count = self.fan_logics.len();
         if count == 0 {
             return FanTickSnapshot {
@@ -360,6 +390,7 @@ impl FanController {
 
         let mut speeds_percent = Vec::with_capacity(count);
         let mut any_write_failed = false;
+        let mut any_readback_failed = false;
         for (i, &target_opt) in calculated_speeds.iter().enumerate() {
             if is_cancelled() {
                 speeds_percent.resize(count, None);
@@ -376,10 +407,17 @@ impl FanController {
                 continue;
             };
             match backend.set_fan_speed_percent(i, target) {
-                Ok(()) => {
-                    let measured = backend.read_fan_speed_percent(i).ok().unwrap_or(target);
-                    speeds_percent.push(temps_c[i].map(|_| measured));
-                }
+                Ok(()) => match backend.read_fan_speed_percent(i) {
+                    Ok(measured) => {
+                        speeds_percent.push(temps_c[i].map(|_| measured));
+                    }
+                    Err(_) => {
+                        // UCC-02: Never substitute commanded `target` when actuator readback fails;
+                        // report `None` and block dead-man renewal for this unverified cycle.
+                        speeds_percent.push(None);
+                        any_readback_failed = true;
+                    }
+                },
                 Err(_) => {
                     speeds_percent.push(None);
                     any_write_failed = true;
@@ -409,7 +447,13 @@ impl FanController {
             }
         } else {
             self.reset_write_failsafe();
-            if !is_cancelled() {
+            let actuator_readback_verified = !any_readback_failed
+                && speeds_percent
+                    .iter()
+                    .zip(calculated_speeds.iter())
+                    .all(|(measured, calc)| calc.is_none() || measured.is_some());
+            let sensor_fresh = !has_failed_sensor && temps_c.iter().any(Option::is_some);
+            if !is_cancelled() && actuator_readback_verified {
                 if let Some(owner_gen) = backend.deadman_owner_generation() {
                     if self.last_deadman_owner_gen != Some(owner_gen) {
                         self.thermal_cycle_seq = 0;
@@ -419,10 +463,19 @@ impl FanController {
                         .thermal_cycle_seq
                         .max(backend.deadman_last_proof_cycle_seq());
                     if let Some(next_seq) = base_seq.checked_add(1) {
-                        self.thermal_cycle_seq = next_seq;
+                        let evidence = crate::platform::ThermalCycleEvidence {
+                            owner_generation: owner_gen,
+                            cycle_seq: next_seq,
+                            sample_age_ms,
+                            max_sample_age_ms,
+                            policy,
+                            actuator_readback_verified,
+                            sensor_fresh,
+                        };
                         if let Some(proof) =
-                            crate::platform::ThermalCycleProof::issue(owner_gen, next_seq)
+                            crate::platform::ThermalCycleProof::issue_verified(evidence)
                         {
+                            self.thermal_cycle_seq = next_seq;
                             let _ = backend.heartbeat_deadman_with_proof(proof);
                         }
                     }
