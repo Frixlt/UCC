@@ -732,6 +732,10 @@ impl ActionExecutor {
                     self.idempotency_cv.notify_all();
                 }
                 if persist_err {
+                    // W20-02: Enter ActionDispatchScope so advancing unknown_outcome_epoch
+                    // for ProfileTxEngine isolation does not bump external_unknown_outcome_epoch
+                    // and falsely promote concurrent unrelated actions to OutcomeUnknown.
+                    let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
                     self.state_store.commit_transition(|st| {
                         st.applied.durability_unknown = true;
                         st.mark_unknown_outcome();

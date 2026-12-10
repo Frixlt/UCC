@@ -264,6 +264,12 @@ impl ProfileTxEngine {
                 let prev_dur = st.applied.durability_unknown;
                 st.applied.durability_unknown = true;
                 self.claim_durability_unknown_if_latched(st, prev_dur);
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
                 pending = st.applied.mode_reapply_pending;
             });
             return TxExecutionReport {

@@ -2814,3 +2814,238 @@ fn w19_01_sidecar_persist_failure_advances_unknown_epoch_when_durability_already
         "ProfileTxEngine must not clear external sidecar durability_unknown latch"
     );
 }
+
+#[test]
+fn w20_01_phase2_journal_intent_failure_downgrades_converged_to_partial_degraded() {
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    };
+    use ucc_daemon_core::{HardwareDomain, TransitionStatus};
+
+    struct OkStep;
+    impl TxStep for OkStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new("ec.w20_01")
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::U64(0))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            Ok(StepApplyOutcome::Applied {
+                target_value: ResourceValue::U64(1),
+            })
+        }
+        fn verify_readback(&self, _expected: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_value: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let journal = Arc::new(TxJournal::new(tmp.path().join("w20_01.jsonl")));
+    let store = running_store();
+    let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+    let r1 = engine.execute(
+        TxRequest {
+            generation: 1,
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "quiet".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(r1.outcome, TxOutcome::Committed));
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
+
+    journal.set_inject_enospc(true);
+    let r2 = engine.execute(
+        TxRequest {
+            generation: 2,
+            expected_resource_rev: 0,
+            now_awake_ns: 2_000,
+            read_only_preview: false,
+            software_only: false,
+            target_profile_id: "balanced".to_string(),
+            steps: vec![Box::new(OkStep)],
+        },
+        || PersistOutcome::Durable,
+    );
+    assert!(matches!(r2.outcome, TxOutcome::RolledBack));
+    assert!(r2.durability_unknown);
+    let snap = store.load();
+    assert!(snap.applied.durability_unknown);
+    assert_eq!(
+        snap.transition_status,
+        TransitionStatus::PartialDegraded,
+        "Phase 2 intent-write failure must downgrade Converged to PartialDegraded when latching durability_unknown"
+    );
+}
+
+#[test]
+fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
+    use std::sync::Barrier;
+    use ucc_daemon_core::CapabilityRegistry;
+
+    struct DualThreadPort {
+        clock: Arc<MockDeterministicClock>,
+        b_entered: Arc<Barrier>,
+        a_done: Arc<Barrier>,
+    }
+    impl ActionHardwarePort for DualThreadPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.b_entered.wait();
+            self.a_done.wait();
+            Err(ActionError::non_retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "clean pre-mutation display reject",
+            ))
+        }
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<serde_json::Value, ActionError> {
+            match cmd {
+                CoreCommand::ApplyFanProfiles { .. } => {
+                    self.clock.advance_awake(Duration::from_millis(25));
+                    self.clock.advance_boot(Duration::from_millis(25));
+                    Ok(json!({ "ok": true }))
+                }
+                CoreCommand::RevertFanProfiles => Err(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "simulated revert failure",
+                )),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sidecar_dir = tmp.path().join("sidecar_dir");
+    std::fs::create_dir_all(&sidecar_dir).expect("create dir");
+    let sidecar_path = sidecar_dir.join("idem.json");
+
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x20; 16],
+        1_000_000_000,
+        1_000_000_000,
+        1_000_000_000,
+    ));
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let b_entered = Arc::new(Barrier::new(2));
+    let a_done = Arc::new(Barrier::new(2));
+    let exec = Arc::new(
+        ActionExecutor::with_hardware_port(
+            Arc::clone(&store),
+            Arc::new(LeaseManager::default()),
+            arbiter,
+            Arc::new(CapabilityRegistry::default()),
+            Arc::new(EventBus::new()),
+            Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+            false,
+            Arc::new(DualThreadPort {
+                clock: Arc::clone(&clock),
+                b_entered: Arc::clone(&b_entered),
+                a_done: Arc::clone(&a_done),
+            }),
+        )
+        .with_idempotency_store(&sidecar_path)
+        .expect("attach sidecar"),
+    );
+
+    std::fs::remove_dir_all(&sidecar_dir).expect("remove dir");
+    std::fs::write(&sidecar_dir, b"not a dir").expect("replace with file");
+
+    let snap_epoch_before = store.load().unknown_outcome_epoch;
+    let exec_b = Arc::clone(&exec);
+    let handle_b = std::thread::spawn(move || {
+        exec_b.execute(make_env(
+            2003,
+            admin_auth(),
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+        ))
+    });
+
+    // Wait until Thread B has snapshotted prev_unknown and entered set_display_brightness.
+    b_entered.wait();
+
+    let mut env_a = make_env(
+        2002,
+        admin_auth(),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(10),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    );
+    env_a.request.idempotency_key = Some("w20-02-key".to_string());
+    let resp_a = exec.execute(env_a);
+    assert!(matches!(
+        resp_a.outcome,
+        ActionOutcome::PartiallyApplied { .. }
+    ));
+    assert!(
+        store.load().unknown_outcome_epoch > snap_epoch_before,
+        "snapshot unknown_outcome_epoch must still advance for ProfileTxEngine isolation"
+    );
+
+    // Release Thread B now that Thread A's sidecar persist failure has committed.
+    a_done.wait();
+    let resp_b = handle_b.join().expect("thread B join");
+    assert!(
+        matches!(resp_b.outcome, ActionOutcome::Rejected { .. }),
+        "concurrent unrelated action must stay Rejected rather than being falsely promoted to OutcomeUnknown, got {:?}",
+        resp_b.outcome
+    );
+}
+
+#[test]
+fn w20_08_p0_pending_released_before_in_flight_clear_and_claim_ownership() {
+    use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
+
+    let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+    arbiter.claim_ownership().expect("initial claim");
+    for _ in 0..32 {
+        let res = arbiter.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P0Safety,
+            None,
+            Duration::from_secs(1),
+            |_token| 42u32,
+        );
+        assert_eq!(res.expect("p0 task"), 42);
+        arbiter.claim_ownership().expect(
+            "claim_ownership immediately after P0Safety completion must observe p0_pending == 0",
+        );
+    }
+}
