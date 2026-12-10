@@ -53,6 +53,50 @@ static void msleep(unsigned int ms)
 		;
 }
 
+static int write_full(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t rem = len;
+	while (rem > 0) {
+		ssize_t n = write(fd, p, rem);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EIO;
+		p += (size_t)n;
+		rem -= (size_t)n;
+	}
+	return 0;
+}
+
+static int read_full(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t rem = len;
+	while (rem > 0) {
+		ssize_t n = read(fd, p, rem);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EPIPE;
+		p += (size_t)n;
+		rem -= (size_t)n;
+	}
+	return 0;
+}
+
+static void waitpid_retry(pid_t pid, int *status)
+{
+	while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+		;
+}
+
 static int read_sysfs_str(const char *path, char *buf, size_t len)
 {
 	int fd;
@@ -62,7 +106,9 @@ static int read_sysfs_str(const char *path, char *buf, size_t len)
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -errno;
-	n = read(fd, buf, len - 1);
+	do {
+		n = read(fd, buf, len - 1);
+	} while (n < 0 && errno == EINTR);
 	if (n < 0) {
 		int saved_errno = errno;
 		close(fd);
@@ -736,16 +782,16 @@ static void test_deadman_sigkill_restore(void)
 		    ec_write_u8(cfd, 0x0751, 0xC0) != 0 ||
 		    ec_write_u8(cfd, 0x1804, 160) != 0)
 			_exit(12);
-		if (write(pfd[1], &ctok, sizeof(ctok)) != (ssize_t)sizeof(ctok))
+		if (write_full(pfd[1], &ctok, sizeof(ctok)) != 0)
 			_exit(13);
 		for (;;)
 			pause();
 	}
 
 	close(pfd[1]);
-	if (read(pfd[0], &tok3, sizeof(tok3)) != (ssize_t)sizeof(tok3)) {
+	if (read_full(pfd[0], &tok3, sizeof(tok3)) != 0) {
 		kill(pid, SIGKILL);
-		waitpid(pid, &status, 0);
+		waitpid_retry(pid, &status);
 		close(pfd[0]);
 		record_result("deadman_sigkill_restore", 0, "child setup failed before CLAIM");
 		return;
@@ -755,14 +801,14 @@ static void test_deadman_sigkill_restore(void)
 	obs_fd = open(UWCC_DEVICE_PATH, O_RDWR);
 	if (obs_fd < 0) {
 		kill(pid, SIGKILL);
-		waitpid(pid, &status, 0);
+		waitpid_retry(pid, &status);
 		record_result("deadman_sigkill_restore", 0, "parent open failed");
 		return;
 	}
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x04U) != 0x04U ||
 	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0xC0U) {
 		kill(pid, SIGKILL);
-		waitpid(pid, &status, 0);
+		waitpid_retry(pid, &status);
 		close(obs_fd);
 		snprintf(detail, sizeof(detail), "child manual fan bits not active before SIGKILL c6=0x%x 51=0x%x",
 			 v_c6, v_51);
@@ -771,7 +817,7 @@ static void test_deadman_sigkill_restore(void)
 	}
 
 	kill(pid, SIGKILL);
-	waitpid(pid, &status, 0);
+	waitpid_retry(pid, &status);
 	msleep(250);
 
 	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
@@ -815,10 +861,12 @@ static int trigger_acpi_s3_suspend(void)
 	fd = open("/sys/power/state", O_WRONLY);
 	if (fd < 0)
 		return -errno;
-	if (write(fd, "mem", 3) < 0) {
-		int e = -errno;
-		close(fd);
-		return e;
+	{
+		int wrc = write_full(fd, "mem", 3);
+		if (wrc < 0) {
+			close(fd);
+			return wrc;
+		}
 	}
 	close(fd);
 	return 0;
