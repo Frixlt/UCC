@@ -16,6 +16,35 @@ use ucc_cli::cli::{parse_duration_arg, Cli, Commands, ProfileAction};
 use ucc_cli::run_cli;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[test]
 fn duration_parser_supports_human_units_and_rejects_zero_or_invalid() {
     assert_eq!(parse_duration_arg("30s").unwrap(), Duration::from_secs(30));
@@ -101,15 +130,8 @@ async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code() {
 
 #[tokio::test]
 async fn ucc_cli_export_and_import_roundtrip_linux_and_windows_bundles() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ucc-cli-v1-2-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let _tmp_guard = TempDirGuard::new("ucc-cli-v1-2-test");
+    let tmp_dir = _tmp_guard.path();
     let src_cfg = tmp_dir.join("source_settings.json");
     let win_bundle = tmp_dir.join("win11_bundle.json");
     let dst_cfg = tmp_dir.join("imported_settings.json");
@@ -162,7 +184,6 @@ async fn ucc_cli_export_and_import_roundtrip_linux_and_windows_bundles() {
     assert!(imported_text.contains("frixit-mechrevo"));
     assert!(imported_text.contains("cross-os-test"));
     assert!(!imported_text.contains("schemaVersion"));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
@@ -175,15 +196,8 @@ async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
     let reset_no_safe = run_cli(["ucc-cli", "--json", "reset"]).await;
     assert_eq!(reset_no_safe, 1);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ucc-cli-neg-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let _tmp_guard = TempDirGuard::new("ucc-cli-neg-test");
+    let tmp_dir = _tmp_guard.path();
 
     // Unknown bundle format must be rejected.
     let bad_fmt = tmp_dir.join("bad_format.json");
@@ -289,21 +303,12 @@ async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
         existing_bytes,
         "--dry-run must not mutate an already-existing destination config file"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
 async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ucc-cli-floor-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard::new("ucc-cli-floor-test");
+    let tmp_dir = _tmp_guard.path();
 
     let bundle_path = tmp_dir.join("bundle.json");
     std::fs::write(
@@ -525,8 +530,6 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         .await,
         0
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 struct TempProfileMockBackend {

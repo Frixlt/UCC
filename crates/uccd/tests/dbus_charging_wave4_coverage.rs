@@ -584,7 +584,7 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
     //    -> hits L649 (rb.start_op_seq = None).
     {
         let tmp = tempfile::tempdir().unwrap();
-        let (backend, _, _, _) = build_standard_backend(tmp.path());
+        let (backend, _, sysfs, _) = build_standard_backend(tmp.path());
         backend.activate_hardware();
 
         assert!(backend.set_charge_start_threshold(75));
@@ -595,7 +595,33 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         prof.charging.start_threshold = None;
         prof.charging.end_threshold = Some(70);
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
-        let _ = backend.set_active_profile(&prof.id);
+        assert!(
+            !backend.set_active_profile(&prof.id),
+            "profile explicit end=70 must be rejected when global start=75 (start >= end)"
+        );
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_end_threshold")
+                )
+                .unwrap()
+                .trim(),
+            "80"
+        );
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_start_threshold")
+                )
+                .unwrap()
+                .trim(),
+            "75"
+        );
+        let active: serde_json::Value =
+            serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        assert_ne!(active["id"], prof.id);
     }
 }
 
@@ -714,7 +740,14 @@ fn charging_sysfs_profile_write_fail_platform_ec_poisoned_and_unavailable_cfg() 
         prof.charging.end_threshold = Some(75);
         prof.charging.charging_profile = None;
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
-        let _ = backend.set_active_profile(&prof.id);
+        assert!(!backend.set_active_profile(&prof.id));
+        assert_eq!(
+            backend.facade().arbiter().domain_health(HardwareDomain::Ec),
+            ucc_daemon_core::HardwareHealth::Poisoned
+        );
+        let active: serde_json::Value =
+            serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        assert_ne!(active["id"], prof.id);
     }
 
     // 4. Platform charging profile unavailable in global settings (explicit_prof == false) -> L823-824.

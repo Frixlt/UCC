@@ -562,7 +562,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     for (sig, expected_code) in [("INT", 130), ("HUP", 129)] {
         let mut child = ChildGuard(
             cli_command_on_bus(&daemon.address, &svc)
-                .args(["run", "--", "/bin/sh", "-c", "echo ready; sleep 30"])
+                .args(["run", "--", "/bin/sh", "-c", "echo ready; exec sleep 30"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -575,9 +575,14 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
         assert_eq!(line.trim(), "ready");
 
-        let _ = std::process::Command::new("/bin/kill")
+        let status = std::process::Command::new("/bin/kill")
             .args(["-s", sig, &child.0.id().to_string()])
-            .status();
+            .status()
+            .expect("invoke /bin/kill");
+        assert!(
+            status.success(),
+            "failed to send SIG{sig} to child: {status}"
+        );
         let status = tokio::task::spawn_blocking(move || child.0.wait())
             .await
             .unwrap()

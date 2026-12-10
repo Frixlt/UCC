@@ -1202,13 +1202,22 @@ fn display_mux_edid_short_unknown_active_gpu_and_efi_tracing_paths() {
     std::fs::create_dir_all(efi_path.parent().unwrap()).unwrap();
     let mut efi_buf = vec![0u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN];
     efi_buf[0..4].copy_from_slice(&UNIWILL_OEM_MAGIC_EFIVAR_ATTRS);
-    efi_buf[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = 0x00;
+    efi_buf[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = MuxBootMode::MsHybrid.to_raw().unwrap() as u8;
     std::fs::write(&efi_path, &efi_buf).unwrap();
-    let _ = backend.set_mux_boot_mode("dgpu_only");
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    let updated_efi = std::fs::read(&efi_path).unwrap();
+    assert_eq!(
+        updated_efi[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET],
+        MuxBootMode::DgpuOnly.to_raw().unwrap() as u8,
+        "Uniwill OEM EFI display mode byte must be updated for dgpu_only"
+    );
 
     // Corrupt length EFI variable triggers Err -> tracing::warn! fallback path (line 1034).
     std::fs::write(&efi_path, vec![0u8; 4]).unwrap();
-    let _ = backend.set_mux_boot_mode("mshybrid");
+    assert!(
+        !backend.set_mux_boot_mode("mshybrid"),
+        "corrupt EFI variable falls back to unsupported platform backend"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,8 +1306,9 @@ fn nvml_cache_gates_ec_poison_d3cold_and_telemetry_fallback_paths() {
 
     // With platform limits removed and no NVML/sysfs/cache, nvidia_power_offset() exercises telemetry fallback.
     *hook_p2.ctgp_limits_override.lock().unwrap() = Some(None);
-    let _ = backend2.poll_telemetry_once();
-    let _ = backend2.nvidia_power_offset();
+    let snap = backend2.poll_telemetry_once();
+    assert!(snap.dgpu.is_none());
+    assert_eq!(backend2.nvidia_power_offset(), None);
 }
 
 // ---------------------------------------------------------------------------

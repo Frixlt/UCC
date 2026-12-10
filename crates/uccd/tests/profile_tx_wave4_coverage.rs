@@ -2246,12 +2246,19 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         }
 
         gate_phase3.release();
-        let _ = h_a.join().unwrap();
+        let res_a = h_a.join().unwrap();
         let res_b = h_b.join().unwrap();
+        assert!(!res_a, "Thread A must fail after profile_gen supersession");
         if matches!(mode, ContentionMode::KbReverifyOk) {
-            // Note: Thread A advanced tx_engine profile_gen to 999_999, so Thread B's Phase 3
-            // reverifications (1922, 1930) all execute before Phase 3 commit.
-            let _ = res_b;
+            // Thread A advanced tx_engine profile_gen to 999_999, so Thread B's Phase 3
+            // reverifications (1922, 1930) all execute before Phase 3 commit is superseded.
+            assert!(
+                !res_b,
+                "Thread B must be superseded after Phase 3 reverifications"
+            );
+            let active: serde_json::Value =
+                serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+            assert_ne!(active["id"], p_waiter.id);
         } else {
             assert!(!res_b);
         }

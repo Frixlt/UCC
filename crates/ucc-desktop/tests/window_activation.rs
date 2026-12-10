@@ -188,6 +188,7 @@ fn t_desk01_disconnected_daemon_disables_controls_and_shows_service_unavailable(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bus_name() {
+    let _env_lock = ENV_LOCK.lock().await;
     let daemon = PrivateDbusDaemon::spawn();
     let preview_calls = Arc::new(Mutex::new(Vec::new()));
     let legacy_calls = Arc::new(Mutex::new(Vec::new()));
@@ -245,6 +246,7 @@ async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m1_5_activate_with_token_reaches_main_gui_service() {
+    let _env_lock = ENV_LOCK.lock().await;
     let daemon = PrivateDbusDaemon::spawn();
     let gui_calls = Arc::new(Mutex::new(Vec::new()));
 
