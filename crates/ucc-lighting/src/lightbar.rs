@@ -1094,7 +1094,7 @@ impl LightbarController {
             return Ok(());
         }
         if closed {
-            if self.config.lid_logo.is_some() {
+            if self.config.lid_logo.is_some() || self.pending_lid_logo_off {
                 if self.caps.is_none() || self.detect_failed || self.lid_logo_probe_failed {
                     self.discover();
                 }
@@ -1103,22 +1103,25 @@ impl LightbarController {
                         self.last_error.clone(),
                     )));
                 }
-            }
-            if self.has_lid_logo && self.config.lid_logo.is_some() {
-                if let Err(err) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
-                    self.last_ok = false;
-                    self.last_error = err.to_string();
-                    return Err(err);
+                if self.has_lid_logo {
+                    if let Err(err) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
+                        self.last_ok = false;
+                        self.last_error = err.to_string();
+                        return Err(err);
+                    }
+                    self.pending_lid_logo_off = false;
+                    let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
+                    if !shared_zone_logo {
+                        // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` which extinguishes
+                        // the front bar; invalidate dedup cache so lid-open restores it cleanly.
+                        self.last_written_brightness = None;
+                        self.last_written_color = None;
+                    }
+                    self.last_ok = true;
+                    self.last_error.clear();
+                } else {
+                    self.pending_lid_logo_off = false;
                 }
-                let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
-                if !shared_zone_logo {
-                    // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` which extinguishes
-                    // the front bar; invalidate dedup cache so lid-open restores it cleanly.
-                    self.last_written_brightness = None;
-                    self.last_written_color = None;
-                }
-                self.last_ok = true;
-                self.last_error.clear();
             }
             self.lid_closed = true;
             self.lid_logo_animating = false;
@@ -1327,13 +1330,21 @@ impl LightbarController {
         if self.config.managed {
             self.apply_idle();
         } else {
-            if self.pending_front_off {
-                let _ = self.flush_pending_front_off();
-            }
+            let front_err = if self.pending_front_off {
+                self.flush_pending_front_off().err()
+            } else {
+                None
+            };
             if self.config.lid_logo.is_some() {
                 let _ = self.apply_unmanaged_lid_logo_result();
             } else if self.pending_lid_logo_off {
                 let _ = self.flush_pending_lid_logo_off();
+            }
+            if let Some(err) = front_err {
+                if self.last_ok {
+                    self.last_ok = false;
+                    self.last_error = err.to_string();
+                }
             }
         }
     }
@@ -2893,6 +2904,61 @@ mod tests {
         transport.fail_has_lid_logo.store(false, Ordering::Release);
         transport.lid_logo_writes.lock().unwrap().clear();
         ctrl.set_power_mode(LightbarPowerMode::Bat);
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(
+            transport.lid_logo_writes.lock().unwrap().as_slice(),
+            &[(false, RgbColor::BLACK, 0)]
+        );
+
+        // 11. W21-02: set_power_mode() preserves front_err in last_ok/last_error when lid-logo succeeds.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 180 },
+                "bat": { "enabled": true, "brightness_val": 120 }
+            },
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }))
+        .unwrap();
+        transport.fail_front.store(true, Ordering::Release);
+        let _ = ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }));
+        assert!(ctrl.pending_front_off);
+        ctrl.set_power_mode(LightbarPowerMode::Bat);
+        assert!(ctrl.pending_front_off);
+        assert!(
+            !ctrl.last_ok,
+            "lid-logo success must not clobber front-off failure"
+        );
+        assert!(!ctrl.last_error.is_empty());
+
+        // 12. W21-03: set_lid_closed(true) flushes pending_lid_logo_off when config.lid_logo is None.
+        let transport = Arc::new(W18Transport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness_val": 100 }
+        }))
+        .unwrap();
+        transport.fail_has_lid_logo.store(true, Ordering::Release);
+        ctrl.discover();
+        let _ = ctrl.configure(&json!({ "managed": false }));
+        assert!(ctrl.pending_lid_logo_off);
+        assert!(ctrl.config.lid_logo.is_none());
+        let err = ctrl.set_lid_closed(true);
+        assert!(matches!(err, Err(LightingError::Io(_))));
+        assert!(!ctrl.lid_closed);
+        transport.fail_has_lid_logo.store(false, Ordering::Release);
+        transport.lid_logo_writes.lock().unwrap().clear();
+        ctrl.set_lid_closed(true).unwrap();
+        assert!(ctrl.lid_closed);
         assert!(!ctrl.pending_lid_logo_off);
         assert_eq!(
             transport.lid_logo_writes.lock().unwrap().as_slice(),

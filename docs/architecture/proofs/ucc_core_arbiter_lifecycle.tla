@@ -153,7 +153,6 @@ EnqueueNonP0(d, pri) ==
 \* Single AtomicU64 store in Rust (arbiter.rs:engage_p0_fence, F-02): supports Revoking & Fenced.
 EngageP0Fence(target) ==
     /\ target \in {"Revoking", "Fenced"}
-    /\ ~shutting_down
     /\ epoch < MaxEpoch
     /\ ownership' = IF poisoned["Ec"] THEN "Fenced" ELSE target
     /\ p0_latch' = TRUE

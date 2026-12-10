@@ -3049,3 +3049,41 @@ fn w20_08_p0_pending_released_before_in_flight_clear_and_claim_ownership() {
         );
     }
 }
+
+#[test]
+fn w21_01_journal_dispatched_to_superseded_is_unresolved_fail_closed() {
+    use ucc_contracts::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
+    use ucc_daemon_core::{JournalTransactionGuard, TxJournal};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().join("w21_01_journal.jsonl");
+    let journal = TxJournal::new(&path);
+    let intent = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey::new("ec.w21_01"),
+        expected_resource_rev: 0,
+        baseline_value: ResourceValue::U64(0),
+        target_value: ResourceValue::U64(1),
+        state: WriteState::NotStarted,
+    };
+    let mut guard = JournalTransactionGuard::begin(&journal, 1, vec![intent]).expect("begin");
+    guard.mark_dispatched().expect("mark_dispatched");
+    guard
+        .finish_all_with_state(WriteState::Superseded)
+        .expect("finish superseded");
+
+    let report = TxJournal::new(&path).replay_and_recover().expect("replay");
+    assert!(
+        report.unresolved_tx_ids.contains(&1),
+        "Dispatched -> Superseded must fail closed as unresolved rather than rewriting to ConfirmedNotApplied"
+    );
+    let store = running_store();
+    let _engine = ucc_daemon_core::tx::ProfileTxEngine::new(
+        Arc::clone(&store),
+        Arc::new(TxJournal::new(&path)),
+    );
+    assert!(
+        store.load().applied.durability_unknown,
+        "ProfileTxEngine::new must latch durability_unknown on Dispatched -> Superseded recovery"
+    );
+}
