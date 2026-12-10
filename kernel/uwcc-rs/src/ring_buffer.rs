@@ -26,7 +26,7 @@ const _: () = assert!(core::mem::size_of::<WmiEvent>() == 16);
 /// Fixed-size FIFO ring buffer with monotonic sequence numbers and oldest-drop overwrite semantics.
 ///
 /// Supports multiple independent readers via per-fd monotonic `read_seq` cursors
-/// (`open_cursor` / `peek_at` / `has_data_at`) as well as legacy destructive `pop`.
+/// (`write_seq() (wrapped by uwcc_rs_wmi_open_cursor)` / `peek_at` / `has_data_at`) as well as legacy destructive `pop`.
 pub(crate) struct WmiRingBuffer {
     entries: [WmiEvent; WMI_RING_CAPACITY],
     write_seq: u64,

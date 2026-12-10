@@ -7,7 +7,7 @@
 //!   `(t_ns, phase, microstep, source_id, seq)`, retro-event protection, and same-time microstep cap
 //! - [`BackwardEulerSolver`]: pure-Rust deterministic ODE solver (`abs_tol = 1e-9`, `rel_tol = 1e-9`,
 //!   `max_iters = 32`) backed by pure-Rust IEEE-754 `det_exp`/`det_ln`/`det_pow`
-//! - [`WorldSnapshot`]: canonical 8-section snapshot with FIPS-180-4 SHA-256 digest and bit-exact
+//! - [`WorldSnapshot`]: canonical schema v2 10-section snapshot (including `plant_state` & `replay_state`) with FIPS-180-4 SHA-256 digest and bit-exact
 //!   `SimRuntime::snapshot()` / `SimRuntime::restore()`
 //! - [`FaultEngine`]: causal fault injection at 4 points for 6 fault kinds
 //! - [`SimExecutionPorts`] + M16 [`ProfileTxController`] / [`FanSafetyController`]
@@ -1156,7 +1156,10 @@ mod tests {
                 gpu_power_w: 100.0,
             });
         let snap_plant = rt_plant_nan.snapshot();
-        assert!(SimRuntime::try_restore(&snap_plant).is_ok());
+        // WorldSnapshot JSON serialization must not panic on non-finite nominal_power_w,
+        // while try_restore() must fail closed via plant.validate_state().
+        assert!(serde_json::to_vec(&snap_plant).is_ok());
+        assert!(SimRuntime::try_restore(&snap_plant).is_err());
 
         // AfterAckBeforeDurability EcThermalOverride must latch has_compensation_conflict=true.
         let mut faults2 = FaultEngine::default();

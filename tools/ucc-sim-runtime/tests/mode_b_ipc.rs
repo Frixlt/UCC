@@ -77,7 +77,19 @@ fn stand_mode_b_real_multiprocess_ipc_disconnect_sigkill_and_liveness() {
     }
 
     // Reproducible interleaving trace must record real disconnect + SIGKILL cleanups and valid SHA-256.
+    assert_eq!(report.total_committed_ops, 20);
     assert_eq!(report.interleaving_digest_sha256.len(), 64);
+    assert!(report
+        .interleaving_digest_sha256
+        .chars()
+        .all(|c| c.is_ascii_hexdigit()));
+    assert!(
+        !report
+            .witnessed_interleavings
+            .iter()
+            .any(|e| e.kind == IpcInterleavingEventKind::SessionRevokedOnError),
+        "no worker session should be revoked on protocol error during healthy IPC run"
+    );
     assert!(report
         .witnessed_interleavings
         .iter()

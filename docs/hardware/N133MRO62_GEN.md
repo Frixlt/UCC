@@ -14,7 +14,7 @@
 | `UWCC_FAN_DUTY_MAX_RAW` | `200` |
 | `UWCC_MUX_MODE_MIN..=UWCC_MUX_MODE_MAX` | `1..=4` |
 | `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `5000` / `15000` / `30000` ms |
-| `deadman_claim_flag` | `1` |
+| `UWCC_HB_CLAIM` | `1` |
 | `UWCC_DEADMAN_MAX_GEN_JUMP` | `1000000` |
 
 ## 2. Writable EC Register Allowlist

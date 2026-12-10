@@ -695,8 +695,9 @@ fn run() -> Result<bool, String> {
 
     while steps_done < cli.max_steps {
         let batch = QUANTUM_SIZE.min(cli.max_steps - steps_done);
-        vm.step_quantum(batch)
-            .map_err(|e| format!("VM fault at step {steps_done}: {e}"))?;
+        if let Err(e) = vm.step_quantum(batch) {
+            return Err(format!("VM fault at step {}: {e}", vm.total_instructions()));
+        }
         steps_done = steps_done.saturating_add(batch);
 
         let cur_ns = vm.boot_ns();
@@ -737,6 +738,7 @@ fn run() -> Result<bool, String> {
             chip_ok,
             steps_done,
             half_steps,
+            cli.max_steps,
         ) {
             let cur = vm.xdata_read(0x0741);
             vm.xdata_write(0x0741, cur | 0x05);
@@ -1137,14 +1139,17 @@ fn should_inject_host_ap_oem(
     chip_ok: bool,
     steps_done: u64,
     half_steps: u64,
+    max_steps: u64,
 ) -> bool {
-    // Only inject the S0 OS daemon handshake (0x0741 |= 0x05) once the EC reaches S0 (0x01);
+    // Only inject the S0 OS daemon handshake (0x0741 |= 0x05) once the EC reaches S0 (0x01)
+    // and at least one execution quantum remains to observe the firmware ACK;
     // in S5 cold-boot idle (0x05), EC firmware clears host AP_OEM state.
     !host_ap_injected
         && pwr_state == EC_PWR_STATE_S0
         && proj_ok
         && chip_ok
         && steps_done >= half_steps
+        && steps_done < max_steps
 }
 
 #[must_use]
@@ -1225,19 +1230,23 @@ mod tests {
     fn host_ap_oem_injection_requires_s0_power_state() {
         // S5 cold-boot idle (0x05) must not inject the S0 host AP_OEM handshake.
         assert!(!should_inject_host_ap_oem(
-            false, 0x05, true, true, 2_500_000, 2_500_000
+            false, 0x05, true, true, 2_500_000, 2_500_000, 5_000_000
         ));
         // Before half_steps in S0, injection stays deferred.
         assert!(!should_inject_host_ap_oem(
-            false, 0x01, true, true, 2_490_000, 2_500_000
+            false, 0x01, true, true, 2_490_000, 2_500_000, 5_000_000
         ));
-        // S0 (0x01) with initialized identity + half_steps triggers once.
+        // S0 (0x01) with initialized identity + half_steps and remaining budget triggers once.
         assert!(should_inject_host_ap_oem(
-            false, 0x01, true, true, 2_500_000, 2_500_000
+            false, 0x01, true, true, 2_500_000, 2_500_000, 5_000_000
+        ));
+        // On the final quantum (steps_done == max_steps), do not inject with zero steps left for ACK.
+        assert!(!should_inject_host_ap_oem(
+            false, 0x01, true, true, 5_000_000, 2_500_000, 5_000_000
         ));
         // Already injected does not repeat.
         assert!(!should_inject_host_ap_oem(
-            true, 0x01, true, true, 2_600_000, 2_500_000
+            true, 0x01, true, true, 2_600_000, 2_500_000, 5_000_000
         ));
     }
 }

@@ -4,6 +4,7 @@
 //! - [`tier1_ec`]: Register-accurate EC behavioral model (`Tier1EcModel`) over XRAM
 //!   `0x0400..=0x0FFF` with differential parity tests against `Tier0EcModel`.
 //! - [`it5571`]: Minimal clean-room 8051/IT5571 interpreter with XRAM (`0x0400..=0x0FFF`),
+//! - [`tier2_it5571`]: Full 256-opcode IT5571 8051 ISA + Keil banking + SMFI + dual-priority IRQ VM (`Tier2It5571Vm`),
 //!   multi-rate causality (`StepOutcome::QuantumExhausted` + `TimestampedActuatorEvent`),
 //!   and fail-closed `UnsupportedInstruction`.
 //! - [`acpi_bridge`]: Full `Inou0000AcpiBridge` (`P3`) over EC XRAM with `ECRR`, `ECRW`,

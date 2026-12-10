@@ -355,15 +355,18 @@ def verify_causal_vm_restore(
             was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
             ec_state[addr] = ival
             now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
-            if now_manual and manual_entered_idx is None:
+            if not was_manual and now_manual:
                 manual_entered_idx = idx
-            if now_manual:
                 manual_c6_val = ec_state.get("07C6", 0)
+                manual_51_val = ec_state.get("0751", 0)
+            elif now_manual:
+                if not (addr == "07C6" and val == "0000"):
+                    manual_c6_val |= ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
 
             if addr == "07C6" and val == "0000":
                 prev_was_c6_zero = True
-                prev_was_c6_zero_from_manual = was_manual or (manual_entered_idx is not None)
+                prev_was_c6_zero_from_manual = was_manual
             elif addr == "0751" and (ival & 0x40) == 0 and prev_was_c6_zero:
                 restore_pairs += 1
                 had_physical_progress = prev_was_c6_zero_from_manual and (manual_entered_idx is not None)
@@ -385,20 +388,28 @@ def verify_causal_vm_restore(
             else:
                 prev_was_c6_zero = False
                 prev_was_c6_zero_from_manual = False
+                if not now_manual:
+                    manual_entered_idx = None
+                    manual_c6_val = 0
+                    manual_51_val = 0
         else:
             prev_was_c6_zero = False
             prev_was_c6_zero_from_manual = False
+            if ((ec_state.get("07C6", 0) & 0x07) == 0) and ((ec_state.get("0751", 0) & 0x40) == 0):
+                manual_entered_idx = None
+                manual_c6_val = 0
+                manual_51_val = 0
 
-    if restore_pairs < 4:
-        raise RuntimeError(f"expected >= 4 auto-fan restore pairs on host observer, observed {restore_pairs}")
+    if restore_pairs < 4 or restore_pairs > 6:
+        raise RuntimeError(f"expected 4..=6 auto-fan restore pairs on host observer, observed {restore_pairs}")
 
     # Every one of the first 3 tested phases MUST demonstrate physical manual->auto progress
     # (rejects clustered pairs and no-op restores over already-auto EC state).
     progress_episodes = [ep for ep in causal_episodes if ep["physical_progress"]]
-    if len(progress_episodes) < len(EXPECTED_RESTORE_PHASES):
+    if len(progress_episodes) != len(EXPECTED_RESTORE_PHASES):
         raise RuntimeError(
-            f"clustered or no-progress restore pairs detected: only {len(progress_episodes)} "
-            f"of {len(EXPECTED_RESTORE_PHASES)} required manual->auto physical progress episodes observed"
+            f"unexpected manual->auto physical progress episode count: observed {len(progress_episodes)}, "
+            f"expected exactly {len(EXPECTED_RESTORE_PHASES)}"
         )
     # Reject pre-manual no-op restores (first episode must show real manual->auto progress);
     # a single idempotent release-restore on close(fd1) after Phase 1 re-CLAIM (tok2) is expected
@@ -410,6 +421,11 @@ def verify_causal_vm_restore(
     # Verify phase-specific manual signatures appear in strict causal order:
     # Phase 1 (timeout): 0x0751=0x40; Phase 2 (SIGKILL): 0x0751=0xC0 (non-boost BIT(7) + boost BIT(6));
     # Phase 3 (PM S3): 0x0751=0x40.
+    for idx_ep, ep in enumerate(progress_episodes[:3], start=1):
+        if (ep["manual_c6"] & 0x07) != 0x04:
+            raise RuntimeError(
+                f"causal phase #{idx_ep} missing expected 0x07C6=0x04 manual bit (observed 0x{ep['manual_c6']:02x})"
+            )
     expected_51_seq = (0x40, 0xC0, 0x40)
     actual_51_seq = tuple(ep["manual_51"] & 0xC0 for ep in progress_episodes[:3])
     if actual_51_seq != expected_51_seq:
@@ -455,9 +471,16 @@ def verify_causal_vm_restore(
     # Cross-check guest_report phase uniqueness, order, C03 monotonic tokens, and optional causal windows.
     phase_witnesses: list[dict[str, Any]] = []
     if guest_report is not None:
+        if guest_report.get("all_passed") is not True:
+            raise RuntimeError("guest_report.all_passed must be True")
         tests = guest_report.get("tests")
         if not isinstance(tests, list):
             raise RuntimeError("guest_report.tests must be a list")
+        expected_phase_tokens = {
+            "deadman_c03_timeout": ("tok1", "tok2"),
+            "deadman_sigkill_restore": ("tok3",),
+            "pm_suspend_resume_restore": ("tok4", "tok5"),
+        }
         seen_names: set[str] = set()
         phase_positions: dict[str, int] = {}
         tokens: dict[str, int] = {}
@@ -469,12 +492,20 @@ def verify_causal_vm_restore(
                 raise RuntimeError(f"duplicate phase marker in guest_report: {name!r}")
             seen_names.add(name)
             if name in EXPECTED_RESTORE_PHASES:
+                if item.get("passed") is not True:
+                    raise RuntimeError(f"restore phase {name!r} failed in guest_report")
                 phase_positions[name] = pos
                 detail = str(item.get("detail", ""))
+                phase_toks: list[str] = []
                 for k, v in TOKEN_KV_RE.findall(detail):
                     if k in tokens:
                         raise RuntimeError(f"duplicate C03 token marker {k!r} in guest_report")
                     tokens[k] = int(v)
+                    phase_toks.append(k)
+                if tuple(phase_toks) != expected_phase_tokens[name]:
+                    raise RuntimeError(
+                        f"unexpected C03 token keys in phase {name!r}: expected {expected_phase_tokens[name]}, got {tuple(phase_toks)}"
+                    )
 
         # Verify strict phase order in guest_report.
         for req_phase in EXPECTED_RESTORE_PHASES:
@@ -486,14 +517,14 @@ def verify_causal_vm_restore(
                 f"wrong restore phase order in guest_report: {phase_positions}"
             )
 
-        # Verify strict monotonic C03 token progression tok1 < tok2 < tok3 < tok4 < tok5 when present.
+        # Verify strict monotonic positive C03 token progression 1 <= tok1 < tok2 < tok3 < tok4 < tok5.
         present_tok_keys = [k for k in ("tok1", "tok2", "tok3", "tok4", "tok5") if k in tokens]
         if len(present_tok_keys) < 5:
             raise RuntimeError(
                 f"incomplete C03 causal tokens in guest_report (expected tok1..tok5, got {present_tok_keys})"
             )
         tok_vals = [tokens[k] for k in ("tok1", "tok2", "tok3", "tok4", "tok5")]
-        if not all(tok_vals[i] < tok_vals[i + 1] for i in range(len(tok_vals) - 1)):
+        if tok_vals[0] < 1 or not all(tok_vals[i] < tok_vals[i + 1] for i in range(len(tok_vals) - 1)):
             raise RuntimeError(f"non-monotonic C03 token sequence in guest_report: {tokens}")
 
         # Verify optional explicit causal windows (if emitted/supplied).
@@ -501,19 +532,31 @@ def verify_causal_vm_restore(
         if windows is not None:
             if not isinstance(windows, dict):
                 raise RuntimeError("guest_report.causal_windows must be a dict")
+            prev_hi = -1
             for idx_p, phase_name in enumerate(EXPECTED_RESTORE_PHASES):
                 win = windows.get(phase_name)
                 if not isinstance(win, dict):
                     raise RuntimeError(f"missing causal window for phase {phase_name!r}")
                 lo = win.get("start_event_idx")
                 hi = win.get("end_event_idx")
-                if not isinstance(lo, int) or not isinstance(hi, int) or lo > hi:
+                if (
+                    isinstance(lo, bool)
+                    or isinstance(hi, bool)
+                    or not isinstance(lo, int)
+                    or not isinstance(hi, int)
+                    or lo < 0
+                    or lo > hi
+                    or hi >= len(tuples)
+                ):
                     raise RuntimeError(f"invalid causal window bounds for {phase_name!r}: {win}")
                 r_idx = progress_episodes[idx_p]["restore_idx"]
                 if not (lo <= r_idx <= hi):
                     raise RuntimeError(
                         f"out-of-window restore for {phase_name!r}: restore_idx={r_idx} not in [{lo}, {hi}]"
                     )
+                if lo <= prev_hi:
+                    raise RuntimeError(f"overlapping/non-monotonic causal window for {phase_name!r}: {win}")
+                prev_hi = hi
 
         phase_token_map = {
             "deadman_c03_timeout": tokens["tok1"],
@@ -640,6 +683,10 @@ def qmp_suspend_wakeup_watcher(
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if "error" in msg:
+                        with state_lock:
+                            qmp_state["error"] = f"QMP returned error response: {msg['error']}"
+                        return
                     ev = msg.get("event")
                     if ev == "SUSPEND":
                         with state_lock:
@@ -650,10 +697,33 @@ def qmp_suspend_wakeup_watcher(
                     elif ev == "WAKEUP":
                         with state_lock:
                             qmp_state["wakeup_observed"] = True
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        with state_lock:
+            shutdown_expected = stop_ev.is_set() or bool(qmp_state.get("request_quit"))
+        if not shutdown_expected:
+            with state_lock:
+                qmp_state["error"] = str(exc)
     except OSError as exc:
         if not stop_ev.is_set():
             with state_lock:
                 qmp_state["error"] = str(exc)
+
+
+def check_dmesg_and_serial_tail(serial_out: str) -> str:
+    begin_marker = "===UWCC_DRIVER_VM_DMESG_BEGIN==="
+    end_marker = "===UWCC_DRIVER_VM_DMESG_END==="
+    dmesg_text = extract_between(serial_out, begin_marker, end_marker)
+    bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
+    if bad_hits:
+        raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
+    end_pos = serial_out.find(end_marker)
+    tail_text = serial_out[end_pos + len(end_marker) :] if end_pos != -1 else ""
+    tail_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in tail_text]
+    if tail_hits:
+        raise RuntimeError(
+            f"serial tail after {end_marker} reported unsafe diagnostics {tail_hits}:\n{tail_text}"
+        )
+    return dmesg_text
 
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
@@ -939,14 +1009,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         if "===UWCC_DRIVER_VM_INIT_DONE:rc=0===" not in serial_out:
             raise RuntimeError("guest init did not exit cleanly with rc=0")
 
-        dmesg_text = extract_between(
-            serial_out,
-            "===UWCC_DRIVER_VM_DMESG_BEGIN===",
-            "===UWCC_DRIVER_VM_DMESG_END===",
-        )
-        bad_hits = [pat for pat in DMESG_BAD_PATTERNS if pat in dmesg_text]
-        if bad_hits:
-            raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
+        dmesg_text = check_dmesg_and_serial_tail(serial_out)
         if "uwcc_rs: dead-man switch restored automatic EC fan control" not in dmesg_text:
             raise RuntimeError("expected dead-man auto-restore log missing from guest dmesg")
         if getattr(args, "require_debug_kernel", False):
@@ -961,6 +1024,8 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
 
         with state_lock:
             qmp_snap_final = dict(qmp_state)
+        if qmp_snap_final.get("error"):
+            raise RuntimeError(f"QMP suspend/wakeup watcher failed: {qmp_snap_final['error']}")
         if not qmp_snap_final["suspend_observed"] or not qmp_snap_final["wakeup_observed"]:
             raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_snap_final}")
 

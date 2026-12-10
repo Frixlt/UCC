@@ -521,12 +521,10 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (uwcc_ec_write_is_manual_fan(addr, val)) {
-		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
-		if (ret) {
-			mutex_unlock(&uwcc_ec_lock);
-			return ret;
-		}
+	ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
+	if (ret) {
+		mutex_unlock(&uwcc_ec_lock);
+		return ret;
 	}
 
 	ret = uwcc_ec_rmw_locked(addr, write_mask, force_clear_mask, val);
@@ -560,23 +558,14 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	return ret1 ? ret1 : ret2;
 }
 
-static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
+static int uwcc_acpi_restore_fan_auto(void)
 {
 	int ret;
 
 	mutex_lock(&uwcc_ec_lock);
-	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
-		mutex_unlock(&uwcc_ec_lock);
-		return 0;
-	}
 	ret = uwcc_ec_restore_fan_auto_locked();
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
-}
-
-int uwcc_acpi_restore_fan_auto(void)
-{
-	return uwcc_acpi_restore_fan_auto_common(false);
 }
 
 static unsigned int uwcc_deadman_backoff_ms(u8 step)
@@ -1017,7 +1006,8 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
-	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
+	} else if (!uwcc_ec_write_is_manual_fan(addr, val) ||
+		   uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
 	} else if (uwcc_deadman.tripped || uwcc_deadman.restore_pending) {
 		ret = -ESTALE;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types)]
 //! Zero-dependency reproducible performance benchmark harness for `ucc-sim-runtime` (`HA3-13`, `F-54`).
 //!
 //! Uses warmup runs, `>= 5` measured repetitions, `std::hint::black_box` to prevent dead-code
@@ -45,19 +46,24 @@ fn student_t_95(df: usize) -> f64 {
     }
 }
 
-fn run_with_stats<F>(mut f: F) -> BenchStats
+fn run_with_setup<S, Setup, F>(mut setup: Setup, mut f: F) -> BenchStats
 where
-    F: FnMut() -> u64,
+    Setup: FnMut() -> S,
+    F: FnMut(&mut S) -> u64,
 {
     for _ in 0..WARMUP_RUNS {
-        let _ = black_box(f());
+        let mut state = setup();
+        let _ = black_box(f(&mut state));
+        drop(state);
     }
     let mut samples = [0.0f64; MEASURED_RUNS];
     for slot in &mut samples {
+        let mut state = setup();
         let t0 = Instant::now();
-        let checksum = f();
+        let checksum = f(&mut state);
         let _ = black_box(checksum);
         *slot = t0.elapsed().as_secs_f64().max(1e-9);
+        drop(state);
     }
     let n = samples.len() as f64;
     let mean_s = samples.iter().sum::<f64>() / n;
@@ -77,6 +83,13 @@ where
         std_s,
         ci95_half_s,
     }
+}
+
+fn run_with_stats<F>(mut f: F) -> BenchStats
+where
+    F: FnMut() -> u64,
+{
+    run_with_setup(|| (), |&mut ()| f())
 }
 
 fn main() {
@@ -232,26 +245,51 @@ fn main() {
         );
     }
 
-    // 5. FaultEngine evaluation overhead (100,000 checks against 8 rules)
+    // 5. FaultEngine evaluation overhead (isolated per run: hot-path miss & hit)
     {
         const CHECKS: u64 = 100_000;
-        let mut rt = SimRuntime::new(0xBEEF_0005, "bench_faults");
-        for idx in 0..8u8 {
-            rt.faults.add_rule(
-                Some(ResourceKey::FanDuty(idx).canonical_label().into_owned()),
-                FaultPoint::BeforeStart,
-                FaultKind::Timeout,
-                None,
-            );
-        }
-        let target = ResourceKey::FanDuty(0).canonical_label().into_owned();
-        let mut last_hits = 0u64;
-        let stats = run_with_stats(|| {
+        let make_rt = || {
+            let mut rt = SimRuntime::new(0xBEEF_0005, "bench_faults");
+            for idx in 0..8u8 {
+                rt.faults.add_rule(
+                    Some(ResourceKey::FanDuty(idx).canonical_label().into_owned()),
+                    FaultPoint::BeforeStart,
+                    FaultKind::Timeout,
+                    None,
+                );
+            }
+            rt
+        };
+        let miss_target = "cpu_tdp_0";
+        let miss_stats = run_with_setup(make_rt, |rt| {
             let mut hits = 0u64;
             for i in 0..CHECKS {
                 if rt
                     .faults
-                    .check_fault(black_box(&target), FaultPoint::BeforeStart, i * 1_000)
+                    .check_fault(black_box(miss_target), FaultPoint::BeforeStart, i * 1_000)
+                    .is_some()
+                {
+                    hits += 1;
+                }
+            }
+            hits
+        });
+        println!(
+            "fault_engine_eval_miss: checks={CHECKS} runs={MEASURED_RUNS} mean_ms={:.2}±{:.2} (95%CI, std_ms={:.2}) ns_per_check={:.1}",
+            miss_stats.mean_s * 1e3,
+            miss_stats.ci95_half_s * 1e3,
+            miss_stats.std_s * 1e3,
+            (miss_stats.mean_s * 1e9) / CHECKS as f64
+        );
+
+        let hit_target = ResourceKey::FanDuty(0).canonical_label().into_owned();
+        let mut last_hits = 0u64;
+        let hit_stats = run_with_setup(make_rt, |rt| {
+            let mut hits = 0u64;
+            for i in 0..CHECKS {
+                if rt
+                    .faults
+                    .check_fault(black_box(&hit_target), FaultPoint::BeforeStart, i * 1_000)
                     .is_some()
                 {
                     hits += 1;
@@ -261,11 +299,11 @@ fn main() {
             hits
         });
         println!(
-            "fault_engine_eval: checks={CHECKS} hits={last_hits} runs={MEASURED_RUNS} mean_ms={:.2}±{:.2} (95%CI, std_ms={:.2}) ns_per_check={:.1}",
-            stats.mean_s * 1e3,
-            stats.ci95_half_s * 1e3,
-            stats.std_s * 1e3,
-            (stats.mean_s * 1e9) / CHECKS as f64
+            "fault_engine_eval_hit: checks={CHECKS} hits={last_hits} runs={MEASURED_RUNS} mean_ms={:.2}±{:.2} (95%CI, std_ms={:.2}) ns_per_check={:.1}",
+            hit_stats.mean_s * 1e3,
+            hit_stats.ci95_half_s * 1e3,
+            hit_stats.std_s * 1e3,
+            (hit_stats.mean_s * 1e9) / CHECKS as f64
         );
     }
 }

@@ -4,7 +4,7 @@
 //! Target kernel: Linux 7.3+ with `CONFIG_RUST=y`.
 //!
 //! Architecture:
-//! - Driver state, strict EC/SMRW/PWUP validation (`validation.rs`),
+//! - Driver state, strict EC/SMRW/PWUP/GPU-power/MUX validation (`validation.rs`),
 //!   64-entry monotonic WMI event ring buffer (`ring_buffer.rs`), and
 //!   ioctl/WMI dispatch entry points live in Rust.
 //! - Minimal C FFI (`acpi_shim.c`) wraps Linux 7.3 ACPI (`INOU0000`),
