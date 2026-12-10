@@ -649,6 +649,11 @@ fn validate_legacy_fan_profile_pump_safety(
             let parsed_nested: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
                 ConfigError::Validation(format!("Invalid {context} JSON string: {e}"))
             })?;
+            if depth == 0 && !parsed_nested.is_object() {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid fan profile entry in {context}: expected JSON object or JSON string encoding a JSON object"
+                )));
+            }
             validate_legacy_fan_profile_pump_safety(context, &parsed_nested, depth + 1)
         }
         serde_json::Value::Array(arr) => {

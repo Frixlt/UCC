@@ -2916,10 +2916,11 @@ impl LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
         {
-            let degraded = self.run_direct_p0_triad_guarded(false);
-            if degraded || suspend_res.is_err() {
+            let (degraded, panicked) = self.run_direct_p0_triad_guarded(false);
+            if degraded || panicked || suspend_res.is_err() {
                 tracing::warn!(
                     degraded,
+                    panicked,
                     lifecycle_rejected = suspend_res.is_err(),
                     "Executed startup-phase fallback P0 suspend handoff"
                 );
@@ -3371,9 +3372,9 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
-    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> bool {
+    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> (bool, bool) {
         if self.is_ec_poisoned() {
-            return true;
+            return (true, false);
         }
         let mut degraded = false;
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3408,7 +3409,8 @@ impl LiveUccdBackend {
         ) {
             degraded = true;
         }
-        degraded
+        let panicked = pwup_res.is_err() || mode_res.is_err() || fans_res.is_err();
+        (degraded, panicked)
     }
 
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned
@@ -3431,26 +3433,34 @@ impl LiveUccdBackend {
         }
         let lc = self.facade.state_store().snapshot().observed.lifecycle;
         if lc == ucc_contracts::LifecycleState::ShuttingDown {
+            let mut direct_panicked = false;
             if !self.is_ec_poisoned() && !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
-                let _ = self.run_direct_p0_triad_guarded(false);
+                let (_, panicked) = self.run_direct_p0_triad_guarded(false);
+                direct_panicked = panicked;
             }
             self.platform.reset_deadman_lease();
-            return Ok(());
+            return if direct_panicked {
+                Err("P0 shutdown hardware handoff callback panicked".to_string())
+            } else {
+                Ok(())
+            };
         }
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), false);
+        let mut p0_panicked = port_panicked;
         if ran_fans_auto {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
-        } else if !port_panicked
+        } else if !p0_panicked
             && !report.ec_poisoned
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
-            let _ = self.run_direct_p0_triad_guarded(false);
+            let (_, direct_panicked) = self.run_direct_p0_triad_guarded(false);
+            p0_panicked |= direct_panicked;
         }
         self.platform.reset_deadman_lease();
-        if port_panicked {
+        if p0_panicked {
             Err("P0 shutdown hardware handoff callback panicked".to_string())
         } else {
             Ok(())
@@ -3480,7 +3490,7 @@ impl LiveUccdBackend {
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
-        let p0_panicked = !skip_hw && port_panicked;
+        let mut p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             if ran_fans_auto {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
@@ -3489,7 +3499,8 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
-                let _ = self.run_direct_p0_triad_guarded(true);
+                let (_, direct_panicked) = self.run_direct_p0_triad_guarded(true);
+                p0_panicked |= direct_panicked;
             }
             self.platform.reset_deadman_lease();
         }

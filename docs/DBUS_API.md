@@ -317,7 +317,7 @@
   },
   "cpu": {
     "onlineCores": 16,
-    "useMaxPerfGov": false,
+    "hwpDynamicBoost": false,
     "scalingMinFrequency": 400000,
     "scalingMaxFrequency": 5100000,
     "governor": "powersave",

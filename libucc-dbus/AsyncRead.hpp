@@ -4,6 +4,7 @@
 #include "PreviewMode.hpp"
 #include "UccdClient.hpp"
 
+#include <QAbstractEventDispatcher>
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -48,7 +49,7 @@ struct AsyncReadScheduler {
   static void deliverNullopt(PendingAsyncRead req)
   {
     if ((req.hasConsumer && !req.consumer) || !req.ready) return;
-    QObject *ctx = req.hasConsumer ? req.consumer.data() : QCoreApplication::instance();
+    QObject *ctx = req.hasConsumer ? req.consumer.data() : QAbstractEventDispatcher::instance();
     if (ctx && !QCoreApplication::closingDown()) {
       QMetaObject::invokeMethod(
         ctx,
