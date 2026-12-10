@@ -909,6 +909,34 @@ impl LightbarController {
         Ok(())
     }
 
+    fn apply_unmanaged_result(&mut self) -> Result<(), LightingError> {
+        if self.pending_front_off && self.caps.is_some() {
+            self.write_color_result(RgbColor::BLACK)?;
+            self.write_brightness_result(0)?;
+            self.pending_front_off = false;
+        }
+        if self.caps.is_none()
+            && !self.last_ok
+            && (self.config.lid_logo.is_some() || self.pending_front_off)
+        {
+            let msg = if self.last_error.is_empty() {
+                "lightbar discovery failed".to_string()
+            } else {
+                self.last_error.clone()
+            };
+            return Err(LightingError::Io(std::io::Error::other(msg)));
+        }
+        if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
+            let msg = if self.last_error.is_empty() {
+                "lid logo probe failed".to_string()
+            } else {
+                self.last_error.clone()
+            };
+            return Err(LightingError::Io(std::io::Error::other(msg)));
+        }
+        self.apply_unmanaged_lid_logo_result()
+    }
+
     /// Re-applies currently stored configuration (e.g. retry after transient hardware I/O error).
     pub fn apply_current(&mut self) -> Result<(), LightingError> {
         self.last_written_brightness = None;
@@ -923,17 +951,7 @@ impl LightbarController {
                 self.discover();
             }
             self.flush_pending_lid_logo_off()?;
-            if self.pending_front_off && self.caps.is_some() {
-                self.write_color_result(RgbColor::BLACK)?;
-                self.write_brightness_result(0)?;
-                self.pending_front_off = false;
-            }
-            if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
-                return Err(LightingError::Io(std::io::Error::other(
-                    self.last_error.clone(),
-                )));
-            }
-            self.apply_unmanaged_lid_logo_result()
+            self.apply_unmanaged_result()
         }
     }
 
@@ -953,17 +971,7 @@ impl LightbarController {
         if self.config.managed {
             self.apply_idle_result()
         } else {
-            if self.pending_front_off && self.caps.is_some() {
-                self.write_color_result(RgbColor::BLACK)?;
-                self.write_brightness_result(0)?;
-                self.pending_front_off = false;
-            }
-            if self.lid_logo_probe_failed && self.config.lid_logo.is_some() {
-                return Err(LightingError::Io(std::io::Error::other(
-                    self.last_error.clone(),
-                )));
-            }
-            self.apply_unmanaged_lid_logo_result()
+            self.apply_unmanaged_result()
         }
     }
 
@@ -1857,6 +1865,7 @@ mod tests {
         lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
         color_writes: Mutex<Vec<RgbColor>>,
         fail_lid_logo: std::sync::atomic::AtomicBool,
+        fail_detect_lightbar: std::sync::atomic::AtomicBool,
         shared_zone_logo: bool,
     }
 
@@ -1888,6 +1897,14 @@ mod tests {
             Ok(Vec::new())
         }
         fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            if self
+                .fail_detect_lightbar
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected detect_lightbar I/O failure",
+                )));
+            }
             Ok(Some(LightbarCapabilities {
                 zones: LIGHTBAR_FRONT_ZONES,
                 max_brightness: 255,
@@ -2418,5 +2435,38 @@ mod tests {
             transport.color_writes.lock().unwrap().is_empty(),
             "front lightbar must not write idle color when enabled=false"
         );
+    }
+
+    #[test]
+    fn unmanaged_apply_current_and_on_resume_propagate_detect_lightbar_io_error() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        // Configure unmanaged front + managed lid_logo while transport is healthy.
+        let cfg = json!({
+            "managed": false,
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 80,
+                "color": [0, 128, 255]
+            }
+        });
+        ctrl.configure(&cfg).unwrap();
+
+        // Now inject detect_lightbar() transport I/O error: both on_resume() and apply_current()
+        // must surface Err(...) instead of silently returning Ok(()).
+        transport
+            .fail_detect_lightbar
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            ctrl.on_resume().is_err(),
+            "on_resume must propagate detect_lightbar I/O error when lid_logo is configured"
+        );
+        assert!(
+            ctrl.apply_current().is_err(),
+            "apply_current must propagate detect_lightbar I/O error when lid_logo is configured"
+        );
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
     }
 }

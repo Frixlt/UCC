@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use ucc_contracts::{
     ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, LeaseResource, LeaseSpec,
+    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, LeaseResource, LeaseScope, LeaseSpec,
     PrivilegeLevel, SessionIdentity, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
@@ -335,4 +335,190 @@ fn issue_34_and_35_bound_hardware_port_confirms_applied_and_propagates_failures(
             .count(),
         1
     );
+}
+
+struct HookedTempFanPort {
+    calls: Mutex<Vec<String>>,
+    on_apply_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+
+impl HookedTempFanPort {
+    fn new(hook: impl FnMut() + Send + 'static) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            on_apply_hook: Mutex::new(Some(Box::new(hook))),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ActionHardwarePort for HookedTempFanPort {
+    fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+        Ok(())
+    }
+    fn set_webcam(&self, _enabled: bool) -> Result<(), ActionError> {
+        Ok(())
+    }
+    fn set_fn_lock_status(&self, _enabled: bool) -> Result<(), ActionError> {
+        Ok(())
+    }
+    fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
+    fn clear_temp_profile(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+    fn execute_domain_command(
+        &self,
+        cmd: &CoreCommand,
+        _auth: &AuthContext,
+        _session: Option<&SessionIdentity>,
+        _lease: Option<&LeaseSpec>,
+        _now_awake_ns: u64,
+    ) -> Result<Value, ActionError> {
+        let action_id = ActionPayload::Core(cmd.clone()).action_id_str();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("domain:{action_id}"));
+        if matches!(cmd, CoreCommand::ApplyFanProfiles { .. }) {
+            let hook = self.on_apply_hook.lock().unwrap().take();
+            if let Some(mut f) = hook {
+                f();
+            }
+        }
+        Ok(json!({ "dispatched": action_id }))
+    }
+}
+
+fn make_temp_fan_lease_env(corr: u64, ttl_ms: u64) -> ActionEnvelope {
+    let payload = ActionPayload::Core(CoreCommand::AcquireLease {
+        resource: LeaseResource::TempFanCurves,
+        scope: LeaseScope::ExplicitOrProfileBound,
+        ttl_ms: Some(ttl_ms),
+        payload: json!({ "fan_profiles_json": "{\"name\":\"boost\",\"tableCPU\":[{\"temp\":40,\"speed\":50}]}" }),
+    });
+    ActionEnvelope {
+        correlation_id: corr,
+        request: ActionRequest {
+            id: payload.action_id(),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload,
+            lease: None,
+        },
+        origin: ActionOrigin::Dbus {
+            sender: ":1.77".to_string(),
+            uid: 1000,
+        },
+        auth: AuthContext {
+            principal: CallerPrincipal::unix_uid(1000, Some(":1.77".to_string())),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone3UserSession,
+        },
+        session: Some(SessionIdentity::new(":1.77", 1, "uid:1000")),
+    }
+}
+
+#[test]
+fn temp_fan_clear_epoch_reapplies_active_lease_after_concurrent_clear() {
+    let store = Arc::new(StateStore::default());
+    let leases = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().unwrap();
+    let caps = Arc::new(CapabilityRegistry::default());
+    let events = Arc::new(EventBus::new());
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x44; 16], 10_000, 10_000, 10_000,
+    ));
+
+    let exec_slot: Arc<Mutex<Option<Arc<ActionExecutor>>>> = Arc::new(Mutex::new(None));
+    let exec_slot_hook = Arc::clone(&exec_slot);
+    let port = Arc::new(HookedTempFanPort::new(move || {
+        // Simulate an external HardwareArbiter(Ec) path (profile_tx / suspend) clearing
+        // applied_temp_fan_lease while ApplyFanProfiles is in flight.
+        if let Some(ex) = exec_slot_hook.lock().unwrap().as_ref() {
+            ex.clear_applied_temp_fan_lease();
+        }
+    }));
+
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&leases),
+        arbiter,
+        caps,
+        events,
+        clock as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+    *exec_slot.lock().unwrap() = Some(Arc::clone(&exec));
+
+    let resp = exec.execute(make_temp_fan_lease_env(100, 60_000));
+    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+    // Epoch mismatch forces a second ApplyFanProfiles so hardware converges to the active lease.
+    assert_eq!(
+        port.calls(),
+        vec![
+            "domain:core.cooling.apply_fan_profiles".to_string(),
+            "domain:core.cooling.apply_fan_profiles".to_string(),
+        ]
+    );
+    assert!(!exec.needs_temp_fan_curves_reconcile());
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
+}
+
+#[test]
+fn temp_fan_clear_epoch_forces_revert_when_lease_expires_during_apply() {
+    let store = Arc::new(StateStore::default());
+    let leases = Arc::new(LeaseManager::default());
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().unwrap();
+    let caps = Arc::new(CapabilityRegistry::default());
+    let events = Arc::new(EventBus::new());
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x55; 16], 10_000, 10_000, 10_000,
+    ));
+
+    let exec_slot: Arc<Mutex<Option<Arc<ActionExecutor>>>> = Arc::new(Mutex::new(None));
+    let exec_slot_hook = Arc::clone(&exec_slot);
+    let clock_hook = Arc::clone(&clock);
+    let port = Arc::new(HookedTempFanPort::new(move || {
+        // Simulate external clear BEFORE ApplyFanProfiles completes on EC, combined with
+        // the lease expiring before post-I/O reconciliation runs (W4-R1 P2 race).
+        if let Some(ex) = exec_slot_hook.lock().unwrap().as_ref() {
+            ex.clear_applied_temp_fan_lease();
+        }
+        clock_hook.advance_awake(std::time::Duration::from_secs(120));
+    }));
+
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&leases),
+        arbiter,
+        caps,
+        events,
+        clock as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+    *exec_slot.lock().unwrap() = Some(Arc::clone(&exec));
+
+    let resp = exec.execute(make_temp_fan_lease_env(101, 30_000));
+    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+    // Must NOT short-circuit None == None; must issue idempotent RevertFanProfiles!
+    assert_eq!(
+        port.calls(),
+        vec![
+            "domain:core.cooling.apply_fan_profiles".to_string(),
+            "domain:core.cooling.revert_fan_profiles".to_string(),
+        ]
+    );
+    assert!(!exec.needs_temp_fan_curves_reconcile());
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
 }

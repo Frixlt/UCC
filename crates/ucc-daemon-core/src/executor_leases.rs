@@ -529,8 +529,10 @@ impl ActionExecutor {
                         self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
                         return ActionOutcome::Rejected(err);
                     }
-                    let _ = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
-                    fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
+                    let committed_key =
+                        self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
+                    fan_reconcile_degraded =
+                        self.post_io_reconcile_temp_fan_locked(target_key, committed_key);
                 }
             }
         }
@@ -773,8 +775,9 @@ impl ActionExecutor {
                     );
                     return ActionOutcome::Rejected(err);
                 }
-                let _ = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
-                fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
+                let committed_key = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
+                fan_reconcile_degraded =
+                    self.post_io_reconcile_temp_fan_locked(target_key, committed_key);
             }
         }
 

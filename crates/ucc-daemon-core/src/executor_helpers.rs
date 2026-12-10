@@ -384,12 +384,13 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.reconcile_temp_fan_curves_io_locked(degrade_on_error)
+        self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false)
     }
 
     pub(crate) fn reconcile_temp_fan_curves_io_locked(
         &self,
         degrade_on_error: bool,
+        mut force_io: bool,
     ) -> Result<(), ActionError> {
         const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
@@ -424,7 +425,17 @@ impl ActionExecutor {
                 cur_now_boot,
             );
             let target_key = temp_fan_lease_key(next_fan.as_ref());
-            if self.applied_temp_fan_key() == target_key {
+            if !force_io && self.applied_temp_fan_key() == target_key {
+                if applied_any {
+                    let (rev, _) = self.state_store.commit_transition(|st| {
+                        st.desired.revisions.cooling_gen =
+                            st.desired.revisions.cooling_gen.saturating_add(1);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(cur_now_ns);
+                        maybe_mark_converged(st);
+                    });
+                    self.event_bus.notify_stream(rev);
+                }
                 return Ok(());
             }
 
@@ -466,6 +477,7 @@ impl ActionExecutor {
             }
             let committed_key = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
             applied_any = true;
+            force_io = !committed_key;
 
             let post_io_now_ns = self.clock.awake_now().as_nanos();
             let post_io_now_boot = self.clock.boot_now();
@@ -493,18 +505,25 @@ impl ActionExecutor {
         Ok(())
     }
 
-    pub(crate) fn post_io_reconcile_temp_fan_locked(&self, target_key: Option<(u64, u64)>) -> bool {
+    pub(crate) fn post_io_reconcile_temp_fan_locked(
+        &self,
+        target_key: Option<(u64, u64)>,
+        committed_key: bool,
+    ) -> bool {
         let post_eff = self.lease_manager.effective_lease_dual(
             &LeaseResource::TempFanCurves,
             self.clock.awake_now().as_nanos(),
             self.clock.boot_now(),
         );
-        if temp_fan_lease_key(post_eff.as_ref()) == target_key
+        if committed_key
+            && temp_fan_lease_key(post_eff.as_ref()) == target_key
             && self.applied_temp_fan_key() == target_key
         {
             return false;
         }
-        let err = self.reconcile_temp_fan_curves_io_locked(true).is_err();
+        let err = self
+            .reconcile_temp_fan_curves_io_locked(true, !committed_key)
+            .is_err();
         if err {
             self.mark_reconcile_partial_degraded();
         }
