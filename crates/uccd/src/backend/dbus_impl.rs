@@ -1191,7 +1191,12 @@ impl UccdBackend for LiveUccdBackend {
         ) {
             // By contract (daemon_concurrency_and_faults stress_2/stress_5): clean superseded
             // reconciliation succeeds rather than erroring.
-            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => true,
+            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => {
+                if self.facade.needs_temp_fan_curves_reconcile() {
+                    self.notify_power_event();
+                }
+                true
+            }
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
                 false
             }
@@ -1533,7 +1538,12 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => return true,
+                        ApplyOutcome::Committed => {
+                            if self.facade.needs_temp_fan_curves_reconcile() {
+                                self.notify_power_event();
+                            }
+                            return true;
+                        }
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
@@ -1652,7 +1662,12 @@ impl UccdBackend for LiveUccdBackend {
                         Some(&active_prof),
                         TempProfileOp::Clear,
                     ) {
-                        ApplyOutcome::Committed => return true,
+                        ApplyOutcome::Committed => {
+                            if self.facade.needs_temp_fan_curves_reconcile() {
+                                self.notify_power_event();
+                            }
+                            return true;
+                        }
                         ApplyOutcome::StaleRevision => continue,
                         ApplyOutcome::SupersededReconciled
                         | ApplyOutcome::Failed
@@ -2922,6 +2937,38 @@ impl UccdBackend for LiveUccdBackend {
         let entry_awake_ns =
             needs_deadline_clock.then(|| self.facade.clock().awake_now().as_nanos());
 
+        // R10 P1-1 / R25 P2: Register the in-flight disconnect tracker BEFORE
+        // `prepare_action_envelope` reads `session_epoch` so a concurrent
+        // `on_client_disconnected` cannot fall into the TOCTOU window between
+        // reading `session_epoch` and registering in `in_flight_session_calls`.
+        struct InFlightSessionCallGuard<'a> {
+            backend: &'a LiveUccdBackend,
+            id: u64,
+        }
+        impl Drop for InFlightSessionCallGuard<'_> {
+            fn drop(&mut self) {
+                let mut disconnected = self.backend.lock_mutex(&self.backend.disconnected_senders);
+                disconnected
+                    .in_flight_session_calls
+                    .retain(|(entry_id, _, _)| *entry_id != self.id);
+            }
+        }
+        let pre_registered_tracker = if !caller.is_empty() {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            let id = disconnected.next_in_flight_id;
+            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            disconnected.in_flight_session_calls.push((
+                id,
+                caller.to_string(),
+                std::sync::Arc::clone(&flag),
+            ));
+            drop(disconnected);
+            Some((flag, InFlightSessionCallGuard { backend: self, id }))
+        } else {
+            None
+        };
+
         let env = match self.facade.prepare_action_envelope(
             request_json,
             caller,
@@ -2955,38 +3002,10 @@ impl UccdBackend for LiveUccdBackend {
                 })
             );
         let acquires_session_bound = ucc_dbus::interface::acquires_session_bound(&env.request);
-
-        // R10 P1-1 / R25 P2: Register an in-flight disconnect flag for this `SessionBound` caller
-        // under `disconnected_senders` with an RAII cleanup guard so: (a) a reconnecting client
-        // with a reused session key is never locked out, (b) unrelated client disconnects (even
-        // past the 1024-entry FIFO cap) can never trigger false revocation, and (c) any concurrent
-        // `NameOwnerChanged` disconnect of `caller` during dispatch immediately revokes the lease.
-        // Note: on live D-Bus, `ucc-dbus` also verifies `NameHasOwner` before and after dispatch.
-        struct InFlightSessionCallGuard<'a> {
-            backend: &'a LiveUccdBackend,
-            id: u64,
-        }
-        impl Drop for InFlightSessionCallGuard<'_> {
-            fn drop(&mut self) {
-                let mut disconnected = self.backend.lock_mutex(&self.backend.disconnected_senders);
-                disconnected
-                    .in_flight_session_calls
-                    .retain(|(entry_id, _, _)| *entry_id != self.id);
-            }
-        }
-        let in_flight_disconnect_tracker = if acquires_session_bound && !caller.is_empty() {
-            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            let id = disconnected.next_in_flight_id;
-            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            disconnected.in_flight_session_calls.push((
-                id,
-                caller.to_string(),
-                std::sync::Arc::clone(&flag),
-            ));
-            drop(disconnected);
-            Some((flag, InFlightSessionCallGuard { backend: self, id }))
+        let in_flight_disconnect_tracker = if acquires_session_bound {
+            pre_registered_tracker
         } else {
+            drop(pre_registered_tracker);
             None
         };
 
@@ -3379,6 +3398,11 @@ impl LiveUccdBackend {
                         let committed = self.resolve_profile_with_fan_preset(&target_profile);
                         *self.write_rw(&self.active_profile) = committed.clone();
                         *self.write_rw(&self.temp_profile_name) = None;
+                        *self.lock_mutex(&self.temporary_fan_curves) = None;
+                        *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
+                        self.lock_mutex(&self.fan_controller)
+                            .clear_temporary_curves();
+                        self.facade.clear_applied_temp_fan_lease();
                         *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                         let commit_epoch = self
                             .profile_commit_epoch
@@ -3393,6 +3417,7 @@ impl LiveUccdBackend {
                             reapply_pending,
                             Some((&self.profile_commit_epoch, commit_epoch)),
                         );
+                        let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
                         self.emit_profile_changed(&committed);
                         true
                     };
@@ -3428,7 +3453,12 @@ impl LiveUccdBackend {
                     },
                     allow_during_resume,
                 ) {
-                    ApplyOutcome::Committed => return true,
+                    ApplyOutcome::Committed => {
+                        if self.facade.needs_temp_fan_curves_reconcile() {
+                            self.notify_power_event();
+                        }
+                        return true;
+                    }
                     ApplyOutcome::SupersededReconciled
                     | ApplyOutcome::Failed
                     | ApplyOutcome::OutcomeUnknown => return false,

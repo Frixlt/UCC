@@ -668,12 +668,17 @@ impl LiveUccdBackend {
                 continue;
             }
             let active = match (
-                mon.get("width").and_then(Value::as_i64),
-                mon.get("height").and_then(Value::as_i64),
+                mon.get("width")
+                    .and_then(Value::as_i64)
+                    .and_then(|w| i32::try_from(w).ok()),
+                mon.get("height")
+                    .and_then(Value::as_i64)
+                    .and_then(|h| i32::try_from(h).ok()),
                 mon.get("refreshRate").and_then(Value::as_f64),
             ) {
-                (Some(w), Some(h), Some(hz)) if w > 0 && h > 0 && hz > 0.5 => {
-                    Some((w as i32, h as i32, hz.round() as i32))
+                (Some(w), Some(h), Some(hz)) if w > 0 && h > 0 && hz.is_finite() => {
+                    let hz_i = hz.round() as i32;
+                    (20..=1000).contains(&hz_i).then_some((w, h, hz_i))
                 }
                 _ => None,
             };

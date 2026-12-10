@@ -1411,7 +1411,12 @@ async fn main() {
                                                 state.schedule_lid_check(closed, &comp_tx);
                                             }
                                         }
-                                        Some(Err(_)) => {}
+                                        Some(Err(err)) => {
+                                            tracing::debug!(
+                                                ?err,
+                                                "login1 initial LidClosed query failed"
+                                            );
+                                        }
                                     }
                                     login_proxy = Some(lp);
                                     lid_closed_stream = l_stream;
@@ -1424,7 +1429,12 @@ async fn main() {
                                     }
                                     connected = true;
                                 }
-                                Some(Err(_)) => {}
+                                Some(Err(err)) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        "login1 get_name_owner failed during connect"
+                                    );
+                                }
                             }
                         } else {
                             drop_conn = true;
@@ -1534,7 +1544,12 @@ async fn main() {
                                                     state.schedule_lid_check(closed, &comp_tx);
                                                 }
                                             }
-                                            Some(Err(_)) => {}
+                                            Some(Err(err)) => {
+                                                tracing::debug!(
+                                                    ?err,
+                                                    "UPower initial LidIsClosed query failed"
+                                                );
+                                            }
                                         }
                                     }
                                     upower_proxy = Some(up);
@@ -1544,7 +1559,12 @@ async fn main() {
                                     upower_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(_)) => {}
+                                Some(Err(err)) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        "UPower get_name_owner failed during connect"
+                                    );
+                                }
                             }
                         } else {
                             drop_conn = true;
@@ -2623,7 +2643,9 @@ async fn main() {
                             state.schedule_lid_check(closed, &comp_tx);
                         }
                     }
-                    Some(Err(_)) => {}
+                    Some(Err(err)) => {
+                        tracing::debug!(?err, "login1 LidClosed property stream read failed");
+                    }
                 }
             }
             prop_opt = next_optional_status(&mut upower_lid_stream) => {
@@ -2642,7 +2664,9 @@ async fn main() {
                                 state.schedule_lid_check(closed, &comp_tx);
                             }
                         }
-                        Some(Err(_)) => {}
+                        Some(Err(err)) => {
+                            tracing::debug!(?err, "UPower LidIsClosed property stream read failed");
+                        }
                     }
                 }
             }

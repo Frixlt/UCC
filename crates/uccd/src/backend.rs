@@ -928,7 +928,9 @@ impl LiveUccdBackend {
                         "TxJournal replay cleared stale unresolved transactions from prior boot"
                     );
                     if !ucc_config::is_read_only_preview() {
-                        let _ = tx_journal.compact(&[]);
+                        if let Err(err) = tx_journal.compact(&[]) {
+                            tracing::warn!(%err, "TxJournal compact failed after prior-boot cleanup");
+                        }
                     }
                 } else if !ucc_config::is_read_only_preview()
                     && r.unresolved_tx_ids.is_empty()
@@ -936,11 +938,16 @@ impl LiveUccdBackend {
                         .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
                         .unwrap_or(false)
                 {
-                    let _ = tx_journal.compact(&[]);
+                    if let Err(err) = tx_journal.compact(&[]) {
+                        tracing::warn!(%err, "TxJournal compact failed at half-capacity threshold");
+                    }
                 }
                 r.max_tx_id.saturating_add(1).max(1)
             }
-            Err(_) => 1,
+            Err(err) => {
+                tracing::warn!(%err, "TxJournal replay_and_recover failed; resetting seed tx id");
+                1
+            }
         };
         Self {
             device_name: deps.device_name,
@@ -2400,8 +2407,9 @@ impl LiveUccdBackend {
             }
             if !should_abort() {
                 self.set_activation_pending(false);
-                self.facade
-                    .mark_running(self.startup_degraded.load(Ordering::SeqCst));
+                self.facade.mark_running(
+                    self.is_vendor_unsupported() || self.startup_degraded.load(Ordering::SeqCst),
+                );
             }
             return;
         }

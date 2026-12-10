@@ -471,7 +471,7 @@ pub mod legacy {
     #[zbus::proxy(
         interface = "de.uniwill.uccd",
         default_service = "de.uniwill.uccd",
-        default_path = "/com/uniwill/uccd"
+        default_path = "/de/uniwill/uccd"
     )]
     pub trait UccdLegacy {
         #[zbus(signal)]

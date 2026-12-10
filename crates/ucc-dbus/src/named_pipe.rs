@@ -1221,6 +1221,7 @@ mod win32 {
         fn GetCurrentThread() -> *mut c_void;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
         fn CreateEventW(
             lp_event_attributes: *const SecurityAttributes,
             b_manual_reset: i32,
@@ -2579,9 +2580,28 @@ mod win32 {
         pending: Vec<u8>,
     }
 
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+
+    fn validate_local_pipe_path(pipe_path: &str) -> Result<(), NamedPipeError> {
+        let Some(name) = pipe_path.strip_prefix(r"\\.\pipe\") else {
+            return Err(NamedPipeError::Io(format!(
+                r"invalid Windows Named Pipe path '{}': must use local \\.\pipe\<name> namespace",
+                pipe_path
+            )));
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', '\0']) {
+            return Err(NamedPipeError::Io(format!(
+                "invalid Windows Named Pipe name in '{}'",
+                pipe_path
+            )));
+        }
+        Ok(())
+    }
+
     impl Win32NamedPipeClient {
         /// Connects to a local Windows Named Pipe endpoint (e.g. `\\.\pipe\ucc-rusted`).
         pub fn connect(pipe_path: &str) -> Result<Self, NamedPipeError> {
+            validate_local_pipe_path(pipe_path)?;
             let wide_name = encode_wide(pipe_path);
             let mut last_err = 0u32;
             for attempt in 0..5 {
@@ -2597,6 +2617,12 @@ mod win32 {
                     )
                 };
                 if let Some(handle) = Win32Handle::new(raw_handle) {
+                    if unsafe { GetFileType(handle.as_raw()) } != FILE_TYPE_PIPE {
+                        return Err(NamedPipeError::Io(format!(
+                            "endpoint '{}' is not a Windows Named Pipe (FILE_TYPE_PIPE)",
+                            pipe_path
+                        )));
+                    }
                     return Ok(Self {
                         handle,
                         pending: Vec::new(),

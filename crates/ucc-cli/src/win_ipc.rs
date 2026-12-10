@@ -586,10 +586,11 @@ fn is_idempotent_lease_release_request(params: &Value) -> bool {
     let Some(raw) = params.get("requestJson").and_then(Value::as_str) else {
         return false;
     };
-    let Ok(req) = serde_json::from_str::<ucc_contracts::ActionRequest>(raw) else {
+    let Ok(req) = ucc_contracts::ActionRequest::parse_pre_auth(raw) else {
         return false;
     };
-    req.id.as_str() == "core.lease.release"
+    req.lease.is_none()
+        && req.id.as_str() == "core.lease.release"
         && matches!(
             req.payload,
             ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::ReleaseLease { .. })
