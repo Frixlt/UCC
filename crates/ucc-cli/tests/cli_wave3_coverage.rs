@@ -254,8 +254,8 @@ impl Wave3MockUccd {
     }
 
     #[zbus(name = "SetTempProfile")]
-    async fn set_temp_profile(&self, profile_id: String) -> zbus::fdo::Result<bool> {
-        self.set_active_profile(profile_id).await
+    async fn set_temp_profile(&self, profile_name: String) -> zbus::fdo::Result<bool> {
+        self.set_active_profile(profile_name).await
     }
 
     // --- Charging ---

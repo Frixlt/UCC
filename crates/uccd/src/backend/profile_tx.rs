@@ -909,6 +909,9 @@ impl LiveUccdBackend {
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
         // Snapshot the power-device revision and effective mode before Phase 1 so any
         // concurrent update during Phases 1-3 remains pending for the reconciler.
+        if self.expire_due_power_requests() {
+            self.notify_power_event();
+        }
         let phase1_effective = self
             .current_decision_state_for(self.detect_physical_power_source())
             .effective;
@@ -2669,6 +2672,9 @@ impl LiveUccdBackend {
             if persist_state_updates.is_some()
                 || (target_state_key.is_some() && matches!(temp_profile_op, TempProfileOp::Clear))
             {
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
+                }
                 let decision = self.current_decision_state_for(self.detect_physical_power_source());
                 if let Some(applied_state) = target_state_key {
                     if decision.profile_state.as_str() == applied_state {
@@ -2741,6 +2747,7 @@ impl LiveUccdBackend {
         self.lock_mutex(&self.lid_controller)
             .update_power_source(self.clock.now(), ac_online);
 
+        let _ = self.expire_due_power_requests();
         let policy_state_dec = self.current_decision_state_for(phys_src);
         let state_str = policy_state_dec.profile_state.as_str();
         let effective_mode = policy_state_dec.effective;
@@ -2858,6 +2865,9 @@ impl LiveUccdBackend {
                 let src = if attempt == 0 {
                     phys_src
                 } else {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     self.detect_physical_power_source()
                 };
                 let dec = self.current_decision_state_for(src);
@@ -2917,6 +2927,9 @@ impl LiveUccdBackend {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
                         let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.expire_due_power_requests() {
+                            self.notify_power_event();
+                        }
                         let dec_now =
                             self.current_decision_state_for(self.detect_physical_power_source());
                         let decision_matches = dec_now.profile_state.as_str() == apply_state;
@@ -3348,6 +3361,9 @@ impl LiveUccdBackend {
                 {
                     return (false, false);
                 }
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
+                }
                 let decision = self.current_decision();
                 let apply_state = decision.profile_state.as_str().to_string();
                 let (fallback_profile, fallback_from_settings) = {
@@ -3522,6 +3538,9 @@ impl LiveUccdBackend {
                     if temp.as_ref().map(|(id, _)| id.as_str()) == Some(profile_id) {
                         *temp = None;
                     }
+                }
+                if self.expire_due_power_requests() {
+                    self.notify_power_event();
                 }
                 if self.base_profile_id_for_current_power_state()
                     != self.facade.state_store().load().desired.base_profile_id

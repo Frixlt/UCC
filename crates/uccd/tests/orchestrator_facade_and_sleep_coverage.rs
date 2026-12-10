@@ -13,6 +13,8 @@
 //! Zero real host I/O: all tests use `TempDir`, `MockSysfs`, `MockClock`, `MockLightingTransport`,
 //! custom mock `PlatformBackend`, and the private D-Bus session bus (`dbus-run-session`).
 
+#![cfg(unix)]
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;

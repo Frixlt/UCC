@@ -1308,8 +1308,10 @@ mod win32 {
         } else {
             1
         };
+        let bounded_timeout_ms = timeout_ms.min(INFINITE_WAIT_MS - 1);
         // SAFETY: `handles[..count]` are valid kernel event handles.
-        let wait_res = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+        let wait_res =
+            unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, bounded_timeout_ms) };
         let wait_err = unsafe { GetLastError() };
         if wait_res == WAIT_OBJECT_0 {
             let mut transferred: u32 = 0;
@@ -1992,8 +1994,8 @@ mod win32 {
                 if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
-                            let rem = dl.saturating_duration_since(clock.now()).as_millis();
-                            if rem == 0 {
+                            let rem_dur = dl.saturating_duration_since(clock.now());
+                            if rem_dur.is_zero() {
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
                                     let mut transferred: u32 = 0;
@@ -2002,9 +2004,12 @@ mod win32 {
                                 }
                                 return Err(NamedPipeError::Disconnected);
                             }
-                            u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                            rem_dur
+                                .as_millis()
+                                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
+                                as u32
                         }
-                        None => timeout_ms,
+                        None => timeout_ms.min(INFINITE_WAIT_MS - 1),
                     };
                     match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
                         OverlappedWait::Completed(n) => bytes_read = n,
@@ -2137,8 +2142,8 @@ mod win32 {
                 if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
-                            let rem = dl.saturating_duration_since(clock.now()).as_millis();
-                            if rem == 0 {
+                            let rem_dur = dl.saturating_duration_since(clock.now());
+                            if rem_dur.is_zero() {
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
                                     let mut transferred: u32 = 0;
@@ -2147,9 +2152,12 @@ mod win32 {
                                 }
                                 return Err(NamedPipeError::Disconnected);
                             }
-                            u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                            rem_dur
+                                .as_millis()
+                                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
+                                as u32
                         }
-                        None => timeout_ms,
+                        None => timeout_ms.min(INFINITE_WAIT_MS - 1),
                     };
                     match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
                         OverlappedWait::Completed(n) => written = n,
@@ -2258,14 +2266,16 @@ mod win32 {
                 frame,
                 true,
                 Some(self.shutdown_event.as_raw()),
-                self.io_timeout_ms,
+                self.io_timeout_ms.min(SERVER_IO_TIMEOUT_MS),
                 &crate::clock::RealDbusClock,
             )
         }
 
         fn set_io_timeout(&mut self, timeout: Duration) {
-            let ms = u32::try_from(timeout.as_millis().max(1)).unwrap_or(u32::MAX - 1);
-            self.io_timeout_ms = ms.min(SERVER_IO_TIMEOUT_MS);
+            let ms = timeout
+                .as_millis()
+                .clamp(1, u128::from(INFINITE_WAIT_MS - 1)) as u32;
+            self.io_timeout_ms = ms;
         }
     }
 
@@ -2607,26 +2617,41 @@ mod win32 {
             )))
         }
 
-        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`].
+        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] using
+        /// the default IPC I/O timeout (`SERVER_IO_TIMEOUT_MS`).
         pub fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, NamedPipeError> {
+            self.call_with_timeout(req, SERVER_IO_TIMEOUT_MS)
+        }
+
+        /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] with
+        /// an explicit shared overlapped I/O timeout in milliseconds.
+        pub fn call_with_timeout(
+            &mut self,
+            req: &IpcRequest,
+            timeout_ms: u32,
+        ) -> Result<IpcResponse, NamedPipeError> {
+            let clock = crate::clock::RealDbusClock;
+            let timeout_ms = timeout_ms.clamp(1, INFINITE_WAIT_MS - 1);
+            let deadline = clock.now() + Duration::from_millis(u64::from(timeout_ms));
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-            write_all_and_flush(
-                self.handle.as_raw(),
-                &wire,
-                true,
-                None,
-                SERVER_IO_TIMEOUT_MS,
-                &crate::clock::RealDbusClock,
-            )?;
+            write_all_and_flush(self.handle.as_raw(), &wire, true, None, timeout_ms, &clock)?;
+            let rem_dur = deadline.saturating_duration_since(clock.now());
+            if rem_dur.is_zero() {
+                return Err(NamedPipeError::Disconnected);
+            }
+            let read_timeout_ms = rem_dur
+                .as_millis()
+                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
+                as u32;
             let Some(raw_resp) = read_framed_line(
                 self.handle.as_raw(),
                 &mut self.pending,
                 MAX_IPC_FRAME_BYTES,
                 true,
                 None,
-                SERVER_IO_TIMEOUT_MS,
-                &crate::clock::RealDbusClock,
+                read_timeout_ms,
+                &clock,
             )?
             else {
                 return Err(NamedPipeError::Disconnected);

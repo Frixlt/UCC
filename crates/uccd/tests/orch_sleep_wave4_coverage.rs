@@ -9,6 +9,8 @@
 //! `TempDir`, `UCC_PLATFORM_BACKEND=unsupported`, and isolated private session D-Bus
 //! (`dbus-run-session`) with zero host filesystem or hardware I/O.
 
+#![cfg(unix)]
+
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::fs;

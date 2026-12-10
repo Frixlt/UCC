@@ -13,7 +13,7 @@ use ucc_config::UccSettings;
 use ucc_hardware::PowerDeviceController;
 use ucc_lighting::LightbarSettings;
 
-const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORT_BYTES: u64 = ucc_config::MAX_CONFIG_FILE_BYTES as u64;
 
 fn read_json(path: &str) -> Result<Value, String> {
     let mut opts = OpenOptions::new();

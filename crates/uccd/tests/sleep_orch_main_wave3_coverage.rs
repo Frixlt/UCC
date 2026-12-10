@@ -9,6 +9,8 @@
 //! `MockClock`, `MockLightingTransport`, mock `PlatformBackend`, `UCC_READ_ONLY_PREVIEW=1`, and
 //! isolated private session D-Bus (`dbus-run-session`).
 
+#![cfg(unix)]
+
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;

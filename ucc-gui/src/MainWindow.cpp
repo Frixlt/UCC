@@ -48,6 +48,7 @@
 #include <QJsonArray>
 #include <QDBusConnection>
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <optional>
 
@@ -3063,10 +3064,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       const QSignalBlocker bSlider( m_cpuMaxTempSlider );
       m_cpuMaxTempSlider->setMinimum( m_tccMinC );
       m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+      const double rawMaxTempC = cpuObj.value( "maxTempC" ).toDouble();
       if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble()
-           && qRound( cpuObj.value( "maxTempC" ).toDouble() ) > 0 )
+           && std::isfinite( rawMaxTempC ) && rawMaxTempC >= 0.5 )
       {
-        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        const double boundedMaxTempC = std::clamp(
+            rawMaxTempC, static_cast<double>( m_tccMinC ), static_cast<double>( m_tccMaxC ) );
+        const int clamped = std::clamp( qRound( boundedMaxTempC ), m_tccMinC, m_tccMaxC );
         m_cpuMaxTempCheckBox->setChecked( true );
         m_cpuMaxTempSlider->setValue( clamped );
       }
@@ -3502,10 +3506,13 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
     {
       const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile );
       const QJsonObject cpuObj = profObj ? profObj->value( "cpu" ).toObject() : QJsonObject();
+      const double rawMaxTempC = cpuObj.value( "maxTempC" ).toDouble();
       if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble()
-           && qRound( cpuObj.value( "maxTempC" ).toDouble() ) > 0 )
+           && std::isfinite( rawMaxTempC ) && rawMaxTempC >= 0.5 )
       {
-        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        const double boundedMaxTempC = std::clamp(
+            rawMaxTempC, static_cast<double>( m_tccMinC ), static_cast<double>( m_tccMaxC ) );
+        const int clamped = std::clamp( qRound( boundedMaxTempC ), m_tccMinC, m_tccMaxC );
         m_cpuMaxTempCheckBox->setChecked( true );
         m_cpuMaxTempSlider->setValue( clamped );
       }
@@ -3773,9 +3780,15 @@ void MainWindow::fetchStartupCapabilities()
         auto collectRates = [&uniqueRates]( const QJsonArray &arr ) {
           for ( const auto &v : arr )
           {
-            const int hz = qRound( v.toDouble() );
-            if ( hz > 0 )
-              uniqueRates.insert( hz );
+            if ( !v.isDouble() )
+              continue;
+            const double d = v.toDouble();
+            if ( std::isfinite( d ) && d >= 1.0 && d <= 1000.0 )
+            {
+              const int hz = qRound( d );
+              if ( hz > 0 )
+                uniqueRates.insert( hz );
+            }
           }
         };
         collectRates( activeMode.value( QStringLiteral( "refreshRates" ) ).toArray() );

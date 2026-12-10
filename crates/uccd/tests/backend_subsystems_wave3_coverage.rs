@@ -11,6 +11,8 @@
 //! Uses only in-memory mocks (`MockSysfs`, `MockPlatformBackend`, `MockLightingTransport`,
 //! `MockClock`, fault-injecting wrappers, and `TempDir`) with zero host I/O.
 
+#![cfg(unix)]
+
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io;

@@ -2526,12 +2526,18 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
-            self.mark_startup_degraded(false);
             self.set_activation_pending(false);
-            self.facade.mark_running(false);
-            if applied_profile && !self.is_vendor_unsupported() {
+            let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
+            if start_degraded {
+                self.mark_startup_degraded(true);
+            } else {
+                self.facade.mark_running(false);
+            }
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
         }
         tracing::info!(
@@ -2992,10 +2998,11 @@ impl LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
         {
-            let degraded = self.run_direct_p0_triad_guarded(false);
-            if degraded || suspend_res.is_err() {
+            let (degraded, panicked) = self.run_direct_p0_triad_guarded(false);
+            if degraded || panicked || suspend_res.is_err() {
                 tracing::warn!(
                     degraded,
+                    panicked,
                     lifecycle_rejected = suspend_res.is_err(),
                     "Executed startup-phase fallback P0 suspend handoff"
                 );
@@ -3306,9 +3313,11 @@ impl LiveUccdBackend {
                 release_resuming_if_superseded();
                 return;
             }
-            if applied_profile && !self.is_vendor_unsupported() {
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
             let _ = self
@@ -3401,8 +3410,11 @@ impl LiveUccdBackend {
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {
                 applied_profile = self.reconcile_power_state_checked(true, true);
-                if applied_profile && !self.is_vendor_unsupported() {
-                    let _ = self.facade.mark_reconciled();
+                if applied_profile
+                    && !self.is_vendor_unsupported()
+                    && self.facade.mark_reconciled().is_ok()
+                {
+                    self.mark_startup_degraded(false);
                 }
             }
             if !applied_profile {
@@ -3460,9 +3472,9 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
-    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> bool {
+    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> (bool, bool) {
         if self.is_ec_poisoned() {
-            return true;
+            return (true, false);
         }
         let mut degraded = false;
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3497,12 +3509,19 @@ impl LiveUccdBackend {
         ) {
             degraded = true;
         }
-        degraded
+        let panicked = pwup_res.is_err() || mode_res.is_err() || fans_res.is_err();
+        (degraded, panicked)
     }
 
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned
     /// or during startup abort (`W-R1 P0-1`).
     pub fn emergency_ec_handoff(&self) {
+        let _ = self.emergency_ec_handoff_checked();
+    }
+
+    /// Minimal non-blocking EC handoff fallback returning `Err` if the P0 hardware
+    /// handoff callback panicked.
+    pub fn emergency_ec_handoff_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
@@ -3510,28 +3529,42 @@ impl LiveUccdBackend {
             let _ = self
                 .facade
                 .shutdown_with_platform(Arc::clone(&self.platform), true);
-            return;
+            return Ok(());
         }
         let lc = self.facade.state_store().snapshot().observed.lifecycle;
         if lc == ucc_contracts::LifecycleState::ShuttingDown {
+            let mut direct_panicked = false;
             if !self.is_ec_poisoned() && !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
-                let _ = self.run_direct_p0_triad_guarded(false);
+                let (_, panicked) = self.run_direct_p0_triad_guarded(false);
+                direct_panicked = panicked;
             }
             self.platform.reset_deadman_lease();
-            return;
+            return if direct_panicked {
+                Err("P0 shutdown hardware handoff callback panicked".to_string())
+            } else {
+                Ok(())
+            };
         }
-        let (report, ran_fans_auto, _port_panicked) = self
+        let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), false);
+        let mut p0_panicked = port_panicked;
         if ran_fans_auto {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
-        } else if !report.ec_poisoned
+        } else if !p0_panicked
+            && !report.ec_poisoned
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
-            let _ = self.run_direct_p0_triad_guarded(false);
+            let (_, direct_panicked) = self.run_direct_p0_triad_guarded(false);
+            p0_panicked |= direct_panicked;
         }
         self.platform.reset_deadman_lease();
+        if p0_panicked {
+            Err("P0 shutdown hardware handoff callback panicked".to_string())
+        } else {
+            Ok(())
+        }
     }
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
@@ -3557,7 +3590,7 @@ impl LiveUccdBackend {
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
-        let p0_panicked = !skip_hw && port_panicked;
+        let mut p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             if ran_fans_auto {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
@@ -3566,7 +3599,8 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
-                let _ = self.run_direct_p0_triad_guarded(true);
+                let (_, direct_panicked) = self.run_direct_p0_triad_guarded(true);
+                p0_panicked |= direct_panicked;
             }
             self.platform.reset_deadman_lease();
         }

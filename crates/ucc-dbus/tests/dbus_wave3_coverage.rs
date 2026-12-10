@@ -14,33 +14,49 @@
 //!   `PolkitAuthorizer` drop-cancellation `Ok(())`, primary/fallback error & cancel-timeout paths.
 
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::{Arc, Condvar};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
 use tokio::sync::Notify;
+#[cfg(unix)]
+use ucc_contracts::{ActionErrorCode, LeaseScope};
 use ucc_contracts::{
-    ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
-    ExecuteActionResponseDto, LeaseScope, LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
+    ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
+    LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
 };
+#[cfg(unix)]
 use ucc_dbus::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use ucc_dbus::{
-    dispatch_json_rpc_authorized, dispatch_json_rpc_with_identity, AllowAllAuthorizer,
-    CallerIdentity, DefaultUccdBackend, IpcRequest, MonotonicClock, UccdBackend, UccdInterface,
-    UccdProxy, DBUS_PATH, MAX_JSON_PAYLOAD_BYTES,
+    dispatch_json_rpc_authorized, dispatch_json_rpc_with_identity, CallerIdentity,
+    DefaultUccdBackend, IpcRequest, UccdBackend, MAX_JSON_PAYLOAD_BYTES,
 };
+#[cfg(unix)]
+use ucc_dbus::{AllowAllAuthorizer, MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
 
 // ---------------------------------------------------------------------------
 // Shared test helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: Child,
     address: String,
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let mut child = Command::new("dbus-daemon")
@@ -61,6 +77,7 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn pid(&self) -> u32 {
         self.child.id()
@@ -73,6 +90,7 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         self.signal("CONT");
@@ -83,12 +101,14 @@ impl Drop for PrivateDbusDaemon {
 
 /// Deterministic clock returning a scripted sequence of offsets from `base`
 /// (clamping to the last offset once the script is exhausted).
+#[cfg(unix)]
 struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl ScriptedClock {
     fn new(offsets: Vec<Duration>) -> Self {
         assert!(!offsets.is_empty(), "ScriptedClock requires >= 1 offset");
@@ -114,6 +134,7 @@ impl ScriptedClock {
     }
 }
 
+#[cfg(unix)]
 impl MonotonicClock for ScriptedClock {
     fn now(&self) -> Instant {
         let guard = self.offsets.lock().unwrap();
@@ -127,10 +148,12 @@ impl MonotonicClock for ScriptedClock {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 struct Gate {
     state: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl Gate {
     fn new() -> Self {
         Self {
@@ -173,6 +196,7 @@ fn make_action_json(
     serde_json::to_string(&req).expect("serialize ActionRequest")
 }
 
+#[cfg(unix)]
 async fn wait_until_name_unowned(conn: &zbus::Connection, unique_name: &str) {
     let dbus = zbus::fdo::DBusProxy::new(conn).await.expect("DBusProxy");
     let bus_name = zbus::names::BusName::try_from(unique_name).expect("valid bus name");
@@ -476,431 +500,471 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
     }
 }
 
-// ===========================================================================
-// 3. interface.rs offload lane & liveness coverage
-// ===========================================================================
+#[cfg(unix)]
+mod unix_dbus_tests {
+    use super::*;
 
-struct GatedDisplayBackend {
-    remaining_to_block: Mutex<usize>,
-    blocked_count: AtomicUsize,
-    entered: Arc<Notify>,
-    gate: Mutex<Option<Gate>>,
-}
+    // ===========================================================================
+    // 3. interface.rs offload lane & liveness coverage
+    // ===========================================================================
 
-impl GatedDisplayBackend {
-    fn new() -> Self {
-        Self {
-            remaining_to_block: Mutex::new(0),
-            blocked_count: AtomicUsize::new(0),
-            entered: Arc::new(Notify::new()),
-            gate: Mutex::new(None),
-        }
+    struct GatedDisplayBackend {
+        remaining_to_block: Mutex<usize>,
+        blocked_count: AtomicUsize,
+        entered: Arc<Notify>,
+        gate: Mutex<Option<Gate>>,
     }
 
-    fn arm_n(&self, n: usize) -> Gate {
-        let g = Gate::new();
-        *self.gate.lock().unwrap() = Some(g.clone());
-        self.blocked_count.store(0, Ordering::SeqCst);
-        *self.remaining_to_block.lock().unwrap() = n;
-        g
-    }
-
-    async fn wait_until_blocked(&self, n: usize) {
-        while self.blocked_count.load(Ordering::SeqCst) < n {
-            self.entered.notified().await;
-        }
-    }
-}
-
-impl UccdBackend for GatedDisplayBackend {
-    fn execute_action_json(
-        &self,
-        _request_json: &str,
-        _caller: &str,
-        _uid: Option<u32>,
-        _granted: PrivilegeLevel,
-        _is_named_pipe: bool,
-    ) -> String {
-        let should_block = {
-            let mut rem = self.remaining_to_block.lock().unwrap();
-            if *rem > 0 {
-                *rem -= 1;
-                true
-            } else {
-                false
-            }
-        };
-        if should_block {
-            self.blocked_count.fetch_add(1, Ordering::SeqCst);
-            self.entered.notify_waiters();
-            if let Some(g) = self.gate.lock().unwrap().clone() {
-                g.wait(Duration::from_secs(5));
+    impl GatedDisplayBackend {
+        fn new() -> Self {
+            Self {
+                remaining_to_block: Mutex::new(0),
+                blocked_count: AtomicUsize::new(0),
+                entered: Arc::new(Notify::new()),
+                gate: Mutex::new(None),
             }
         }
-        let dto = ExecuteActionResponseDto {
-            contract_version: CONTRACT_VERSION,
-            correlation_id: 1,
-            outcome: ActionOutcome::Applied {
-                generation: 1,
-                data: serde_json::Value::Null,
-            },
-        };
-        serde_json::to_string(&dto).unwrap()
-    }
-}
 
-#[tokio::test]
-async fn dbus_offload_lane_zero_timeout_post_acquire_deadline_and_alive_liveness() {
-    let bus = PrivateDbusDaemon::spawn();
-    let backend = Arc::new(GatedDisplayBackend::new());
-    let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
-    let iface = UccdInterface::new_with_backend_authorizer(
-        Arc::clone(&backend),
-        Arc::new(AllowAllAuthorizer),
-    )
-    .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
-
-    let svc_name = "org.test.uccd.wave3.lanes";
-    let server_conn = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .name(svc_name)
-        .unwrap()
-        .serve_at(DBUS_PATH, iface)
-        .unwrap()
-        .build()
-        .await
-        .expect("server connection");
-
-    let client_conn = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .build()
-        .await
-        .expect("client connection");
-    let proxy = UccdProxy::builder(&client_conn)
-        .destination(svc_name)
-        .unwrap()
-        .path(DBUS_PATH)
-        .unwrap()
-        .build()
-        .await
-        .expect("UccdProxy");
-
-    let display_req_no_dl = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 50 },
-        None,
-        None,
-    );
-    let display_req_1s = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 60 },
-        Some(1_000),
-        None,
-    );
-
-    // Warm UID cache for client_conn so subsequent calls skip GetConnectionUnixUser.
-    let warm = proxy
-        .execute_action_json(&display_req_no_dl)
-        .await
-        .expect("warm call");
-    let warm_dto: ExecuteActionResponseDto = serde_json::from_str(&warm).unwrap();
-    assert!(matches!(warm_dto.outcome, ActionOutcome::Applied { .. }));
-
-    const DISPLAY_PERMITS: usize = 4;
-
-    // --- Subcase A: acquire_lane_permit sees timeout.is_zero() (interface.rs:216) ---
-    {
-        let gate = backend.arm_n(DISPLAY_PERMITS);
-        let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
-        for _ in 0..DISPLAY_PERMITS {
-            let p = proxy.clone();
-            let r = display_req_no_dl.clone();
-            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+        fn arm_n(&self, n: usize) -> Gate {
+            let g = Gate::new();
+            *self.gate.lock().unwrap() = Some(g.clone());
+            self.blocked_count.store(0, Ordering::SeqCst);
+            *self.remaining_to_block.lock().unwrap() = n;
+            g
         }
-        backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
-        // Call 5 clock reads:
-        // 1: ingress_now = 0ms -> dl = 1000ms
-        // 2: auth deadline check = 0ms
-        // 3: post-auth deadline check = 0ms
-        // 4: cached_unix_user = 0ms
-        // 5: post-UID deadline check = 0ms
-        // 6: acquire_lane_permit initial check (now >= dl) = 999ms (< 1000ms)
-        // 7: acquire_lane_permit wait_start = 1000ms -> timeout = 0ms!
-        // 8+: 1000ms (triggers CancelledBeforeExecution)
-        clock.set_sequence(vec![
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::from_millis(999),
-            Duration::from_millis(1_000),
-            Duration::from_millis(1_000),
-        ]);
-
-        let resp = proxy
-            .execute_action_json(&display_req_1s)
-            .await
-            .expect("zero-timeout call");
-        let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
-        assert!(
-            matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
-            "expected CancelledBeforeExecution on zero timeout, got {dto:?}"
-        );
-
-        gate.release();
-        for h in blockers {
-            let _ = h.await.unwrap().expect("blocker finished");
+        async fn wait_until_blocked(&self, n: usize) {
+            while self.blocked_count.load(Ordering::SeqCst) < n {
+                self.entered.notified().await;
+            }
         }
     }
 
-    // --- Subcase B: acquire_lane_permit sees now >= dl AFTER acquiring permit (interface.rs:232-233) ---
-    {
-        clock.set_offset(Duration::ZERO);
-        let gate = backend.arm_n(DISPLAY_PERMITS);
-        let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
-        for _ in 0..DISPLAY_PERMITS {
-            let p = proxy.clone();
-            let r = display_req_no_dl.clone();
-            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+    impl UccdBackend for GatedDisplayBackend {
+        fn execute_action_json(
+            &self,
+            _request_json: &str,
+            _caller: &str,
+            _uid: Option<u32>,
+            _granted: PrivilegeLevel,
+            _is_named_pipe: bool,
+        ) -> String {
+            let should_block = {
+                let mut rem = self.remaining_to_block.lock().unwrap();
+                if *rem > 0 {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_block {
+                self.blocked_count.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                if let Some(g) = self.gate.lock().unwrap().clone() {
+                    g.wait(Duration::from_secs(5));
+                }
+            }
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 1,
+                outcome: ActionOutcome::Applied {
+                    generation: 1,
+                    data: serde_json::Value::Null,
+                },
+            };
+            serde_json::to_string(&dto).unwrap()
         }
-        backend.wait_until_blocked(DISPLAY_PERMITS).await;
-
-        let proxy_c2 = proxy.clone();
-        let req_c2 = display_req_1s.clone();
-        let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
-
-        // Give h2 time to block inside semaphore.acquire_owned().
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Advance clock past dl=1000ms before releasing the blockers.
-        clock.set_offset(Duration::from_millis(1_500));
-        gate.release();
-
-        for h in blockers {
-            let _ = h.await.unwrap().expect("blocker finished");
-        }
-        let resp = h2.await.unwrap().expect("c2 finished");
-        let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
-        assert!(
-            matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
-            "expected CancelledBeforeExecution on post-acquire deadline, got {dto:?}"
-        );
     }
 
-    // --- Subcase C: waited > 25ms, caller is still Alive (interface.rs:239, 254-255) ---
-    {
-        clock.set_offset(Duration::ZERO);
-        let gate = backend.arm_n(DISPLAY_PERMITS);
-        let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
-        for _ in 0..DISPLAY_PERMITS {
-            let p = proxy.clone();
-            let r = display_req_no_dl.clone();
-            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
-        }
-        backend.wait_until_blocked(DISPLAY_PERMITS).await;
+    #[tokio::test]
+    async fn dbus_offload_lane_zero_timeout_post_acquire_deadline_and_alive_liveness() {
+        let bus = PrivateDbusDaemon::spawn();
+        let backend = Arc::new(GatedDisplayBackend::new());
+        let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
+        let iface = UccdInterface::new_with_backend_authorizer(
+            Arc::clone(&backend),
+            Arc::new(AllowAllAuthorizer),
+        )
+        .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
 
-        let proxy_c2 = proxy.clone();
-        let req_c2 = display_req_1s.clone();
-        let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
-        clock.set_offset(Duration::from_millis(50));
-        gate.release();
-
-        for h in blockers {
-            let _ = h.await.unwrap().expect("blocker finished");
-        }
-        let resp = h2.await.unwrap().expect("c2 finished");
-        let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
-        assert!(
-            matches!(dto.outcome, ActionOutcome::Applied { .. }),
-            "expected Applied when caller is alive after >25ms wait, got {dto:?}"
-        );
-    }
-
-    // --- Subcase D: waited > 25ms, liveness check times out (interface.rs:241, 361-364) ---
-    {
-        clock.set_offset(Duration::ZERO);
-        let gate = backend.arm_n(DISPLAY_PERMITS);
-        let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
-        for _ in 0..DISPLAY_PERMITS {
-            let p = proxy.clone();
-            let r = display_req_no_dl.clone();
-            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
-        }
-        backend.wait_until_blocked(DISPLAY_PERMITS).await;
-
-        let proxy_c2 = proxy.clone();
-        let req_c2 = display_req_1s.clone();
-        let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
-        // for 40ms so NameHasOwner deterministically hits SenderLiveness::TimedOut.
-        clock.set_sequence(vec![
-            Duration::from_millis(990),
-            Duration::from_millis(1_500),
-        ]);
-        bus.signal("STOP");
-        gate.release();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        bus.signal("CONT");
-
-        for h in blockers {
-            let _ = h.await.unwrap().expect("blocker finished");
-        }
-        let resp = h2.await.unwrap().expect("c2 finished");
-        let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
-        assert!(
-            matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
-            "expected CancelledBeforeExecution on liveness timeout, got {dto:?}"
-        );
-    }
-
-    // --- Subcase E: waited > 25ms, caller disconnected AND clock passes deadline (interface.rs:245-247) ---
-    {
-        clock.set_offset(Duration::ZERO);
-        let client2 = zbus::connection::Builder::address(bus.address.as_str())
+        let svc_name = "org.test.uccd.wave3.lanes";
+        let server_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name(svc_name)
+            .unwrap()
+            .serve_at(DBUS_PATH, iface)
             .unwrap()
             .build()
             .await
-            .expect("client2 connection");
-        let client2_unique = client2.unique_name().unwrap().as_str().to_string();
-        let proxy2 = UccdProxy::builder(&client2)
+            .expect("server connection");
+
+        let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .expect("client connection");
+        let proxy = UccdProxy::builder(&client_conn)
             .destination(svc_name)
             .unwrap()
             .path(DBUS_PATH)
             .unwrap()
             .build()
             .await
-            .expect("proxy2");
-        // Warm UID cache for client2.
-        let _ = proxy2
+            .expect("UccdProxy");
+
+        let display_req_no_dl = make_action_json(
+            CoreCommand::SetDisplayBrightness { percent: 50 },
+            None,
+            None,
+        );
+        let display_req_1s = make_action_json(
+            CoreCommand::SetDisplayBrightness { percent: 60 },
+            Some(1_000),
+            None,
+        );
+
+        // Warm UID cache for client_conn so subsequent calls skip GetConnectionUnixUser.
+        let warm = proxy
             .execute_action_json(&display_req_no_dl)
             .await
-            .expect("warm client2");
+            .expect("warm call");
+        let warm_dto: ExecuteActionResponseDto = serde_json::from_str(&warm).unwrap();
+        assert!(matches!(warm_dto.outcome, ActionOutcome::Applied { .. }));
 
-        let gate = backend.arm_n(DISPLAY_PERMITS);
-        let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
-        for _ in 0..DISPLAY_PERMITS {
-            let p = proxy.clone();
-            let r = display_req_no_dl.clone();
-            blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
-        }
-        backend.wait_until_blocked(DISPLAY_PERMITS).await;
+        const DISPLAY_PERMITS: usize = 4;
 
-        let req_c2 = display_req_1s.clone();
-        let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Disconnect client2 while h2 is queued on the Display offload lane.
-        let _ = client2.close().await;
-        wait_until_name_unowned(&server_conn, &client2_unique).await;
-
-        // After permit acquisition:
-        // 1st now() at line 230 = 50ms (> 25ms, < 1000ms) -> runs sender_is_alive_with_timeout -> Disconnected
-        // 2nd now() at line 244 = 1500ms (>= 1000ms) -> hits lines 245-247!
-        clock.set_sequence(vec![
-            Duration::from_millis(50),
-            Duration::from_millis(1_500),
-        ]);
-        gate.release();
-
-        for h in blockers {
-            let _ = h.await.unwrap().expect("blocker finished");
-        }
-        let _ = h2.await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-
-    drop(server_conn);
-}
-
-struct GatedAuthorizer {
-    arm_pause: AtomicBool,
-    entered: Arc<Notify>,
-    resume: Arc<Notify>,
-}
-
-impl GatedAuthorizer {
-    fn new() -> Self {
-        Self {
-            arm_pause: AtomicBool::new(false),
-            entered: Arc::new(Notify::new()),
-            resume: Arc::new(Notify::new()),
-        }
-    }
-
-    fn arm(&self) {
-        self.arm_pause.store(true, Ordering::SeqCst);
-    }
-}
-
-impl Authorizer for GatedAuthorizer {
-    fn check_auth<'a>(
-        &'a self,
-        _conn: &'a zbus::Connection,
-        _sender: Option<&'a str>,
-        _action: AuthAction,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move {
-            if self.arm_pause.swap(false, Ordering::SeqCst) {
-                self.entered.notify_waiters();
-                self.resume.notified().await;
+        // --- Subcase A: acquire_lane_permit sees timeout.is_zero() (interface.rs:216) ---
+        {
+            let gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
             }
-            true
-        })
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+
+            // Call 5 clock reads:
+            // 1: ingress_now = 0ms -> dl = 1000ms
+            // 2: auth deadline check = 0ms
+            // 3: post-auth deadline check = 0ms
+            // 4: cached_unix_user = 0ms
+            // 5: post-UID deadline check = 0ms
+            // 6: acquire_lane_permit initial check (now >= dl) = 999ms (< 1000ms)
+            // 7: acquire_lane_permit wait_start = 1000ms -> timeout = 0ms!
+            // 8+: 1000ms (triggers CancelledBeforeExecution)
+            clock.set_sequence(vec![
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::from_millis(999),
+                Duration::from_millis(1_000),
+                Duration::from_millis(1_000),
+            ]);
+
+            let resp = proxy
+                .execute_action_json(&display_req_1s)
+                .await
+                .expect("zero-timeout call");
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
+            assert!(
+                matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
+                "expected CancelledBeforeExecution on zero timeout, got {dto:?}"
+            );
+
+            gate.release();
+            for h in blockers {
+                let _ = h.await.unwrap().expect("blocker finished");
+            }
+        }
+
+        // --- Subcase B: acquire_lane_permit sees now >= dl AFTER acquiring permit (interface.rs:232-233) ---
+        {
+            clock.set_offset(Duration::ZERO);
+            let gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+
+            let proxy_c2 = proxy.clone();
+            let req_c2 = display_req_1s.clone();
+            let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
+
+            // Give h2 time to block inside semaphore.acquire_owned().
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Advance clock past dl=1000ms before releasing the blockers.
+            clock.set_offset(Duration::from_millis(1_500));
+            gate.release();
+
+            for h in blockers {
+                let _ = h.await.unwrap().expect("blocker finished");
+            }
+            let resp = h2.await.unwrap().expect("c2 finished");
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
+            assert!(
+                matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
+                "expected CancelledBeforeExecution on post-acquire deadline, got {dto:?}"
+            );
+        }
+
+        // --- Subcase C: waited > 25ms, caller is still Alive (interface.rs:239, 254-255) ---
+        {
+            clock.set_offset(Duration::ZERO);
+            let gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+
+            let proxy_c2 = proxy.clone();
+            let req_c2 = display_req_1s.clone();
+            let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
+            clock.set_offset(Duration::from_millis(50));
+            gate.release();
+
+            for h in blockers {
+                let _ = h.await.unwrap().expect("blocker finished");
+            }
+            let resp = h2.await.unwrap().expect("c2 finished");
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
+            assert!(
+                matches!(dto.outcome, ActionOutcome::Applied { .. }),
+                "expected Applied when caller is alive after >25ms wait, got {dto:?}"
+            );
+        }
+
+        // --- Subcase D: waited > 25ms, liveness check times out (interface.rs:241, 361-364) ---
+        {
+            clock.set_offset(Duration::ZERO);
+            let gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+
+            let proxy_c2 = proxy.clone();
+            let req_c2 = display_req_1s.clone();
+            let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
+            // for 40ms so NameHasOwner deterministically hits SenderLiveness::TimedOut.
+            clock.set_sequence(vec![
+                Duration::from_millis(990),
+                Duration::from_millis(1_500),
+            ]);
+            bus.signal("STOP");
+            gate.release();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            bus.signal("CONT");
+
+            for h in blockers {
+                let _ = h.await.unwrap().expect("blocker finished");
+            }
+            let resp = h2.await.unwrap().expect("c2 finished");
+            let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
+            assert!(
+                matches!(dto.outcome, ActionOutcome::CancelledBeforeExecution),
+                "expected CancelledBeforeExecution on liveness timeout, got {dto:?}"
+            );
+        }
+
+        // --- Subcase E: waited > 25ms, caller disconnected AND clock passes deadline (interface.rs:245-247) ---
+        {
+            clock.set_offset(Duration::ZERO);
+            let client2 = zbus::connection::Builder::address(bus.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .expect("client2 connection");
+            let client2_unique = client2.unique_name().unwrap().as_str().to_string();
+            let proxy2 = UccdProxy::builder(&client2)
+                .destination(svc_name)
+                .unwrap()
+                .path(DBUS_PATH)
+                .unwrap()
+                .build()
+                .await
+                .expect("proxy2");
+            // Warm UID cache for client2.
+            let _ = proxy2
+                .execute_action_json(&display_req_no_dl)
+                .await
+                .expect("warm client2");
+
+            let gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+
+            let req_c2 = display_req_1s.clone();
+            let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Disconnect client2 while h2 is queued on the Display offload lane.
+            let _ = client2.close().await;
+            wait_until_name_unowned(&server_conn, &client2_unique).await;
+
+            // After permit acquisition:
+            // 1st now() at line 230 = 50ms (> 25ms, < 1000ms) -> runs sender_is_alive_with_timeout -> Disconnected
+            // 2nd now() at line 244 = 1500ms (>= 1000ms) -> hits lines 245-247!
+            clock.set_sequence(vec![
+                Duration::from_millis(50),
+                Duration::from_millis(1_500),
+            ]);
+            gate.release();
+
+            for h in blockers {
+                let _ = h.await.unwrap().expect("blocker finished");
+            }
+            let _ = h2.await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        drop(server_conn);
     }
-}
 
-#[tokio::test]
-async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
-    let bus = PrivateDbusDaemon::spawn();
-    let backend = Arc::new(MinimalRecorderBackend::new());
-    let auth = Arc::new(GatedAuthorizer::new());
-    let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
+    struct GatedAuthorizer {
+        arm_pause: AtomicBool,
+        entered: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
 
-    let iface = UccdInterface::new_with_backend_authorizer(
-        Arc::clone(&backend),
-        Arc::clone(&auth) as Arc<dyn Authorizer>,
-    )
-    .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+    impl GatedAuthorizer {
+        fn new() -> Self {
+            Self {
+                arm_pause: AtomicBool::new(false),
+                entered: Arc::new(Notify::new()),
+                resume: Arc::new(Notify::new()),
+            }
+        }
 
-    let svc_name = "org.test.uccd.wave3.session";
-    let server_conn = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .name(svc_name)
-        .unwrap()
-        .serve_at(DBUS_PATH, iface)
-        .unwrap()
-        .build()
-        .await
-        .expect("server connection");
+        fn arm(&self) {
+            self.arm_pause.store(true, Ordering::SeqCst);
+        }
+    }
 
-    let session_lease = Some(LeaseSpec {
-        scope: LeaseScope::SessionBound,
-        ttl_ms: Some(30_000),
-    });
-    let session_req_1s = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 40 },
-        Some(1_000),
-        session_lease.clone(),
-    );
-    let session_req_no_dl = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 40 },
-        None,
-        session_lease,
-    );
+    impl Authorizer for GatedAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            _action: AuthAction,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async move {
+                if self.arm_pause.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    self.resume.notified().await;
+                }
+                true
+            })
+        }
+    }
 
-    // --- Subcase A: caller disconnects before SessionBound lease acquisition (interface.rs:4171-4174) ---
-    {
-        let client_disc = zbus::connection::Builder::address(bus.address.as_str())
+    #[tokio::test]
+    async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
+        let bus = PrivateDbusDaemon::spawn();
+        let backend = Arc::new(MinimalRecorderBackend::new());
+        let auth = Arc::new(GatedAuthorizer::new());
+        let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
+
+        let iface = UccdInterface::new_with_backend_authorizer(
+            Arc::clone(&backend),
+            Arc::clone(&auth) as Arc<dyn Authorizer>,
+        )
+        .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+
+        let svc_name = "org.test.uccd.wave3.session";
+        let server_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name(svc_name)
+            .unwrap()
+            .serve_at(DBUS_PATH, iface)
             .unwrap()
             .build()
             .await
-            .expect("client_disc");
-        let unique = client_disc.unique_name().unwrap().as_str().to_string();
-        let proxy = UccdProxy::builder(&client_disc)
+            .expect("server connection");
+
+        let session_lease = Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(30_000),
+        });
+        let session_req_1s = make_action_json(
+            CoreCommand::SetDisplayBrightness { percent: 40 },
+            Some(1_000),
+            session_lease.clone(),
+        );
+        let session_req_no_dl = make_action_json(
+            CoreCommand::SetDisplayBrightness { percent: 40 },
+            None,
+            session_lease,
+        );
+
+        // --- Subcase A: caller disconnects before SessionBound lease acquisition (interface.rs:4171-4174) ---
+        {
+            let client_disc = zbus::connection::Builder::address(bus.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .expect("client_disc");
+            let unique = client_disc.unique_name().unwrap().as_str().to_string();
+            let proxy = UccdProxy::builder(&client_disc)
+                .destination(svc_name)
+                .unwrap()
+                .path(DBUS_PATH)
+                .unwrap()
+                .build()
+                .await
+                .expect("proxy");
+            // Warm UID cache for client_disc.
+            let warm_req = make_action_json(
+                CoreCommand::SetDisplayBrightness { percent: 35 },
+                None,
+                None,
+            );
+            let _ = proxy.execute_action_json(&warm_req).await.expect("warm");
+
+            // Arm GatedAuthorizer so we can disconnect client_disc before liveness check.
+            auth.arm();
+            let entered = auth.entered.notified();
+            let req_clone = session_req_no_dl.clone();
+            let handle = tokio::spawn(async move { proxy.execute_action_json(&req_clone).await });
+            entered.await;
+
+            let _ = client_disc.close().await;
+            wait_until_name_unowned(&server_conn, &unique).await;
+            auth.resume.notify_waiters();
+            let _ = handle.await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // Connect persistent client for timeout subcases.
+        let client = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .expect("client");
+        let proxy = UccdProxy::builder(&client)
             .destination(svc_name)
             .unwrap()
             .path(DBUS_PATH)
@@ -908,7 +972,6 @@ async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
             .build()
             .await
             .expect("proxy");
-        // Warm UID cache for client_disc.
         let warm_req = make_action_json(
             CoreCommand::SetDisplayBrightness { percent: 35 },
             None,
@@ -916,434 +979,404 @@ async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
         );
         let _ = proxy.execute_action_json(&warm_req).await.expect("warm");
 
-        // Arm GatedAuthorizer so we can disconnect client_disc before liveness check.
-        auth.arm();
-        let entered = auth.entered.notified();
-        let req_clone = session_req_no_dl.clone();
-        let handle = tokio::spawn(async move { proxy.execute_action_json(&req_clone).await });
-        entered.await;
+        // --- Subcase B: SessionBound liveness timeout AND deadline expired (interface.rs:4177-4185) ---
+        {
+            clock.set_sequence(vec![
+                Duration::ZERO,               // ingress_now -> dl = 1000ms
+                Duration::ZERO,               // auth deadline check
+                Duration::ZERO,               // post-auth deadline check
+                Duration::ZERO,               // cached_unix_user
+                Duration::from_millis(990),   // liveness_timeout (line 4154) = 10ms -> TimedOut
+                Duration::from_millis(1_500), // post-timeout deadline check (line 4177) >= dl -> CancelledBeforeExecution
+            ]);
+            auth.arm();
+            let entered = auth.entered.notified();
+            let p = proxy.clone();
+            let r = session_req_1s.clone();
+            let h = tokio::spawn(async move { p.execute_action_json(&r).await });
+            entered.await;
+            bus.signal("STOP");
+            auth.resume.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            bus.signal("CONT");
+            let resp_expired = h.await.unwrap().expect("session liveness expired");
+            let dto_expired: ExecuteActionResponseDto =
+                serde_json::from_str(&resp_expired).unwrap();
+            assert!(
+                matches!(dto_expired.outcome, ActionOutcome::CancelledBeforeExecution),
+                "expected CancelledBeforeExecution, got {dto_expired:?}"
+            );
+        }
 
-        let _ = client_disc.close().await;
-        wait_until_name_unowned(&server_conn, &unique).await;
-        auth.resume.notify_waiters();
-        let _ = handle.await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // --- Subcase C: SessionBound liveness timeout BEFORE deadline (interface.rs:4186-4189) ---
+        {
+            clock.set_sequence(vec![
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::from_millis(990),
+                Duration::from_millis(990),
+            ]);
+            auth.arm();
+            let entered = auth.entered.notified();
+            let p = proxy.clone();
+            let r = session_req_1s.clone();
+            let h = tokio::spawn(async move { p.execute_action_json(&r).await });
+            entered.await;
+            bus.signal("STOP");
+            auth.resume.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            bus.signal("CONT");
+            let resp_queue = h.await.unwrap().expect("session liveness queue full");
+            let dto_queue: ExecuteActionResponseDto = serde_json::from_str(&resp_queue).unwrap();
+            match dto_queue.outcome {
+                ActionOutcome::Rejected(err) => {
+                    assert_eq!(err.code, ActionErrorCode::QueueFull);
+                    assert!(err.retryable);
+                }
+                other => panic!("expected retryable QueueFull rejection, got {other:?}"),
+            }
+        }
+
+        drop(server_conn);
     }
 
-    // Connect persistent client for timeout subcases.
-    let client = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .build()
-        .await
-        .expect("client");
-    let proxy = UccdProxy::builder(&client)
-        .destination(svc_name)
-        .unwrap()
-        .path(DBUS_PATH)
-        .unwrap()
-        .build()
-        .await
-        .expect("proxy");
-    let warm_req = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 35 },
-        None,
-        None,
-    );
-    let _ = proxy.execute_action_json(&warm_req).await.expect("warm");
+    // ===========================================================================
+    // 4. auth.rs: UID lookup timeouts & Polkit cancel/fallback paths
+    // ===========================================================================
 
-    // --- Subcase B: SessionBound liveness timeout AND deadline expired (interface.rs:4177-4185) ---
-    {
-        clock.set_sequence(vec![
-            Duration::ZERO,               // ingress_now -> dl = 1000ms
-            Duration::ZERO,               // auth deadline check
-            Duration::ZERO,               // post-auth deadline check
-            Duration::ZERO,               // cached_unix_user
-            Duration::from_millis(990),   // liveness_timeout (line 4154) = 10ms -> TimedOut
-            Duration::from_millis(1_500), // post-timeout deadline check (line 4177) >= dl -> CancelledBeforeExecution
-        ]);
+    #[tokio::test]
+    async fn auth_resolve_caller_unix_uid_lookup_timeout() {
+        let bus = PrivateDbusDaemon::spawn();
+        let backend = Arc::new(MinimalRecorderBackend::new());
+        let auth = Arc::new(GatedAuthorizer::new());
+        let req_1s = make_action_json(
+            CoreCommand::SetDisplayBrightness { percent: 50 },
+            Some(1_000),
+            None,
+        );
+
+        // get_connection_unix_user times out (auth.rs:308-315) when private dbus-daemon is paused
+        // while lookup_timeout = 10ms.
+        let clock = Arc::new(ScriptedClock::new(vec![
+            Duration::ZERO,             // ingress_now -> dl = 1000ms
+            Duration::ZERO,             // auth deadline check
+            Duration::ZERO,             // post-auth deadline check
+            Duration::ZERO,             // permit_timeout
+            Duration::ZERO,             // proxy_timeout (succeeds locally)
+            Duration::from_millis(990), // lookup_timeout = 10ms -> times out while bus is stopped!
+            Duration::from_millis(990), // interface post-UID check (< dl -> AuthDenied)
+        ]));
+        let iface = UccdInterface::new_with_backend_authorizer(
+            Arc::clone(&backend),
+            Arc::clone(&auth) as Arc<dyn Authorizer>,
+        )
+        .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        let svc_name = "org.test.uccd.wave3.uidlookup";
+        let _server = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name(svc_name)
+            .unwrap()
+            .serve_at(DBUS_PATH, iface)
+            .unwrap()
+            .build()
+            .await
+            .expect("server");
+        let client = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .expect("client");
+        let proxy = UccdProxy::builder(&client)
+            .destination(svc_name)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .expect("proxy");
+
         auth.arm();
         let entered = auth.entered.notified();
         let p = proxy.clone();
-        let r = session_req_1s.clone();
+        let r = req_1s.clone();
         let h = tokio::spawn(async move { p.execute_action_json(&r).await });
         entered.await;
         bus.signal("STOP");
         auth.resume.notify_waiters();
         tokio::time::sleep(Duration::from_millis(40)).await;
         bus.signal("CONT");
-        let resp_expired = h.await.unwrap().expect("session liveness expired");
-        let dto_expired: ExecuteActionResponseDto = serde_json::from_str(&resp_expired).unwrap();
+
+        let resp = h.await.unwrap().expect("rpc ok");
+        let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
         assert!(
-            matches!(dto_expired.outcome, ActionOutcome::CancelledBeforeExecution),
-            "expected CancelledBeforeExecution, got {dto_expired:?}"
+            matches!(
+                dto.outcome,
+                ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::AuthDenied
+            ),
+            "expected AuthDenied when lookup_timeout expires, got {dto:?}"
         );
     }
 
-    // --- Subcase C: SessionBound liveness timeout BEFORE deadline (interface.rs:4186-4189) ---
-    {
-        clock.set_sequence(vec![
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::from_millis(990),
-            Duration::from_millis(990),
-        ]);
-        auth.arm();
-        let entered = auth.entered.notified();
-        let p = proxy.clone();
-        let r = session_req_1s.clone();
-        let h = tokio::spawn(async move { p.execute_action_json(&r).await });
-        entered.await;
-        bus.signal("STOP");
-        auth.resume.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        bus.signal("CONT");
-        let resp_queue = h.await.unwrap().expect("session liveness queue full");
-        let dto_queue: ExecuteActionResponseDto = serde_json::from_str(&resp_queue).unwrap();
-        match dto_queue.outcome {
-            ActionOutcome::Rejected(err) => {
-                assert_eq!(err.code, ActionErrorCode::QueueFull);
-                assert!(err.retryable);
-            }
-            other => panic!("expected retryable QueueFull rejection, got {other:?}"),
-        }
+    #[derive(Clone, Copy)]
+    enum PolkitMode {
+        SleepAndCancelOk,
+        PrimaryNonLegacyError,
+        PrimaryTimeoutAndCancelTimeout,
+        FallbackAllow,
+        FallbackError,
+        FallbackTimeoutAndCancelError,
+        FallbackTimeoutAndCancelTimeout,
     }
 
-    drop(server_conn);
-}
+    struct MockPolkitState {
+        mode: Mutex<PolkitMode>,
+        check_entered: Arc<Notify>,
+        cancel_called: Arc<Notify>,
+        cancelled_ids: Mutex<Vec<String>>,
+    }
 
-// ===========================================================================
-// 4. auth.rs: UID lookup timeouts & Polkit cancel/fallback paths
-// ===========================================================================
+    #[derive(zbus::DBusError, Debug)]
+    #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+    enum MockPolkitError {
+        #[zbus(error)]
+        ZBus(zbus::Error),
+        NotFound(String),
+        Failed(String),
+    }
 
-#[tokio::test]
-async fn auth_resolve_caller_unix_uid_lookup_timeout() {
-    let bus = PrivateDbusDaemon::spawn();
-    let backend = Arc::new(MinimalRecorderBackend::new());
-    let auth = Arc::new(GatedAuthorizer::new());
-    let req_1s = make_action_json(
-        CoreCommand::SetDisplayBrightness { percent: 50 },
-        Some(1_000),
-        None,
-    );
+    struct MockPolkitAuthority {
+        state: Arc<MockPolkitState>,
+    }
 
-    // get_connection_unix_user times out (auth.rs:308-315) when private dbus-daemon is paused
-    // while lookup_timeout = 10ms.
-    let clock = Arc::new(ScriptedClock::new(vec![
-        Duration::ZERO,             // ingress_now -> dl = 1000ms
-        Duration::ZERO,             // auth deadline check
-        Duration::ZERO,             // post-auth deadline check
-        Duration::ZERO,             // permit_timeout
-        Duration::ZERO,             // proxy_timeout (succeeds locally)
-        Duration::from_millis(990), // lookup_timeout = 10ms -> times out while bus is stopped!
-        Duration::from_millis(990), // interface post-UID check (< dl -> AuthDenied)
-    ]));
-    let iface = UccdInterface::new_with_backend_authorizer(
-        Arc::clone(&backend),
-        Arc::clone(&auth) as Arc<dyn Authorizer>,
-    )
-    .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
-    let svc_name = "org.test.uccd.wave3.uidlookup";
-    let _server = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .name(svc_name)
-        .unwrap()
-        .serve_at(DBUS_PATH, iface)
-        .unwrap()
-        .build()
-        .await
-        .expect("server");
-    let client = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .build()
-        .await
-        .expect("client");
-    let proxy = UccdProxy::builder(&client)
-        .destination(svc_name)
-        .unwrap()
-        .path(DBUS_PATH)
-        .unwrap()
-        .build()
-        .await
-        .expect("proxy");
+    #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl MockPolkitAuthority {
+        #[zbus(name = "CheckAuthorization")]
+        async fn check_authorization(
+            &self,
+            _subject: (String, HashMap<String, zbus::zvariant::OwnedValue>),
+            action_id: String,
+            _details: HashMap<String, String>,
+            _flags: u32,
+            _cancellation_id: String,
+        ) -> Result<(bool, bool, HashMap<String, String>), MockPolkitError> {
+            let mode = *self.state.mode.lock().unwrap();
+            let is_legacy = action_id.starts_with("de.uniwill.");
+            self.state.check_entered.notify_waiters();
 
-    auth.arm();
-    let entered = auth.entered.notified();
-    let p = proxy.clone();
-    let r = req_1s.clone();
-    let h = tokio::spawn(async move { p.execute_action_json(&r).await });
-    entered.await;
-    bus.signal("STOP");
-    auth.resume.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    bus.signal("CONT");
-
-    let resp = h.await.unwrap().expect("rpc ok");
-    let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
-    assert!(
-        matches!(
-            dto.outcome,
-            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::AuthDenied
-        ),
-        "expected AuthDenied when lookup_timeout expires, got {dto:?}"
-    );
-}
-
-#[derive(Clone, Copy)]
-enum PolkitMode {
-    SleepAndCancelOk,
-    PrimaryNonLegacyError,
-    PrimaryTimeoutAndCancelTimeout,
-    FallbackAllow,
-    FallbackError,
-    FallbackTimeoutAndCancelError,
-    FallbackTimeoutAndCancelTimeout,
-}
-
-struct MockPolkitState {
-    mode: Mutex<PolkitMode>,
-    check_entered: Arc<Notify>,
-    cancel_called: Arc<Notify>,
-    cancelled_ids: Mutex<Vec<String>>,
-}
-
-#[derive(zbus::DBusError, Debug)]
-#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
-enum MockPolkitError {
-    #[zbus(error)]
-    ZBus(zbus::Error),
-    NotFound(String),
-    Failed(String),
-}
-
-struct MockPolkitAuthority {
-    state: Arc<MockPolkitState>,
-}
-
-#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
-impl MockPolkitAuthority {
-    #[zbus(name = "CheckAuthorization")]
-    async fn check_authorization(
-        &self,
-        _subject: (String, HashMap<String, zbus::zvariant::OwnedValue>),
-        action_id: String,
-        _details: HashMap<String, String>,
-        _flags: u32,
-        _cancellation_id: String,
-    ) -> Result<(bool, bool, HashMap<String, String>), MockPolkitError> {
-        let mode = *self.state.mode.lock().unwrap();
-        let is_legacy = action_id.starts_with("de.uniwill.");
-        self.state.check_entered.notify_waiters();
-
-        match mode {
-            PolkitMode::SleepAndCancelOk | PolkitMode::PrimaryTimeoutAndCancelTimeout => {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok((false, false, HashMap::new()))
-            }
-            PolkitMode::PrimaryNonLegacyError => Err(MockPolkitError::Failed(
-                "policy evaluation failed".to_string(),
-            )),
-            PolkitMode::FallbackAllow => {
-                if !is_legacy {
-                    Err(MockPolkitError::NotFound(format!(
-                        "Action {action_id} is not registered"
-                    )))
-                } else {
-                    Ok((true, false, HashMap::new()))
-                }
-            }
-            PolkitMode::FallbackError => {
-                if !is_legacy {
-                    Err(MockPolkitError::NotFound(format!(
-                        "Action {action_id} is not registered"
-                    )))
-                } else {
-                    Err(MockPolkitError::Failed("legacy check failed".to_string()))
-                }
-            }
-            PolkitMode::FallbackTimeoutAndCancelError
-            | PolkitMode::FallbackTimeoutAndCancelTimeout => {
-                if !is_legacy {
-                    Err(MockPolkitError::NotFound(format!(
-                        "Action {action_id} is not registered"
-                    )))
-                } else {
+            match mode {
+                PolkitMode::SleepAndCancelOk | PolkitMode::PrimaryTimeoutAndCancelTimeout => {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     Ok((false, false, HashMap::new()))
                 }
+                PolkitMode::PrimaryNonLegacyError => Err(MockPolkitError::Failed(
+                    "policy evaluation failed".to_string(),
+                )),
+                PolkitMode::FallbackAllow => {
+                    if !is_legacy {
+                        Err(MockPolkitError::NotFound(format!(
+                            "Action {action_id} is not registered"
+                        )))
+                    } else {
+                        Ok((true, false, HashMap::new()))
+                    }
+                }
+                PolkitMode::FallbackError => {
+                    if !is_legacy {
+                        Err(MockPolkitError::NotFound(format!(
+                            "Action {action_id} is not registered"
+                        )))
+                    } else {
+                        Err(MockPolkitError::Failed("legacy check failed".to_string()))
+                    }
+                }
+                PolkitMode::FallbackTimeoutAndCancelError
+                | PolkitMode::FallbackTimeoutAndCancelTimeout => {
+                    if !is_legacy {
+                        Err(MockPolkitError::NotFound(format!(
+                            "Action {action_id} is not registered"
+                        )))
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Ok((false, false, HashMap::new()))
+                    }
+                }
+            }
+        }
+
+        #[zbus(name = "CancelCheckAuthorization")]
+        async fn cancel_check_authorization(
+            &self,
+            cancellation_id: String,
+        ) -> zbus::fdo::Result<()> {
+            let mode = *self.state.mode.lock().unwrap();
+            self.state
+                .cancelled_ids
+                .lock()
+                .unwrap()
+                .push(cancellation_id);
+            self.state.cancel_called.notify_waiters();
+            match mode {
+                PolkitMode::SleepAndCancelOk => Ok(()),
+                PolkitMode::FallbackTimeoutAndCancelError => Err(zbus::fdo::Error::Failed(
+                    "cancellation id already completed".to_string(),
+                )),
+                PolkitMode::PrimaryTimeoutAndCancelTimeout
+                | PolkitMode::FallbackTimeoutAndCancelTimeout => {
+                    tokio::time::sleep(Duration::from_millis(2_200)).await;
+                    Ok(())
+                }
+                _ => Ok(()),
             }
         }
     }
 
-    #[zbus(name = "CancelCheckAuthorization")]
-    async fn cancel_check_authorization(&self, cancellation_id: String) -> zbus::fdo::Result<()> {
-        let mode = *self.state.mode.lock().unwrap();
-        self.state
-            .cancelled_ids
-            .lock()
-            .unwrap()
-            .push(cancellation_id);
-        self.state.cancel_called.notify_waiters();
-        match mode {
-            PolkitMode::SleepAndCancelOk => Ok(()),
-            PolkitMode::FallbackTimeoutAndCancelError => Err(zbus::fdo::Error::Failed(
-                "cancellation id already completed".to_string(),
-            )),
-            PolkitMode::PrimaryTimeoutAndCancelTimeout
-            | PolkitMode::FallbackTimeoutAndCancelTimeout => {
-                tokio::time::sleep(Duration::from_millis(2_200)).await;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_polkit_cancel_on_drop_and_primary_fallback_paths() {
-    let bus = PrivateDbusDaemon::spawn();
-    let state = Arc::new(MockPolkitState {
-        mode: Mutex::new(PolkitMode::SleepAndCancelOk),
-        check_entered: Arc::new(Notify::new()),
-        cancel_called: Arc::new(Notify::new()),
-        cancelled_ids: Mutex::new(Vec::new()),
-    });
-
-    let _polkit_server = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .name("org.freedesktop.PolicyKit1")
-        .unwrap()
-        .serve_at(
-            "/org/freedesktop/PolicyKit1/Authority",
-            MockPolkitAuthority {
-                state: Arc::clone(&state),
-            },
-        )
-        .unwrap()
-        .build()
-        .await
-        .expect("mock polkit server");
-
-    let client_conn = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .build()
-        .await
-        .expect("polkit client conn");
-    let sender = client_conn.unique_name().unwrap().as_str().to_string();
-    let authorizer = PolkitAuthorizer::new();
-
-    // 1. Drop in-flight CheckAuthorization -> PolkitCancelGuard calls CancelCheckAuthorization -> Ok(Ok(())) (auth.rs:897)
-    {
-        *state.mode.lock().unwrap() = PolkitMode::SleepAndCancelOk;
-        let entered = state.check_entered.notified();
-        let cancelled = state.cancel_called.notified();
-        let conn_clone = client_conn.clone();
-        let sender_clone = sender.clone();
-        let task = tokio::spawn(async move {
-            let a = PolkitAuthorizer::new();
-            a.check_auth(&conn_clone, Some(&sender_clone), AuthAction::Control)
-                .await
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_cancel_on_drop_and_primary_fallback_paths() {
+        let bus = PrivateDbusDaemon::spawn();
+        let state = Arc::new(MockPolkitState {
+            mode: Mutex::new(PolkitMode::SleepAndCancelOk),
+            check_entered: Arc::new(Notify::new()),
+            cancel_called: Arc::new(Notify::new()),
+            cancelled_ids: Mutex::new(Vec::new()),
         });
-        entered.await;
-        task.abort();
-        let _ = task.await;
-        tokio::time::timeout(Duration::from_secs(2), cancelled)
+
+        let _polkit_server = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockPolkitAuthority {
+                    state: Arc::clone(&state),
+                },
+            )
+            .unwrap()
+            .build()
             .await
-            .expect("CancelCheckAuthorization should be called on drop");
-        // Allow spawned drop-cancel task to observe Ok(Ok(())).
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            !state.cancelled_ids.lock().unwrap().is_empty(),
-            "expected recorded cancellation_id"
-        );
+            .expect("mock polkit server");
+
+        let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .expect("polkit client conn");
+        let sender = client_conn.unique_name().unwrap().as_str().to_string();
+        let authorizer = PolkitAuthorizer::new();
+
+        // 1. Drop in-flight CheckAuthorization -> PolkitCancelGuard calls CancelCheckAuthorization -> Ok(Ok(())) (auth.rs:897)
+        {
+            *state.mode.lock().unwrap() = PolkitMode::SleepAndCancelOk;
+            let entered = state.check_entered.notified();
+            let cancelled = state.cancel_called.notified();
+            let conn_clone = client_conn.clone();
+            let sender_clone = sender.clone();
+            let task = tokio::spawn(async move {
+                let a = PolkitAuthorizer::new();
+                a.check_auth(&conn_clone, Some(&sender_clone), AuthAction::Control)
+                    .await
+            });
+            entered.await;
+            task.abort();
+            let _ = task.await;
+            tokio::time::timeout(Duration::from_secs(2), cancelled)
+                .await
+                .expect("CancelCheckAuthorization should be called on drop");
+            // Allow spawned drop-cancel task to observe Ok(Ok(())).
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !state.cancelled_ids.lock().unwrap().is_empty(),
+                "expected recorded cancellation_id"
+            );
+        }
+
+        // 2. Primary non-legacy error returns false without fallback (auth.rs:937-946).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::PrimaryNonLegacyError;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(!ok);
+        }
+
+        // 3. Fallback allow returns true (auth.rs:991-993).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::FallbackAllow;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(ok);
+        }
+
+        // 4. Fallback error returns false (auth.rs:995-1005).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::FallbackError;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(!ok);
+        }
     }
 
-    // 2. Primary non-legacy error returns false without fallback (auth.rs:937-946).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::PrimaryNonLegacyError;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(!ok);
-    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_primary_and_fallback_cancel_error_and_timeout() {
+        let bus = PrivateDbusDaemon::spawn();
+        let state = Arc::new(MockPolkitState {
+            mode: Mutex::new(PolkitMode::PrimaryTimeoutAndCancelTimeout),
+            check_entered: Arc::new(Notify::new()),
+            cancel_called: Arc::new(Notify::new()),
+            cancelled_ids: Mutex::new(Vec::new()),
+        });
 
-    // 3. Fallback allow returns true (auth.rs:991-993).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::FallbackAllow;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(ok);
-    }
+        let _polkit_server = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.PolicyKit1")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockPolkitAuthority {
+                    state: Arc::clone(&state),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .expect("mock polkit server");
 
-    // 4. Fallback error returns false (auth.rs:995-1005).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::FallbackError;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(!ok);
-    }
-}
+        let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .expect("polkit client conn");
+        let sender = client_conn.unique_name().unwrap().as_str().to_string();
+        let authorizer = PolkitAuthorizer::new();
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_polkit_primary_and_fallback_cancel_error_and_timeout() {
-    let bus = PrivateDbusDaemon::spawn();
-    let state = Arc::new(MockPolkitState {
-        mode: Mutex::new(PolkitMode::PrimaryTimeoutAndCancelTimeout),
-        check_entered: Arc::new(Notify::new()),
-        cancel_called: Arc::new(Notify::new()),
-        cancelled_ids: Mutex::new(Vec::new()),
-    });
+        // 1. Primary Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:965-967).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::PrimaryTimeoutAndCancelTimeout;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(!ok);
+        }
 
-    let _polkit_server = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .name("org.freedesktop.PolicyKit1")
-        .unwrap()
-        .serve_at(
-            "/org/freedesktop/PolicyKit1/Authority",
-            MockPolkitAuthority {
-                state: Arc::clone(&state),
-            },
-        )
-        .unwrap()
-        .build()
-        .await
-        .expect("mock polkit server");
+        // 2. Fallback Read timeout (5s) + CancelCheckAuthorization returns MethodError (auth.rs:1022).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelError;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(!ok);
+        }
 
-    let client_conn = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
-        .build()
-        .await
-        .expect("polkit client conn");
-    let sender = client_conn.unique_name().unwrap().as_str().to_string();
-    let authorizer = PolkitAuthorizer::new();
-
-    // 1. Primary Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:965-967).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::PrimaryTimeoutAndCancelTimeout;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(!ok);
-    }
-
-    // 2. Fallback Read timeout (5s) + CancelCheckAuthorization returns MethodError (auth.rs:1022).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelError;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(!ok);
-    }
-
-    // 3. Fallback Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:1023-1025).
-    {
-        *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelTimeout;
-        let ok = authorizer
-            .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-            .await;
-        assert!(!ok);
+        // 3. Fallback Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:1023-1025).
+        {
+            *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelTimeout;
+            let ok = authorizer
+                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
+                .await;
+            assert!(!ok);
+        }
     }
 }

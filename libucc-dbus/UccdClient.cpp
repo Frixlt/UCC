@@ -399,6 +399,7 @@ void UccdClient::onServiceUnregistered( const QString &service )
   m_connected = false;
   m_destination.clear();
   m_interface.reset();
+  detail::AsyncReadScheduler::instance().cancelQueued();
   emit connectionStatusChanged( false );
 }
 
@@ -408,6 +409,7 @@ void UccdClient::onServiceOwnerChanged( const QString &service, const QString &o
   if ( !oldOwner.isEmpty() && !newOwner.isEmpty() && oldOwner != newOwner )
   {
     qInfo() << "[UccdClient] uccd bus owner changed" << oldOwner << "->" << newOwner << "— reconnecting";
+    detail::AsyncReadScheduler::instance().cancelQueued();
     const bool wasConnected = isConnected();
     connectToDaemon();
     if ( !( !wasConnected && m_connected ) )

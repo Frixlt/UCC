@@ -168,8 +168,8 @@ impl UccdBackend for RichMockBackend {
         fail_on == 0 || n != fail_on
     }
 
-    fn set_temp_profile(&self, profile_id: &str) -> bool {
-        self.set_active_profile(profile_id)
+    fn set_temp_profile(&self, profile_name: &str) -> bool {
+        self.set_active_profile(profile_name)
     }
 
     fn get_fan_profile_names(&self) -> String {

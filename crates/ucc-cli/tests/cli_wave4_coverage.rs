@@ -26,7 +26,10 @@ use common::{cli_command_on_bus, run_cli_on_bus, unique_service_name, PrivateDbu
 use serde_json::json;
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -165,8 +168,8 @@ impl Wave4Mock {
     }
 
     #[zbus(name = "SetTempProfile")]
-    async fn set_temp_profile(&self, id: &str) -> zbus::fdo::Result<bool> {
-        self.set_active_profile(id).await
+    async fn set_temp_profile(&self, profile_name: &str) -> zbus::fdo::Result<bool> {
+        self.set_active_profile(profile_name).await
     }
 
     #[zbus(name = "SetChargeThresholds")]
@@ -219,7 +222,10 @@ async fn cli_duration_missing_digits_and_non_utf8_arg_handling() {
     }
 
     // Hits `lib.rs:152` when an argument is non-UTF-8 `OsString` (`a.to_str()` is `None`)
+    #[cfg(unix)]
     let non_utf8 = OsString::from_vec(vec![b'-', 0xff]);
+    #[cfg(windows)]
+    let non_utf8 = OsString::from_wide(&[u16::from(b'-'), 0xD800]);
     let code = ucc_cli::run_cli(vec![
         OsString::from("ucc-cli"),
         non_utf8,
