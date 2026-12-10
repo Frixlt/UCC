@@ -141,6 +141,7 @@ pub struct ModeBProcessReport {
     pub abrupt_disconnect_cleanups: usize,
     pub sigkill_cleanups: usize,
     pub final_active_leases: usize,
+    pub final_temp_profile_reconciled: bool,
     pub positive_witness: bool,
     pub liveness_ok: bool,
     pub witnessed_interleavings: Vec<IpcInterleavingEvent>,
@@ -568,9 +569,10 @@ fn handle_ipc_connection(
     };
 
     let active_lease_count = || {
-        harness
-            .lease_manager
-            .active_count(harness.clock.awake_now().as_nanos())
+        harness.lease_manager.active_count_dual(
+            harness.clock.awake_now().as_nanos(),
+            harness.clock.boot_now(),
+        )
     };
 
     record_event(
@@ -659,7 +661,7 @@ fn handle_ipc_connection(
             IpcReadOutcome::Message(IpcWireRequest::Goodbye) => {
                 clean_goodbye = true;
                 let _ = send_json_line(reader.get_mut(), &mut write_buf, &IpcWireResponse::Ack);
-                let _ = harness.lease_manager.revoke_session(&session);
+                let _ = harness.executor.on_session_disconnected(&session);
                 record_event(
                     &events,
                     worker_id,
@@ -688,12 +690,13 @@ fn handle_ipc_connection(
     if !clean_goodbye {
         // Real abrupt socket EOF or SIGKILL kernel fd teardown: revoke SessionBound leases
         // and verify ADR-11 post-revoke resurrection fencing.
-        let revoked = harness.lease_manager.revoke_session(&session);
+        let disconnect_res = harness.executor.on_session_disconnected(&session);
         let active_after = harness.active_leases_dto();
-        let none_remaining = !revoked.is_empty()
-            && revoked
+        let none_remaining = matches!(disconnect_res, Ok(count) if count > 0)
+            && !active_after
+                .leases
                 .iter()
-                .all(|h| !active_after.leases.iter().any(|l| l.lease_id == h.lease_id));
+                .any(|l| l.session.as_ref() == Some(&session));
 
         let post_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
             profile_id: "PostDisconnectResurrection".to_owned(),
@@ -975,9 +978,14 @@ pub fn run_mode_b_multiprocess_ipc(
         total_committed_ops,
         abrupt_disconnect_cleanups: disc_cleanups,
         sigkill_cleanups: kill_cleanups,
-        final_active_leases: harness
-            .lease_manager
-            .active_count(harness.clock.awake_now().as_nanos()),
+        final_active_leases: harness.lease_manager.active_count_dual(
+            harness.clock.awake_now().as_nanos(),
+            harness.clock.boot_now(),
+        ),
+        final_temp_profile_reconciled: {
+            let snap = harness.state_store.snapshot();
+            snap.desired.active_profile_id == snap.desired.base_profile_id
+        },
         positive_witness: total_committed_ops >= normal_workers.saturating_mul(ops),
         liveness_ok,
         witnessed_interleavings,

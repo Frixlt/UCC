@@ -109,6 +109,10 @@ fn stand_mode_b_real_multiprocess_ipc_disconnect_sigkill_and_liveness() {
         report.final_active_leases, 0,
         "all SessionBound leases must be cleaned up by end of multi-process IPC run"
     );
+    assert!(
+        report.final_temp_profile_reconciled,
+        "TempProfile desired state must reconcile back to base_profile_id after disconnect/SIGKILL"
+    );
     let distinct_event_pids: BTreeSet<u32> = report
         .witnessed_interleavings
         .iter()
