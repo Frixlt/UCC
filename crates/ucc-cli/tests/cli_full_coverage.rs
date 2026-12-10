@@ -188,6 +188,12 @@ impl ErrorInjectingUccd {
         }
     }
 
+    #[zbus(name = "SetTempProfile")]
+    async fn set_temp_profile(&self, profile_id: String) -> zbus::fdo::Result<bool> {
+        self.state.check("SetTempProfile")?;
+        self.set_active_profile(profile_id).await
+    }
+
     #[zbus(name = "GetFanDataCPU")]
     async fn get_fan_data_cpu(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
         self.state.check("GetFanDataCPU")?;
@@ -747,8 +753,8 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     );
     std::env::set_var("UCCD_DBUS_SERVICE", &svc);
 
-    // 10. run_wrapped_command: GetDeviceName Ok, GetActiveProfileJSON Denied (lines 892-897)
-    state.set_denied(&["GetActiveProfileJSON"]);
+    // 10. run_wrapped_command: SetTempProfile Denied
+    state.set_denied(&["SetTempProfile"]);
     assert_eq!(
         run_wrapped_command(
             &RunArgs {
@@ -885,8 +891,8 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             .success()
     );
 
-    // 3. `profile set --for 50ms` when GetActiveProfileJSON is denied (lines 292-297)
-    state.set_denied(&["GetActiveProfileJSON"]);
+    // 3. `profile set --for 50ms` when SetTempProfile is denied
+    state.set_denied(&["SetTempProfile"]);
     assert!(!run_cli_on_bus(
         &daemon.address,
         &svc,

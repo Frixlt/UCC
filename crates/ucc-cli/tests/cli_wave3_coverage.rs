@@ -253,6 +253,11 @@ impl Wave3MockUccd {
         Ok(true)
     }
 
+    #[zbus(name = "SetTempProfile")]
+    async fn set_temp_profile(&self, profile_id: String) -> zbus::fdo::Result<bool> {
+        self.set_active_profile(profile_id).await
+    }
+
     // --- Charging ---
     #[zbus(name = "GetChargingProfilesAvailable")]
     async fn get_charging_profiles_available(&self) -> zbus::fdo::Result<String> {
@@ -832,7 +837,10 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
     // 3. restore Err(AccessDenied) -> warning on stderr
     let cases: Vec<(Result<bool, MockErr>, Option<&str>)> = vec![
         (Ok(true), None),
-        (Ok(false), Some("daemon rejected restoring")),
+        (
+            Ok(false),
+            Some("Daemon rejected reverting temporary profile"),
+        ),
         (
             Err(MockErr::AccessDenied("denied restore")),
             Some("Warning:"),
@@ -883,11 +891,8 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         let calls = state.set_profile_calls.lock().unwrap().clone();
         assert_eq!(
             calls,
-            vec![
-                "__ucc_default_performance__".to_string(),
-                "__ucc_default_office__".to_string()
-            ],
-            "expected switch + restore calls"
+            vec!["__ucc_default_performance__".to_string(), String::new()],
+            "expected SetTempProfile acquire + release calls"
         );
         if let Some(substr) = expected_stderr {
             let stderr = String::from_utf8_lossy(&output.stderr);

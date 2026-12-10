@@ -82,6 +82,15 @@ fn json_to_owned_value(v: &Value) -> Option<OwnedValue> {
             }
         }
         Value::String(s) => OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok(),
+        Value::Object(map) => {
+            let mut dict = HashMap::with_capacity(map.len());
+            for (k, val) in map {
+                if let Some(ov) = json_to_owned_value(val) {
+                    dict.insert(k.clone(), ov);
+                }
+            }
+            OwnedValue::try_from(zbus::zvariant::Value::from(dict)).ok()
+        }
         _ => None,
     }
 }
@@ -414,5 +423,24 @@ impl Win32IpcProxy {
     pub async fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool> {
         self.call_bool("TriggerLightbarAnimation", json!({ "force": force }))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::extract_variant_i32;
+
+    #[test]
+    fn json_to_fan_data_preserves_nested_objects() {
+        let raw = serde_json::json!({
+            "temp": { "timestamp": 1234567_i64, "data": 62 },
+            "speed": { "timestamp": 1234567_i64, "data": 45 },
+            "realRpm": { "timestamp": 1234567_i64, "data": 3200 }
+        });
+        let map = json_to_fan_data(raw).expect("fan data map");
+        assert_eq!(extract_variant_i32(map.get("temp").unwrap()), Some(62));
+        assert_eq!(extract_variant_i32(map.get("speed").unwrap()), Some(45));
+        assert_eq!(extract_variant_i32(map.get("realRpm").unwrap()), Some(3200));
     }
 }

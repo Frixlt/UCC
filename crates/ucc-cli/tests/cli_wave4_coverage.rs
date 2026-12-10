@@ -164,6 +164,11 @@ impl Wave4Mock {
         Ok(true)
     }
 
+    #[zbus(name = "SetTempProfile")]
+    async fn set_temp_profile(&self, id: &str) -> zbus::fdo::Result<bool> {
+        self.set_active_profile(id).await
+    }
+
     #[zbus(name = "SetChargeThresholds")]
     fn set_charge_thresholds(&self, _start: i32, _end: i32) -> zbus::fdo::Result<bool> {
         Ok(true)
@@ -502,10 +507,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec![
-            "__ucc_default_performance__".to_string(),
-            "__ucc_default_office__".to_string()
-        ]
+        vec!["__ucc_default_performance__".to_string(), String::new()]
     );
 
     // 2. Pre-spawn SIGHUP during `run --profile`: exits 129 and restores previous profile (`lifecycle.rs:945`)
@@ -540,10 +542,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec![
-            "__ucc_default_performance__".to_string(),
-            "__ucc_default_office__".to_string()
-        ]
+        vec!["__ucc_default_performance__".to_string(), String::new()]
     );
 
     // 3. Post-spawn SIGINT forwarded to wrapped child (`lifecycle.rs:1061`) -> exit 130
