@@ -1227,6 +1227,10 @@ impl ActionHardwarePort for GatedActionPort {
         Ok(())
     }
 
+    fn persist_deferred_base_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+        Ok(())
+    }
+
     fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
         if let Some(cb) = self.on_apply_temp.lock().unwrap().as_ref() {
             cb();
@@ -1802,7 +1806,10 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
             ttl_ms: Some(5_000),
         }),
     ));
-    assert!(matches!(race_acq.outcome, ActionOutcome::Applied { .. }));
+    assert!(matches!(
+        race_acq.outcome,
+        ActionOutcome::PartiallyApplied { .. }
+    ));
     assert_eq!(
         store.load().transition_status,
         TransitionStatus::PartialDegraded
@@ -1903,6 +1910,24 @@ fn executor_leases_and_dispatch_gates_redaction_read_only_and_reconcile_errors()
             true,
         )
         .expect("acquire fan lease directly");
+    unbound_lm
+        .acquire_with_deadline(
+            LeaseRequest {
+                resource: LeaseResource::TempFanCurves,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::Auto,
+                principal: CallerPrincipal::internal("policy"),
+                session: None,
+                ttl_ms: Some(30_000),
+                payload: json!({ "fan_profile": "balanced" }),
+                is_active_console: true,
+                revoke_on_power_state_change: false,
+            },
+            now_ns,
+            now_boot,
+            true,
+        )
+        .expect("acquire fallback fan lease directly");
     let unbound_exec = ActionExecutor::new(
         unbound_store,
         unbound_lm,

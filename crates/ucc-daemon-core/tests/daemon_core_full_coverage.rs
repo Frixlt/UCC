@@ -1808,9 +1808,9 @@ fn lease_validation_quotas_revocation_and_snapshots() {
         ));
     }
 
-    // 3. acquire_with_deadline with all-zero boot_id falls back to OpDeadline::Awake
-    let (h_fallback, _) = lm
-        .acquire_with_deadline(
+    // 3. acquire_with_deadline rejects all-zero boot_id when suspend_counts == true (InvalidBootClock)
+    assert!(matches!(
+        lm.acquire_with_deadline(
             LeaseRequest {
                 resource: LeaseResource::Custom("fb".into()),
                 scope: LeaseScope::ExplicitOrProfileBound,
@@ -1825,14 +1825,27 @@ fn lease_validation_quotas_revocation_and_snapshots() {
             1_000,
             BootTimestamp::new([0u8; 16], 500),
             true,
-        )
-        .expect("fallback awake");
-    assert!(matches!(
-        lm.lease_deadline(h_fallback.lease_id),
-        Some(OpDeadline::Awake(_))
+        ),
+        Err(LeaseError::InvalidBootClock)
     ));
 
-    // 4. Per-principal quota exceeded (u1 already has 1, acquire 2nd then 3rd fails)
+    // 4. Per-principal quota exceeded (acquire 1st and 2nd -> 3rd fails at max=2)
+    let _h_u1_1 = lm
+        .acquire(
+            LeaseRequest {
+                resource: LeaseResource::Custom("k1".into()),
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: u1.principal.clone(),
+                session: None,
+                ttl_ms: Some(1_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({}),
+            },
+            1_000,
+        )
+        .expect("1st lease");
     let h_u1_2 = lm
         .acquire(
             LeaseRequest {
@@ -2484,22 +2497,22 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
     // 4. TempFanCurves reconcile error with degrade_on_error == true (237-238, 242)
     {
         ss.commit_transition(|st| *st.transition_status = TransitionStatus::Converged);
-        let _ = lm
-            .acquire(
-                LeaseRequest {
-                    resource: LeaseResource::TempFanCurves,
-                    scope: LeaseScope::ExplicitOrProfileBound,
-                    priority: LeasePriority::User,
-                    principal: auth.principal.clone(),
-                    session: None,
-                    ttl_ms: Some(100),
-                    revoke_on_power_state_change: false,
-                    is_active_console: false,
-                    payload: json!({"fan_profiles_json": "[]"}),
-                },
-                clock.awake_now().as_nanos(),
-            )
-            .expect("fan lease");
+        let fan_env = make_action_env(
+            2,
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(100),
+                payload: json!({ "fan_profiles_json": "[]" }),
+            },
+            auth.clone(),
+            None,
+            None,
+        );
+        assert!(matches!(
+            exec.execute(fan_env).outcome,
+            ActionOutcome::Applied { .. }
+        ));
         clock.advance_awake(Duration::from_millis(200));
         *port.on_domain.lock().unwrap() = Some(Box::new(|_| {
             Err(ActionError::retryable(
@@ -2565,11 +2578,12 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 clock.awake_now().as_nanos(),
             )
             .unwrap();
-        clock.advance_awake(Duration::from_millis(200));
         assert_eq!(
             unbound_exec.reconcile_expired_leases().unwrap_err().code,
             ActionErrorCode::CapabilityUnavailable
         );
+        clock.advance_awake(Duration::from_millis(200));
+        let _ = lm.revoke_profile_bound(&LeaseResource::TempFanCurves);
     }
 
     // 6. dispatch_set_active_profile paths:
@@ -2659,7 +2673,7 @@ fn executor_dispatch_reconcile_gates_multipass_and_set_active_profile_paths() {
                 None,
             ))
             .outcome;
-        assert!(matches!(out, ActionOutcome::Applied { .. }));
+        assert!(matches!(out, ActionOutcome::PartiallyApplied { .. }));
         *port.on_apply_temp.lock().unwrap() = None;
         *port.on_clear_temp.lock().unwrap() = None;
         let _ = lm.revoke_session(&sess);

@@ -147,7 +147,8 @@ fn ioctl_is_device_available_checks_isolated_tempdir_only() {
     let absent = tmp.path().join("missing_dev");
     fs::write(&present, b"").expect("create fake dev");
 
-    assert!(TuxedoIoDevice::is_device_available(&present));
+    // Regular files in tempdir are not character devices, so both return false without host /dev I/O.
+    assert!(!TuxedoIoDevice::is_device_available(&present));
     assert!(!TuxedoIoDevice::is_device_available(&absent));
 }
 

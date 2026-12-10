@@ -15,8 +15,12 @@ fn thermal_safety_policy_new_clamps_bounds_and_enforces_monotonicity() {
     assert_eq!(low.critical_temp_c, 40);
     assert_eq!(low.emergency_temp_c, 45);
     assert_eq!(low.critical_min_speed_percent, 60);
-    assert_eq!(low.emergency_min_speed_percent, 60);
+    assert_eq!(low.emergency_min_speed_percent, 80);
     assert_eq!(low.hysteresis_deg, 0);
+
+    let mono = ThermalSafetyPolicy::new(10, 30, 90, 40, -5);
+    assert_eq!(mono.critical_min_speed_percent, 90);
+    assert_eq!(mono.emergency_min_speed_percent, 90);
 
     // Upper-bound clamping
     let high = ThermalSafetyPolicy::new(120, 140, 150, 200, 25);
