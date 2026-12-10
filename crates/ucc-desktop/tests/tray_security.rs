@@ -6,6 +6,8 @@ use ksni::Tray;
 use tokio::sync::mpsc;
 use ucc_desktop::{find_gui_binary, ProcessTerminator, SessionPaths, SessionReader, UccTray};
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TempDirGuard(std::path::PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -27,6 +29,7 @@ fn t_desk_01_tray_preview_and_production_ids_are_isolated() {
 
 #[test]
 fn t_desk_02_session_reader_d3cold_safe_snapshot() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("ucc-tray-sec-session-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let supplies_dir = root.join("power_supply");
@@ -106,6 +109,7 @@ async fn t_desk_03_pidfd_terminator_and_launcher_handle_edge_cases() {
     assert_eq!(report.terminated, 0);
     assert!(report.errors.is_empty());
 
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base_dir = std::env::temp_dir().join(format!("ucc-tray-sec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
     let rel_bin_dir = base_dir.join("relative-fake-bin");

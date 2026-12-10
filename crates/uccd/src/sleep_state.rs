@@ -38,21 +38,10 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Returns the platform-appropriate default sleep snapshot path.
 ///
-/// Uses [`DEFAULT_SLEEP_STATE_PATH`] (`/run/ucc/sleep-state.json`) on Unix and
-/// `%ProgramData%\ucc\sleep-state.json` on Windows.
+/// Delegates to [`ucc_config::default_runtime_dir`], yielding `/run/ucc/sleep-state.json` on Unix
+/// and `%ProgramData%\ucc-rusted\run\sleep-state.json` on Windows.
 pub fn default_sleep_state_path() -> PathBuf {
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("ProgramData")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("ucc").join("sleep-state.json")
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(DEFAULT_SLEEP_STATE_PATH)
-    }
+    ucc_config::default_runtime_dir().join("sleep-state.json")
 }
 
 #[cfg(not(unix))]

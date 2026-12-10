@@ -476,14 +476,21 @@ impl LiveUccdBackend {
             }
         } else {
             let _ = self.facade.revoke_profile_bound_temp_fan_curves_leases();
+            let allow_clear_degraded = !matches!(
+                temp_profile_op,
+                TempProfileOp::Set {
+                    from_lease: true,
+                    ..
+                }
+            );
             self.facade.state_store().commit_transition(|st| {
                 st.applied.mode_reapply_pending = reapply_pending;
                 if reapply_pending {
                     if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
                         *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
                     }
-                } else if *st.transition_status
-                    == ucc_daemon_core::TransitionStatus::PartialDegraded
+                } else if allow_clear_degraded
+                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
                     && self.facade.can_converge_status_preconditions(
                         st.observed.lifecycle,
                         st.observed.thermal_safety,

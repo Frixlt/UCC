@@ -2681,8 +2681,8 @@ fn dbus_second_pass_suspending_lightbar_errors_fnlock_rollback_and_aliases() {
             .to_string()
         ));
         lighting.set_fail_on_lightbar_write(true);
-        let _ = backend.trigger_lightbar_animation(false);
-        let _ = backend.trigger_lightbar_notification(false);
+        assert!(!backend.trigger_lightbar_animation(false));
+        assert!(!backend.trigger_lightbar_notification(false));
         lighting.set_fail_on_lightbar_write(false);
     }
 

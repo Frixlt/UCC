@@ -1952,7 +1952,15 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
         *rig.platform.on_read_tdp.lock().unwrap() = Some(Box::new(move || {
             poison_ec(&b);
         }));
-        let _ = rig.backend.delete_custom_profile(&p2.id);
+        assert!(!rig.backend.delete_custom_profile(&p2.id));
+        assert_eq!(
+            rig.backend
+                .facade()
+                .arbiter()
+                .domain_health(ucc_daemon_core::HardwareDomain::Ec),
+            ucc_daemon_core::HardwareHealth::Poisoned
+        );
+        assert!(rig.backend.get_custom_profiles_json().contains(&p2.id));
     }
 
     // G. Delete non-active custom profile while temp_profile_name points to it (line 3507)

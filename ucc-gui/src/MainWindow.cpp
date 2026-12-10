@@ -3058,10 +3058,20 @@ void MainWindow::loadProfileDetails( const QString &profileId )
             m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
             if ( !m_profileChanged && !m_saveOp.busy )
             {
-              if ( reqMinKHz >= 0 )
-                m_minFrequencySlider->setValue( reqMinKHz );
-              if ( reqMaxKHz >= 0 )
-                m_maxFrequencySlider->setValue( reqMaxKHz );
+              const int targetMin = reqMinKHz > 0
+                ? std::clamp( reqMinKHz, m_cpuMinFreqKHz, m_cpuMaxFreqKHz )
+                : m_cpuMinFreqKHz;
+              int targetMax = reqMaxKHz > 0
+                ? std::clamp( reqMaxKHz, m_cpuMinFreqKHz, m_cpuMaxFreqKHz )
+                : m_cpuMaxFreqKHz;
+              if ( targetMax < targetMin )
+                targetMax = targetMin;
+              m_minFrequencySlider->setValue( targetMin );
+              m_maxFrequencySlider->setValue( targetMax );
+            }
+            else if ( m_maxFrequencySlider->value() < m_minFrequencySlider->value() )
+            {
+              m_maxFrequencySlider->setValue( m_minFrequencySlider->value() );
             }
             if ( m_minFrequencyValue )
               m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
@@ -3071,17 +3081,27 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         } );
     }
 
-    // Load frequency values in MHz (convert from kHz stored in profile)
-    if ( cpuObj.contains( "scalingMinFrequency" ) )
+    // Load frequency values in kHz (treat <= 0 sentinels as hardware min/max bounds)
+    if ( m_minFrequencySlider && m_maxFrequencySlider )
     {
-      int requestedKHz = cpuObj["scalingMinFrequency"].toInt( 1000000 );
-      m_minFrequencySlider->setValue( requestedKHz );
-    }
-
-    if ( cpuObj.contains( "scalingMaxFrequency" ) )
-    {
-      int requestedKHz = cpuObj["scalingMaxFrequency"].toInt( 5000000 );
-      m_maxFrequencySlider->setValue( requestedKHz );
+      const int minBound = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+      const int maxBound = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
+      int targetMin = minBound;
+      int targetMax = maxBound;
+      if ( cpuObj.contains( "scalingMinFrequency" ) )
+      {
+        const int requestedKHz = cpuObj["scalingMinFrequency"].toInt( -1 );
+        targetMin = requestedKHz > 0 ? std::clamp( requestedKHz, minBound, maxBound ) : minBound;
+      }
+      if ( cpuObj.contains( "scalingMaxFrequency" ) )
+      {
+        const int requestedKHz = cpuObj["scalingMaxFrequency"].toInt( -1 );
+        targetMax = requestedKHz > 0 ? std::clamp( requestedKHz, minBound, maxBound ) : maxBound;
+      }
+      if ( targetMax < targetMin )
+        targetMax = targetMin;
+      m_minFrequencySlider->setValue( targetMin );
+      m_maxFrequencySlider->setValue( targetMax );
     }
 
     if ( m_hwpDynamicBoostCheckBox )
@@ -3130,59 +3150,36 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
   // Load ODM Power Limits (TDP) settings (nested in odmPowerLimits object)
   // First, set slider ranges from hardware limits
-  std::vector< int > hardwareLimits = m_profileManager->getHardwarePowerLimits();
-  if ( hardwareLimits.size() > 0 )
+  const std::vector< int > hardwareLimits = m_profileManager
+    ? m_profileManager->getHardwarePowerLimits()
+    : std::vector< int >{};
+  QSlider *const tdpSliders[3] = {
+    m_odmPowerLimit1Slider,
+    m_odmPowerLimit2Slider,
+    m_odmPowerLimit3Slider
+  };
+  for ( std::size_t i = 0; i < 3; ++i )
   {
-    m_odmPowerLimit1Slider->setMaximum( hardwareLimits[0] );
+    if ( !tdpSliders[i] )
+      continue;
+    if ( i < hardwareLimits.size() && hardwareLimits[i] > 0 )
+      tdpSliders[i]->setMaximum( std::clamp( hardwareLimits[i], 1, 500 ) );
+    tdpSliders[i]->setValue( 0 );
   }
-
-  if ( hardwareLimits.size() > 1 )
-  {
-    m_odmPowerLimit2Slider->setMaximum( hardwareLimits[1] );
-  }
-
-  if ( hardwareLimits.size() > 2 )
-  {
-    m_odmPowerLimit3Slider->setMaximum( hardwareLimits[2] );
-  }
-
-  // Then, reset and set slider values from profile
-  if ( m_odmPowerLimit1Slider )
-    m_odmPowerLimit1Slider->setValue( 0 );
-  if ( m_odmPowerLimit2Slider )
-    m_odmPowerLimit2Slider->setValue( 0 );
-  if ( m_odmPowerLimit3Slider )
-    m_odmPowerLimit3Slider->setValue( 0 );
 
   if ( obj.contains( "odmPowerLimits" ) && obj["odmPowerLimits"].isObject() )
   {
-    QJsonObject odmLimitsObj = obj["odmPowerLimits"].toObject();
-
-
+    const QJsonObject odmLimitsObj = obj["odmPowerLimits"].toObject();
     if ( odmLimitsObj.contains( "tdpValues" ) && odmLimitsObj["tdpValues"].isArray() )
     {
-      QJsonArray tdpArray = odmLimitsObj["tdpValues"].toArray();
-
-      // Load actual values from profile - these are the current settings
-
-      if ( tdpArray.size() > 0 )
+      const QJsonArray tdpArray = odmLimitsObj["tdpValues"].toArray();
+      const int count = std::min< int >( tdpArray.size(), 3 );
+      for ( int i = 0; i < count; ++i )
       {
-        int val0 = tdpArray[0].toInt();
-        m_odmPowerLimit1Slider->setValue( val0 );
-      }
-
-
-      if ( tdpArray.size() > 1 )
-      {
-        int val1 = tdpArray[1].toInt();
-        m_odmPowerLimit2Slider->setValue( val1 );
-      }
-
-
-      if ( tdpArray.size() > 2 )
-      {
-        int val2 = tdpArray[2].toInt();
-        m_odmPowerLimit3Slider->setValue( val2 );
+        if ( !tdpSliders[i] )
+          continue;
+        const int val = tdpArray[i].toInt( 0 );
+        tdpSliders[i]->setValue( val > 0 ? val : 0 );
       }
     }
   }
@@ -3746,10 +3743,20 @@ void MainWindow::fetchStartupCapabilities()
               ? cpuObj.value( QStringLiteral( "scalingMinFrequency" ) ).toInt( -1 ) : -1;
             const int reqMaxKHz = cpuObj.contains( QStringLiteral( "scalingMaxFrequency" ) )
               ? cpuObj.value( QStringLiteral( "scalingMaxFrequency" ) ).toInt( -1 ) : -1;
-            if ( reqMinKHz >= 0 )
-              m_minFrequencySlider->setValue( reqMinKHz );
-            if ( reqMaxKHz >= 0 )
-              m_maxFrequencySlider->setValue( reqMaxKHz );
+            const int targetMin = reqMinKHz > 0
+              ? std::clamp( reqMinKHz, m_cpuMinFreqKHz, m_cpuMaxFreqKHz )
+              : m_cpuMinFreqKHz;
+            int targetMax = reqMaxKHz > 0
+              ? std::clamp( reqMaxKHz, m_cpuMinFreqKHz, m_cpuMaxFreqKHz )
+              : m_cpuMaxFreqKHz;
+            if ( targetMax < targetMin )
+              targetMax = targetMin;
+            m_minFrequencySlider->setValue( targetMin );
+            m_maxFrequencySlider->setValue( targetMax );
+          }
+          else if ( m_maxFrequencySlider->value() < m_minFrequencySlider->value() )
+          {
+            m_maxFrequencySlider->setValue( m_minFrequencySlider->value() );
           }
           if ( m_minFrequencyValue )
             m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
@@ -3950,7 +3957,7 @@ QString MainWindow::buildProfileJSON() const
     : QJsonObject();
   const QJsonObject existingCpu = existingObj.value( "cpu" ).toObject();
 
-  QJsonObject profileObj;
+  QJsonObject profileObj = existingObj;
   profileObj["id"]          = profileId;
   profileObj["name"]        = profileName;
   profileObj["description"] = m_descriptionEdit->toPlainText();
@@ -3975,8 +3982,8 @@ QString MainWindow::buildProfileJSON() const
   profileObj["display"] = displayObj;
 
   // Fan - embed cached fan profile tables without blocking the UI thread on synchronous D-Bus reads (#71)
-  QJsonObject fanObj;
   const QJsonObject existingFanObj = existingObj.value( "fan" ).toObject();
+  QJsonObject fanObj = existingFanObj;
   QString fanProfileId  = m_profileFanProfileCombo->currentData().toString();
   QString fanProfileJSON = m_profileManager
     ? m_profileManager->cachedFanProfile( fanProfileId ).value_or( QString() )
@@ -3988,21 +3995,21 @@ QString MainWindow::buildProfileJSON() const
     if ( fanDoc.isObject() )
     {
       QJsonObject fp = fanDoc.object();
-      if ( fp.contains( "tableCPU" ) )            fanObj["tableCPU"]            = fp["tableCPU"];
-      if ( fp.contains( "tableGPU" ) )            fanObj["tableGPU"]            = fp["tableGPU"];
-      if ( fp.contains( "tablePump" ) )           fanObj["tablePump"]           = fp["tablePump"];
-      if ( fp.contains( "tableWaterCoolerFan" ) ) fanObj["tableWaterCoolerFan"] = fp["tableWaterCoolerFan"];
+      for ( const char *key : { "tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan" } )
+      {
+        const QString k = QString::fromLatin1( key );
+        if ( fp.contains( k ) )
+          fanObj[k] = fp.value( k );
+        else
+          fanObj.remove( k );
+      }
       copiedTablesFromProfile = true;
     }
   }
-  if ( !copiedTablesFromProfile && existingFanObj.value( "fanProfile" ).toString() == fanProfileId )
+  if ( !copiedTablesFromProfile && existingFanObj.value( "fanProfile" ).toString() != fanProfileId )
   {
     for ( const char *key : { "tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan" } )
-    {
-      const QString k = QString::fromLatin1( key );
-      if ( existingFanObj.contains( k ) )
-        fanObj[k] = existingFanObj.value( k );
-    }
+      fanObj.remove( QString::fromLatin1( key ) );
   }
   // Carry manual settings from the cached running profile snapshot, or the selected saved profile (#71).
   QJsonObject sourceFan;
@@ -4030,7 +4037,7 @@ QString MainWindow::buildProfileJSON() const
   profileObj["fan"] = fanObj;
 
   // CPU
-  QJsonObject cpuObj;
+  QJsonObject cpuObj = existingCpu;
   if ( !m_cpuCoreCountLoaded && existingCpu.contains( "onlineCores" ) )
     cpuObj["onlineCores"]              = existingCpu.value( "onlineCores" );
   else
@@ -4050,8 +4057,12 @@ QString MainWindow::buildProfileJSON() const
                                             : selectedEpp;
   const int cpuMinFreqKHz = std::min( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
   const int cpuMaxFreqKHz = std::max( m_cpuMinFreqKHz, m_cpuMaxFreqKHz );
-  cpuObj["scalingMinFrequency"]         = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
-  cpuObj["scalingMaxFrequency"]         = std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
+  const int scalingMinFreq = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
+  const int scalingMaxFreq = std::max(
+      scalingMinFreq,
+      std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz ) );
+  cpuObj["scalingMinFrequency"]         = scalingMinFreq;
+  cpuObj["scalingMaxFrequency"]         = scalingMaxFreq;
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
   {
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
@@ -4064,6 +4075,8 @@ QString MainWindow::buildProfileJSON() const
   {
     if ( m_cpuMaxTempCheckBox->isChecked() )
       cpuObj["maxTempC"] = std::clamp( m_cpuMaxTempSlider->value(), m_tccMinC, m_tccMaxC );
+    else
+      cpuObj.remove( QStringLiteral( "maxTempC" ) );
   }
   else if ( existingCpu.contains( "maxTempC" ) && existingCpu.value( "maxTempC" ).isDouble() )
   {
@@ -4072,13 +4085,42 @@ QString MainWindow::buildProfileJSON() const
   profileObj["cpu"] = cpuObj;
 
   // ODM Power Limits (TDP)
-  QJsonObject odmObj;
+  const std::vector< int > hardwareLimits = m_profileManager
+    ? m_profileManager->getHardwarePowerLimits()
+    : std::vector< int >{};
+  const QSlider *const tdpSliders[3] = {
+    m_odmPowerLimit1Slider,
+    m_odmPowerLimit2Slider,
+    m_odmPowerLimit3Slider
+  };
+  const std::size_t supportedTdpCount = std::min< std::size_t >( hardwareLimits.size(), 3 );
   QJsonArray tdpArray;
-  tdpArray.append( m_odmPowerLimit1Slider->value() );
-  tdpArray.append( m_odmPowerLimit2Slider->value() );
-  tdpArray.append( m_odmPowerLimit3Slider->value() );
-  odmObj["tdpValues"] = tdpArray;
-  profileObj["odmPowerLimits"] = odmObj;
+  int prevTdp = 0;
+  for ( std::size_t i = 0; i < supportedTdpCount; ++i )
+  {
+    if ( !tdpSliders[i] )
+      continue;
+    const int rawVal = tdpSliders[i]->value();
+    if ( rawVal <= 0 )
+      continue;
+    const int hwMax = std::clamp( hardwareLimits[i], 1, 500 );
+    int clamped = std::clamp( rawVal, 1, hwMax );
+    if ( prevTdp > 0 && clamped < prevTdp )
+      clamped = prevTdp;
+    clamped = std::clamp( clamped, 1, 500 );
+    tdpArray.append( clamped );
+    prevTdp = clamped;
+  }
+  if ( !tdpArray.isEmpty() )
+  {
+    QJsonObject odmObj = existingObj.value( QStringLiteral( "odmPowerLimits" ) ).toObject();
+    odmObj[QStringLiteral( "tdpValues" )] = tdpArray;
+    profileObj[QStringLiteral( "odmPowerLimits" )] = odmObj;
+  }
+  else
+  {
+    profileObj.remove( QStringLiteral( "odmPowerLimits" ) );
+  }
 
   // GPU Power (cTGP) - embed cTGP offset directly in the profile
   int ctgpDefaultPower = 0;
@@ -4101,7 +4143,7 @@ QString MainWindow::buildProfileJSON() const
   // Keyboard - only store the profile reference, not the full state data
   // Full per-key states live in customKeyboardProfiles managed by uccd.
   QString keyboardProfileId  = m_profileKeyboardProfileCombo->currentData().toString();
-  QJsonObject keyboardObj;
+  QJsonObject keyboardObj = existingObj.value( QStringLiteral( "keyboard" ) ).toObject();
   if ( m_keyboardBrightnessSlider )
     keyboardObj["brightness"] = m_keyboardBrightnessSlider->value();
   profileObj["keyboard"]               = keyboardObj;
@@ -4109,7 +4151,7 @@ QString MainWindow::buildProfileJSON() const
 
   if ( m_profileLidOffKbd || m_profileLidOffWcLed )
   {
-    QJsonObject lidObj;
+    QJsonObject lidObj = existingObj.value( QStringLiteral( "lid" ) ).toObject();
     if ( m_profileLidOffKbd )
       lidObj["turnOffKeyboardBacklightOnLidClose"] = m_profileLidOffKbd->isChecked();
     if ( m_profileLidOffWcLed )

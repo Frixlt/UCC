@@ -1744,13 +1744,18 @@ fn suspend_resume_lid_closed_stale_epochs_and_p0_triad_fault_isolation() {
         let rig = build_rig(true);
         // Save a lightbar config so a second session exercises `activate_hardware` lightbar branch (backend.rs:2467-2472).
         let lb_cfg = json!({
-            "enabled": true,
-            "brightness": 180,
-            "red": 10,
-            "green": 20,
-            "blue": 255
+            "managed": true,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": {
+                    "enabled": true,
+                    "brightness_val": 180,
+                    "mode": "Pulse (stays on)",
+                    "color_mode": [10, 20, 255]
+                }
+            }
         });
-        let _ = rig.backend.set_lightbar_settings_json(&lb_cfg.to_string());
+        assert!(rig.backend.set_lightbar_settings_json(&lb_cfg.to_string()));
 
         // Suspend cleanly.
         let s_ep = rig.backend.begin_sleep_epoch();

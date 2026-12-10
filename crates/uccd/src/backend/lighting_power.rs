@@ -1737,6 +1737,12 @@ impl LiveUccdBackend {
                         !self.write_aborted_by_shutdown() && lb.is_animating(),
                     );
                 } else {
+                    if !passive_mode
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        rollback_failed = true;
+                    }
                     lb.restore_config_preserving_error(prev_cfg);
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }

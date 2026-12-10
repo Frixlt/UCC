@@ -765,14 +765,18 @@ fn facade_temp_profile_revocation_reconcile_and_epoch_guards() {
     assert_eq!(revoked, 1);
 
     // Re-acquire and verify pending_power_change_temp_profile_target sees active TempProfile lease.
-    let _ = h.backend.execute_action_json(
+    let r3: ExecuteActionResponseDto = serde_json::from_str(&h.backend.execute_action_json(
         &serde_json::to_string(&temp_req).unwrap(),
         ":1.60",
         Some(1000),
         PrivilegeLevel::Control,
         false,
-    );
-    let _ = facade.pending_power_change_temp_profile_target("balanced");
+    ))
+    .unwrap();
+    assert!(matches!(r3.outcome, ActionOutcome::Applied { .. }));
+    assert!(facade
+        .pending_power_change_temp_profile_target("balanced")
+        .is_some());
 
     // 3) Now with no active TempProfile lease, mode_reapply_pending = true -> marks PartialDegraded.
     let (ok_degraded, _) = facade.sync_committed_base_profile_at_epoch_with_emission(
@@ -809,7 +813,11 @@ fn facade_suspend_degraded_and_lifecycle_error_paths() {
 
     // Transition to Resuming without completing resume preconditions, then try_mark_running.
     facade.mark_resuming();
-    let _ = facade.try_mark_running(false);
+    assert!(facade.try_mark_running(false));
+    assert_eq!(
+        facade.state_store().load().observed.lifecycle,
+        LifecycleState::Running
+    );
 }
 
 // ===========================================================================
