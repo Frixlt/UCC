@@ -1264,6 +1264,49 @@ fn lighting_power_settings_rollback_passive_mode_and_guards() {
 // SECTION 7: orchestrator.rs coverage (private session bus)
 // ===========================================================================
 
+#[cfg(unix)]
+struct PrivateDbusDaemon {
+    child: std::process::Child,
+    address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    fn spawn() -> Self {
+        let mut child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line)
+            .expect("failed reading dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+
+    async fn connect(&self) -> zbus::Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .expect("valid private dbus address")
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     let _guard = dbus_name_lock().lock().await;
@@ -1274,9 +1317,8 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
         None,
         Some(PlatformBackendKind::Uwcc),
     );
-    let conn = zbus::Connection::session()
-        .await
-        .expect("private session bus via dbus-run-session");
+    let daemon = PrivateDbusDaemon::spawn();
+    let conn = daemon.connect().await;
 
     // Pre-queue WMI events before starting workers:
     // - 2x DC_ADAPTER_CHANGED (triggers debounce window on 2nd)
@@ -1372,14 +1414,16 @@ impl MockUPower {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
 
+    let daemon = PrivateDbusDaemon::spawn();
     // Hold DBUS_SERVICE_ALT on a separate connection so DaemonRuntime logs the alias warning.
-    let holder_conn = zbus::Connection::session().await.unwrap();
+    let holder_conn = daemon.connect().await;
     holder_conn
         .request_name(DBUS_SERVICE_ALT)
         .await
@@ -1406,7 +1450,7 @@ async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
         .await
         .expect("acquire mock UPower");
 
-    let daemon_conn = zbus::Connection::session().await.unwrap();
+    let daemon_conn = daemon.connect().await;
     let runtime = DaemonRuntime::start_on_connection(
         daemon_conn,
         DBUS_SERVICE,

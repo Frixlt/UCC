@@ -596,6 +596,255 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     assert!(so2.lock().unwrap().is_empty());
 }
 
+#[test]
+fn r1_01_idle_timeout_extends_on_valid_activity_and_closes_on_idle() {
+    struct DisconnectSpyBackend {
+        disconnected: Mutex<Vec<String>>,
+    }
+
+    impl UccdBackend for DisconnectSpyBackend {
+        fn on_client_disconnected(&self, sender: &str) {
+            self.disconnected.lock().unwrap().push(sender.to_string());
+        }
+    }
+
+    struct ClockedFrame {
+        advance_after_write_ms: u64,
+        frame: String,
+    }
+
+    struct ClockedPipeConn {
+        caller: CallerIdentity,
+        clock: Arc<StepClock>,
+        steps: VecDeque<ClockedFrame>,
+        outgoing: Arc<Mutex<Vec<String>>>,
+        pending_advance_ms: u64,
+    }
+
+    impl NamedPipeConnection for ClockedPipeConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            Ok(self.caller.clone())
+        }
+
+        fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            let Some(step) = self.steps.pop_front() else {
+                return Ok(None);
+            };
+            self.pending_advance_ms = step.advance_after_write_ms;
+            ucc_dbus::named_pipe::parse_single_message_frame(step.frame.as_bytes(), max_bytes)
+                .map(Some)
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.outgoing.lock().unwrap().push(frame.to_string());
+            if self.pending_advance_ms > 0 {
+                self.clock.advance_ms(self.pending_advance_ms);
+                self.pending_advance_ms = 0;
+            }
+            Ok(())
+        }
+    }
+
+    // Scenario A: Active session exceeds 300s wall-clock (total 600s) with 200s gaps -> stays alive.
+    let clock_a = Arc::new(StepClock::new());
+    let out_a = Arc::new(Mutex::new(Vec::new()));
+    let mut conn_a = ClockedPipeConn {
+        caller: CallerIdentity::interactive("IU:sid:S-1-5-21-101:pid:501:conn:1"),
+        clock: Arc::clone(&clock_a),
+        steps: VecDeque::from(vec![
+            ClockedFrame {
+                advance_after_write_ms: 200_000,
+                frame: ping_frame(1),
+            },
+            ClockedFrame {
+                advance_after_write_ms: 200_000,
+                frame: ping_frame(2),
+            },
+            ClockedFrame {
+                advance_after_write_ms: 200_000,
+                frame: ping_frame(3),
+            },
+            ClockedFrame {
+                advance_after_write_ms: 0,
+                frame: ping_frame(4),
+            },
+        ]),
+        outgoing: Arc::clone(&out_a),
+        pending_advance_ms: 0,
+    };
+    let backend_a = Arc::new(DisconnectSpyBackend {
+        disconnected: Mutex::new(Vec::new()),
+    });
+    let server_a = NamedPipeServer::new(
+        ScriptedTransport::<ClockedPipeConn>::new(Vec::new()),
+        backend_a.clone(),
+    )
+    .with_clock(clock_a)
+    .with_worker_limits(4, Duration::from_secs(5), Duration::from_secs(300))
+    .with_connection_quotas(1, 4, Duration::from_secs(5));
+
+    let (served_a, rejected_a) = server_a.serve_connection(&mut conn_a).unwrap();
+    assert_eq!(
+        served_a, 4,
+        "active session > 300s wall clock must stay open"
+    );
+    assert_eq!(rejected_a, 0);
+    assert_eq!(out_a.lock().unwrap().len(), 4);
+
+    // Scenario B: Idle gap >= 300s closes connection before next frame and invokes disconnect cleanup.
+    let clock_b = Arc::new(StepClock::new());
+    let out_b = Arc::new(Mutex::new(Vec::new()));
+    let mut conn_b = ClockedPipeConn {
+        caller: CallerIdentity::interactive("IU:sid:S-1-5-21-102:pid:502:conn:2"),
+        clock: Arc::clone(&clock_b),
+        steps: VecDeque::from(vec![
+            ClockedFrame {
+                advance_after_write_ms: 300_000,
+                frame: ping_frame(10),
+            },
+            ClockedFrame {
+                advance_after_write_ms: 0,
+                frame: ping_frame(11),
+            },
+        ]),
+        outgoing: Arc::clone(&out_b),
+        pending_advance_ms: 0,
+    };
+    let backend_b = Arc::new(DisconnectSpyBackend {
+        disconnected: Mutex::new(Vec::new()),
+    });
+    let server_b = NamedPipeServer::new(
+        ScriptedTransport::<ClockedPipeConn>::new(Vec::new()),
+        backend_b.clone(),
+    )
+    .with_clock(clock_b)
+    .with_worker_limits(4, Duration::from_secs(5), Duration::from_secs(300))
+    .with_connection_quotas(1, 4, Duration::from_secs(5));
+
+    let (served_b, rejected_b) = server_b.serve_connection(&mut conn_b).unwrap();
+    assert_eq!(served_b, 1, "idle connection must close before frame 11");
+    assert_eq!(rejected_b, 0);
+    assert_eq!(out_b.lock().unwrap().len(), 1);
+    assert_eq!(
+        *backend_b.disconnected.lock().unwrap(),
+        vec!["IU:sid:S-1-5-21-102:pid:502:conn:2".to_string()]
+    );
+
+    // Scenario C: Invalid JSON frame does NOT refresh idle/first-frame timeout (5s hard bound).
+    let clock_c = Arc::new(StepClock::new());
+    let out_c = Arc::new(Mutex::new(Vec::new()));
+    let mut conn_c = ClockedPipeConn {
+        caller: CallerIdentity::interactive("IU:sid:S-1-5-21-103:pid:503:conn:3"),
+        clock: Arc::clone(&clock_c),
+        steps: VecDeque::from(vec![
+            ClockedFrame {
+                advance_after_write_ms: 5_000,
+                frame: "{not-valid-json\n".to_string(),
+            },
+            ClockedFrame {
+                advance_after_write_ms: 0,
+                frame: ping_frame(20),
+            },
+        ]),
+        outgoing: Arc::clone(&out_c),
+        pending_advance_ms: 0,
+    };
+    let server_c = NamedPipeServer::new(
+        ScriptedTransport::<ClockedPipeConn>::new(Vec::new()),
+        Arc::new(DefaultUccdBackend::new()),
+    )
+    .with_clock(clock_c)
+    .with_worker_limits(4, Duration::from_secs(5), Duration::from_secs(300))
+    .with_connection_quotas(1, 4, Duration::from_secs(5));
+
+    let (served_c, rejected_c) = server_c.serve_connection(&mut conn_c).unwrap();
+    assert_eq!(
+        served_c, 0,
+        "first_frame_timeout must remain enforced after invalid frame"
+    );
+    assert_eq!(rejected_c, 1);
+}
+
+#[test]
+fn r10_a2_001_closes_connection_when_caller_identity_changes_between_frames() {
+    struct DisconnectSpyBackend {
+        disconnected: Mutex<Vec<String>>,
+    }
+
+    impl UccdBackend for DisconnectSpyBackend {
+        fn on_client_disconnected(&self, sender: &str) {
+            self.disconnected.lock().unwrap().push(sender.to_string());
+        }
+    }
+
+    struct ShiftingIdentityConn {
+        identities: Mutex<VecDeque<CallerIdentity>>,
+        frames: VecDeque<String>,
+        outgoing: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NamedPipeConnection for ShiftingIdentityConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            self.identities
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| NamedPipeError::Io("no identity configured".to_string()))
+        }
+
+        fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            let Some(frame) = self.frames.pop_front() else {
+                return Ok(None);
+            };
+            ucc_dbus::named_pipe::parse_single_message_frame(frame.as_bytes(), max_bytes).map(Some)
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.outgoing.lock().unwrap().push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    let initial_id = CallerIdentity::interactive("IU:sid:S-1-5-21-100:pid:4242:conn:7");
+    let escalated_id = CallerIdentity::privileged("BA:sid:S-1-5-21-500:pid:4242:conn:7");
+    let priv_frame = encode_frame(&IpcRequest {
+        id: 2,
+        method: "SetChargeEndThreshold".to_string(),
+        params: json!({ "value": 80 }),
+    })
+    .unwrap();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut conn = ShiftingIdentityConn {
+        identities: Mutex::new(VecDeque::from(vec![initial_id.clone(), escalated_id])),
+        frames: VecDeque::from(vec![ping_frame(1), priv_frame]),
+        outgoing: Arc::clone(&out),
+    };
+    let backend = Arc::new(DisconnectSpyBackend {
+        disconnected: Mutex::new(Vec::new()),
+    });
+    let server = NamedPipeServer::new(
+        ScriptedTransport::<ShiftingIdentityConn>::new(Vec::new()),
+        backend.clone(),
+    );
+
+    let err = server
+        .serve_connection(&mut conn)
+        .expect_err("identity change between frames must close connection with error");
+    assert!(
+        matches!(err, NamedPipeError::Io(ref msg) if msg.contains("caller identity changed between frames")),
+        "unexpected error: {err:?}"
+    );
+    // Only frame 1 received a response; frame 2 was never dispatched.
+    assert_eq!(out.lock().unwrap().len(), 1);
+    let r1: IpcResponse = decode_frame(&out.lock().unwrap()[0]).unwrap();
+    assert!(r1.ok);
+    assert_eq!(r1.id, 1);
+    assert_eq!(
+        *backend.disconnected.lock().unwrap(),
+        vec![initial_id.principal]
+    );
+}
+
 // ===========================================================================
 // 2. ipc.rs coverage
 // ===========================================================================

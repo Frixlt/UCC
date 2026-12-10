@@ -3760,23 +3760,15 @@ impl LiveUccdBackend {
         let guard = {
             let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
             if !io_state.1 {
-                if let Some(parent) = self.tx_journal.path().parent() {
-                    if !parent.exists() {
-                        let create_res = {
-                            let mut builder = std::fs::DirBuilder::new();
-                            builder.recursive(true);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::DirBuilderExt;
-                                builder.mode(0o700);
-                            }
-                            builder.create(parent)
-                        };
-                        if let Err(err) = create_res {
-                            warn!(path = %parent.display(), error = %err, "Cannot create TxJournal directory");
-                            return None;
-                        }
-                    }
+                if let Err(err) = self.ensure_tx_journal_parent_dir() {
+                    let parent_display = self
+                        .tx_journal
+                        .path()
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    warn!(path = %parent_display, error = %err, "Cannot create TxJournal directory");
+                    return None;
                 }
                 io_state.1 = true;
             }

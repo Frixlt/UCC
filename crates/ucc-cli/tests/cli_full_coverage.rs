@@ -8,16 +8,24 @@
 mod common;
 
 #[cfg(unix)]
-use common::cli_command_on_bus;
+use common::{cli_command_on_bus, ChildGuard};
 use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use ucc_cli::cli::{ExportArgs, ExportPlatformArg, ImportArgs, ResetArgs, RunArgs};
-use ucc_cli::client::{finish_write_rpc_quiet, is_transport_error, CliClient};
-use ucc_cli::commands::lifecycle::{run_export, run_import, run_reset, run_wrapped_command};
+use ucc_cli::cli::{ExportArgs, ExportPlatformArg, ImportArgs};
+#[cfg(unix)]
+use ucc_cli::cli::{ResetArgs, RunArgs};
+#[cfg(unix)]
+use ucc_cli::client::CliClient;
+use ucc_cli::client::{finish_write_rpc_quiet, is_transport_error};
+use ucc_cli::commands::lifecycle::{run_export, run_import};
+#[cfg(unix)]
+use ucc_cli::commands::lifecycle::{
+    run_reset, run_wrapped_command, run_wrapped_command_with_bus_and_service,
+};
 use ucc_cli::commands::profile::print_profile_summary;
 use ucc_dbus::DBUS_PATH;
 use zbus::zvariant::OwnedValue;
@@ -639,10 +647,9 @@ fn client_helpers_and_profile_summary_coverage() {
     print_profile_summary(&prof, true).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
-    // Run all in-process CliClient::connect_with_json tests sequentially in one test so
-    // DBUS_SESSION_BUS_ADDRESS / UCCD_DBUS_SERVICE env vars never race with other tests.
     let daemon = PrivateDbusDaemon::spawn();
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_inproc");
@@ -657,13 +664,8 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
         .await
         .expect("register mock dbus interface");
 
-    let prev_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    let prev_svc = std::env::var("UCCD_DBUS_SERVICE").ok();
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &daemon.address);
-    std::env::set_var("UCCD_DBUS_SERVICE", &svc);
-
-    // 1. Connect client
-    let client = CliClient::connect_with_json(true)
+    // 1. Connect client directly to the isolated bus without mutating process env vars.
+    let client = CliClient::connect_with_bus_and_service(&daemon.address, &svc, true)
         .await
         .expect("connect client");
 
@@ -739,28 +741,30 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     );
 
     // 9. run_wrapped_command connect error (lifecycle.rs line 881)
-    std::env::set_var("UCCD_DBUS_SERVICE", "org.test.uccd.nonexistent_service");
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["true".into()],
             },
+            &daemon.address,
+            "org.test.uccd.nonexistent_service",
             true,
         )
         .await,
         2
     );
-    std::env::set_var("UCCD_DBUS_SERVICE", &svc);
 
     // 10. run_wrapped_command: GetDeviceName Ok, GetActiveProfileJSON Denied (best-effort for temp lease)
     state.set_denied(&["GetActiveProfileJSON"]);
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["true".into()],
             },
+            &daemon.address,
+            &svc,
             true,
         )
         .await,
@@ -771,11 +775,13 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     state.set_denied(&[]);
     state.set_write_outcomes(vec![Ok(false)]);
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["true".into()],
             },
+            &daemon.address,
+            &svc,
             true,
         )
         .await,
@@ -785,11 +791,13 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     // 12. run_wrapped_command: spawn failure + restore rejected (lines 991-995)
     state.set_write_outcomes(vec![Ok(true), Ok(false)]);
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["/nonexistent-ucc-test-binary-xyz".into()],
             },
+            &daemon.address,
+            &svc,
             true,
         )
         .await,
@@ -799,11 +807,13 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     // 13. run_wrapped_command: spawn failure + restore RPC denied (lines 996-1000)
     state.set_write_outcomes(vec![Ok(true), Err("restore denied")]);
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["/nonexistent-ucc-test-binary-xyz".into()],
             },
+            &daemon.address,
+            &svc,
             true,
         )
         .await,
@@ -813,28 +823,18 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     // 14. run_wrapped_command: normal child exit + restore RPC denied (lines 1105-1110)
     state.set_write_outcomes(vec![Ok(true), Err("restore denied")]);
     assert_eq!(
-        run_wrapped_command(
+        run_wrapped_command_with_bus_and_service(
             &RunArgs {
                 profile: Some("__ucc_default_performance__".into()),
                 command: vec!["true".into()],
             },
+            &daemon.address,
+            &svc,
             true,
         )
         .await,
         1
     );
-
-    // Restore env vars
-    if let Some(v) = prev_addr {
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v);
-    } else {
-        std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
-    }
-    if let Some(v) = prev_svc {
-        std::env::set_var("UCCD_DBUS_SERVICE", v);
-    } else {
-        std::env::remove_var("UCCD_DBUS_SERVICE");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -929,63 +929,75 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     {
         for (sig, expected_code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
             state.set_write_outcomes(vec![Ok(true), Ok(true)]);
-            let mut child = cli_command_on_bus(&daemon.address, &svc)
-                .args([
-                    "profile",
-                    "set",
-                    "__ucc_default_performance__",
-                    "--for",
-                    "10s",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn ucc-cli profile set");
-            for _ in 0..40 {
+            let mut child = ChildGuard(
+                cli_command_on_bus(&daemon.address, &svc)
+                    .args([
+                        "profile",
+                        "set",
+                        "__ucc_default_performance__",
+                        "--for",
+                        "10s",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn ucc-cli profile set"),
+            );
+            for _ in 0..160 {
                 if !state.set_profile_calls.lock().unwrap().is_empty() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            let pid = child.id().to_string();
+            assert!(
+                !state.set_profile_calls.lock().unwrap().is_empty(),
+                "timed out waiting for profile set before SIG{sig}"
+            );
+            let pid = child.0.id().to_string();
             let ks = std::process::Command::new("kill")
                 .args(["-s", sig, &pid])
                 .status()
                 .expect("kill signal");
             assert!(ks.success());
-            let status = child.wait().expect("wait profile set");
+            let status = child.0.wait().expect("wait profile set");
             assert_eq!(status.code(), Some(expected_code));
         }
 
         // 6. Signal forwarding on `ucc-cli run --profile ... -- sleep 10` for SIGINT (with restore rejected -> line 1116) and SIGHUP
         for (sig, expected_code, restore_ok) in [("INT", 130, false), ("HUP", 129, true)] {
             state.set_write_outcomes(vec![Ok(true), Ok(restore_ok)]);
-            let mut child = cli_command_on_bus(&daemon.address, &svc)
-                .args([
-                    "run",
-                    "--profile",
-                    "__ucc_default_performance__",
-                    "--",
-                    "sleep",
-                    "10",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn ucc-cli run");
-            for _ in 0..40 {
+            let mut child = ChildGuard(
+                cli_command_on_bus(&daemon.address, &svc)
+                    .args([
+                        "run",
+                        "--profile",
+                        "__ucc_default_performance__",
+                        "--",
+                        "sleep",
+                        "10",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn ucc-cli run"),
+            );
+            for _ in 0..160 {
                 if !state.set_profile_calls.lock().unwrap().is_empty() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            let pid = child.id().to_string();
+            assert!(
+                !state.set_profile_calls.lock().unwrap().is_empty(),
+                "timed out waiting for temporary profile switch before SIG{sig}"
+            );
+            let pid = child.0.id().to_string();
             let ks = std::process::Command::new("kill")
                 .args(["-s", sig, &pid])
                 .status()
                 .expect("kill signal");
             assert!(ks.success());
-            let status = child.wait().expect("wait run");
+            let status = child.0.wait().expect("wait run");
             assert_eq!(status.code(), Some(expected_code));
         }
     }

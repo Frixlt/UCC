@@ -235,25 +235,18 @@ impl LiveUccdBackend {
                         state: ucc_contracts::WriteState::OutcomeUnknown,
                     };
                     let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
-                    if let Some(parent) = self.tx_journal.path().parent() {
-                        if !parent.exists() {
-                            if let Err(dir_err) = std::fs::create_dir_all(parent) {
-                                tracing::warn!(
-                                    path = %parent.display(),
-                                    error = %dir_err,
-                                    "Cannot create TxJournal directory"
-                                );
-                            } else {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    let _ = std::fs::set_permissions(
-                                        parent,
-                                        std::fs::Permissions::from_mode(0o700),
-                                    );
-                                }
-                            }
-                        }
+                    if let Err(dir_err) = self.ensure_tx_journal_parent_dir() {
+                        let parent_display = self
+                            .tx_journal
+                            .path()
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            path = %parent_display,
+                            error = %dir_err,
+                            "Cannot create TxJournal directory"
+                        );
                     }
                     if let Err(jerr) = self
                         .tx_journal

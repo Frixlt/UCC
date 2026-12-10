@@ -43,6 +43,47 @@ impl Drop for PrivateDbusDaemon {
     }
 }
 
+/// RAII guard for a spawned child process that ensures it is killed and reaped on drop.
+#[allow(dead_code)]
+pub struct ChildGuard(pub Child);
+
+#[allow(dead_code)]
+impl ChildGuard {
+    pub fn wait_with_output(mut self) -> std::io::Result<Output> {
+        use std::io::Read;
+        drop(self.0.stdin.take());
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let stdout_handle = self.0.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                out.read_to_end(&mut buf).map(|_| buf)
+            })
+        });
+        if let Some(mut err) = self.0.stderr.take() {
+            err.read_to_end(&mut stderr_buf)?;
+        }
+        if let Some(h) = stdout_handle {
+            stdout_buf = h
+                .join()
+                .map_err(|_| std::io::Error::other("stdout reader thread panicked"))??;
+        }
+        let status = self.0.wait()?;
+        Ok(Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[allow(dead_code)]
 pub fn unique_service_name(tag: &str) -> String {
     let seq = SERVICE_SEQ.fetch_add(1, Ordering::Relaxed);

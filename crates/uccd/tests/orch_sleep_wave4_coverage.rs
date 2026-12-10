@@ -582,8 +582,52 @@ fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -
 // SECTION 1: `orchestrator.rs` startup/cleanup/alias/cancel edge paths
 // ===========================================================================
 
+#[cfg(unix)]
+struct PrivateDbusDaemon {
+    child: std::process::Child,
+    address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    fn spawn() -> Self {
+        let mut child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line)
+            .expect("failed reading dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+
+    async fn connect(&self) -> zbus::Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .expect("valid private dbus address")
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_closed_connection_alias_contention_activate_panic_and_predecessor_cancel() {
+    let daemon = PrivateDbusDaemon::spawn();
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -591,7 +635,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
     // Case A: closed zbus::Connection triggers DBusProxy / NameOwnerChanged error paths cleanly.
     {
         let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
-        let conn = zbus::Connection::session().await.expect("session bus");
+        let conn = daemon.connect().await;
         conn.clone()
             .close()
             .await
@@ -609,7 +653,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
 
     // Case B: holding DBUS_SERVICE_ALT with DoNotQueue causes non-PrimaryOwner alias warning.
     {
-        let alias_holder = zbus::Connection::session().await.expect("session bus");
+        let alias_holder = daemon.connect().await;
         let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
         let reply = alias_holder
             .request_name_with_flags(DBUS_SERVICE_ALT, flags)
@@ -618,7 +662,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
         assert_eq!(reply, zbus::fdo::RequestNameReply::PrimaryOwner);
 
         let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
-        let conn = zbus::Connection::session().await.expect("session bus");
+        let conn = daemon.connect().await;
         let rt = DaemonRuntime::start_on_connection(
             conn,
             DBUS_SERVICE,
@@ -639,7 +683,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
         h.clock
             .panic_on_activate_thread
             .store(true, Ordering::SeqCst);
-        let conn = zbus::Connection::session().await.expect("session bus");
+        let conn = daemon.connect().await;
         let res = DaemonRuntime::start_on_connection(
             conn,
             DBUS_SERVICE,
@@ -658,7 +702,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
                 );
             }
         }
-        let check_conn = zbus::Connection::session().await.expect("session bus");
+        let check_conn = daemon.connect().await;
         assert!(
             !wait_for_bus_name_owned(&check_conn, DBUS_SERVICE_ALT, Duration::from_millis(80))
                 .await,
@@ -670,7 +714,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
     // exercises abort_startup(release_name=true, hw_cleanup_needed=false) releasing DBUS_SERVICE_ALT.
     {
         let h1 = build_harness(tmp.path(), None, LidPolicyConfig::default());
-        let conn1 = zbus::Connection::session().await.expect("session bus");
+        let conn1 = daemon.connect().await;
         let rt1 = DaemonRuntime::start_on_connection(
             conn1,
             DBUS_SERVICE,
@@ -696,11 +740,11 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
             .expect("predecessor set_fans_auto must have started");
 
         let h2 = build_harness(tmp.path(), None, LidPolicyConfig::default());
-        let conn2 = zbus::Connection::session().await.expect("session bus");
+        let conn2 = daemon.connect().await;
         let cancel_notify = Arc::new(Notify::new());
         let cancel_wait = cancel_notify.clone();
 
-        let check_conn = zbus::Connection::session().await.expect("session bus");
+        let check_conn = daemon.connect().await;
         let canceller = tokio::spawn(async move {
             let owned =
                 wait_for_bus_name_owned(&check_conn, DBUS_SERVICE_ALT, Duration::from_secs(2))
@@ -727,7 +771,7 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
         assert!(res.is_none(), "expected Ok(None) on cancellation");
         canceller.await.expect("canceller task panicked");
 
-        let verify_conn = zbus::Connection::session().await.expect("session bus");
+        let verify_conn = daemon.connect().await;
         assert!(
             !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
                 .await,
@@ -750,8 +794,10 @@ async fn orchestrator_closed_connection_alias_contention_activate_panic_and_pred
 // SECTION 2: `orchestrator.rs` UWCC uinput cancel & WMI `more_pending` shutdown
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
+    let daemon = PrivateDbusDaemon::spawn();
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -768,7 +814,7 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
         let cancel_notify = Arc::new(Notify::new());
         *h.platform.on_activate_perf_notify.lock().unwrap() = Some(cancel_notify.clone());
         let cancel_wait = cancel_notify.clone();
-        let conn = zbus::Connection::session().await.expect("session bus");
+        let conn = daemon.connect().await;
         let res = DaemonRuntime::start_on_connection_cancellable(
             conn,
             "com.uniwill.uccd.Wave4UwccCancel",
@@ -810,7 +856,7 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
                 payload: 0,
             });
         }
-        let conn = zbus::Connection::session().await.expect("session bus");
+        let conn = daemon.connect().await;
         let rt = DaemonRuntime::start_on_connection(
             conn,
             "com.uniwill.uccd.Wave4WmiMorePending",
@@ -834,13 +880,15 @@ async fn orchestrator_uwcc_uinput_cancel_and_wmi_more_pending_shutdown() {
 // SECTION 3: `orchestrator.rs` worker panic isolation, power coalescing & stop
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_stop() {
+    let daemon = PrivateDbusDaemon::spawn();
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
-    let conn = zbus::Connection::session().await.expect("session bus");
+    let conn = daemon.connect().await;
 
     let rt = DaemonRuntime::start_on_connection(
         conn,
@@ -977,8 +1025,10 @@ async fn wait_for_counter_gt_zero(counter: &AtomicUsize, label: &str) {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation() {
+    let daemon = PrivateDbusDaemon::spawn();
     init_tracing();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -987,7 +1037,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
     // while keeping P0 fence active.
     {
         let case_a_inhibit_calls = Arc::new(AtomicUsize::new(0));
-        let login_conn = zbus::Connection::session().await.expect("session bus");
+        let login_conn = daemon.connect().await;
         login_conn
             .object_server()
             .at(
@@ -1005,7 +1055,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
             .expect("acquire mock login1");
 
         let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
-        let daemon_conn = zbus::Connection::session().await.expect("session bus");
+        let daemon_conn = daemon.connect().await;
         let rt = DaemonRuntime::start_on_connection(
             daemon_conn,
             "com.uniwill.uccd.Wave4SleepTimeout",
@@ -1055,7 +1105,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
 
     // Case B: shutdown while initial `seed_lid_state_blocking` is executing hits stop cancellation.
     {
-        let login_conn = zbus::Connection::session().await.expect("session bus");
+        let login_conn = daemon.connect().await;
         login_conn
             .object_server()
             .at(
@@ -1084,7 +1134,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         *h.lighting.on_lid_seed_notify.lock().unwrap() = Some(lid_seed_started.clone());
         h.lighting.lid_seed_delay_ms.store(300, Ordering::SeqCst);
 
-        let daemon_conn = zbus::Connection::session().await.expect("session bus");
+        let daemon_conn = daemon.connect().await;
         let rt = DaemonRuntime::start_on_connection(
             daemon_conn,
             "com.uniwill.uccd.Wave4LidSeedStartCancel",
@@ -1105,7 +1155,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
     // Case C: shutdown while `seed_lid_state_blocking` runs after login1 owner restart.
     {
         let case_c_inhibit_calls = Arc::new(AtomicUsize::new(0));
-        let login_conn1 = zbus::Connection::session().await.expect("session bus");
+        let login_conn1 = daemon.connect().await;
         login_conn1
             .object_server()
             .at(
@@ -1130,7 +1180,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         )
         .unwrap();
         let h = build_harness(&dir_c, None, LidPolicyConfig::default());
-        let daemon_conn = zbus::Connection::session().await.expect("session bus");
+        let daemon_conn = daemon.connect().await;
         let rt = DaemonRuntime::start_on_connection(
             daemon_conn,
             "com.uniwill.uccd.Wave4LidSeedRestartCancel",
@@ -1181,7 +1231,7 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
         let _ = login_conn1.release_name("org.freedesktop.login1").await;
         drop(login_conn1);
 
-        let login_conn2 = zbus::Connection::session().await.expect("session bus");
+        let login_conn2 = daemon.connect().await;
         login_conn2
             .object_server()
             .at(
@@ -1485,16 +1535,14 @@ exec dbus-run-session -- "$DRIVER_SCRIPT"
 // ===========================================================================
 
 #[cfg(unix)]
-fn uccd_dbus_command_isolated_run(bin: &str) -> Option<Command> {
+fn uccd_dbus_command_isolated_run(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::{access, geteuid, AccessFlags};
     let run_writable =
         access("/run/ucc", AccessFlags::W_OK).is_ok() || access("/run", AccessFlags::W_OK).is_ok();
     if !run_writable {
         return Some(Command::new(bin));
     }
-    let bus_under_run = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .ok()
-        .is_some_and(|v| v.contains("=/run/"));
+    let bus_under_run = bus_addr.contains("=/run/");
     let can_unshare_ro_run = !bus_under_run
         && geteuid().is_root()
         && Command::new("unshare")
@@ -1522,8 +1570,9 @@ fn uccd_dbus_command_isolated_run(bin: &str) -> Option<Command> {
 #[tokio::test]
 async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
     let _guard = dbus_name_lock().lock().await;
+    let daemon = PrivateDbusDaemon::spawn();
     let bin = env!("CARGO_BIN_EXE_uccd");
-    let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin) else {
+    let Some(mut cmd1) = uccd_dbus_command_isolated_run(bin, &daemon.address) else {
         let ci = std::env::var("CI").ok().is_some_and(|v| {
             let t = v.trim();
             !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
@@ -1537,9 +1586,8 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         );
         return;
     };
-    let Some(mut cmd2) = uccd_dbus_command_isolated_run(bin) else {
-        return;
-    };
+    let mut cmd2 = uccd_dbus_command_isolated_run(bin, &daemon.address)
+        .expect("isolated /run command for second uccd instance");
     let tmp1 = tempfile::tempdir().unwrap();
     let tmp2 = tempfile::tempdir().unwrap();
 
@@ -1565,6 +1613,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         cmd1.arg("--start")
             .env("UCC_READ_ONLY_PREVIEW", "1")
             .env("UCC_ALLOW_SESSION_BUS", "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
             .env("UCC_PLATFORM_BACKEND", "unsupported")
             .env(
                 "DBUS_SYSTEM_BUS_ADDRESS",
@@ -1579,7 +1628,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
             .expect("spawn first uccd instance"),
     );
 
-    let conn = zbus::Connection::session().await.expect("session bus");
+    let conn = daemon.connect().await;
     assert!(
         wait_for_bus_name_owned(&conn, DBUS_SERVICE, Duration::from_secs(5)).await,
         "first uccd instance did not acquire DBUS_SERVICE"
@@ -1590,6 +1639,7 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         .arg("--start")
         .env("UCC_READ_ONLY_PREVIEW", "1")
         .env("UCC_ALLOW_SESSION_BUS", "1")
+        .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
         .env("UCC_PLATFORM_BACKEND", "unsupported")
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",

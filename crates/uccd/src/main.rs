@@ -5,7 +5,8 @@
 //! Provides D-Bus object server for com.uniwill.uccd / de.uniwill.uccd with Polkit authentication,
 //! hardware controllers, and power/thermal profile management.
 
-#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(not(any(windows, target_os = "linux")), forbid(unsafe_code))]
+#![cfg_attr(target_os = "linux", deny(unsafe_code))]
 
 #[cfg(unix)]
 use nix::errno::Errno;
@@ -257,6 +258,59 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
     let _ = locked.unlock();
 }
 
+#[cfg(target_os = "linux")]
+enum PidfdOpenOutcome {
+    Opened(std::os::fd::OwnedFd),
+    Unsupported,
+    NotFound,
+    Error(Errno),
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn open_pidfd(pid_raw: i32) -> PidfdOpenOutcome {
+    // SAFETY: `SYS_pidfd_open` accepts `(pid_t, unsigned int flags)` and returns a new
+    // file descriptor owned by this process or `-1` with `errno` set.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_open,
+            pid_raw as libc::pid_t,
+            0 as libc::c_uint,
+        )
+    };
+    if raw >= 0 {
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: `raw` is a fresh valid file descriptor returned by `pidfd_open`.
+        return PidfdOpenOutcome::Opened(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) });
+    }
+    match Errno::last() {
+        Errno::ENOSYS => PidfdOpenOutcome::Unsupported,
+        Errno::ESRCH => PidfdOpenOutcome::NotFound,
+        other => PidfdOpenOutcome::Error(other),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn send_signal_via_pidfd(fd: &std::os::fd::OwnedFd, sig: Signal) -> Result<(), Errno> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `fd` is a valid pidfd owned by this process; `info` is null and `flags` is 0.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig as libc::c_int,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(Errno::last())
+    }
+}
+
 #[cfg(unix)]
 fn stop_daemon(pid_path: &Path) -> i32 {
     let resolved_path = resolve_existing_pid_file(pid_path);
@@ -314,8 +368,30 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
     let pid = Pid::from_raw(pid_raw);
 
-    // Check if running.
-    if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+    // Pin the target process instance via `pidfd_open` BEFORE verifying `/proc/<pid>/*`
+    // so PID reuse between verification and signal delivery cannot hit an unrelated process.
+    #[cfg(target_os = "linux")]
+    let pidfd = match open_pidfd(pid_raw) {
+        PidfdOpenOutcome::Opened(fd) => Some(fd),
+        PidfdOpenOutcome::Unsupported => None,
+        PidfdOpenOutcome::NotFound => {
+            eprintln!("Daemon process (PID {pid_raw}) is not running.");
+            remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+            return 0;
+        }
+        PidfdOpenOutcome::Error(err) => {
+            eprintln!("Failed to open pidfd for PID {pid_raw}: {err}; refusing to signal.");
+            return 1;
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let check_alive_via_kill = pidfd.is_none();
+    #[cfg(not(target_os = "linux"))]
+    let check_alive_via_kill = true;
+
+    // Check if running when pidfd is unavailable.
+    if check_alive_via_kill && matches!(kill(pid, None), Err(Errno::ESRCH)) {
         eprintln!("Daemon process (PID {pid_raw}) is not running.");
         remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
@@ -329,9 +405,23 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         }
     };
 
+    let send_signal = |sig: Signal| -> Result<(), Errno> {
+        #[cfg(target_os = "linux")]
+        if let Some(ref fd) = pidfd {
+            match send_signal_via_pidfd(fd, sig) {
+                Ok(()) => return Ok(()),
+                Err(Errno::ENOSYS) => {
+                    // Kernel does not support pidfd_send_signal; fall back to kill(2).
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        kill(pid, sig)
+    };
+
     // Send SIGTERM.
     println!("Sending SIGTERM to PID {pid_raw}...");
-    if let Err(err) = kill(pid, Signal::SIGTERM) {
+    if let Err(err) = send_signal(Signal::SIGTERM) {
         if err == Errno::ESRCH {
             println!("uccd daemon stopped.");
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
@@ -381,7 +471,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
 
     eprintln!("Daemon did not exit gracefully within 8s. Sending SIGKILL...");
-    if let Err(err) = kill(pid, Signal::SIGKILL) {
+    if let Err(err) = send_signal(Signal::SIGKILL) {
         if err != Errno::ESRCH {
             eprintln!("Failed to send SIGKILL to PID {pid_raw}: {err}");
             return 1;

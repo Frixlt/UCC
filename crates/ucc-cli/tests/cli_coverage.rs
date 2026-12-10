@@ -710,33 +710,39 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     // 1. Send SIGTERM to `ucc-cli run --profile ... -- sleep 10` to exercise signal forwarding & restore
     #[cfg(unix)]
     {
-        let mut child = common::cli_command_on_bus(&daemon.address, &svc_ok)
-            .args([
-                "run",
-                "--profile",
-                "__ucc_default_performance__",
-                "--",
-                "sleep",
-                "10",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn ucc-cli run");
-        // Wait briefly until profile switch is observed
-        for _ in 0..40 {
+        let mut child = common::ChildGuard(
+            common::cli_command_on_bus(&daemon.address, &svc_ok)
+                .args([
+                    "run",
+                    "--profile",
+                    "__ucc_default_performance__",
+                    "--",
+                    "sleep",
+                    "10",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn ucc-cli run"),
+        );
+        // Wait until profile switch is observed (4s timeout margin)
+        for _ in 0..160 {
             if !backend.set_profile_calls.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        let pid = child.id().to_string();
+        assert!(
+            !backend.set_profile_calls.lock().unwrap().is_empty(),
+            "timed out waiting for temporary profile switch before SIGTERM"
+        );
+        let pid = child.0.id().to_string();
         let kill_status = std::process::Command::new("kill")
             .args(["-s", "TERM", &pid])
             .status()
             .expect("kill -TERM");
         assert!(kill_status.success());
-        let exit = child.wait().expect("wait child");
+        let exit = child.0.wait().expect("wait child");
         assert_eq!(exit.code(), Some(143));
         let calls = backend.set_profile_calls.lock().unwrap().clone();
         assert!(

@@ -627,7 +627,30 @@ fn lighting_power_select_transport_with_platform_uwcc_wires_ec_hooks() {
             .with_kind(PlatformBackendKind::Uwcc)
             .with_lid_logo_ec(true),
     );
-    let _transport = select_lighting_transport_with_platform(&platform, &sysfs, tmp.path());
+    assert_eq!(
+        uccd::backend::lighting_transport_kind_for(platform.kind(), &sysfs, tmp.path()),
+        uccd::backend::LightingTransportKind::Hidraw
+    );
+    assert_eq!(Arc::strong_count(&platform), 1);
+    let transport = select_lighting_transport_with_platform(&platform, &sysfs, tmp.path());
+    // Uwcc + lid_logo_ec wires both the EC lightbar power hook and the EC lid-logo hook.
+    assert_eq!(Arc::strong_count(&platform), 3);
+    assert!(!transport.lid_logo_off_extinguishes_front());
+    drop(transport);
+    assert_eq!(Arc::strong_count(&platform), 1);
+
+    // Without lid_logo_ec, only the EC lightbar power hook is wired.
+    let inner_no_logo = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    let platform_no_logo: Arc<dyn PlatformBackend> = Arc::new(
+        Wave3Platform::new(inner_no_logo)
+            .with_kind(PlatformBackendKind::Uwcc)
+            .with_lid_logo_ec(false),
+    );
+    let transport_no_logo =
+        select_lighting_transport_with_platform(&platform_no_logo, &sysfs, tmp.path());
+    assert_eq!(Arc::strong_count(&platform_no_logo), 2);
+    drop(transport_no_logo);
+    assert_eq!(Arc::strong_count(&platform_no_logo), 1);
 }
 
 #[test]
@@ -847,11 +870,15 @@ fn lighting_power_dbus_client_disconnect_marks_in_flight_session_call() {
     let backend = build_backend_with(tmp.path(), platform.clone(), sysfs, build_lighting());
     backend.activate_hardware();
 
+    let initial_profile: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    let initial_profile_id = initial_profile["id"].as_str().unwrap().to_string();
+
     // Arm barrier AFTER activate_hardware so only the session-bound action waits on it.
     let barrier = Arc::new(Barrier::new(2));
     platform.set_perf_profile_barrier(Some(barrier.clone()));
 
     let office_id = default_office_profile().id;
+    assert_ne!(initial_profile_id, office_id);
     let backend_bg = backend.clone();
     let handle = std::thread::spawn(move || {
         let cmd = CoreCommand::SetTempProfile {
@@ -885,7 +912,27 @@ fn lighting_power_dbus_client_disconnect_marks_in_flight_session_call() {
     // Release the action thread to finish cleanly.
     barrier.wait();
 
-    let _resp = handle.join().unwrap();
+    let resp = handle.join().unwrap();
+    assert_eq!(resp.contract_version, CONTRACT_VERSION);
+    assert!(backend
+        .facade()
+        .active_temp_profile_lease_target()
+        .is_none());
+    let active_leases: Value =
+        serde_json::from_str(&backend.get_active_leases_json(":1.99", Some(1000))).unwrap();
+    assert!(
+        active_leases["leases"]
+            .as_array()
+            .expect("leases array")
+            .is_empty(),
+        "session-bound lease must be revoked after client disconnect: {active_leases}"
+    );
+    let restored_profile: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(
+        restored_profile["id"].as_str(),
+        Some(initial_profile_id.as_str()),
+        "active profile must be restored after in-flight session client disconnect"
+    );
 }
 
 // ===========================================================================

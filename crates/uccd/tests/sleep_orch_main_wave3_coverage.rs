@@ -495,7 +495,50 @@ exec "$UCC_SLEEP_BIN" resume
     );
 }
 
+#[cfg(unix)]
+struct PrivateDbusDaemon {
+    child: std::process::Child,
+    address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    fn spawn() -> Self {
+        let mut child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line)
+            .expect("failed reading dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+
+    async fn connect(&self) -> zbus::Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .expect("valid private dbus address")
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct SessionDbusSleepOps {
+    bus_address: String,
     bus_name: String,
     active: AtomicBool,
     fail_stop: AtomicBool,
@@ -509,8 +552,10 @@ impl SleepOperations for SessionDbusSleepOps {
     }
 
     fn capture_runtime_state(&self) -> Result<SleepState, String> {
-        let conn =
-            zbus::blocking::Connection::session().map_err(|e| format!("session bus error: {e}"))?;
+        let conn = zbus::blocking::connection::Builder::address(self.bus_address.as_str())
+            .map_err(|e| format!("session bus address error: {e}"))?
+            .build()
+            .map_err(|e| format!("session bus error: {e}"))?;
         let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
             .destination(self.bus_name.as_str())
             .map_err(|e| e.to_string())?
@@ -558,14 +603,14 @@ impl SleepOperations for SessionDbusSleepOps {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
+    let daemon = PrivateDbusDaemon::spawn();
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
     let bus_name = "com.uniwill.uccd.Wave3SleepCapture";
-    let conn = zbus::Connection::session()
-        .await
-        .expect("private session bus via dbus-run-session");
+    let conn = daemon.connect().await;
 
     let runtime = DaemonRuntime::start_on_connection(
         conn,
@@ -592,6 +637,7 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 
     // Run blocking D-Bus capture + SleepStateStore transitions on a blocking thread so the
     // tokio server serving `bus_name` stays responsive.
+    let bus_address_owned = daemon.address.clone();
     let bus_name_owned = bus_name.to_string();
     let state_path_clone = state_path.clone();
     tokio::task::spawn_blocking(move || {
@@ -605,6 +651,7 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
             fs::set_permissions(&state_path_clone, fs::Permissions::from_mode(0o600)).unwrap();
         }
         let ops = SessionDbusSleepOps {
+            bus_address: bus_address_owned.clone(),
             bus_name: bus_name_owned.clone(),
             active: AtomicBool::new(true),
             fail_stop: AtomicBool::new(false),
@@ -822,15 +869,13 @@ fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
 /// `XDG_RUNTIME_DIR`), or `unshare -r -m` when running as root (`geteuid() == 0`, preserving
 /// UID 0 for D-Bus EXTERNAL auth) and the session bus socket is not under `/run/`.
 #[cfg(unix)]
-fn uccd_cmd_isolated_run_dbus(bin: &str) -> Option<Command> {
+fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::geteuid;
     let (writable, _) = host_run_has_uccd_pid_or_is_writable();
     if !writable {
         return Some(Command::new(bin));
     }
-    let bus_under_run = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .ok()
-        .is_some_and(|v| v.contains("=/run/"));
+    let bus_under_run = bus_addr.contains("=/run/");
     if !bus_under_run && geteuid().is_root() && unshare_ro_run_supported() {
         let mut cmd = Command::new("unshare");
         cmd.args([
@@ -933,8 +978,9 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
 #[tokio::test]
 async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     let _guard = dbus_name_lock().lock().await;
+    let daemon = PrivateDbusDaemon::spawn();
     let bin = env!("CARGO_BIN_EXE_uccd");
-    if uccd_cmd_isolated_run_dbus(bin).is_none() {
+    if uccd_cmd_isolated_run_dbus(bin, &daemon.address).is_none() {
         assert!(
             !env_is_truthy("CI"),
             "/run is writable and unshare isolation is unavailable under CI"
@@ -944,9 +990,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         );
         return;
     }
-    let session_conn = zbus::Connection::session()
-        .await
-        .expect("private session bus via dbus-run-session");
+    let session_conn = daemon.connect().await;
 
     struct ChildGuard(Option<std::process::Child>);
     impl ChildGuard {
@@ -971,11 +1015,12 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
-            uccd_cmd_isolated_run_dbus(bin)
+            uccd_cmd_isolated_run_dbus(bin, &daemon.address)
                 .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
                 .env("UCC_ALLOW_SESSION_BUS", "1")
+                .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
                 .env("UCC_PLATFORM_BACKEND", "unsupported")
                 .env(
                     "DBUS_SYSTEM_BUS_ADDRESS",
@@ -995,7 +1040,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             "uccd failed to acquire {DBUS_SERVICE} on session bus"
         );
 
-        let stop_out = uccd_cmd_isolated_run_dbus(bin)
+        let stop_out = uccd_cmd_isolated_run_dbus(bin, &daemon.address)
             .expect("isolated /run command")
             .arg("--stop")
             .env("XDG_RUNTIME_DIR", tmp.path())
@@ -1017,11 +1062,12 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
-            uccd_cmd_isolated_run_dbus(bin)
+            uccd_cmd_isolated_run_dbus(bin, &daemon.address)
                 .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
                 .env("UCC_ALLOW_SESSION_BUS", "1")
+                .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
                 .env("UCC_PLATFORM_BACKEND", "unsupported")
                 .env(
                     "DBUS_SYSTEM_BUS_ADDRESS",
@@ -1078,7 +1124,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             if !addr.is_empty() {
                 let tmp = tempfile::tempdir().unwrap();
                 let mut uccd_child = ChildGuard::new(
-                    uccd_cmd_isolated_run_dbus(bin)
+                    uccd_cmd_isolated_run_dbus(bin, &addr)
                         .expect("isolated /run command")
                         .arg("--start")
                         .env("UCC_READ_ONLY_PREVIEW", "1")
@@ -1140,8 +1186,10 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
 //            power-source switching, water-cooler reconnect & login1 restart
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_name() {
+    let daemon = PrivateDbusDaemon::spawn();
     let _guard = dbus_name_lock().lock().await;
 
     // --- Subcase A: Cancel after acquiring DBUS_SERVICE + DBUS_SERVICE_ALT while waiting for
@@ -1154,7 +1202,7 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         *h1.platform.on_set_fans_auto_notify.lock().unwrap() = Some(fan_auto_started.clone());
         *h1.platform.set_fans_auto_release.lock().unwrap() = Some(fan_auto_release.clone());
 
-        let conn1 = zbus::Connection::session().await.unwrap();
+        let conn1 = daemon.connect().await;
         let rt1 = DaemonRuntime::start_on_connection(
             conn1,
             DBUS_SERVICE,
@@ -1177,10 +1225,10 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
 
         let tmp2 = tempfile::tempdir().unwrap();
         let h2 = build_harness(tmp2.path(), None, LidPolicyConfig::default());
-        let conn2 = zbus::Connection::session().await.unwrap();
+        let conn2 = daemon.connect().await;
         let cancel_notify = Arc::new(Notify::new());
         let cancel_trigger = cancel_notify.clone();
-        let watch_conn = zbus::Connection::session().await.unwrap();
+        let watch_conn = daemon.connect().await;
         let watcher = tokio::spawn(async move {
             let owned =
                 wait_for_bus_name_owned(&watch_conn, DBUS_SERVICE_ALT, Duration::from_secs(2))
@@ -1207,7 +1255,7 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         assert!(res.is_none());
 
         watcher.await.expect("watcher task panicked");
-        let verify_conn = zbus::Connection::session().await.unwrap();
+        let verify_conn = daemon.connect().await;
         assert!(
             !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
                 .await,
@@ -1233,7 +1281,7 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
             .delay_activate_tdp_ms
             .store(150, Ordering::SeqCst);
 
-        let conn = zbus::Connection::session().await.unwrap();
+        let conn = daemon.connect().await;
         let res = DaemonRuntime::start_on_connection_cancellable(
             conn,
             DBUS_SERVICE,
@@ -1248,7 +1296,7 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
         .expect("cancelled during activate should return Ok(None)");
         assert!(res.is_none());
         assert!(h.backend.is_shutting_down());
-        let verify_conn = zbus::Connection::session().await.unwrap();
+        let verify_conn = daemon.connect().await;
         assert!(
             !wait_for_bus_name_owned(&verify_conn, DBUS_SERVICE_ALT, Duration::from_millis(100))
                 .await,
@@ -1257,14 +1305,16 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
+    let daemon = PrivateDbusDaemon::spawn();
     let _guard = dbus_name_lock().lock().await;
 
     // 1. Predecessor panics during shutdown() -> records ShutdownOutcome::Failed.
     let tmp1 = tempfile::tempdir().unwrap();
     let h1 = build_harness(tmp1.path(), None, LidPolicyConfig::default());
-    let conn1 = zbus::Connection::session().await.unwrap();
+    let conn1 = daemon.connect().await;
     let rt1 = DaemonRuntime::start_on_connection(
         conn1,
         DBUS_SERVICE,
@@ -1283,7 +1333,7 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     // releases both names (including DBUS_SERVICE_ALT), and returns Err.
     let tmp2 = tempfile::tempdir().unwrap();
     let h2 = build_harness(tmp2.path(), None, LidPolicyConfig::default());
-    let conn2 = zbus::Connection::session().await.unwrap();
+    let conn2 = daemon.connect().await;
     let err = DaemonRuntime::start_on_connection(
         conn2,
         DBUS_SERVICE,
@@ -1298,7 +1348,7 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
         err.to_string().contains("predecessor cleanup failed"),
         "unexpected error: {err}"
     );
-    let check_conn = zbus::Connection::session().await.unwrap();
+    let check_conn = daemon.connect().await;
     assert!(
         !wait_for_bus_name_owned(&check_conn, DBUS_SERVICE_ALT, Duration::from_millis(50)).await,
         "DBUS_SERVICE_ALT must be released when predecessor cleanup fails"
@@ -1307,7 +1357,7 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     // 3. Failed entry was drained, so a clean restart now succeeds.
     let tmp3 = tempfile::tempdir().unwrap();
     let h3 = build_harness(tmp3.path(), None, LidPolicyConfig::default());
-    let conn3 = zbus::Connection::session().await.unwrap();
+    let conn3 = daemon.connect().await;
     let rt3 = DaemonRuntime::start_on_connection(
         conn3,
         DBUS_SERVICE,
@@ -1320,8 +1370,10 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     rt3.shutdown(Duration::from_secs(2)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() {
+    let daemon = PrivateDbusDaemon::spawn();
     let _bus_guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(
@@ -1329,7 +1381,7 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
         Some(PlatformBackendKind::Uwcc),
         LidPolicyConfig::default(),
     );
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = daemon.connect().await;
     let bus_name = "com.uniwill.uccd.Wave3Workers";
 
     let runtime = DaemonRuntime::start_on_connection(
@@ -1464,15 +1516,17 @@ impl Wave3MockUPower {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume() {
+    let daemon = PrivateDbusDaemon::spawn();
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
 
     let holder1_lid_reads = Arc::new(AtomicUsize::new(0));
     let holder1_inhibit_calls = Arc::new(AtomicUsize::new(0));
-    let holder1 = zbus::Connection::session().await.unwrap();
+    let holder1 = daemon.connect().await;
     holder1
         .object_server()
         .at(
@@ -1500,7 +1554,7 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
         .await
         .expect("acquire mock UPower");
 
-    let daemon_conn = zbus::Connection::session().await.unwrap();
+    let daemon_conn = daemon.connect().await;
     let runtime = DaemonRuntime::start_on_connection(
         daemon_conn,
         "com.uniwill.uccd.Wave3Login1",
@@ -1591,7 +1645,7 @@ async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume()
 
     let holder2_lid_reads = Arc::new(AtomicUsize::new(0));
     let holder2_inhibit_calls = Arc::new(AtomicUsize::new(0));
-    let holder2 = zbus::Connection::session().await.unwrap();
+    let holder2 = daemon.connect().await;
     holder2
         .object_server()
         .at(

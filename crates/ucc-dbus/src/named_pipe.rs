@@ -249,6 +249,130 @@ pub enum NamedPipeError {
     Shutdown,
 }
 
+/// Windows Mandatory Integrity Level RIDs for Named Pipe client authorization (`R10-A2-001`).
+pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000_0000;
+pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
+pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
+pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x0000_3000;
+pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x0000_4000;
+/// Sentinel returned by `WTSGetActiveConsoleSessionId` when no physical console session is attached.
+pub const NO_ACTIVE_CONSOLE_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+/// Validates that a Windows Named Pipe path uses the local `\\.\pipe\<name>` namespace
+/// without traversal (`..`), path separators, or embedded NUL bytes (`R1-02`).
+pub fn validate_local_pipe_path(pipe_path: &str) -> Result<(), NamedPipeError> {
+    let Some(name) = pipe_path.strip_prefix(r"\\.\pipe\") else {
+        return Err(NamedPipeError::Io(format!(
+            r"invalid Windows Named Pipe path '{}': must use local \\.\pipe\<name> namespace",
+            pipe_path
+        )));
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains(['\\', '/', '\0'])
+    {
+        return Err(NamedPipeError::Io(format!(
+            "invalid Windows Named Pipe name in '{}'",
+            pipe_path
+        )));
+    }
+    Ok(())
+}
+
+/// Parses a single Named Pipe message buffer into one UTF-8 frame bounded by `max_bytes`.
+///
+/// Enforces message-mode framing without cross-frame read-ahead: any message containing more
+/// than one newline-delimited frame is rejected so callers cannot smuggle multiple frames under
+/// a single impersonation check (`R10-A2-001`).
+pub fn parse_single_message_frame(
+    message: &[u8],
+    max_bytes: usize,
+) -> Result<String, NamedPipeError> {
+    if message.is_empty() {
+        return Err(NamedPipeError::InvalidFrame(
+            "empty IPC message frame".to_string(),
+        ));
+    }
+    let payload = message
+        .strip_suffix(b"\r\n")
+        .or_else(|| message.strip_suffix(b"\n"))
+        .unwrap_or(message);
+    if payload.contains(&b'\n') {
+        return Err(NamedPipeError::InvalidFrame(
+            "multiple frames in a single Named Pipe message are not permitted".to_string(),
+        ));
+    }
+    if payload.len() > max_bytes {
+        return Err(NamedPipeError::FrameTooLarge {
+            actual: payload.len(),
+            max: max_bytes,
+        });
+    }
+    let text =
+        std::str::from_utf8(payload).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+    Ok(text.to_string())
+}
+
+/// Evaluates Windows token role, mandatory integrity level (`TokenIntegrityLevel`), and
+/// console session binding (`TokenSessionId` vs `WTSGetActiveConsoleSessionId`) (`R10-A2-001`).
+///
+/// Returns `(role_prefix, is_privileged)` on success:
+/// - Rejects any token with integrity level `< SECURITY_MANDATORY_MEDIUM_RID`.
+/// - Requires integrity level `>= SECURITY_MANDATORY_HIGH_RID` (including `SYSTEM`) for
+///   `is_privileged` (`SY` / `BA`).
+/// - For interactive users (`IU`, excluding `SY`/`BA`), requires `TokenSessionId` to match the
+///   active physical console session and rejects `0xFFFFFFFF` or foreign sessions.
+pub fn validate_windows_client_security_context(
+    is_system: bool,
+    is_admin: bool,
+    is_interactive: bool,
+    integrity_rid: u32,
+    session_id: u32,
+    active_console_session_id: u32,
+) -> Result<(&'static str, bool), NamedPipeError> {
+    if integrity_rid < SECURITY_MANDATORY_MEDIUM_RID {
+        return Err(NamedPipeError::Io(format!(
+            "pipe client token integrity level 0x{integrity_rid:04x} is below Medium (0x{SECURITY_MANDATORY_MEDIUM_RID:04x})"
+        )));
+    }
+    if is_system {
+        if integrity_rid < SECURITY_MANDATORY_HIGH_RID {
+            return Err(NamedPipeError::Io(format!(
+                "SY pipe client token integrity level 0x{integrity_rid:04x} is below High (0x{SECURITY_MANDATORY_HIGH_RID:04x})"
+            )));
+        }
+        return Ok(("SY", true));
+    }
+    if is_admin {
+        if integrity_rid >= SECURITY_MANDATORY_HIGH_RID {
+            return Ok(("BA", true));
+        }
+        if !is_interactive {
+            return Err(NamedPipeError::Io(format!(
+                "BA pipe client token integrity level 0x{integrity_rid:04x} is below High (0x{SECURITY_MANDATORY_HIGH_RID:04x})"
+            )));
+        }
+    }
+    if is_interactive {
+        if active_console_session_id == NO_ACTIVE_CONSOLE_SESSION_ID {
+            return Err(NamedPipeError::Io(
+                "no active console session (WTSGetActiveConsoleSessionId returned 0xFFFFFFFF); rejecting IU pipe client".to_string(),
+            ));
+        }
+        if session_id == NO_ACTIVE_CONSOLE_SESSION_ID || session_id != active_console_session_id {
+            return Err(NamedPipeError::Io(format!(
+                "IU pipe client session {session_id} does not match active console session {active_console_session_id}"
+            )));
+        }
+        return Ok(("IU", false));
+    }
+    Err(NamedPipeError::Io(
+        "pipe client token is not a member of SY, BA, or IU".to_string(),
+    ))
+}
+
 /// A single connected client session over a Named Pipe transport.
 pub trait NamedPipeConnection: Send {
     /// Returns the verified caller identity for this client connection.
@@ -353,17 +477,7 @@ impl NamedPipeConnection for MockNamedPipeConnection {
         let Some(frame) = self.incoming.pop_front() else {
             return Ok(None);
         };
-        let payload = frame
-            .strip_suffix("\r\n")
-            .or_else(|| frame.strip_suffix('\n'))
-            .unwrap_or(&frame);
-        if payload.len() > max_bytes {
-            return Err(NamedPipeError::FrameTooLarge {
-                actual: payload.len(),
-                max: max_bytes,
-            });
-        }
-        Ok(Some(payload.to_string()))
+        parse_single_message_frame(frame.as_bytes(), max_bytes).map(Some)
     }
 
     fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
@@ -461,7 +575,7 @@ pub const DEFAULT_WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on accept-loop wait time for unidentified or unprivileged connections when
 /// quotas are saturated, so silent/flooding clients cannot stall privileged accepts.
 const UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(25);
-/// Default per-connection session timeout.
+/// Default per-connection idle timeout (refreshed on each valid request frame).
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn default_privileged_reserved(max_workers: usize) -> usize {
@@ -876,37 +990,62 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         let mut rejected_frames = 0usize;
         let mut received_first_frame = false;
         let started_at = self.clock.now();
+        let mut last_activity_at = started_at;
 
         while !self.is_shutdown() {
-            let remaining = self
+            let idle_remaining = self
                 .connection_timeout
-                .saturating_sub(self.clock.elapsed_since(started_at));
-            if remaining.is_zero() {
+                .saturating_sub(self.clock.elapsed_since(last_activity_at));
+            let read_timeout = if received_first_frame {
+                idle_remaining
+            } else {
+                let first_frame_remaining = self
+                    .first_frame_timeout
+                    .saturating_sub(self.clock.elapsed_since(started_at));
+                idle_remaining.min(first_frame_remaining)
+            };
+            if read_timeout.is_zero() {
                 tracing::warn!(
-                    "Closing Named Pipe connection after reaching timeout {:?}",
-                    self.connection_timeout
+                    "Closing Named Pipe connection after reaching {} timeout ({:?})",
+                    if received_first_frame {
+                        "idle"
+                    } else {
+                        "first-frame"
+                    },
+                    if received_first_frame {
+                        self.connection_timeout
+                    } else {
+                        self.first_frame_timeout
+                    }
                 );
                 break;
             }
-            let read_timeout = if received_first_frame {
-                remaining
-            } else {
-                remaining.min(self.first_frame_timeout)
-            };
             conn.set_io_timeout(read_timeout);
             match conn.read_frame(self.max_frame_bytes) {
                 Ok(None) => break,
                 Ok(Some(raw_frame)) => {
-                    received_first_frame = true;
+                    let frame_caller = conn.caller_identity()?;
                     let caller_ref = match caller {
-                        Some(ref id) => id,
+                        Some(ref expected) => {
+                            if frame_caller != *expected {
+                                tracing::warn!(
+                                    "Closing Named Pipe connection: caller identity changed between frames ('{}' -> '{}')",
+                                    expected.principal,
+                                    frame_caller.principal
+                                );
+                                return Err(NamedPipeError::Io(format!(
+                                    "pipe caller identity changed between frames ('{}' -> '{}')",
+                                    expected.principal, frame_caller.principal
+                                )));
+                            }
+                            expected
+                        }
                         None => {
-                            let id = conn.caller_identity()?;
                             if let Some(p) = permit.as_deref_mut() {
-                                if let Err(reason) = p.classify(&id) {
+                                if let Err(reason) = p.classify(&frame_caller) {
                                     tracing::warn!(
                                         "Closing Named Pipe connection for '{}': {reason}",
-                                        id.principal
+                                        frame_caller.principal
                                     );
                                     rejected_frames += 1;
                                     let resp = IpcResponse::failure(
@@ -914,9 +1053,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                                         format!("connection quota exceeded: {reason}"),
                                     );
                                     if let Ok(wire) = encode_frame(&resp) {
-                                        let write_remaining = self
-                                            .connection_timeout
-                                            .saturating_sub(self.clock.elapsed_since(started_at));
+                                        let write_remaining =
+                                            self.connection_timeout.saturating_sub(
+                                                self.clock.elapsed_since(last_activity_at),
+                                            );
                                         if !write_remaining.is_zero() {
                                             conn.set_io_timeout(write_remaining);
                                             let _ = conn.write_frame(&wire);
@@ -925,8 +1065,8 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                                     break;
                                 }
                             }
-                            disconnect_guard.principal = Some(id.principal.clone());
-                            caller.insert(id)
+                            disconnect_guard.principal = Some(frame_caller.principal.clone());
+                            caller.insert(frame_caller)
                         }
                     };
                     let resp = match decode_frame_bounded::<IpcRequest>(
@@ -934,8 +1074,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         self.max_frame_bytes,
                     ) {
                         Ok(req) => {
+                            received_first_frame = true;
                             requests_served += 1;
                             let ingress_now = self.clock.now();
+                            last_activity_at = ingress_now;
                             dispatch_json_rpc_with_identity_and_clock(
                                 self.backend.as_ref(),
                                 &req,
@@ -953,10 +1095,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                     let write_remaining = self
                         .connection_timeout
-                        .saturating_sub(self.clock.elapsed_since(started_at));
+                        .saturating_sub(self.clock.elapsed_since(last_activity_at));
                     if write_remaining.is_zero() {
                         tracing::warn!(
-                            "Closing Named Pipe connection after reaching timeout {:?} before writing response",
+                            "Closing Named Pipe connection after reaching idle timeout {:?} before writing response",
                             self.connection_timeout
                         );
                         break;
@@ -980,7 +1122,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                     let write_remaining = self
                         .connection_timeout
-                        .saturating_sub(self.clock.elapsed_since(started_at));
+                        .saturating_sub(self.clock.elapsed_since(last_activity_at));
                     if !write_remaining.is_zero() {
                         conn.set_io_timeout(write_remaining);
                         let _ = conn.write_frame(&wire);
@@ -1134,8 +1276,8 @@ mod win32 {
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
-    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
-    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
+    const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
@@ -1143,6 +1285,7 @@ mod win32 {
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_NO_DATA: u32 = 232;
+    const ERROR_MORE_DATA: u32 = 234;
     const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
     const OPEN_EXISTING: u32 = 3;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
@@ -1152,6 +1295,8 @@ mod win32 {
     const TOKEN_USER_CLASS: u32 = 1;
     const TOKEN_GROUPS_CLASS: u32 = 2;
     const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
+    const TOKEN_SESSION_ID_CLASS: u32 = 12;
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
     const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
     const SECURITY_IDENTIFICATION: u32 = 1;
@@ -1244,6 +1389,13 @@ mod win32 {
         ) -> i32;
         fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn SetNamedPipeHandleState(
+            h_named_pipe: *mut c_void,
+            lp_mode: *const u32,
+            lp_max_collection_count: *const u32,
+            lp_collect_data_timeout: *const u32,
+        ) -> i32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
     }
 
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -1287,6 +1439,7 @@ mod win32 {
 
     enum OverlappedWait {
         Completed(u32),
+        MoreData(u32),
         Shutdown,
         TimedOut,
         Disconnected,
@@ -1323,6 +1476,7 @@ mod win32 {
             }
             let err = unsafe { GetLastError() };
             return match err {
+                ERROR_MORE_DATA => OverlappedWait::MoreData(transferred),
                 ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_OPERATION_ABORTED => {
                     OverlappedWait::Disconnected
                 }
@@ -1461,6 +1615,9 @@ mod win32 {
             sid_to_check: *const c_void,
             is_member: *mut i32,
         ) -> i32;
+        fn IsValidSid(p_sid: *const c_void) -> i32;
+        fn GetSidSubAuthorityCount(p_sid: *const c_void) -> *mut u8;
+        fn GetSidSubAuthority(p_sid: *const c_void, n_sub_authority: u32) -> *mut u32;
     }
 
     fn encode_wide(s: &str) -> Vec<u16> {
@@ -1738,7 +1895,101 @@ mod win32 {
         })
     }
 
-    fn pre_read_inspect_privileged_identity(handle: *mut c_void) -> Option<CallerIdentity> {
+    fn query_token_integrity_rid(token: *mut c_void) -> Result<u32, NamedPipeError> {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenIntegrityLevel`.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 || needed > 4096 {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "GetTokenInformation(TokenIntegrityLevel) size query failed (Win32 error {err})"
+            )));
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut ret_len: u32 = 0;
+        // SAFETY: `buf` is pointer-aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<SidAndAttributes>() {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "GetTokenInformation(TokenIntegrityLevel) failed (Win32 error {err})"
+            )));
+        }
+        // SAFETY: `TOKEN_MANDATORY_LABEL` starts with `SID_AND_ATTRIBUTES`.
+        let label = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
+        if label.sid.is_null() || unsafe { IsValidSid(label.sid) } == 0 {
+            return Err(NamedPipeError::Io(
+                "TokenIntegrityLevel returned an invalid SID".to_string(),
+            ));
+        }
+        // SAFETY: `label.sid` is a valid SID pointing into `buf`.
+        let count_ptr = unsafe { GetSidSubAuthorityCount(label.sid) };
+        if count_ptr.is_null() {
+            return Err(NamedPipeError::Io(
+                "GetSidSubAuthorityCount returned null for integrity SID".to_string(),
+            ));
+        }
+        // SAFETY: `count_ptr` is a valid non-null pointer into the SID header.
+        let count = unsafe { *count_ptr };
+        if count == 0 {
+            return Err(NamedPipeError::Io(
+                "integrity SID has zero sub-authorities".to_string(),
+            ));
+        }
+        // SAFETY: `count - 1` is in-bounds for the SID sub-authority array.
+        let rid_ptr = unsafe { GetSidSubAuthority(label.sid, u32::from(count - 1)) };
+        if rid_ptr.is_null() {
+            return Err(NamedPipeError::Io(
+                "GetSidSubAuthority returned null for integrity SID".to_string(),
+            ));
+        }
+        // SAFETY: `rid_ptr` is a valid non-null pointer into the SID sub-authority array.
+        Ok(unsafe { *rid_ptr })
+    }
+
+    fn query_token_session_id(token: *mut c_void) -> Result<u32, NamedPipeError> {
+        let mut session_id: u32 = 0;
+        let mut ret_len: u32 = 0;
+        // SAFETY: `session_id` and `ret_len` are valid stack locals for `TokenSessionId`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_SESSION_ID_CLASS,
+                (&mut session_id as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "GetTokenInformation(TokenSessionId) failed (Win32 error {err})"
+            )));
+        }
+        Ok(session_id)
+    }
+
+    fn pre_read_inspect_privileged_identity(
+        handle: *mut c_void,
+        conn_id: u64,
+    ) -> Option<CallerIdentity> {
         let mut pid: u32 = 0;
         // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
         if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 || pid == 0 {
@@ -1754,6 +2005,11 @@ mod win32 {
             return None;
         }
         let token = Win32Handle::new(raw_token)?;
+
+        let integrity_rid = query_token_integrity_rid(token.as_raw()).ok()?;
+        if integrity_rid < SECURITY_MANDATORY_HIGH_RID {
+            return None;
+        }
 
         let sy_sid = create_well_known_sid(WIN_LOCAL_SYSTEM_SID)?;
         let sy_ptr = sy_sid.as_ptr().cast::<c_void>();
@@ -1780,13 +2036,18 @@ mod win32 {
             handle,
             role,
             user_sid.as_deref(),
+            conn_id,
         )))
     }
 
-    fn pipe_client_principal(handle: *mut c_void, role: &str, user_sid: Option<&str>) -> String {
+    fn pipe_client_principal(
+        handle: *mut c_void,
+        role: &str,
+        user_sid: Option<&str>,
+        conn_id: u64,
+    ) -> String {
         let mut pid: u32 = 0;
         // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
-        let conn_id = next_fallback_conn_id();
         let has_pid = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0 && pid != 0;
         match (user_sid, has_pid) {
             (Some(sid), true) => format!("{role}:sid:{sid}:pid:{pid}:conn:{conn_id}"),
@@ -1808,7 +2069,17 @@ mod win32 {
         }
     }
 
-    fn inspect_pipe_client_identity(handle: *mut c_void) -> Result<CallerIdentity, NamedPipeError> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct VerifiedPipeClient {
+        identity: CallerIdentity,
+        integrity_rid: u32,
+        session_id: u32,
+    }
+
+    fn inspect_pipe_client_identity(
+        handle: *mut c_void,
+        conn_id: u64,
+    ) -> Result<VerifiedPipeClient, NamedPipeError> {
         // SAFETY: `handle` is an active connected named pipe handle.
         if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
             let err = unsafe { GetLastError() };
@@ -1856,45 +2127,43 @@ mod win32 {
             )));
         }
 
+        let integrity_rid = query_token_integrity_rid(token.as_raw())?;
+        let session_id = query_token_session_id(token.as_raw())?;
+        // SAFETY: `WTSGetActiveConsoleSessionId` takes no parameters and returns the active console session ID.
+        let active_console_session_id = unsafe { WTSGetActiveConsoleSessionId() };
+
         let is_system = is_impersonated_member_of(token.as_raw(), WIN_LOCAL_SYSTEM_SID);
         let is_admin =
             !is_system && is_impersonated_member_of(token.as_raw(), WIN_BUILTIN_ADMINISTRATORS_SID);
-        let is_interactive = !is_system
-            && !is_admin
-            && is_impersonated_member_of(token.as_raw(), WIN_INTERACTIVE_SID);
+        let is_interactive = is_impersonated_member_of(token.as_raw(), WIN_INTERACTIVE_SID);
         let user_sid = query_token_user_sid(token.as_raw());
 
         drop(token);
         drop(_revert_guard);
 
-        if is_system {
-            Ok(CallerIdentity::privileged(pipe_client_principal(
-                handle,
-                "SY",
-                user_sid.as_deref(),
-            )))
-        } else if is_admin {
-            Ok(CallerIdentity::privileged(pipe_client_principal(
-                handle,
-                "BA",
-                user_sid.as_deref(),
-            )))
-        } else if is_interactive {
-            Ok(CallerIdentity::interactive(pipe_client_principal(
-                handle,
-                "IU",
-                user_sid.as_deref(),
-            )))
+        let (role, is_privileged) = validate_windows_client_security_context(
+            is_system,
+            is_admin,
+            is_interactive,
+            integrity_rid,
+            session_id,
+            active_console_session_id,
+        )?;
+        let principal = pipe_client_principal(handle, role, user_sid.as_deref(), conn_id);
+        let identity = if is_privileged {
+            CallerIdentity::privileged(principal)
         } else {
-            Err(NamedPipeError::Io(
-                "pipe client token is not a member of SY, BA, or IU".to_string(),
-            ))
-        }
+            CallerIdentity::interactive(principal)
+        };
+        Ok(VerifiedPipeClient {
+            identity,
+            integrity_rid,
+            session_id,
+        })
     }
 
-    fn read_framed_line(
+    fn read_message_frame(
         handle: *mut c_void,
-        pending: &mut Vec<u8>,
         max_bytes: usize,
         overlapped: bool,
         shutdown_event: Option<*mut c_void>,
@@ -1908,53 +2177,13 @@ mod win32 {
         };
         let deadline =
             overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
+        let max_wire_bytes = max_bytes.saturating_add(2);
+        let mut message = Vec::new();
         let mut chunk = [0u8; 4096];
-        let mut scan_from = 0usize;
-        loop {
-            if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
-                let pos = scan_from + rel;
-                let payload_len = if pos > 0 && pending[pos - 1] == b'\r' {
-                    pos - 1
-                } else {
-                    pos
-                };
-                if payload_len > max_bytes {
-                    pending.clear();
-                    return Err(NamedPipeError::FrameTooLarge {
-                        actual: payload_len,
-                        max: max_bytes,
-                    });
-                }
-                let mut line_bytes: Vec<u8> = if pos + 1 == pending.len() {
-                    std::mem::take(pending)
-                } else {
-                    let rest = pending.split_off(pos + 1);
-                    std::mem::replace(pending, rest)
-                };
-                if line_bytes.ends_with(b"\n") {
-                    line_bytes.pop();
-                }
-                if line_bytes.ends_with(b"\r") {
-                    line_bytes.pop();
-                }
-                let line = String::from_utf8(line_bytes)
-                    .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                return Ok(Some(line));
-            }
-            let effective_pending_len = if pending.last() == Some(&b'\r') {
-                pending.len() - 1
-            } else {
-                pending.len()
-            };
-            if effective_pending_len > max_bytes {
-                pending.clear();
-                return Err(NamedPipeError::FrameTooLarge {
-                    actual: effective_pending_len,
-                    max: max_bytes,
-                });
-            }
 
+        loop {
             let mut bytes_read: u32 = 0;
+            let mut more_data = false;
             let ev_raw = io_event
                 .as_ref()
                 .map(|e| e.as_raw())
@@ -1985,14 +2214,28 @@ mod win32 {
                     let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
                     if got == 0 {
                         let err = unsafe { GetLastError() };
-                        return Err(NamedPipeError::Io(format!(
-                            "GetOverlappedResult after synchronous ReadFile failed (Win32 error {err})"
-                        )));
+                        if err == ERROR_MORE_DATA {
+                            more_data = true;
+                        } else {
+                            return Err(NamedPipeError::Io(format!(
+                                "GetOverlappedResult after synchronous ReadFile failed (Win32 error {err})"
+                            )));
+                        }
                     }
                 }
             } else {
                 let err = unsafe { GetLastError() };
-                if overlapped && err == ERROR_IO_PENDING {
+                if err == ERROR_MORE_DATA {
+                    if overlapped {
+                        let _ = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
+                    }
+                    if bytes_read == 0 {
+                        return Err(NamedPipeError::Io(
+                            "ReadFile returned ERROR_MORE_DATA with zero bytes read".to_string(),
+                        ));
+                    }
+                    more_data = true;
+                } else if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
                             let rem_dur = dl.saturating_duration_since(clock.now());
@@ -2014,22 +2257,17 @@ mod win32 {
                     };
                     match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
                         OverlappedWait::Completed(n) => bytes_read = n,
+                        OverlappedWait::MoreData(n) => {
+                            bytes_read = n;
+                            more_data = true;
+                        }
                         OverlappedWait::Shutdown => return Ok(None),
                         OverlappedWait::TimedOut => return Err(NamedPipeError::Disconnected),
                         OverlappedWait::Disconnected => {
-                            if pending.is_empty() {
+                            if message.is_empty() {
                                 return Ok(None);
                             }
-                            let tail = std::mem::take(pending);
-                            if tail.len() > max_bytes {
-                                return Err(NamedPipeError::FrameTooLarge {
-                                    actual: tail.len(),
-                                    max: max_bytes,
-                                });
-                            }
-                            let line = String::from_utf8(tail)
-                                .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                            return Ok(Some(line));
+                            return Err(NamedPipeError::Disconnected);
                         }
                         OverlappedWait::Error(e) => {
                             return Err(NamedPipeError::Io(format!(
@@ -2038,42 +2276,33 @@ mod win32 {
                         }
                     }
                 } else if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    if pending.is_empty() {
+                    if message.is_empty() {
                         return Ok(None);
                     }
-                    let tail = std::mem::take(pending);
-                    if tail.len() > max_bytes {
-                        return Err(NamedPipeError::FrameTooLarge {
-                            actual: tail.len(),
-                            max: max_bytes,
-                        });
-                    }
-                    let line = String::from_utf8(tail)
-                        .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                    return Ok(Some(line));
+                    return Err(NamedPipeError::Disconnected);
                 } else {
                     return Err(NamedPipeError::Io(format!(
                         "ReadFile failed (Win32 error {err})"
                     )));
                 }
             }
-            if bytes_read == 0 {
-                if pending.is_empty() {
-                    return Ok(None);
-                }
-                let tail = std::mem::take(pending);
-                if tail.len() > max_bytes {
+
+            if bytes_read > 0 {
+                message.extend_from_slice(&chunk[..bytes_read as usize]);
+                if message.len() > max_wire_bytes {
                     return Err(NamedPipeError::FrameTooLarge {
-                        actual: tail.len(),
+                        actual: message.len(),
                         max: max_bytes,
                     });
                 }
-                let line = String::from_utf8(tail)
-                    .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                return Ok(Some(line));
             }
-            scan_from = pending.len();
-            pending.extend_from_slice(&chunk[..bytes_read as usize]);
+
+            if !more_data {
+                if message.is_empty() {
+                    return Ok(None);
+                }
+                return parse_single_message_frame(&message, max_bytes).map(Some);
+            }
         }
     }
 
@@ -2161,7 +2390,7 @@ mod win32 {
                         None => timeout_ms.min(INFINITE_WAIT_MS - 1),
                     };
                     match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
-                        OverlappedWait::Completed(n) => written = n,
+                        OverlappedWait::Completed(n) | OverlappedWait::MoreData(n) => written = n,
                         OverlappedWait::Shutdown
                         | OverlappedWait::TimedOut
                         | OverlappedWait::Disconnected => {
@@ -2193,15 +2422,15 @@ mod win32 {
     pub struct Win32NamedPipeConnection {
         handle: Win32Handle,
         shutdown_event: Arc<Win32Handle>,
-        caller: Mutex<Option<CallerIdentity>>,
-        pending: Vec<u8>,
+        conn_id: u64,
+        verified_client: Mutex<Option<VerifiedPipeClient>>,
         io_timeout_ms: u32,
     }
 
     impl std::fmt::Debug for Win32NamedPipeConnection {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("Win32NamedPipeConnection")
-                .field("pending_len", &self.pending.len())
+                .field("conn_id", &self.conn_id)
                 .field("io_timeout_ms", &self.io_timeout_ms)
                 .finish()
         }
@@ -2217,17 +2446,34 @@ mod win32 {
 
     impl NamedPipeConnection for Win32NamedPipeConnection {
         fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
-            let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref id) = *cached {
-                return Ok(id.clone());
+            let verified = self
+                .verified_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref client) = *verified {
+                return Ok(client.identity.clone());
             }
-            let id = inspect_pipe_client_identity(self.handle.as_raw())?;
-            *cached = Some(id.clone());
-            Ok(id)
+            drop(verified);
+            let current = inspect_pipe_client_identity(self.handle.as_raw(), self.conn_id)?;
+            let mut verified = self
+                .verified_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref expected) = *verified {
+                if *expected != current {
+                    return Err(NamedPipeError::Io(
+                        "pipe client identity or security context changed between frames"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                *verified = Some(current.clone());
+            }
+            Ok(current.identity)
         }
 
         fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
-            pre_read_inspect_privileged_identity(self.handle.as_raw())
+            pre_read_inspect_privileged_identity(self.handle.as_raw(), self.conn_id)
         }
 
         fn pre_read_client_key(&self) -> Option<String> {
@@ -2242,9 +2488,8 @@ mod win32 {
         }
 
         fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
-            let frame = read_framed_line(
+            let frame = read_message_frame(
                 self.handle.as_raw(),
-                &mut self.pending,
                 max_bytes,
                 true,
                 Some(self.shutdown_event.as_raw()),
@@ -2252,10 +2497,20 @@ mod win32 {
                 &crate::clock::RealDbusClock,
             )?;
             if frame.is_some() {
-                let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
-                if cached.is_none() {
-                    let id = inspect_pipe_client_identity(self.handle.as_raw())?;
-                    *cached = Some(id);
+                let current = inspect_pipe_client_identity(self.handle.as_raw(), self.conn_id)?;
+                let mut verified = self
+                    .verified_client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(ref expected) = *verified {
+                    if *expected != current {
+                        return Err(NamedPipeError::Io(
+                            "pipe client identity or security context changed between frames"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    *verified = Some(current);
                 }
             }
             Ok(frame)
@@ -2291,12 +2546,14 @@ mod win32 {
     }
 
     impl Win32NamedPipeTransport {
-        /// Creates a new Win32 Named Pipe transport after validating `sddl`.
+        /// Creates a new Win32 Named Pipe transport after validating `pipe_path` and `sddl`.
         pub fn new(pipe_path: impl Into<String>, sddl: &str) -> Result<Self, NamedPipeError> {
+            let pipe_path = pipe_path.into();
+            validate_local_pipe_path(&pipe_path)?;
             let acl_policy = PipeAclPolicy::parse_and_validate(sddl)?;
             let shutdown_event = Arc::new(create_manual_reset_event()?);
             Ok(Self {
-                pipe_path: pipe_path.into(),
+                pipe_path,
                 acl_policy,
                 first_instance: AtomicBool::new(true),
                 next_handle: Mutex::new(None),
@@ -2331,7 +2588,7 @@ mod win32 {
                 open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
             }
             let pipe_mode =
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
             let wide_name = encode_wide(&self.pipe_path);
             let buf_size = MAX_IPC_FRAME_BYTES as u32;
 
@@ -2472,7 +2729,7 @@ mod win32 {
                         shutdown,
                         poll_ms,
                     ) {
-                        OverlappedWait::Completed(_) => break,
+                        OverlappedWait::Completed(_) | OverlappedWait::MoreData(_) => break,
                         OverlappedWait::Shutdown => {
                             if self.is_shutdown_active(shutdown) {
                                 self.signal_shutdown();
@@ -2531,8 +2788,8 @@ mod win32 {
             Ok(Some(Win32NamedPipeConnection {
                 handle,
                 shutdown_event: Arc::clone(&self.shutdown_event),
-                caller: Mutex::new(None),
-                pending: Vec::new(),
+                conn_id: next_fallback_conn_id(),
+                verified_client: Mutex::new(None),
                 io_timeout_ms: FIRST_FRAME_IO_TIMEOUT_MS.min(SERVER_IO_TIMEOUT_MS),
             }))
         }
@@ -2577,26 +2834,9 @@ mod win32 {
     /// Win32 Named Pipe client backed by `CreateFileW` / `ReadFile` / `WriteFile`.
     pub struct Win32NamedPipeClient {
         handle: Win32Handle,
-        pending: Vec<u8>,
     }
 
     const FILE_TYPE_PIPE: u32 = 0x0003;
-
-    fn validate_local_pipe_path(pipe_path: &str) -> Result<(), NamedPipeError> {
-        let Some(name) = pipe_path.strip_prefix(r"\\.\pipe\") else {
-            return Err(NamedPipeError::Io(format!(
-                r"invalid Windows Named Pipe path '{}': must use local \\.\pipe\<name> namespace",
-                pipe_path
-            )));
-        };
-        if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', '\0']) {
-            return Err(NamedPipeError::Io(format!(
-                "invalid Windows Named Pipe name in '{}'",
-                pipe_path
-            )));
-        }
-        Ok(())
-    }
 
     impl Win32NamedPipeClient {
         /// Connects to a local Windows Named Pipe endpoint (e.g. `\\.\pipe\ucc-rusted`).
@@ -2623,10 +2863,24 @@ mod win32 {
                             pipe_path
                         )));
                     }
-                    return Ok(Self {
-                        handle,
-                        pending: Vec::new(),
-                    });
+                    let read_mode = PIPE_READMODE_MESSAGE;
+                    // SAFETY: `handle` is a verified local pipe handle opened with FILE_WRITE_ATTRIBUTES.
+                    if unsafe {
+                        SetNamedPipeHandleState(
+                            handle.as_raw(),
+                            &read_mode,
+                            ptr::null(),
+                            ptr::null(),
+                        )
+                    } == 0
+                    {
+                        let err = unsafe { GetLastError() };
+                        return Err(NamedPipeError::Io(format!(
+                            "SetNamedPipeHandleState(PIPE_READMODE_MESSAGE) failed for '{}' (Win32 error {err})",
+                            pipe_path
+                        )));
+                    }
+                    return Ok(Self { handle });
                 }
                 last_err = unsafe { GetLastError() };
                 if last_err == ERROR_PIPE_BUSY && attempt < 4 {
@@ -2670,9 +2924,8 @@ mod win32 {
                 .as_millis()
                 .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
                 as u32;
-            let Some(raw_resp) = read_framed_line(
+            let Some(raw_resp) = read_message_frame(
                 self.handle.as_raw(),
-                &mut self.pending,
                 MAX_IPC_FRAME_BYTES,
                 true,
                 None,
