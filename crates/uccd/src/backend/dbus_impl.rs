@@ -1348,10 +1348,15 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
-            self.delete_custom_profile_impl(profile_id)
-        })
-        .unwrap_or(false)
+        let (deleted, reconcile_leases) = self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+                self.delete_custom_profile_impl(profile_id)
+            })
+            .unwrap_or((false, false));
+        if reconcile_leases && !self.write_aborted_by_shutdown() {
+            self.reconcile_expired_temp_profile_leases();
+        }
+        deleted
     }
 
     fn update_custom_profile(&self, profile_json: &str) -> bool {
@@ -3192,7 +3197,8 @@ impl UccdBackend for LiveUccdBackend {
                 self.read_rw(&self.temp_profile_name).as_ref(),
                 Some((_, true))
             ) && self.facade.active_temp_profile_lease_target().is_none();
-        if expired_power || temp_lease_needs_reconcile {
+        let fan_lease_needs_reconcile = self.facade.needs_temp_fan_curves_reconcile();
+        if expired_power || temp_lease_needs_reconcile || fan_lease_needs_reconcile {
             self.notify_power_event();
         }
         self.facade.get_active_leases_json(viewer, viewer_uid)

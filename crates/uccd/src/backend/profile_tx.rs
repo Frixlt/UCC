@@ -3316,34 +3316,37 @@ impl LiveUccdBackend {
         false
     }
 
-    pub(super) fn delete_custom_profile_impl(&self, profile_id: &str) -> bool {
+    /// Returns `(deleted, should_reconcile_leases)` so the caller can run lease
+    /// reconciliation *after* releasing `HardwareArbiter(Ec)` (avoiding AB-BA lock
+    /// inversion with `ActionExecutor::fan_curves_io_lock`).
+    pub(super) fn delete_custom_profile_impl(&self, profile_id: &str) -> (bool, bool) {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
         {
-            return false;
+            return (false, false);
         }
         if super::profile_readback::is_builtin_profile_id(profile_id) {
-            return false;
+            return (false, false);
         }
         let fallback_id = default_office_profile().id;
 
         for _attempt in 0..4 {
             if self.shutting_down.load(Ordering::SeqCst) {
-                return false;
+                return (false, false);
             }
             let prev_active = self.read_rw(&self.active_profile).clone();
             if prev_active.id == profile_id {
                 let Some(_op_guard) = self.enter_hardware_op() else {
-                    return false;
+                    return (false, false);
                 };
                 if !self
                     .read_rw(&self.settings)
                     .profiles
                     .contains_key(profile_id)
                 {
-                    return false;
+                    return (false, false);
                 }
                 let decision = self.current_decision();
                 let apply_state = decision.profile_state.as_str().to_string();
@@ -3481,25 +3484,22 @@ impl LiveUccdBackend {
                                 }
                             }
                         }
-                        if revoked_leases > 0 && !self.write_aborted_by_shutdown() {
-                            self.reconcile_expired_temp_profile_leases();
-                        }
-                        return true;
+                        return (true, revoked_leases > 0);
                     }
                     ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => continue,
-                    ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
+                    ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return (false, false),
                 }
             }
 
             let Some(_op_guard) = self.enter_hardware_op() else {
-                return false;
+                return (false, false);
             };
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
-                return false;
+                return (false, false);
             }
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
@@ -3514,7 +3514,7 @@ impl LiveUccdBackend {
                 Some(removed.name)
             });
             if self.facade.is_profile_journal_blocked() {
-                return false;
+                return (false, false);
             }
             if let Some(removed_name) = removed_name {
                 {
@@ -3533,14 +3533,11 @@ impl LiveUccdBackend {
                     Some(removed_name.as_str()),
                 );
                 drop(_guard);
-                if revoked_leases > 0 {
-                    self.reconcile_expired_temp_profile_leases();
-                }
-                return true;
+                return (true, revoked_leases > 0);
             }
-            return false;
+            return (false, false);
         }
-        false
+        (false, false)
     }
 }
 

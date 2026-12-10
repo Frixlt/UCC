@@ -2056,6 +2056,7 @@ impl LiveUccdBackend {
                             *temp_guard = None;
                             self.lock_mutex(&self.fan_controller)
                                 .clear_temporary_curves();
+                            self.facade.clear_applied_temp_fan_lease();
                         }
                         let resolved = self.fan_profile_from_ucc_profile(&updated);
                         self.lock_mutex(&self.fan_controller).set_profile(resolved);

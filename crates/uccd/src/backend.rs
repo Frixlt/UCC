@@ -2656,7 +2656,10 @@ impl LiveUccdBackend {
     /// fan curves when leases expire or are revoked on disconnect/power-state change).
     pub fn reconcile_temp_fan_curves_leases(&self) {
         if ucc_config::is_read_only_preview()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
             || !self.facade.needs_temp_fan_curves_reconcile()
         {
             return;
@@ -2678,7 +2681,14 @@ impl LiveUccdBackend {
                 let res = match envelope.req {
                     M16HardwareDispatchReq::DomainCommand(cmd) => match cmd.as_ref() {
                         ucc_contracts::CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-                            if self.apply_fan_profiles_impl(fan_profiles_json) {
+                            let applied = self
+                                .run_arbited_write(
+                                    ucc_daemon_core::HardwareDomain::Ec,
+                                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                    || self.apply_fan_profiles_impl(fan_profiles_json),
+                                )
+                                .unwrap_or(false);
+                            if applied {
                                 Ok(serde_json::json!({ "ok": true }))
                             } else {
                                 Err(ucc_contracts::ActionError::retryable(
@@ -2688,7 +2698,14 @@ impl LiveUccdBackend {
                             }
                         }
                         ucc_contracts::CoreCommand::RevertFanProfiles => {
-                            if self.revert_fan_profiles_impl() {
+                            let reverted = self
+                                .run_arbited_write(
+                                    ucc_daemon_core::HardwareDomain::Ec,
+                                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                    || self.revert_fan_profiles_impl(),
+                                )
+                                .unwrap_or(false);
+                            if reverted {
                                 Ok(serde_json::json!({ "ok": true }))
                             } else {
                                 Err(ucc_contracts::ActionError::retryable(
