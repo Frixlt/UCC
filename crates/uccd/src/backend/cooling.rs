@@ -823,8 +823,8 @@ impl LiveUccdBackend {
     ///
     /// Returns `true` ONLY when:
     /// 1. `thermal_safety` is `Normal` (not `SensorInvalid` / `Emergency`),
-    /// 2. This cycle obtained a fresh valid temperature reading (`1..=150°C`), including
-    ///    the primary CPU fan sensor when `num_fans > 0`, and
+    /// 2. This cycle obtained fresh valid temperature readings (`1..=150°C`) for all
+    ///    expected fan channels (`0..num_fans`) when `num_fans > 0`, and
     /// 3. When manual/curve fan control is `enabled`, the cycle did NOT fall back to
     ///    failsafe auto (`!tick.fallback_auto`) and every channel with a calculated target
     ///    has a confirmed applied speed in `tick.speeds_percent`.
@@ -838,11 +838,12 @@ impl LiveUccdBackend {
             return false;
         }
         let fresh_sensor_ok = if num_fans > 0 {
-            tick.temps_c
-                .first()
-                .copied()
-                .flatten()
-                .is_some_and(|t| (1..=150).contains(&t))
+            tick.temps_c.len() >= num_fans
+                && tick
+                    .temps_c
+                    .iter()
+                    .take(num_fans)
+                    .all(|t| t.is_some_and(|temp| (1..=150).contains(&temp)))
         } else {
             tick.temps_c
                 .iter()
@@ -955,12 +956,25 @@ impl LiveUccdBackend {
             && self.capabilities.device.fan_control
             && !self.facade.is_manual_thermal_override_blocked()
             && !watchdog_fenced_recovery;
-        let pre_tick_policy =
-            if self.facade.is_manual_thermal_override_blocked() || watchdog_fenced_recovery {
-                ucc_hardware::ThermalPolicyVerdict::Emergency
-            } else {
-                ucc_hardware::ThermalPolicyVerdict::Normal
-            };
+        let pre_tick_policy = if watchdog_fenced_recovery {
+            ucc_hardware::ThermalPolicyVerdict::Emergency
+        } else {
+            match self.facade.thermal_safety_state() {
+                ucc_daemon_core::ThermalSafetyState::Normal => {
+                    ucc_hardware::ThermalPolicyVerdict::Normal
+                }
+                ucc_daemon_core::ThermalSafetyState::Warning => {
+                    ucc_hardware::ThermalPolicyVerdict::Warning
+                }
+                ucc_daemon_core::ThermalSafetyState::Emergency => {
+                    ucc_hardware::ThermalPolicyVerdict::Emergency
+                }
+                ucc_daemon_core::ThermalSafetyState::SensorInvalid => {
+                    ucc_hardware::ThermalPolicyVerdict::Unknown
+                }
+            }
+        };
+        let tick_started = self.clock.now();
         let mut tick = ctrl.tick_cancellable_verified(
             self.platform.as_ref(),
             enabled,
@@ -1192,7 +1206,8 @@ impl LiveUccdBackend {
                         .fetch_max(last_proof, Ordering::SeqCst);
                     let next_seq = current.max(last_proof).saturating_add(1);
                     self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
-                    let policy_verdict = match thermal_safety {
+                    let live_safety = self.facade.thermal_safety_state();
+                    let policy_verdict = match live_safety {
                         ucc_daemon_core::ThermalSafetyState::Normal => {
                             ucc_hardware::ThermalPolicyVerdict::Normal
                         }
@@ -1206,17 +1221,39 @@ impl LiveUccdBackend {
                             ucc_hardware::ThermalPolicyVerdict::Unknown
                         }
                     };
-                    let sample_age_ms =
-                        u64::try_from(super::unix_ms().saturating_sub(tick.timestamp_ms))
-                            .unwrap_or(u64::MAX);
+                    let sample_age_ms = u64::try_from(
+                        self.clock
+                            .now()
+                            .saturating_duration_since(tick_started)
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let num_fans = self.capabilities.device.number_of_fans;
+                    let actuator_readback_verified = if num_fans > 0 {
+                        !tick.fallback_auto
+                            && tick.speeds_percent.len() >= num_fans
+                            && tick
+                                .speeds_percent
+                                .iter()
+                                .take(num_fans)
+                                .all(Option::is_some)
+                    } else {
+                        !tick.fallback_auto
+                    };
+                    let sensor_fresh = Self::cooling_cycle_confirms_deadman_renewal(
+                        false,
+                        num_fans,
+                        &tick,
+                        live_safety,
+                    );
                     let evidence = ucc_hardware::ThermalCycleEvidence {
                         owner_generation: owner_gen,
                         cycle_seq: next_seq,
                         sample_age_ms,
                         max_sample_age_ms: ucc_hardware::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
                         policy: policy_verdict,
-                        actuator_readback_verified: !tick.fallback_auto,
-                        sensor_fresh: true,
+                        actuator_readback_verified,
+                        sensor_fresh,
                     };
                     if let Some(proof) = ucc_hardware::ThermalCycleProof::issue_verified(evidence) {
                         if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
@@ -2622,7 +2659,7 @@ pub async fn run_water_cooler_ble_loop(
                 sync_wc_power_and_targets(&backend, false).await;
                 had_activity = true;
             }
-        } else if active_session.is_none() {
+        } else if active_session.is_none() && backend.allows_runtime_mutation() {
             let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
                 load_saved_cooler_identity(Path::new(AQUARIS_CONFIG_PATH))
             })
@@ -2651,6 +2688,7 @@ pub async fn run_water_cooler_ble_loop(
                 Ok(Ok((chosen, sess))) => {
                     if backend.cooler_suspending.load(Ordering::SeqCst)
                         || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                        || !backend.allows_runtime_mutation()
                         || *stop_rx.borrow()
                         || backend.shutting_down.load(Ordering::SeqCst)
                     {
@@ -2733,6 +2771,7 @@ pub async fn run_water_cooler_ble_loop(
             } else {
                 if let Some(since) = connect_since {
                     if backend.clock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
+                        && backend.allows_runtime_mutation()
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
                         sync_wc_pwup_blocking(&backend, true).await;

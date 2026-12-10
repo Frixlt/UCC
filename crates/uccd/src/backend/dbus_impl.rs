@@ -3065,7 +3065,7 @@ impl UccdBackend for LiveUccdBackend {
             drop(pre_registered_tracker);
             let dto = ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
-                correlation_id: 0,
+                correlation_id: env.correlation_id,
                 outcome: ActionOutcome::Rejected(ActionError::non_retryable(
                     ActionErrorCode::ValidationError,
                     format!("D-Bus caller '{caller}' has already disconnected"),
@@ -3116,6 +3116,8 @@ impl UccdBackend for LiveUccdBackend {
         // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
         let mut applied_temp_hw = false;
         let mut deferred_delete_profile_reconcile = false;
+        let mut deferred_watcher_mismatch_reconcile_power = false;
+        let mut deferred_watcher_mismatch_reconcile_leases = false;
         let mut dto = std::thread::scope(|scope| {
             let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
             let facade = &self.facade;
@@ -3221,6 +3223,30 @@ impl UccdBackend for LiveUccdBackend {
                             ),
                     }
                 };
+                // R6-P1: Re-verify watcher epoch BEFORE replying `Ok` so `ActionExecutor` never
+                // commits `ActionOutcome::Applied` into its idempotency cache if the D-Bus
+                // disconnect watcher degraded or changed epoch mid-execution.
+                let res = if res.is_ok()
+                    && !is_named_pipe
+                    && acquires_session_bound
+                    && admitted_watcher_epoch.is_some_and(|admitted_epoch| {
+                        self.facade.is_dbus_session_lease_admitted_with_epoch()
+                            != Some(admitted_epoch)
+                    }) {
+                    let (revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
+                    if revoked_leases {
+                        deferred_watcher_mismatch_reconcile_leases = true;
+                    }
+                    if revoked_power {
+                        deferred_watcher_mismatch_reconcile_power = true;
+                    }
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
+                    ))
+                } else {
+                    res
+                };
                 let _ = envelope.reply.send(res);
             }
 
@@ -3250,6 +3276,14 @@ impl UccdBackend for LiveUccdBackend {
                 revoked_disconnected_caller = true;
             }
         }
+        if deferred_watcher_mismatch_reconcile_power && !self.write_aborted_by_shutdown() {
+            self.reconcile_power_state(false);
+        }
+        if (deferred_watcher_mismatch_reconcile_leases || deferred_watcher_mismatch_reconcile_power)
+            && !self.write_aborted_by_shutdown()
+        {
+            self.reconcile_expired_temp_profile_leases();
+        }
         if !revoked_disconnected_caller
             && !is_named_pipe
             && acquires_session_bound
@@ -3258,8 +3292,13 @@ impl UccdBackend for LiveUccdBackend {
                 self.facade.is_dbus_session_lease_admitted_with_epoch() != Some(admitted_epoch)
             })
         {
-            let _ = self.facade.revoke_session_leases(caller);
-            self.reconcile_expired_temp_profile_leases();
+            let (_revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
+            if revoked_power && !self.write_aborted_by_shutdown() {
+                self.reconcile_power_state(false);
+            }
+            if !self.write_aborted_by_shutdown() {
+                self.reconcile_expired_temp_profile_leases();
+            }
             dto.outcome = ActionOutcome::Rejected(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "D-Bus disconnect watcher state changed during SessionBound lease execution; lease revoked",
@@ -3609,8 +3648,34 @@ impl LiveUccdBackend {
         .unwrap_or(false)
     }
 
+    /// Revokes only `caller`'s session-bound leases and `power_policy` requests (without marking
+    /// `caller` as disconnected in `disconnected_senders`), returning
+    /// `(revoked_leases, revoked_power)` (`R6-P1`).
+    pub(super) fn revoke_caller_session_state(&self, caller: &str) -> (bool, bool) {
+        if caller.is_empty() {
+            return (false, false);
+        }
+        let revoked_leases = self.facade.revoke_session_leases(caller) > 0;
+        let revoked_power = {
+            let mut policy = self.write_rw(&self.power_policy);
+            {
+                let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                expiries.retain(|(req_owner, _), _| req_owner != caller);
+                let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+                self.next_power_request_expiry_ns
+                    .store(next, Ordering::Release);
+            }
+            let existed = policy.requests().keys().any(|(o, _)| o == caller);
+            if existed {
+                policy.remove_owner(caller);
+            }
+            existed
+        };
+        (revoked_leases, revoked_power)
+    }
+
     /// Atomically updates `power_policy` and `power_request_expiries` under `disconnected_senders`
-    /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`).
+    /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`, `R6-P2`).
     pub(super) fn register_power_request_with_sender_and_ttl(
         &self,
         sender: &str,
@@ -3619,7 +3684,9 @@ impl LiveUccdBackend {
         mode_val: &str,
         ttl_ms: Option<u64>,
     ) -> bool {
-        if sender.starts_with(':') && ttl_ms.is_none() && !self.is_dbus_session_lease_admitted() {
+        let is_dbus_unique = sender.starts_with(':');
+        let requires_watcher_admission = is_dbus_unique && ttl_ms.is_none();
+        if requires_watcher_admission && !self.is_dbus_session_lease_admitted() {
             return false;
         }
         if self
@@ -3628,6 +3695,47 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        // R6-P2: Register D-Bus unique senders in `in_flight_session_calls` with an RAII guard
+        // BEFORE pinning the watcher epoch and acquiring arbiter/hardware locks so mid-flight
+        // disconnects and watcher ABA transitions fail closed.
+        struct InFlightPowerCallGuard<'a> {
+            backend: &'a LiveUccdBackend,
+            id: u64,
+        }
+        impl Drop for InFlightPowerCallGuard<'_> {
+            fn drop(&mut self) {
+                let mut disconnected = self.backend.lock_mutex(&self.backend.disconnected_senders);
+                disconnected
+                    .in_flight_session_calls
+                    .retain(|(entry_id, _, _)| *entry_id != self.id);
+            }
+        }
+        let in_flight_tracker = if is_dbus_unique {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            if disconnected.seen.contains_key(sender) {
+                return false;
+            }
+            let id = disconnected.next_in_flight_id;
+            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            disconnected.in_flight_session_calls.push((
+                id,
+                sender.to_string(),
+                std::sync::Arc::clone(&flag),
+            ));
+            drop(disconnected);
+            Some((flag, InFlightPowerCallGuard { backend: self, id }))
+        } else {
+            None
+        };
+        let admitted_epoch = if requires_watcher_admission {
+            let Some(ep) = self.is_dbus_session_lease_admitted_with_epoch() else {
+                return false;
+            };
+            Some(ep)
+        } else {
+            None
+        };
         self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
             let Some(_op_guard) = self.enter_hardware_op() else {
                 return false;
@@ -3640,7 +3748,14 @@ impl LiveUccdBackend {
                 return false;
             }
             let owner = if sender.is_empty() { "local" } else { sender };
-            if owner.starts_with(':') && ttl_ms.is_none() && !self.is_dbus_session_lease_admitted()
+            if let Some(ep) = admitted_epoch {
+                if self.is_dbus_session_lease_admitted_with_epoch() != Some(ep) {
+                    return false;
+                }
+            }
+            if in_flight_tracker
+                .as_ref()
+                .is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
             {
                 return false;
             }
@@ -3657,12 +3772,17 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
-                let mut policy = self.write_rw(&self.power_policy);
-                if owner.starts_with(':')
-                    && ttl_ms.is_none()
-                    && !self.is_dbus_session_lease_admitted()
+                if in_flight_tracker
+                    .as_ref()
+                    .is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
                 {
                     return false;
+                }
+                let mut policy = self.write_rw(&self.power_policy);
+                if let Some(ep) = admitted_epoch {
+                    if self.is_dbus_session_lease_admitted_with_epoch() != Some(ep) {
+                        return false;
+                    }
                 }
                 let registered = policy.register_request(owner, name, reason, mode_val);
                 if registered {

@@ -287,7 +287,7 @@ jobs:
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           BIN_ARCHIVE="ucc-binaries-${VERSION}-${TARGET_TRIPLE}.tar.gz"
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
-          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - -C dist/stage . | gzip -n > "dist/${BIN_ARCHIVE}"
+          LC_ALL=C tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - -C dist/stage . | gzip -n > "dist/${BIN_ARCHIVE}"
           (cd dist && sha256sum "${BIN_ARCHIVE}" > "${BIN_ARCHIVE}.sha256" && sha256sum -c "${BIN_ARCHIVE}.sha256")
           for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
                    "dist/${BIN_ARCHIVE}" "dist/${BIN_ARCHIVE}.sha256" \
@@ -313,6 +313,8 @@ jobs:
           path: ${{ runner.temp }}/verify-artifact
 
       - name: Generate and verify immutable candidate manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
@@ -321,7 +323,11 @@ jobs:
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           RUST_VERSION="$(rustc --version)"
-          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
+          OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
+          rm -rf "$OOB_EVIDENCE_DIR"
+          mkdir -p "$OOB_EVIDENCE_DIR"
+          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" OOB_EVIDENCE_DIR="$OOB_EVIDENCE_DIR" python3 - <<'PY'
           import hashlib
           import json
           import os
@@ -424,8 +430,19 @@ jobs:
               )
 
           evidence_refs = []
+          seen_ev_refs = set()
+          oob_dir = Path(os.environ["OOB_EVIDENCE_DIR"])
+          ev_candidates = []
+          for ev_path in sorted(oob_dir.rglob("*.evidence.json")):
+              if ev_path.is_file() and not ev_path.is_symlink():
+                  rel_oob = ev_path.relative_to(oob_dir).as_posix()
+                  ref = rel_oob if rel_oob.startswith("evidence/") else f"evidence/{rel_oob}"
+                  ev_candidates.append((ev_path, ref))
           for ev_path in sorted(Path("evidence").rglob("*.evidence.json")):
-              if not ev_path.is_file():
+              if ev_path.is_file() and not ev_path.is_symlink():
+                  ev_candidates.append((ev_path, ev_path.as_posix()))
+          for ev_path, ev_ref in ev_candidates:
+              if ev_ref in seen_ev_refs:
                   continue
               try:
                   ev_rec = json.loads(ev_path.read_text(encoding="utf-8"))
@@ -438,7 +455,8 @@ jobs:
               else:
                   ev_sha = ev_rec.get("release_revision")
               if is_evidence_revision_current(ev_sha, source_tree_sha):
-                  evidence_refs.append(ev_path.as_posix())
+                  seen_ev_refs.add(ev_ref)
+                  evidence_refs.append(ev_ref)
           if not is_ga_12_plus and not evidence_refs:
               evidence_refs = []
 
@@ -529,7 +547,7 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --enforce-suite-policy --require-payload-coverage
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --evidence-dir "$OOB_EVIDENCE_DIR" --enforce-suite-policy
 
       - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -762,6 +780,7 @@ jobs:
       - name: Verify immutable candidate manifest before publication
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
           set -euo pipefail
@@ -769,7 +788,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
           test -s release-assets/candidate-manifest.json
-          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage)
+          OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
+          rm -rf "$OOB_EVIDENCE_DIR"
+          mkdir -p "$OOB_EVIDENCE_DIR"
+          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
           fi
@@ -1101,6 +1124,7 @@ jobs:
       - name: Verify candidate manifest & external trust floor before Arch signing (UCC-20)
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
           set -euo pipefail
@@ -1108,7 +1132,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/arch-verify-artifact/ucc-e6-verify"
           test -x "$RUNNER_TEMP/arch-verify-artifact/ucc-e6-verify"
           test -s arch-release-assets/candidate-manifest.json
-          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage)
+          OOB_EVIDENCE_DIR="$RUNNER_TEMP/arch-oob-evidence"
+          rm -rf "$OOB_EVIDENCE_DIR"
+          mkdir -p "$OOB_EVIDENCE_DIR"
+          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
           fi

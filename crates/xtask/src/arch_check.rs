@@ -1047,38 +1047,154 @@ fn scan_rust_source_for_direct_real_clock(
         }
     };
     let raw_lines: Vec<&str> = content.lines().collect();
-    let code_lines: Vec<&str> = code.lines().collect();
-    for (idx, code_line) in code_lines.iter().enumerate() {
-        if !code_line.contains("RealClock") {
-            continue;
+    let stripped_owned = if content.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
+        Some(preprocess_rust_source(content, false, false))
+    } else {
+        None
+    };
+    let stripped_lines: Vec<&str> = stripped_owned
+        .as_deref()
+        .map(|s| s.lines().collect())
+        .unwrap_or_default();
+
+    let byte_offset_to_line = |offset: usize| -> usize {
+        code.as_bytes()[..offset.min(code.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1
+    };
+
+    let mut reported_lines: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let bytes = code.as_bytes();
+    let mut record_violation = |start_line: usize, end_line: usize| {
+        if has_clock_hygiene_marker(&raw_lines, &stripped_lines, start_line, end_line) {
+            return;
         }
-        let line_no = idx + 1;
-        let has_marker = raw_lines
-            .get(idx)
-            .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER))
-            || (idx > 0
-                && raw_lines
-                    .get(idx - 1)
-                    .is_some_and(|l| l.contains(CLOCK_HYGIENE_ALLOW_MARKER)));
-        if has_marker {
-            continue;
-        }
-        let compact: String = code_line.chars().filter(|c| !c.is_whitespace()).collect();
-        let is_clock_now_realclock =
-            compact.contains("Clock::now(&") && compact.contains("RealClock");
-        if is_clock_now_realclock
-            || (is_deterministic_core && code_contains_ident(code_line, "RealClock"))
-        {
+        if reported_lines.insert(start_line) {
+            let idx = start_line.saturating_sub(1);
             violations.push(ClockViolation {
                 file: rel_path.to_string(),
-                line: line_no,
-                snippet: raw_lines
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(code_line)
-                    .trim()
-                    .to_string(),
+                line: start_line,
+                snippet: raw_lines.get(idx).copied().unwrap_or("").trim().to_string(),
             });
+        }
+    };
+
+    // 1. Scan all identifier occurrences of `RealClock` (core crates ban all unannotated uses;
+    //    all target crates ban direct `RealClock.now()` / `(RealClock).now()` method calls).
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = code[search_from..].find("RealClock") {
+        let pos = search_from + rel_pos;
+        let end = pos + "RealClock".len();
+        search_from = end;
+        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let start_line = byte_offset_to_line(pos);
+        if is_deterministic_core {
+            record_violation(start_line, start_line);
+            continue;
+        }
+        // Explicit OS-boundary daemon runtime entrypoints own the real-time clock boundary.
+        if matches!(
+            rel_path,
+            "crates/uccd/src/main.rs"
+                | "crates/uccd/src/orchestrator.rs"
+                | "crates/uccd/src/bin/ucc-sleep.rs"
+        ) {
+            continue;
+        }
+        // Check method-call syntax: `RealClock.now(...)` or `(RealClock).now(...)` across whitespace/newlines.
+        let mut cursor = end;
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b')')
+        {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if code[cursor..].starts_with("now") {
+                let after_now = cursor + "now".len();
+                let now_boundary_ok =
+                    after_now == bytes.len() || !is_ident_continue(bytes[after_now]);
+                if now_boundary_ok {
+                    let mut p = after_now;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < bytes.len() && bytes[p] == b'(' {
+                        let end_line = byte_offset_to_line(p);
+                        record_violation(start_line, end_line);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan multi-line UFCS calls `Clock::now(&...RealClock)` in all target crates.
+    let mut ufcs_from = 0usize;
+    while let Some(rel_pos) = code[ufcs_from..].find("Clock") {
+        let pos = ufcs_from + rel_pos;
+        let end = pos + "Clock".len();
+        ufcs_from = end;
+        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let mut cursor = end;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if !code[cursor..].starts_with("::") {
+            continue;
+        }
+        cursor += 2;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if !code[cursor..].starts_with("now") {
+            continue;
+        }
+        let after_now = cursor + "now".len();
+        if after_now < bytes.len() && is_ident_continue(bytes[after_now]) {
+            continue;
+        }
+        cursor = after_now;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'(' {
+            continue;
+        }
+        let open_paren = cursor;
+        let mut depth = 0usize;
+        let mut close_paren = None;
+        for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_paren = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(close_idx) = close_paren else {
+            continue;
+        };
+        let arg_slice = &code[open_paren + 1..close_idx];
+        let trimmed_arg = arg_slice.trim_start();
+        if trimmed_arg.starts_with('&') && code_contains_ident(arg_slice, "RealClock") {
+            let start_line = byte_offset_to_line(pos);
+            let end_line = byte_offset_to_line(close_idx);
+            record_violation(start_line, end_line);
         }
     }
 }
@@ -3040,6 +3156,35 @@ pub(crate) fn expand_workspace_member_pattern(
     expand_workspace_member_pattern_inner(base, &collapsed, 0, out)
 }
 
+fn read_validated_glob_subdirs<F>(base: &Path, filter: F) -> Result<Vec<PathBuf>, String>
+where
+    F: Fn(&str) -> bool,
+{
+    let entries = match fs::read_dir(base) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
+        let p = entry.path();
+        let is_dir = check_dir_not_symlink(&p)?;
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return Err(format!(
+                "non-UTF-8 entry name is forbidden in workspace glob directory: {}",
+                p.display()
+            ));
+        };
+        if is_dir && name != "target" && name != ".git" && filter(name) {
+            subdirs.push(p);
+        }
+    }
+    subdirs.sort();
+    Ok(subdirs)
+}
+
 fn expand_workspace_member_pattern_inner(
     base: &Path,
     segments: &[&str],
@@ -3065,53 +3210,12 @@ fn expand_workspace_member_pattern_inner(
     let rest = &segments[1..];
     if seg == "**" {
         expand_workspace_member_pattern_inner(base, rest, depth, out)?;
-        let entries = match fs::read_dir(base) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
-        };
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
-            let p = entry.path();
-            if matches!(
-                p.file_name().and_then(|n| n.to_str()),
-                Some("target" | ".git")
-            ) {
-                continue;
-            }
-            if check_dir_not_symlink(&p)? {
-                subdirs.push(p);
-            }
-        }
-        subdirs.sort();
+        let subdirs = read_validated_glob_subdirs(base, |_| true)?;
         for subdir in subdirs {
             expand_workspace_member_pattern_inner(&subdir, segments, depth + 1, out)?;
         }
     } else if seg.contains('*') || seg.contains('?') {
-        let entries = match fs::read_dir(base) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
-        };
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
-            let p = entry.path();
-            let is_dir = check_dir_not_symlink(&p)?;
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                return Err(format!(
-                    "non-UTF-8 entry name is forbidden in workspace glob directory: {}",
-                    p.display()
-                ));
-            };
-            if is_dir && name != "target" && name != ".git" && glob_segment_matches(seg, name) {
-                subdirs.push(p);
-            }
-        }
-        subdirs.sort();
+        let subdirs = read_validated_glob_subdirs(base, |name| glob_segment_matches(seg, name))?;
         for subdir in subdirs {
             expand_workspace_member_pattern_inner(&subdir, rest, depth + 1, out)?;
         }
@@ -6087,7 +6191,7 @@ fn check_safety_contract_isolation_with_preloaded(
                     || code_contains_ident(&code_only, "include_bytes")
                     || code_compact.contains("#[path=")
                     || code_compact.contains("#![path=")
-                    || (code_compact.contains("cfg_attr(") && code_compact.contains("path="));
+                    || has_cfg_attr_path_directive(&code_only);
                 if has_code_include {
                     violations.push(format!(
                         "{rel}: `include!`, `include_bytes!`, and `#[path]` are forbidden inside `tools/ucc-safety-contract`"
@@ -7917,6 +8021,70 @@ fn code_contains_ident_pair(code: &str, first: &str, second: &str) -> bool {
 /// (including `std::include!`, `core::include!`, whitespace before `!`, or `r#include!`)
 /// or imports `include` via path (`::include` or inside a `use ...;` statement),
 /// while allowing benign local/field identifiers such as `let include = true;`.
+fn has_cfg_attr_path_directive(code_only: &str) -> bool {
+    let normalized = code_only.replace("r#", "");
+    let bytes = normalized.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = normalized[from..].find("cfg_attr") {
+        let pos = from + rel;
+        let end = pos + "cfg_attr".len();
+        from = end;
+        let left_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_ident_continue(bytes[end]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let mut cursor = end;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'(' {
+            continue;
+        }
+        let open = cursor;
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, &b) in bytes.iter().enumerate().skip(open) {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(close_idx) = close else {
+            continue;
+        };
+        let inner = &normalized[open + 1..close_idx];
+        let inner_bytes = inner.as_bytes();
+        let mut p_from = 0usize;
+        while let Some(p_rel) = inner[p_from..].find("path") {
+            let p_pos = p_from + p_rel;
+            let p_end = p_pos + "path".len();
+            p_from = p_end;
+            let p_left_ok = p_pos == 0 || !is_ident_continue(inner_bytes[p_pos - 1]);
+            let p_right_ok = p_end == inner_bytes.len() || !is_ident_continue(inner_bytes[p_end]);
+            if !p_left_ok || !p_right_ok {
+                continue;
+            }
+            let mut eq = p_end;
+            while eq < inner_bytes.len() && inner_bytes[eq].is_ascii_whitespace() {
+                eq += 1;
+            }
+            if eq < inner_bytes.len()
+                && inner_bytes[eq] == b'='
+                && inner_bytes.get(eq + 1) != Some(&b'=')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn code_contains_include_macro_or_import(code: &str) -> bool {
     let bytes = code.as_bytes();
     let len = bytes.len();
@@ -7995,7 +8163,7 @@ fn scan_safety_contract_source_preprocessed(
     if code_contains_include_macro_or_import(prod_masked)
         || prod_compact.contains("#[path=")
         || prod_compact.contains("#![path=")
-        || (prod_compact.contains("cfg_attr(") && prod_compact.contains("path="))
+        || has_cfg_attr_path_directive(prod_masked)
         || prod_compact.contains("macro_rules!")
     {
         violations.push(format!(

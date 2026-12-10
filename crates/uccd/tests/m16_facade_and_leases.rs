@@ -6188,3 +6188,212 @@ fn ucc30_resuming_to_suspending_direct_transition_and_ucc14_lazy_nvml_retry() {
         "NoGpuFound must permanently disable further lazy NVML retries"
     );
 }
+
+#[test]
+fn r9_ucc02_warning_policy_blocks_deadman_renewal_and_normal_allows() {
+    use std::time::Duration;
+    use ucc_daemon_core::ThermalSafetyState;
+    use ucc_hardware::PlatformBackend;
+
+    for fan_control_enabled in [true, false] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+        let mut settings = cfg.load().expect("load default settings");
+        settings.fan_control_enabled = Some(fan_control_enabled);
+        cfg.save(&settings).expect("save settings");
+
+        let clock = Arc::new(MockClock::new());
+        clock.set_boot_id([0x91; 16]);
+        let platform = Arc::new(MockPlatformBackend::uniwill_default());
+        platform.set_mock_deadman_lease_claimed(true);
+        platform.set_fan_temp(0, 55);
+        platform.set_fan_temp(1, 50);
+        platform.set_fan_speed(0, 40);
+        platform.set_fan_speed(1, 40);
+
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "r9-ucc02-warning-deadman".into(),
+            platform: platform.clone(),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: cfg,
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ucc_hardware::Clock>);
+        backend.facade().mark_running(false);
+
+        assert_eq!(platform.deadman_last_proof_cycle_seq(), 0);
+        assert_eq!(platform.mock_heartbeat_count(), 0);
+
+        // 1. ThermalSafetyState::Warning must block deadman lease renewal on both active and passive paths.
+        let _ = backend.facade().state_store().commit_transition(|st| {
+            st.observed.thermal_safety = ThermalSafetyState::Warning;
+        });
+        assert_eq!(
+            backend.facade().thermal_safety_state(),
+            ThermalSafetyState::Warning
+        );
+        clock.advance(Duration::from_millis(200));
+        let _ = backend.tick_fans_once();
+        assert_eq!(
+            platform.deadman_last_proof_cycle_seq(),
+            0,
+            "Warning must NOT advance deadman proof cycle seq (fan_control_enabled={fan_control_enabled})"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            0,
+            "Warning must NOT renew deadman lease (fan_control_enabled={fan_control_enabled})"
+        );
+
+        // 2. ThermalSafetyState::Normal with fresh sensors and valid fan speed readback allows renewal.
+        let _ = backend.facade().state_store().commit_transition(|st| {
+            st.observed.thermal_safety = ThermalSafetyState::Normal;
+        });
+        assert_eq!(
+            backend.facade().thermal_safety_state(),
+            ThermalSafetyState::Normal
+        );
+        clock.advance(Duration::from_millis(200));
+        let snap_normal = backend.tick_fans_once();
+        assert!(
+            !snap_normal.fallback_auto,
+            "Normal cycle should not fall back to auto (fan_control_enabled={fan_control_enabled})"
+        );
+        let seq_after_normal = platform.deadman_last_proof_cycle_seq();
+        assert!(
+            seq_after_normal > 0,
+            "Normal with fresh sensors and valid fan readback must advance deadman proof cycle seq (fan_control_enabled={fan_control_enabled})"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            1,
+            "Normal cycle must renew deadman lease once (fan_control_enabled={fan_control_enabled})"
+        );
+
+        // 3. Re-entering ThermalSafetyState::Warning freezes the proof cycle seq again.
+        let _ = backend.facade().state_store().commit_transition(|st| {
+            st.observed.thermal_safety = ThermalSafetyState::Warning;
+        });
+        clock.advance(Duration::from_millis(200));
+        let _ = backend.tick_fans_once();
+        assert_eq!(
+            platform.deadman_last_proof_cycle_seq(),
+            seq_after_normal,
+            "Re-entering Warning must keep deadman proof cycle seq frozen (fan_control_enabled={fan_control_enabled})"
+        );
+        assert_eq!(
+            platform.mock_heartbeat_count(),
+            1,
+            "Re-entering Warning must NOT emit another deadman heartbeat (fan_control_enabled={fan_control_enabled})"
+        );
+    }
+}
+
+#[test]
+fn r9_r5_p1_activate_hardware_does_not_clear_active_suspend_fence() {
+    use ucc_contracts::OwnershipState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "r9-r5-p1-activation-fence".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: cfg,
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Starting
+    );
+
+    // Engage the P0 suspend fence while startup activation is still in `Starting`.
+    backend.mark_suspending_immediate();
+    assert!(
+        matches!(
+            backend.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Revoking(_)
+        ),
+        "mark_suspending_immediate must engage P0 Revoking fence"
+    );
+    assert!(backend.facade().arbiter().p0_latch_active());
+    assert!(!backend.facade().allows_mutation());
+
+    // Calling mark_startup_degraded(true) while suspending must NOT call try_mark_running or clear the P0 fence.
+    backend.mark_startup_degraded(true);
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Starting,
+        "mark_startup_degraded(true) during active suspend must not transition Starting -> Running"
+    );
+    assert!(
+        matches!(
+            backend.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Revoking(_)
+        ),
+        "mark_startup_degraded(true) during active suspend must preserve P0 Revoking fence"
+    );
+    assert!(backend.facade().arbiter().p0_latch_active());
+    assert!(!backend.facade().allows_mutation());
+
+    // Calling mark_startup_degraded_if_pending() while suspending must also preserve the P0 fence.
+    let _ = backend.mark_startup_degraded_if_pending();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Starting,
+        "mark_startup_degraded_if_pending() during active suspend must not transition Starting -> Running"
+    );
+    assert!(
+        matches!(
+            backend.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Revoking(_)
+        ),
+        "mark_startup_degraded_if_pending() during active suspend must preserve P0 Revoking fence"
+    );
+    assert!(backend.facade().arbiter().p0_latch_active());
+
+    // Calling activate_hardware() while suspending must abort and preserve the P0 Revoking fence.
+    backend.activate_hardware();
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Starting,
+        "activate_hardware() during active suspend must not transition Starting -> Running"
+    );
+    assert!(
+        matches!(
+            backend.facade().arbiter().ownership_and_epoch().0,
+            OwnershipState::Revoking(_)
+        ),
+        "activate_hardware() during active suspend must preserve P0 Revoking fence"
+    );
+    assert!(backend.facade().arbiter().p0_latch_active());
+    assert!(!backend.facade().allows_mutation());
+}

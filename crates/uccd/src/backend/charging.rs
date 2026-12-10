@@ -1923,7 +1923,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             return false;
@@ -1941,13 +1941,13 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
+            || !self.allows_runtime_mutation()
             || self.facade.is_profile_journal_blocked()
         {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
-                && self.facade.allows_mutation()
+                && self.allows_runtime_mutation()
                 && field_seq.seq.load(Ordering::SeqCst) == my_seq
             {
                 self.reconcile_platform_charging_profile(prev_hw);
@@ -2150,7 +2150,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || (sysfs_paths.is_none() && self.is_ec_poisoned())
-                || !self.facade.allows_mutation()
+                || !self.allows_runtime_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
                 return Err(ActionError::retryable(

@@ -2336,8 +2336,11 @@ impl LiveUccdBackend {
         self.startup_degraded.store(degraded, Ordering::SeqCst);
         if degraded {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-            if self.facade.state_store().load().observed.lifecycle
-                == ucc_contracts::LifecycleState::Starting
+            let lifecycle = self.facade.state_store().load().observed.lifecycle;
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                && lifecycle == ucc_contracts::LifecycleState::Starting
             {
                 let _ = self.facade.try_mark_running(true);
             }
@@ -2356,8 +2359,11 @@ impl LiveUccdBackend {
         self.startup_degraded.store(true, Ordering::SeqCst);
         {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-            if self.facade.state_store().load().observed.lifecycle
-                == ucc_contracts::LifecycleState::Starting
+            let lifecycle = self.facade.state_store().load().observed.lifecycle;
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                && lifecycle == ucc_contracts::LifecycleState::Starting
             {
                 let _ = self.facade.try_mark_running(true);
             }
@@ -2718,8 +2724,11 @@ impl LiveUccdBackend {
                 let mut pending = self.lock_mutex(lock);
                 {
                     let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-                    if self.facade.state_store().load().observed.lifecycle
-                        == ucc_contracts::LifecycleState::Starting
+                    let lifecycle = self.facade.state_store().load().observed.lifecycle;
+                    if !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                        && lifecycle == ucc_contracts::LifecycleState::Starting
                     {
                         let _ = self.facade.try_mark_running(
                             self.is_vendor_unsupported()
@@ -2879,8 +2888,11 @@ impl LiveUccdBackend {
                 self.mark_startup_degraded(true);
             } else {
                 let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
-                if self.facade.state_store().load().observed.lifecycle
-                    == ucc_contracts::LifecycleState::Starting
+                let lifecycle = self.facade.state_store().load().observed.lifecycle;
+                if !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                    && lifecycle == ucc_contracts::LifecycleState::Starting
                 {
                     let _ = self.facade.try_mark_running(false);
                 }
@@ -3724,6 +3736,12 @@ impl LiveUccdBackend {
             if !entered_running {
                 return;
             }
+            if self.facade.state_store().load().observed.lifecycle
+                == ucc_contracts::LifecycleState::Running
+                && self.has_pending_lightbar_recovery()
+            {
+                self.wake_lightbar_worker();
+            }
             if applied_profile
                 && !self.is_vendor_unsupported()
                 && self.facade.mark_reconciled().is_ok()
@@ -3980,7 +3998,7 @@ impl LiveUccdBackend {
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         if skip_hw {
-            let _ = self
+            let (_, _, _, _) = self
                 .facade
                 .shutdown_with_platform(Arc::clone(&self.platform), true);
             return Ok(());
@@ -3999,16 +4017,15 @@ impl LiveUccdBackend {
                 Ok(())
             };
         }
-        let (report, ran_fans_auto, port_panicked) = self
+        let (report, ran_fans_auto, ran_p0_port, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), false);
         let mut p0_panicked = port_panicked;
         let p0_triad_completed = ran_fans_auto
             || (!self.capabilities.device.fan_control
+                && ran_p0_port
                 && report.pwup_ok
-                && report.mode_enable_ok
-                && report.fans_auto_ok
-                && report.errors.is_empty());
+                && report.mode_enable_ok);
         if p0_triad_completed {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
         } else if !p0_panicked
@@ -4047,17 +4064,16 @@ impl LiveUccdBackend {
             self.lock_mutex(&self.cooler_controller).on_disconnected();
             self.water_cooler_connected.store(false, Ordering::SeqCst);
         }
-        let (report, ran_fans_auto, port_panicked) = self
+        let (report, ran_fans_auto, ran_p0_port, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
         let mut p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             let p0_triad_completed = ran_fans_auto
                 || (!self.capabilities.device.fan_control
+                    && ran_p0_port
                     && report.pwup_ok
-                    && report.mode_enable_ok
-                    && report.fans_auto_ok
-                    && report.errors.is_empty());
+                    && report.mode_enable_ok);
             if p0_triad_completed {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
             } else if !p0_panicked
