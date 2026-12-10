@@ -25,7 +25,6 @@ use crate::executor_helpers::{
     lease_temp_profile_id, map_lease_error, temp_fan_lease_key, unbound_hw_error,
 };
 use crate::lease::{LeaseError, LeaseManager, LeaseSnapshot};
-use crate::state::TransitionStatus;
 
 pub(crate) struct DispatchContext {
     pub(crate) correlation_id: u64,
@@ -149,6 +148,7 @@ impl ActionExecutor {
                 post_io_now_ns,
                 post_io_now_boot,
                 true,
+                false,
                 Some(effective_id.clone()),
                 None,
             ) {
@@ -165,7 +165,7 @@ impl ActionExecutor {
             self.reconcile_temp_fan_after_profile_switch(
                 pre_switch_applied_fan_key,
                 pre_switch_clear_epoch,
-                !reconcile_failed,
+                (!reconcile_failed).then_some(false),
             )
         } else {
             false
@@ -189,11 +189,8 @@ impl ActionExecutor {
         } else {
             json!({ "lease_id": handle.lease_id })
         };
-        let partial_degraded = (!committed_profile
-            && profile_changed
-            && (reconcile_failed
-                || post_snap.transition_status == TransitionStatus::PartialDegraded))
-            || fan_reconcile_degraded;
+        let partial_degraded =
+            (!committed_profile && profile_changed && reconcile_failed) || fan_reconcile_degraded;
         if profile_changed && (post_snap.applied.mode_reapply_pending || partial_degraded) {
             ActionOutcome::PartiallyApplied {
                 details: json!({
@@ -329,14 +326,14 @@ impl ActionExecutor {
         };
         let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
-        match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, None, None) {
+        match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, false, None, None) {
             Ok(rec_out) => {
                 drop(_profile_io);
                 let fan_degraded = if rec_out.applied.is_some() {
                     self.reconcile_temp_fan_after_profile_switch(
                         pre_key,
                         pre_epoch,
-                        !rec_out.degraded,
+                        (!rec_out.degraded).then_some(false),
                     )
                 } else {
                     false
@@ -663,12 +660,9 @@ impl ActionExecutor {
                         }
                     }
                 } else {
-                    match self.lease_manager.release_authorized_with_snapshot_dual(
-                        lease_id, &ctx.auth, now_ns, now_boot,
-                    ) {
-                        Ok(snap) => break (now_ns, now_boot, snap),
-                        Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
-                    }
+                    return ActionOutcome::Rejected(map_lease_error(LeaseError::NotFound {
+                        lease_id,
+                    }));
                 }
             };
             match missing_lock {
@@ -698,7 +692,8 @@ impl ActionExecutor {
         if resource == LeaseResource::TempProfile {
             let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
             let prev_unknown = self.snapshot_unknown_cursor();
-            let rec = self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, None, None);
+            let rec =
+                self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, false, None, None);
             return match rec {
                 Ok(rec_out) => {
                     drop(_profile_io);
@@ -707,7 +702,7 @@ impl ActionExecutor {
                         self.reconcile_temp_fan_after_profile_switch(
                             pre_key,
                             pre_epoch,
-                            !rec_out.degraded,
+                            (!rec_out.degraded).then_some(false),
                         )
                     } else {
                         false

@@ -17,9 +17,10 @@ use tempfile::TempDir;
 use ucc_core::{FanPoint, FanProfile, UccProfile};
 use ucc_hardware::devices::is_valid_path;
 use ucc_hardware::ioctl::TuxedoIoDevice;
+#[cfg(unix)]
+use ucc_hardware::nvml::NvmlWrapper;
 use ucc_hardware::nvml::{
-    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, NvmlWrapper, WindowsD3ColdProbe,
-    WindowsGpuPowerEntry,
+    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
 };
 use ucc_hardware::telemetry::{
     igpu_to_legacy_json_string, read_intel_igpu_sysfs, CpuTelemetryReader, MetricId,
@@ -366,9 +367,13 @@ impl UwccTransport for FaultingUwccTransport {
                 InjectedWriteFault::None => {}
                 InjectedWriteFault::EstaleOnce => {
                     *fault = InjectedWriteFault::None;
+                    #[cfg(unix)]
+                    let source = io::Error::from_raw_os_error(libc::ESTALE);
+                    #[cfg(not(unix))]
+                    let source = io::Error::new(io::ErrorKind::BrokenPipe, "stale lease");
                     return Err(PlatformError::Io {
                         context: "injected ESTALE",
-                        source: io::Error::from_raw_os_error(libc::ESTALE),
+                        source,
                     });
                 }
                 InjectedWriteFault::PermissionDeniedOnce => {
@@ -379,9 +384,13 @@ impl UwccTransport for FaultingUwccTransport {
                     });
                 }
                 InjectedWriteFault::EstaleAlways => {
+                    #[cfg(unix)]
+                    let source = io::Error::from_raw_os_error(libc::ESTALE);
+                    #[cfg(not(unix))]
+                    let source = io::Error::new(io::ErrorKind::BrokenPipe, "stale lease");
                     return Err(PlatformError::Io {
                         context: "injected ESTALE",
-                        source: io::Error::from_raw_os_error(libc::ESTALE),
+                        source,
                     });
                 }
             }
@@ -554,6 +563,7 @@ impl ScriptedWindowsProbe {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn set(&self, next: Result<Vec<WindowsGpuPowerEntry>, NvmlError>) {
         *self.state.lock().unwrap() = next;
     }

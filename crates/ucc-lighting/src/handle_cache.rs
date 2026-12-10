@@ -130,7 +130,7 @@ impl<H> HandleSlotCache<H> {
         res
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn keys(&self) -> Vec<String> {
         self.slots
             .lock()
@@ -140,7 +140,7 @@ impl<H> HandleSlotCache<H> {
             .collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn seed_handle(&self, key: &str, handle: H) {
         self.slots
             .lock()

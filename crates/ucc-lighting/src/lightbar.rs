@@ -717,6 +717,7 @@ impl LightbarController {
                             if !self.config.managed
                                 && !self.pending_front_off
                                 && !self.pending_lid_logo_off
+                                && !(has && self.config.lid_logo.is_some())
                             {
                                 self.last_ok = true;
                                 self.last_error.clear();
@@ -914,6 +915,8 @@ impl LightbarController {
             if self.config.lid_logo.is_none()
                 && !self.pending_front_off
                 && !self.pending_lid_logo_off
+                && !self.detect_failed
+                && !self.lid_logo_probe_failed
             {
                 self.last_ok = true;
                 self.last_error.clear();
@@ -957,9 +960,8 @@ impl LightbarController {
             )));
         }
         if !self.has_lid_logo {
-            let was_pending_lid_logo_off = self.pending_lid_logo_off;
             self.pending_lid_logo_off = false;
-            if !self.pending_front_off && (!self.config.managed || was_pending_lid_logo_off) {
+            if !self.config.managed && !self.pending_front_off {
                 self.last_ok = true;
                 self.last_error.clear();
             }
@@ -989,7 +991,7 @@ impl LightbarController {
             }
         }
         self.pending_lid_logo_off = false;
-        if !self.pending_front_off {
+        if !self.config.managed && !self.pending_front_off {
             self.last_ok = true;
             self.last_error.clear();
         }
@@ -1149,13 +1151,13 @@ impl LightbarController {
                         self.last_written_brightness = None;
                         self.last_written_color = None;
                     }
-                    if !self.pending_front_off {
+                    if !self.config.managed && !self.pending_front_off {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
                 } else if self.pending_lid_logo_off {
                     self.pending_lid_logo_off = false;
-                    if !self.pending_front_off {
+                    if !self.config.managed && !self.pending_front_off {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
@@ -1237,7 +1239,7 @@ impl LightbarController {
         self.lid_logo_animating = true;
         self.lid_logo_anim_started = Some(self.clock.now());
         self.lid_logo_consecutive_anim_errors = 0;
-        if !self.pending_front_off {
+        if !self.config.managed && !self.pending_front_off {
             self.last_ok = true;
             self.last_error.clear();
         }
@@ -1311,7 +1313,7 @@ impl LightbarController {
                     }
                 } else if self.pending_lid_logo_off {
                     self.pending_lid_logo_off = false;
-                    if !self.pending_front_off {
+                    if !self.config.managed && !self.pending_front_off {
                         self.last_ok = true;
                         self.last_error.clear();
                     }
@@ -1424,7 +1426,8 @@ impl LightbarController {
                         match self.write_lid_logo_raw(true, rgb, br) {
                             Ok(()) => {
                                 self.pending_lid_logo_off = false;
-                                if !front_failed && !self.pending_front_off {
+                                if !self.config.managed && !front_failed && !self.pending_front_off
+                                {
                                     self.last_ok = true;
                                     self.last_error.clear();
                                 }

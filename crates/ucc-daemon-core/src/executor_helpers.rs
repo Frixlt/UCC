@@ -402,7 +402,7 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, true)? {
+        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(true))? {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "TempFanCurves reconciliation exhausted retry passes",
@@ -416,7 +416,7 @@ impl ActionExecutor {
         &self,
         degrade_on_error: bool,
         mut force_io: bool,
-        allow_converge: bool,
+        converge: Option<bool>,
     ) -> Result<bool, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
@@ -469,8 +469,8 @@ impl ActionExecutor {
                             st.desired.revisions.cooling_gen.saturating_add(1);
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                         st.applied.committed_at_ns = st.applied.committed_at_ns.max(cur_now_ns);
-                        if allow_converge {
-                            self.maybe_mark_converged(st, true);
+                        if let Some(allow_clear_degraded) = converge {
+                            self.maybe_mark_converged(st, allow_clear_degraded);
                         }
                     });
                     self.event_bus.notify_stream(rev);
@@ -541,8 +541,8 @@ impl ActionExecutor {
                     st.desired.revisions.cooling_gen.saturating_add(1);
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-                if allow_converge {
-                    self.maybe_mark_converged(st, true);
+                if let Some(allow_clear_degraded) = converge {
+                    self.maybe_mark_converged(st, allow_clear_degraded);
                 }
             });
             self.event_bus.notify_stream(rev);
@@ -568,10 +568,8 @@ impl ActionExecutor {
         {
             return false;
         }
-        let was_degraded =
-            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
         let (err, degraded) =
-            match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, !was_degraded) {
+            match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, Some(false)) {
                 Ok(degraded) => (false, degraded),
                 Err(_) => (true, true),
             };
@@ -579,7 +577,6 @@ impl ActionExecutor {
             self.mark_reconcile_partial_degraded();
         }
         err || degraded
-            || self.state_store.load().transition_status == TransitionStatus::PartialDegraded
     }
 
     pub(crate) fn commit_lease_resource_outcome(
@@ -670,6 +667,7 @@ impl ActionExecutor {
                 now_ns,
                 now_boot,
                 true,
+                true,
                 None,
                 Some(&mut profile_switched),
             )
@@ -680,9 +678,20 @@ impl ActionExecutor {
             })
         };
         let profile_degraded = temp_raw.is_err() || matches!(&temp_raw, Ok(r) if r.degraded);
-        let temp_res = temp_raw.map(|r| r.applied);
+        let temp_res = match temp_raw {
+            Ok(r) if r.degraded => Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "TempProfile reconciliation exhausted retry passes",
+            )),
+            Ok(r) => Ok(r.applied),
+            Err(e) => Err(e),
+        };
         let fan_res = if profile_switched {
-            if self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, !profile_degraded) {
+            if self.reconcile_temp_fan_after_profile_switch(
+                pre_key,
+                pre_epoch,
+                (!profile_degraded).then_some(true),
+            ) {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "post-switch TempFanCurves reconciliation degraded",
@@ -695,7 +704,11 @@ impl ActionExecutor {
                 .fan_curves_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match self.reconcile_temp_fan_curves_io_locked(true, false, !profile_degraded) {
+            match self.reconcile_temp_fan_curves_io_locked(
+                true,
+                false,
+                (!profile_degraded).then_some(true),
+            ) {
                 Ok(true) => Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "TempFanCurves reconciliation exhausted retry passes",
@@ -716,7 +729,7 @@ impl ActionExecutor {
         &self,
         pre_switch_applied_key: Option<(u64, u64)>,
         pre_switch_clear_epoch: u64,
-        allow_converge: bool,
+        converge: Option<bool>,
     ) -> bool {
         let _fan_io = self
             .fan_curves_io_lock
@@ -747,11 +760,7 @@ impl ActionExecutor {
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
         let degraded = if has_remaining_fan_lease || concurrent_fan_write {
-            match self.reconcile_temp_fan_curves_io_locked(
-                true,
-                concurrent_fan_write,
-                allow_converge,
-            ) {
+            match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write, converge) {
                 Ok(degraded) => degraded,
                 Err(_) => {
                     self.mark_reconcile_partial_degraded();

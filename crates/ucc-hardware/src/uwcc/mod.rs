@@ -634,16 +634,19 @@ impl UwccBackend {
     fn is_deadman_lease_lost(err: &PlatformError) -> bool {
         #[cfg(unix)]
         {
-            matches!(
+            if matches!(
                 Self::raw_os_error(err),
                 Some(libc::ESTALE) | Some(libc::EPIPE)
-            )
+            ) {
+                return true;
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = err;
-            false
-        }
+        matches!(
+            err,
+            PlatformError::Io { source, .. }
+                | PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+                if source.kind() == std::io::ErrorKind::BrokenPipe
+        )
     }
 
     /// Returns `true` when the kernel rejected an EC write due to missing, expired, or

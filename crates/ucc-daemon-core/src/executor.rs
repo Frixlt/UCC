@@ -479,20 +479,23 @@ impl ActionExecutor {
                         .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
                         .is_none()
                     {
-                        self.state_store.commit_transition(|st| {
+                        let mut new_active = String::new();
+                        let (rev, _) = self.state_store.commit_transition(|st| {
                             if st.desired.active_profile_id == cur_active {
                                 st.desired.active_profile_id = st.desired.base_profile_id.clone();
                             }
+                            new_active = st.desired.active_profile_id.clone();
                             st.desired.revisions.profile_gen =
                                 st.desired.revisions.profile_gen.saturating_add(1);
                             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                         });
+                        self.publish_profile_applied(new_active, rev);
                     }
                 }
                 drop(_profile_io);
                 let fan_degraded =
-                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, true);
+                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, Some(false));
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_degraded)
             }

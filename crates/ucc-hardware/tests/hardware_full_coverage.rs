@@ -23,17 +23,20 @@ use ucc_hardware::efi_mux::{
     UNIWILL_OEM_MAGIC_EFIVAR_ATTRS, UNIWILL_OEM_MAGIC_EFIVAR_LEN,
     UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH,
 };
+#[cfg(unix)]
+use ucc_hardware::nvml::NvmlWrapper;
 use ucc_hardware::nvml::{
-    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, NvmlWrapper, WindowsD3ColdProbe,
-    WindowsGpuPowerEntry,
+    GpuRuntimeStatus, NvidiaPowerGuard, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
 };
 use ucc_hardware::{
     retry_eintr_bounded, uwcc_ec_reg, MockSysfs, MuxBootMode, PlatformBackend, PlatformError,
-    ProcessRunner, RamFanCurve, RealProcessRunner, ScopedSysfs, SmrwPowerLimits, Sysfs, SysfsRoot,
-    ThermalCycleProof, UwccBackend, UwccInfo, UwccMuxState, UwccSmrw, UwccTransport, UwccWmiEvent,
-    CHASSIS_PROJECT_0X1A, UWCC_API_VERSION, UWCC_FLAG_HAS_DEADMAN_TOKEN, UWCC_FLAG_HAS_EC,
-    UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
+    RamFanCurve, ScopedSysfs, SmrwPowerLimits, Sysfs, SysfsRoot, ThermalCycleProof, UwccBackend,
+    UwccInfo, UwccMuxState, UwccSmrw, UwccTransport, UwccWmiEvent, CHASSIS_PROJECT_0X1A,
+    UWCC_API_VERSION, UWCC_FLAG_HAS_DEADMAN_TOKEN, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_MUX,
+    UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
 };
+#[cfg(unix)]
+use ucc_hardware::{ProcessRunner, RealProcessRunner};
 
 // ============================================================================
 // 1. EFI MUX (`crates/ucc-hardware/src/efi_mux.rs`)
@@ -859,22 +862,40 @@ enum FaultKind {
 impl FaultKind {
     fn to_error(self) -> PlatformError {
         match self {
-            Self::Estale => PlatformError::Io {
-                context: "mock_estale",
-                source: io::Error::from_raw_os_error(libc::ESTALE),
-            },
-            Self::Eacces => PlatformError::Io {
-                context: "mock_eacces",
-                source: io::Error::from_raw_os_error(libc::EACCES),
-            },
+            Self::Estale => {
+                #[cfg(unix)]
+                let source = io::Error::from_raw_os_error(libc::ESTALE);
+                #[cfg(not(unix))]
+                let source = io::Error::new(io::ErrorKind::BrokenPipe, "stale lease");
+                PlatformError::Io {
+                    context: "mock_estale",
+                    source,
+                }
+            }
+            Self::Eacces => {
+                #[cfg(unix)]
+                let source = io::Error::from_raw_os_error(libc::EACCES);
+                #[cfg(not(unix))]
+                let source = io::Error::new(io::ErrorKind::PermissionDenied, "eacces");
+                PlatformError::Io {
+                    context: "mock_eacces",
+                    source,
+                }
+            }
             Self::PermissionDeniedIo => PlatformError::Io {
                 context: "mock_perm",
                 source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
             },
-            Self::Eio => PlatformError::Io {
-                context: "mock_eio",
-                source: io::Error::from_raw_os_error(libc::EIO),
-            },
+            Self::Eio => {
+                #[cfg(unix)]
+                let source = io::Error::from_raw_os_error(libc::EIO);
+                #[cfg(not(unix))]
+                let source = io::Error::other("eio");
+                PlatformError::Io {
+                    context: "mock_eio",
+                    source,
+                }
+            }
         }
     }
 }

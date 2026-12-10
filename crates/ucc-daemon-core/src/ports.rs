@@ -282,12 +282,17 @@ impl CommandPort for ArbiterCommandPort {
                 expected: expected_gen,
                 actual,
             }),
+            Err(ArbiterError::TimedOut { .. } | ArbiterError::TaskPanicked { .. }) => {
+                Ok(OpReceipt {
+                    op_id,
+                    owner_generation: expected_gen,
+                    deadline,
+                })
+            }
             Err(
                 ArbiterError::Fenced { .. }
                 | ArbiterError::CancelledBeforeStart
                 | ArbiterError::Coalesced { .. }
-                | ArbiterError::TimedOut { .. }
-                | ArbiterError::TaskPanicked { .. }
                 | ArbiterError::ReentrantCall { .. },
             ) => Err(DispatchReject::Suspending),
         }

@@ -25,7 +25,7 @@ use crate::executor_helpers::{
     journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
     ActionDispatchScope, DispatchInFlightGuard, ReconcileProfileOutcome,
 };
-use crate::state::{Observation, TransitionStatus};
+use crate::state::Observation;
 
 impl ActionExecutor {
     /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain
@@ -35,11 +35,11 @@ impl ActionExecutor {
         mut now_ns: u64,
         mut now_boot: BootTimestamp,
         degrade_on_error: bool,
+        allow_clear_degraded: bool,
         pre_applied: Option<String>,
         mut switched: Option<&mut bool>,
     ) -> Result<ReconcileProfileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
-        let allow_clear_degraded = pre_applied.is_none();
         let mut applied_any: Option<String> = pre_applied;
         for _ in 0..MAX_PASSES {
             let pre_err = if self.read_only_preview.load(Ordering::Acquire) {
@@ -654,7 +654,7 @@ impl ActionExecutor {
                         let _ = self.reconcile_temp_fan_after_profile_switch(
                             pre_switch_applied_fan_key,
                             pre_switch_clear_epoch,
-                            false,
+                            None,
                         );
                     }
                     return ActionOutcome::OutcomeUnknown {
@@ -682,7 +682,7 @@ impl ActionExecutor {
                 let _ = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
-                    false,
+                    None,
                 );
                 let post_snap = self.state_store.load();
                 return ActionOutcome::PartiallyApplied {
@@ -731,6 +731,7 @@ impl ActionExecutor {
                     post_io_now_ns,
                     post_io_now_boot,
                     true,
+                    false,
                     Some(temp_id.clone()),
                     None,
                 ) {
@@ -747,7 +748,7 @@ impl ActionExecutor {
                 self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
-                    !reconcile_failed,
+                    (!reconcile_failed).then_some(false),
                 )
             } else {
                 false
@@ -768,10 +769,7 @@ impl ActionExecutor {
                 "effective_profile_id": final_effective_id,
                 "deferred_by_temp_lease": true,
             });
-            let partial_degraded = (!committed_profile
-                && needs_hw_apply
-                && (reconcile_failed
-                    || post_snap.transition_status == TransitionStatus::PartialDegraded))
+            let partial_degraded = (!committed_profile && needs_hw_apply && reconcile_failed)
                 || fan_reconcile_degraded;
             return if needs_hw_apply {
                 self.profile_switch_outcome(final_rev, data, partial_degraded)
@@ -802,7 +800,7 @@ impl ActionExecutor {
                 let fan_reconcile_degraded = self.reconcile_temp_fan_after_profile_switch(
                     pre_switch_applied_fan_key,
                     pre_switch_clear_epoch,
-                    true,
+                    Some(false),
                 );
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_reconcile_degraded)
