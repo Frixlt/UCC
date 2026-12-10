@@ -906,15 +906,26 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
         });
         entered.wait();
 
-        // Fill the single P2 queue slot
-        let p_q = Arc::clone(&port);
+        // Fill the single P2 queue slot using a generous timeout port so t_queued cannot spuriously time out.
+        let bp_port = Arc::new(ArbiterCommandPort::new(
+            Arc::clone(&arbiter),
+            Duration::from_secs(2),
+            |_cmd| Ok(()),
+        ));
+        let p_q = Arc::clone(&bp_port);
         let tok_q = tok.clone();
         let t_queued =
             std::thread::spawn(move || p_q.dispatch(make_cmd(50, OffloadLane::Misc), tok_q));
-        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..2_000 {
+            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Third concurrent P2 dispatch hits QueueFull -> Backpressure
-        let bp = port
+        let bp = bp_port
             .dispatch(make_cmd(51, OffloadLane::Misc), tok.clone())
             .unwrap_err();
         assert!(matches!(

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,7 +64,6 @@ pub struct ActionExecutor {
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
     pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
-    pub(crate) reconcile_degrade_epoch: AtomicU64,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
@@ -97,7 +96,6 @@ impl ActionExecutor {
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             applied_temp_fan_lease: Mutex::new((None, 0)),
-            reconcile_degrade_epoch: AtomicU64::new(0),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -133,7 +131,6 @@ impl ActionExecutor {
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
             applied_temp_fan_lease: Mutex::new((None, 0)),
-            reconcile_degrade_epoch: AtomicU64::new(0),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -497,8 +494,9 @@ impl ActionExecutor {
                     }
                 }
                 drop(_profile_io);
-                let fan_degraded =
-                    self.reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, Some(false));
+                let fan_degraded = self
+                    .reconcile_temp_fan_after_profile_switch(pre_key, pre_epoch, Some(false))
+                    .degraded;
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_degraded)
             }
@@ -555,6 +553,9 @@ impl ActionExecutor {
     /// a dedicated two-phase transaction path).
     pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
         let _in_flight = self.enter_non_cas_in_flight();
+        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
+        let was_partial_degraded =
+            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
         let needs_fan = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let now_ns = self.clock.awake_now().as_nanos();
@@ -564,7 +565,11 @@ impl ActionExecutor {
         if !needs_fan {
             return Ok(());
         }
-        self.reconcile_temp_fan_curves_io(true)
+        let did_io = self.reconcile_temp_fan_curves_io_with_flag(true)?;
+        if did_io {
+            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
+        }
+        Ok(())
     }
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
@@ -588,14 +593,8 @@ impl ActionExecutor {
     /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
     /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
     pub(crate) fn mark_reconcile_partial_degraded(&self) {
-        self.reconcile_degrade_epoch.fetch_add(1, Ordering::AcqRel);
         let (rev, _) = self.state_store.commit_transition(|st| {
-            if matches!(
-                *st.transition_status,
-                TransitionStatus::Converged | TransitionStatus::InProgress
-            ) {
-                *st.transition_status = TransitionStatus::PartialDegraded;
-            }
+            st.mark_reconcile_partial_degraded();
         });
         self.event_bus.notify_stream(rev);
     }

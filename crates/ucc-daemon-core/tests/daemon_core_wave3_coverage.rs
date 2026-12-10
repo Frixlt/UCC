@@ -840,9 +840,7 @@ fn arbiter_conflict_masks_limits_reentrant_poison_and_cancellation() {
     let arbiter2 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter2.claim_ownership().expect("claim arbiter2");
     let ent2 = Arc::new(Barrier::new(2));
-    let rel2 = Arc::new(Barrier::new(2));
     let ent2_c = Arc::clone(&ent2);
-    let rel2_c = Arc::clone(&rel2);
     let arb2_t = Arc::clone(&arbiter2);
     let t2 = std::thread::spawn(move || {
         arb2_t.execute_sync(
@@ -852,7 +850,12 @@ fn arbiter_conflict_masks_limits_reentrant_poison_and_cancellation() {
             Duration::from_secs(2),
             move |tok| {
                 ent2_c.wait();
-                rel2_c.wait();
+                for _ in 0..2_000 {
+                    if tok.is_cancelled() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 tok.is_cancelled()
             },
         )
@@ -862,9 +865,6 @@ fn arbiter_conflict_masks_limits_reentrant_poison_and_cancellation() {
     let shut_thread = std::thread::spawn(move || {
         arb2_shut.shutdown_workers();
     });
-    // Give shutdown_workers a brief moment to flip shutting_down before releasing worker.
-    std::thread::sleep(Duration::from_millis(20));
-    rel2.wait();
     assert_eq!(t2.join().expect("join t2"), Ok(true));
     shut_thread.join().expect("join shutdown");
 

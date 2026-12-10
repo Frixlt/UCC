@@ -148,7 +148,7 @@ impl ActionExecutor {
                 post_io_now_ns,
                 post_io_now_boot,
                 true,
-                false,
+                Some(false),
                 Some(effective_id.clone()),
                 None,
             ) {
@@ -167,6 +167,7 @@ impl ActionExecutor {
                 pre_switch_clear_epoch,
                 (!reconcile_failed).then_some(false),
             )
+            .degraded
         } else {
             false
         };
@@ -326,7 +327,14 @@ impl ActionExecutor {
         };
         let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
-        match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, false, None, None) {
+        match self.reconcile_temp_profile_io_locked(
+            now_ns,
+            now_boot,
+            false,
+            Some(false),
+            None,
+            None,
+        ) {
             Ok(rec_out) => {
                 drop(_profile_io);
                 let fan_degraded = if rec_out.applied.is_some() {
@@ -335,6 +343,7 @@ impl ActionExecutor {
                         pre_epoch,
                         (!rec_out.degraded).then_some(false),
                     )
+                    .degraded
                 } else {
                     false
                 };
@@ -692,8 +701,14 @@ impl ActionExecutor {
         if resource == LeaseResource::TempProfile {
             let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
             let prev_unknown = self.snapshot_unknown_cursor();
-            let rec =
-                self.reconcile_temp_profile_io_locked(now_ns, now_boot, false, false, None, None);
+            let rec = self.reconcile_temp_profile_io_locked(
+                now_ns,
+                now_boot,
+                false,
+                Some(false),
+                None,
+                None,
+            );
             return match rec {
                 Ok(rec_out) => {
                     drop(_profile_io);
@@ -704,6 +719,7 @@ impl ActionExecutor {
                             pre_epoch,
                             (!rec_out.degraded).then_some(false),
                         )
+                        .degraded
                     } else {
                         false
                     };

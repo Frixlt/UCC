@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -531,6 +531,7 @@ pub struct StateTransition<'a> {
     pub transition_status: &'a mut TransitionStatus,
     unknown_outcome_epoch: u64,
     unknown_outcome_marked: bool,
+    reconcile_partial_degraded: bool,
 }
 
 impl StateTransition<'_> {
@@ -554,6 +555,17 @@ impl StateTransition<'_> {
     pub(crate) fn unknown_outcome_epoch(&self) -> u64 {
         self.unknown_outcome_epoch
     }
+
+    /// Marks a lease-reconciliation partial-degraded transition atomically under `writer_lock`.
+    pub(crate) fn mark_reconcile_partial_degraded(&mut self) {
+        self.reconcile_partial_degraded = true;
+        if matches!(
+            *self.transition_status,
+            TransitionStatus::Converged | TransitionStatus::InProgress
+        ) {
+            *self.transition_status = TransitionStatus::PartialDegraded;
+        }
+    }
 }
 
 /// Outcome of a P4 telemetry observation patch (`M16 §1.3`).
@@ -572,6 +584,8 @@ pub struct StateStore {
     inner: ArcSwap<StateSnapshot>,
     writer_lock: Mutex<()>,
     external_unknown_outcome_epoch: AtomicU64,
+    partial_degraded_epoch: AtomicU64,
+    partial_degraded_by_reconcile: AtomicBool,
 }
 
 impl Default for StateStore {
@@ -584,16 +598,30 @@ impl StateStore {
     /// Creates a new `StateStore` initialized with `initial`.
     #[must_use]
     pub fn new(initial: StateSnapshot) -> Self {
+        let init_degraded =
+            u64::from(initial.transition_status == TransitionStatus::PartialDegraded);
         Self {
             inner: ArcSwap::from_pointee(initial),
             writer_lock: Mutex::new(()),
             external_unknown_outcome_epoch: AtomicU64::new(0),
+            partial_degraded_epoch: AtomicU64::new(init_degraded),
+            partial_degraded_by_reconcile: AtomicBool::new(false),
         }
     }
 
     #[inline]
     pub(crate) fn external_unknown_outcome_epoch(&self) -> u64 {
         self.external_unknown_outcome_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn partial_degraded_epoch(&self) -> u64 {
+        self.partial_degraded_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_partial_degraded_by_reconcile(&self) -> bool {
+        self.partial_degraded_by_reconcile.load(Ordering::Acquire)
     }
 
     /// Lock-free zero-refcount guard to the latest `StateSnapshot` (0 I/O, 0 mutexes).
@@ -644,7 +672,8 @@ impl StateStore {
                 return Err(Ok(prev_rev));
             }
         }
-        let prev_transition_unknown = current.transition_status == TransitionStatus::Unknown;
+        let prev_transition_status = current.transition_status;
+        let prev_transition_unknown = prev_transition_status == TransitionStatus::Unknown;
         let prev_durability_unknown = current.applied.durability_unknown;
         let prev_desired = Arc::clone(&current.desired);
         let prev_applied = Arc::clone(&current.applied);
@@ -659,6 +688,7 @@ impl StateStore {
             transition_status: &mut transition_status,
             unknown_outcome_epoch: prev_unknown_epoch,
             unknown_outcome_marked: false,
+            reconcile_partial_degraded: false,
         };
         let res = mutate(&mut tx);
         let StateTransition {
@@ -666,6 +696,7 @@ impl StateStore {
             mut applied,
             mut observed,
             unknown_outcome_marked: tx_marked_unknown,
+            reconcile_partial_degraded: tx_reconcile_degraded,
             ..
         } = tx;
         let out = match res {
@@ -708,6 +739,26 @@ impl StateStore {
         } else {
             prev_unknown_epoch
         };
+        if tx_reconcile_degraded {
+            self.partial_degraded_epoch.fetch_add(1, Ordering::Release);
+            if transition_status == TransitionStatus::PartialDegraded
+                && prev_transition_status != TransitionStatus::PartialDegraded
+            {
+                self.partial_degraded_by_reconcile
+                    .store(true, Ordering::Release);
+            }
+        } else if transition_status == TransitionStatus::PartialDegraded
+            && prev_transition_status != TransitionStatus::PartialDegraded
+        {
+            self.partial_degraded_epoch.fetch_add(1, Ordering::Release);
+            self.partial_degraded_by_reconcile
+                .store(false, Ordering::Release);
+        } else if transition_status != TransitionStatus::PartialDegraded
+            && prev_transition_status == TransitionStatus::PartialDegraded
+        {
+            self.partial_degraded_by_reconcile
+                .store(false, Ordering::Release);
+        }
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             unknown_outcome_epoch,

@@ -546,14 +546,26 @@ impl ActionExecutor {
                 if committed_temp {
                     self.publish_profile_applied(temp_id.clone(), rev);
                 } else {
-                    let _ = self.reconcile_temp_profile_io_locked(
+                    let pre_reconcile_profile_gen =
+                        self.state_store.load().desired.revisions.profile_gen;
+                    let rec_res = self.reconcile_temp_profile_io_locked(
                         post_ns,
                         post_boot,
                         true,
-                        false,
+                        None,
                         Some(temp_id.clone()),
                         None,
                     );
+                    if rec_res.is_err()
+                        || self.state_store.load().desired.revisions.profile_gen
+                            == pre_reconcile_profile_gen
+                    {
+                        let (bump_rev, _) = self.state_store.commit_transition(|st| {
+                            st.desired.revisions.profile_gen =
+                                st.desired.revisions.profile_gen.saturating_add(1);
+                        });
+                        self.publish_profile_applied(temp_id.clone(), bump_rev);
+                    }
                 }
                 self.mark_reconcile_partial_degraded();
                 drop(_profile_io);
@@ -609,7 +621,7 @@ impl ActionExecutor {
                     post_io_now_ns,
                     post_io_now_boot,
                     true,
-                    false,
+                    Some(false),
                     Some(temp_id.clone()),
                     None,
                 ) {
@@ -628,6 +640,7 @@ impl ActionExecutor {
                     pre_switch_clear_epoch,
                     (!reconcile_failed).then_some(false),
                 )
+                .degraded
             } else {
                 false
             };
@@ -675,11 +688,13 @@ impl ActionExecutor {
             Ok(data) => {
                 self.set_base_profile_id_inner(profile_id);
                 drop(_profile_io);
-                let fan_reconcile_degraded = self.reconcile_temp_fan_after_profile_switch(
-                    pre_switch_applied_fan_key,
-                    pre_switch_clear_epoch,
-                    Some(false),
-                );
+                let fan_reconcile_degraded = self
+                    .reconcile_temp_fan_after_profile_switch(
+                        pre_switch_applied_fan_key,
+                        pre_switch_clear_epoch,
+                        Some(false),
+                    )
+                    .degraded;
                 let rev = self.state_store.load().published_revision;
                 self.profile_switch_outcome(rev, data, fan_reconcile_degraded)
             }

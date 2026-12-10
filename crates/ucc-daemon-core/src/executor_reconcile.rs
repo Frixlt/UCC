@@ -3,13 +3,13 @@
 
 use std::sync::atomic::Ordering;
 
-use ucc_contracts::{ActionError, ActionErrorCode, LeaseResource, LifecycleState};
+use ucc_contracts::{ActionError, ActionErrorCode, LeaseResource};
 use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
-    lease_temp_profile_id, ReconcileProfileOutcome,
+    lease_temp_profile_id, temp_fan_lease_key, FanReconcileOutcome, ReconcileProfileOutcome,
 };
 use crate::state::TransitionStatus;
 
@@ -21,7 +21,7 @@ impl ActionExecutor {
         mut now_ns: u64,
         mut now_boot: BootTimestamp,
         degrade_on_error: bool,
-        allow_clear_degraded: bool,
+        converge: Option<bool>,
         pre_applied: Option<String>,
         mut switched: Option<&mut bool>,
     ) -> Result<ReconcileProfileOutcome, ActionError> {
@@ -71,7 +71,9 @@ impl ActionExecutor {
                     let (rev, _) = self.state_store.commit_transition(|st| {
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
-                        self.maybe_mark_converged(st, allow_clear_degraded);
+                        if let Some(allow_clear_degraded) = converge {
+                            self.maybe_mark_converged(st, allow_clear_degraded);
+                        }
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                         st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                     });
@@ -138,7 +140,9 @@ impl ActionExecutor {
                 if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
-                    self.maybe_mark_converged(st, allow_clear_degraded);
+                    if let Some(allow_clear_degraded) = converge {
+                        self.maybe_mark_converged(st, allow_clear_degraded);
+                    }
                     committed = true;
                 }
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -165,12 +169,63 @@ impl ActionExecutor {
         })
     }
 
+    pub(crate) fn try_clear_reconcile_partial_degraded(
+        &self,
+        start_degrade_epoch: u64,
+        was_partial_degraded: bool,
+    ) {
+        if !was_partial_degraded
+            || self.state_store.partial_degraded_epoch() != start_degrade_epoch
+            || !self.state_store.is_partial_degraded_by_reconcile()
+        {
+            return;
+        }
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        if let Ok((rev, _, ())) = self.state_store.try_commit_transition_result(None, |st| {
+            if *st.transition_status != TransitionStatus::PartialDegraded
+                || self.state_store.partial_degraded_epoch() != start_degrade_epoch
+                || !self.state_store.is_partial_degraded_by_reconcile()
+            {
+                return Err(());
+            }
+            let eff_temp = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                now_ns,
+                now_boot,
+            );
+            if effective_temp_or_base(eff_temp.as_ref(), &st.desired.base_profile_id)
+                != st.desired.active_profile_id
+            {
+                return Err(());
+            }
+            let eff_fan = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempFanCurves,
+                now_ns,
+                now_boot,
+            );
+            if self.applied_temp_fan_key() != temp_fan_lease_key(eff_fan.as_ref()) {
+                return Err(());
+            }
+            self.maybe_mark_converged(st, true);
+            if *st.transition_status == TransitionStatus::Converged {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }) {
+            self.event_bus.notify_stream(rev);
+        }
+    }
+
     pub(crate) fn reconcile_temp_profile_and_fan_io(
         &self,
         needs_temp: bool,
         needs_fan: bool,
     ) -> (Result<Option<String>, ActionError>, Result<(), ActionError>) {
-        let start_degrade_epoch = self.reconcile_degrade_epoch.load(Ordering::Acquire);
+        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
+        let was_partial_degraded =
+            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
         let (pre_key, pre_epoch) = if needs_temp {
             self.applied_temp_fan_snapshot()
         } else {
@@ -188,7 +243,7 @@ impl ActionExecutor {
                 now_ns,
                 now_boot,
                 true,
-                false,
+                Some(false),
                 None,
                 Some(&mut profile_switched),
             )
@@ -207,20 +262,21 @@ impl ActionExecutor {
             Ok(r) => Ok(r.applied),
             Err(e) => Err(e),
         };
-        let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
-        let fan_res = if profile_switched {
-            if self.reconcile_temp_fan_after_profile_switch(
+        let (fan_res, fan_did_io) = if profile_switched {
+            let out = self.reconcile_temp_fan_after_profile_switch(
                 pre_key,
                 pre_epoch,
                 (!profile_degraded).then_some(false),
-            ) {
+            );
+            let res = if out.degraded {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "post-switch TempFanCurves reconciliation degraded",
                 ))
             } else {
                 Ok(())
-            }
+            };
+            (res, out.did_io)
         } else if needs_fan || self.needs_temp_fan_curves_reconcile() {
             let _fan_io = self
                 .fan_curves_io_lock
@@ -231,43 +287,24 @@ impl ActionExecutor {
                 false,
                 (!profile_degraded).then_some(false),
             ) {
-                Ok(true) => Err(ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "TempFanCurves reconciliation exhausted retry passes",
-                )),
-                Ok(false) => Ok(()),
-                Err(e) => Err(e),
+                Ok(out) if out.degraded => (
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "TempFanCurves reconciliation exhausted retry passes",
+                    )),
+                    out.did_io,
+                ),
+                Ok(out) => (Ok(()), out.did_io),
+                Err(e) => (Err(e), false),
             }
         } else {
-            Ok(())
+            (Ok(()), false)
         };
-        let fan_did_io =
-            self.state_store.load().desired.revisions.cooling_gen != cooling_gen_before;
         let did_any_io = matches!(&temp_res, Ok(Some(_))) || profile_switched || fan_did_io;
-        if !profile_degraded && fan_res.is_ok() && did_any_io {
-            let now_ns = self.clock.awake_now().as_nanos();
-            let now_boot = self.clock.boot_now();
-            let snap = self.state_store.load();
-            if snap.transition_status == TransitionStatus::PartialDegraded
-                && self.reconcile_degrade_epoch.load(Ordering::Acquire) == start_degrade_epoch
-                && !self.needs_temp_profile_reconcile(false, now_ns, now_boot)
-                && !self.needs_temp_fan_reconcile(false, now_ns, now_boot)
-                && snap.observed.lifecycle == LifecycleState::Running
-                && !snap.applied.startup_degraded
-                && !snap.applied.mode_reapply_pending
-                && !snap.applied.durability_unknown
-            {
-                let mut converged = false;
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    if self.reconcile_degrade_epoch.load(Ordering::Acquire) == start_degrade_epoch {
-                        self.maybe_mark_converged(st, true);
-                        converged = *st.transition_status == TransitionStatus::Converged;
-                    }
-                });
-                if converged {
-                    self.event_bus.notify_stream(rev);
-                }
-            }
+        if (profile_degraded || fan_res.is_err()) && did_any_io {
+            self.mark_reconcile_partial_degraded();
+        } else if !profile_degraded && fan_res.is_ok() && did_any_io {
+            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
         }
         (temp_res, fan_res)
     }
@@ -277,7 +314,7 @@ impl ActionExecutor {
         pre_switch_applied_key: Option<(u64, u64)>,
         pre_switch_clear_epoch: u64,
         converge: Option<bool>,
-    ) -> bool {
+    ) -> FanReconcileOutcome {
         let _fan_io = self
             .fan_curves_io_lock
             .lock()
@@ -306,18 +343,24 @@ impl ActionExecutor {
             self.clear_applied_temp_fan_lease();
         }
         let cooling_gen_before = self.state_store.load().desired.revisions.cooling_gen;
-        let degraded = if has_remaining_fan_lease || concurrent_fan_write {
+        let out = if has_remaining_fan_lease || concurrent_fan_write {
             match self.reconcile_temp_fan_curves_io_locked(true, concurrent_fan_write, converge) {
-                Ok(degraded) => degraded,
+                Ok(out) => out,
                 Err(_) => {
                     self.mark_reconcile_partial_degraded();
-                    true
+                    FanReconcileOutcome {
+                        degraded: true,
+                        did_io: false,
+                    }
                 }
             }
         } else {
-            false
+            FanReconcileOutcome {
+                degraded: false,
+                did_io: false,
+            }
         };
-        if !degraded
+        if !out.degraded
             && (revoked_any || (!concurrent_fan_write && current_applied_key.is_some()))
             && self.state_store.load().desired.revisions.cooling_gen == cooling_gen_before
         {
@@ -329,6 +372,6 @@ impl ActionExecutor {
             });
             self.event_bus.notify_stream(rev);
         }
-        degraded
+        out
     }
 }

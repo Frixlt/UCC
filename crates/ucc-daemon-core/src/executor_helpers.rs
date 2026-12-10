@@ -38,6 +38,12 @@ pub(crate) struct ReconcileProfileOutcome {
     pub(crate) degraded: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FanReconcileOutcome {
+    pub(crate) degraded: bool,
+    pub(crate) did_io: bool,
+}
+
 impl ActionExecutor {
     pub(crate) fn maybe_mark_converged(
         &self,
@@ -392,32 +398,31 @@ impl ActionExecutor {
         self.applied_temp_fan_key() != temp_fan_lease_key(current_eff.as_ref())
     }
 
-    /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
-    /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`, `W5-09`).
-    pub(crate) fn reconcile_temp_fan_curves_io(
+    pub(crate) fn reconcile_temp_fan_curves_io_with_flag(
         &self,
         degrade_on_error: bool,
-    ) -> Result<(), ActionError> {
+    ) -> Result<bool, ActionError> {
         let _fan_io = self
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false))? {
+        let out = self.reconcile_temp_fan_curves_io_locked(degrade_on_error, false, Some(false))?;
+        if out.degraded {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
                 "TempFanCurves reconciliation exhausted retry passes",
             ));
         }
-        Ok(())
+        Ok(out.did_io)
     }
 
-    /// Returns `Ok(true)` if `MAX_PASSES` was exhausted without converging (`degraded`), `Ok(false)` on clean convergence.
+    /// Reconciles `TempFanCurves` under `fan_curves_io_lock`, reporting `degraded` and `did_io`.
     pub(crate) fn reconcile_temp_fan_curves_io_locked(
         &self,
         degrade_on_error: bool,
         mut force_io: bool,
         converge: Option<bool>,
-    ) -> Result<bool, ActionError> {
+    ) -> Result<FanReconcileOutcome, ActionError> {
         const MAX_PASSES: usize = 8;
         let mut cur_now_ns = self.clock.awake_now().as_nanos();
         let mut cur_now_boot = self.clock.boot_now();
@@ -451,7 +456,14 @@ impl ActionExecutor {
                 }
                 if applied_any {
                     self.mark_reconcile_partial_degraded();
-                    return if degrade_on_error { Err(err) } else { Ok(true) };
+                    return if degrade_on_error {
+                        Err(err)
+                    } else {
+                        Ok(FanReconcileOutcome {
+                            degraded: true,
+                            did_io: true,
+                        })
+                    };
                 }
                 return Err(err);
             }
@@ -475,7 +487,10 @@ impl ActionExecutor {
                     });
                     self.event_bus.notify_stream(rev);
                 }
-                return Ok(false);
+                return Ok(FanReconcileOutcome {
+                    degraded: false,
+                    did_io: applied_any,
+                });
             }
 
             let cmd = if let Some(eff) = next_fan.as_ref() {
@@ -495,7 +510,14 @@ impl ActionExecutor {
                 );
                 if applied_any {
                     self.mark_reconcile_partial_degraded();
-                    return if degrade_on_error { Err(err) } else { Ok(true) };
+                    return if degrade_on_error {
+                        Err(err)
+                    } else {
+                        Ok(FanReconcileOutcome {
+                            degraded: true,
+                            did_io: true,
+                        })
+                    };
                 }
                 return Err(err);
             };
@@ -515,7 +537,10 @@ impl ActionExecutor {
                     self.mark_reconcile_partial_degraded();
                 }
                 return if applied_any && !degrade_on_error {
-                    Ok(true)
+                    Ok(FanReconcileOutcome {
+                        degraded: true,
+                        did_io: true,
+                    })
                 } else {
                     Err(err)
                 };
@@ -546,10 +571,16 @@ impl ActionExecutor {
                 }
             });
             self.event_bus.notify_stream(rev);
-            return Ok(false);
+            return Ok(FanReconcileOutcome {
+                degraded: false,
+                did_io: true,
+            });
         }
         self.mark_reconcile_partial_degraded();
-        Ok(true)
+        Ok(FanReconcileOutcome {
+            degraded: true,
+            did_io: applied_any,
+        })
     }
 
     pub(crate) fn post_io_reconcile_temp_fan_locked(
@@ -570,7 +601,7 @@ impl ActionExecutor {
         }
         let (err, degraded) =
             match self.reconcile_temp_fan_curves_io_locked(true, !committed_key, Some(false)) {
-                Ok(degraded) => (false, degraded),
+                Ok(out) => (false, out.degraded),
                 Err(_) => (true, true),
             };
         if err {
