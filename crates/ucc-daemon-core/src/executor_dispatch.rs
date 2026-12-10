@@ -28,8 +28,8 @@ use crate::executor_helpers::{
 use crate::state::{Observation, TransitionStatus};
 
 impl ActionExecutor {
-    /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
-    /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
+    /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain
+    /// `profile_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
     pub(crate) fn reconcile_temp_profile_io_locked(
         &self,
         mut now_ns: u64,

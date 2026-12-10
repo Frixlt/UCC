@@ -1048,8 +1048,10 @@ impl LightbarController {
             if self.caps.is_some() {
                 self.pending_front_off = true;
                 if let Err(e) = self.write_color_result(RgbColor::BLACK) {
+                    self.pending_front_off = true;
                     front_err = Some(e);
                 } else if let Err(e) = self.write_brightness_result(0) {
+                    self.pending_front_off = true;
                     front_err = Some(e);
                 } else {
                     self.pending_front_off = false;
@@ -2019,6 +2021,9 @@ mod tests {
         lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
         color_writes: Mutex<Vec<RgbColor>>,
         fail_lid_logo: std::sync::atomic::AtomicBool,
+        fail_detect_lightbar: std::sync::atomic::AtomicBool,
+        fail_has_lid_logo: std::sync::atomic::AtomicBool,
+        fail_front_color: std::sync::atomic::AtomicBool,
         shared_zone_logo: bool,
     }
 
@@ -2050,6 +2055,14 @@ mod tests {
             Ok(Vec::new())
         }
         fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            if self
+                .fail_detect_lightbar
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected detect_lightbar I/O failure",
+                )));
+            }
             Ok(Some(LightbarCapabilities {
                 zones: LIGHTBAR_FRONT_ZONES,
                 max_brightness: 255,
@@ -2059,10 +2072,26 @@ mod tests {
             Ok(())
         }
         fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+            if self
+                .fail_front_color
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected front lightbar color write failure",
+                )));
+            }
             self.color_writes.lock().unwrap().push(rgb);
             Ok(())
         }
         fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            if self
+                .fail_has_lid_logo
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected has_lid_logo probe failure",
+                )));
+            }
             Ok(true)
         }
         fn lid_logo_off_extinguishes_front(&self) -> bool {
@@ -3013,5 +3042,245 @@ mod tests {
             !transport.lid_logo_writes.lock().unwrap().is_empty(),
             "apply_current() must re-apply lid logo idle state once animation is disarmed"
         );
+    }
+
+    #[test]
+    fn unmanaged_apply_current_and_on_resume_propagate_detect_lightbar_io_error() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        // Configure unmanaged front + managed lid_logo while transport is healthy.
+        let cfg = json!({
+            "managed": false,
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 80,
+                "color": [0, 128, 255]
+            }
+        });
+        ctrl.configure(&cfg).unwrap();
+
+        // Now inject detect_lightbar() transport I/O error: both on_resume() and apply_current()
+        // must surface Err(...) instead of silently returning Ok(()).
+        transport
+            .fail_detect_lightbar
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            ctrl.on_resume().is_err(),
+            "on_resume must propagate detect_lightbar I/O error when lid_logo is configured"
+        );
+        assert!(
+            ctrl.apply_current().is_err(),
+            "apply_current must propagate detect_lightbar I/O error when lid_logo is configured"
+        );
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+    }
+
+    #[test]
+    fn unmanaged_pending_front_off_and_pending_lid_logo_off_error_parity_and_recovery() {
+        // Case 1: configure(managed: true -> false) with lid_logo: None must propagate
+        // detect_lightbar() error while pending_front_off is armed.
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.configure(&json!({ "managed": true })).unwrap();
+        transport
+            .fail_detect_lightbar
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = ctrl.on_resume(); // clears caps and sets last_ok = false
+        assert!(
+            ctrl.configure(&json!({ "managed": false })).is_err(),
+            "configure(managed: false) must propagate discovery failure while pending_front_off is armed"
+        );
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+
+        // Case 2: apply_current() recovery of pending_front_off with lid_logo: None must clear
+        // stale last_ok = false / last_error.
+        let transport2 = Arc::new(LidLogoRecordingTransport::default());
+        let clock2 = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl2 = LightbarController::new_with_clock(Arc::clone(&transport2) as _, clock2);
+        ctrl2.configure(&json!({ "managed": true })).unwrap();
+        transport2
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl2.configure(&json!({ "managed": false })).is_err());
+        assert_eq!(ctrl2.status_json()["ok"], json!(false));
+        transport2
+            .fail_front_color
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl2.apply_current().unwrap();
+        assert_eq!(ctrl2.status_json()["ok"], json!(true));
+        assert_eq!(ctrl2.status_json()["error"], json!(""));
+
+        // Case 3: pending_lid_logo_off must propagate detect_lightbar() failure in on_resume(),
+        // apply_current(), and configure() even though config.lid_logo is now None.
+        let transport3 = Arc::new(LidLogoRecordingTransport::default());
+        let clock3 = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl3 = LightbarController::new_with_clock(Arc::clone(&transport3) as _, clock3);
+        ctrl3
+            .configure(&json!({
+                "managed": false,
+                "lid_logo": { "enabled": true, "brightness": 50, "color": [10, 20, 30] }
+            }))
+            .unwrap();
+        transport3
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl3
+            .configure(&json!({ "managed": false, "lid_logo": null }))
+            .is_err());
+        transport3
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        transport3
+            .fail_detect_lightbar
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl3.on_resume().is_err());
+        assert!(ctrl3.apply_current().is_err());
+        assert!(ctrl3
+            .configure(&json!({ "managed": false, "lid_logo": null }))
+            .is_err());
+    }
+
+    #[test]
+    fn managed_pending_lid_logo_off_propagates_probe_failure_and_recovers() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 50, "color": [10, 20, 30] }
+        }))
+        .unwrap();
+
+        // Removing lid_logo fails transiently, arming pending_lid_logo_off while config.lid_logo is None.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl
+            .configure(&json!({ "managed": true, "lid_logo": null }))
+            .is_err());
+        assert!(ctrl.pending_lid_logo_off);
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // Subsequent lid_logo probe failures in managed mode must fail closed and preserve error status
+        // while pending_lid_logo_off remains armed.
+        transport
+            .fail_has_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.on_resume().is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        assert!(ctrl.apply_current().is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        assert!(ctrl
+            .configure(&json!({ "managed": true, "lid_logo": null }))
+            .is_err());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(ctrl.pending_lid_logo_off);
+
+        // Once the lid_logo probe recovers, pending_lid_logo_off flushes and clears stale error state.
+        transport
+            .fail_has_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.on_resume().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(ctrl.status_json()["ok"], json!(true));
+        assert_eq!(ctrl.status_json()["error"], json!(""));
+    }
+
+    #[test]
+    fn shutdown_flushes_pending_front_off_in_unmanaged_mode() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+
+        ctrl.configure(&json!({ "managed": true })).unwrap();
+        transport
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl.pending_front_off);
+
+        // First shutdown still fails while front write fails and keeps pending_front_off armed.
+        assert!(ctrl.shutdown().is_err());
+        assert!(ctrl.pending_front_off);
+
+        // Once front write recovers, shutdown turns off the front lightbar and clears pending_front_off.
+        transport
+            .fail_front_color
+            .store(false, std::sync::atomic::Ordering::Release);
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_front_off);
+        assert_eq!(
+            *transport.color_writes.lock().unwrap(),
+            vec![RgbColor::BLACK]
+        );
+
+        // Second shutdown is a no-op.
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(transport.color_writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_config_preserving_error_reconciles_pending_front_off() {
+        // Case 1: Unmanaged -> Managed fails after front writes (e.g. lid logo write fails).
+        // Rolling back to unmanaged must arm pending_front_off so shutdown() extinguishes front.
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        let prev_unmanaged = ctrl.config.clone();
+        assert!(!prev_unmanaged.managed);
+
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl
+            .configure(&json!({
+                "managed": true,
+                "lid_logo": { "enabled": true, "brightness": 50, "color": [10, 20, 30] }
+            }))
+            .is_err());
+        ctrl.restore_config_preserving_error(prev_unmanaged);
+        assert!(!ctrl.config.managed);
+        assert!(ctrl.pending_front_off);
+
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        transport.clear();
+        ctrl.shutdown().unwrap();
+        assert!(!ctrl.pending_front_off);
+        assert_eq!(
+            *transport.color_writes.lock().unwrap(),
+            vec![RgbColor::BLACK]
+        );
+
+        // Case 2: Managed -> Unmanaged fails on front write (arming pending_front_off).
+        // Rolling back to managed must clear stale pending_front_off.
+        let transport2 = Arc::new(LidLogoRecordingTransport::default());
+        let clock2 = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl2 = LightbarController::new_with_clock(Arc::clone(&transport2) as _, clock2);
+        ctrl2.configure(&json!({ "managed": true })).unwrap();
+        let prev_managed = ctrl2.config.clone();
+        assert!(prev_managed.managed);
+
+        transport2
+            .fail_front_color
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl2.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl2.pending_front_off);
+        ctrl2.restore_config_preserving_error(prev_managed);
+        assert!(ctrl2.config.managed);
+        assert!(!ctrl2.pending_front_off);
     }
 }

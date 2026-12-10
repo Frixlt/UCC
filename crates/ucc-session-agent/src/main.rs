@@ -12,7 +12,6 @@ use notifications::{
     NotificationsProxy, UPowerProxy,
 };
 use serde_json::Value;
-use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -178,6 +177,61 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     Ok(dir_fd)
 }
 
+fn open_verified_existing_private_dir(
+    dir: &Path,
+    euid: nix::libc::uid_t,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("lock directory {} is not an absolute path", dir.display()),
+        ));
+    }
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock directory path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is checked for >= 0.
+    let raw_fd = unsafe {
+        nix::libc::open(
+            c_dir.as_ptr(),
+            nix::libc::O_RDONLY
+                | nix::libc::O_DIRECTORY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
+    if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFDIR
+        || st.st_uid != euid
+        || (st.st_mode & 0o022) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "lock directory {} failed private directory ownership/permission verification",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(dir_fd)
+}
+
 fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     const LOCK_NAME: &[u8] = b"ucc-session-agent.lock\0";
@@ -206,20 +260,20 @@ fn acquire_single_instance_lock_in(
     xdg_runtime_dir: Option<&Path>,
     fallback_root: &Path,
 ) -> io::Result<Option<std::fs::File>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let euid = unsafe { nix::libc::geteuid() };
 
-    let (lock_path, file) = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => {
+    let (lock_path, file) = match xdg_runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|dir| {
+            open_verified_existing_private_dir(dir, euid)
+                .ok()
+                .map(|fd| (dir, fd))
+        }) {
+        Some((dir, dir_fd)) => {
             let path = dir.join("ucc-session-agent.lock");
-            let mut opts = OpenOptions::new();
-            opts.create(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-            let f = opts.open(&path)?;
+            let f = open_lock_file_at(&dir_fd)?;
             (path, f)
         }
         None => {
@@ -3241,6 +3295,34 @@ mod tests {
         assert!(
             !both_respect_dnd.enabled_for_mode_with_dnd("ac", true),
             "#78: DND must suppress both zones when lid_logo.respect_dnd=true"
+        );
+    }
+
+    #[test]
+    fn untrusted_xdg_runtime_dir_falls_back_to_private_lock_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let shared_xdg = base.path().join("shared_xdg");
+        std::fs::create_dir(&shared_xdg).unwrap();
+        std::fs::set_permissions(&shared_xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fallback_root = base.path().join("fallback");
+        std::fs::create_dir(&fallback_root).unwrap();
+
+        let lock = acquire_single_instance_lock_in(Some(&shared_xdg), &fallback_root)
+            .expect("must fall back cleanly on world-writable XDG_RUNTIME_DIR");
+        assert!(lock.is_some());
+        assert!(
+            !shared_xdg.join("ucc-session-agent.lock").exists(),
+            "must not create lock file inside world-writable XDG_RUNTIME_DIR"
+        );
+        let euid = unsafe { nix::libc::geteuid() };
+        assert!(
+            fallback_root
+                .join(format!("ucc-session-agent-{euid}"))
+                .join("ucc-session-agent.lock")
+                .exists(),
+            "lock file must be created in verified private per-UID fallback dir"
         );
     }
 }

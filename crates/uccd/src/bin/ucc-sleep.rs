@@ -79,6 +79,7 @@ mod unix_impl {
                     .by_ref()
                     .take(MAX_CHILD_OUTPUT_BYTES)
                     .read_to_end(&mut buf);
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
                 buf
             })
             .ok()

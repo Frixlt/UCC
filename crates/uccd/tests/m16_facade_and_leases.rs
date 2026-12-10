@@ -4935,3 +4935,193 @@ fn r4_w6_1_sync_committed_base_profile_with_emission_reports_emitted_flag() {
         "stale commit_epoch_guard must not emit ProfileApplied"
     );
 }
+
+#[test]
+fn temp_fan_curves_lease_reconciles_on_ttl_expiry_disconnect_and_power_change() {
+    use ucc_contracts::{ActionOutcome, LeaseResource, LeaseScope};
+    use ucc_hardware::MockPlatformBackend;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let clock = Arc::new(MockClock::new());
+    clock.set_awake_now(10_000_000_000);
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::clone(&clock),
+    );
+    backend.facade().mark_running(false);
+
+    let fan_payload = serde_json::json!({
+        "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}]}"#
+    });
+
+    // 1. TTL expiry reconciles TempFanCurves back to reverted state.
+    let ttl_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(5_000),
+            payload: fan_payload.clone(),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &ttl_req,
+        ":1.fan-ttl",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Applied { .. }),
+        "TempFanCurves TTL lease must apply: {resp:?}"
+    );
+    assert!(!backend.facade().needs_temp_fan_curves_reconcile());
+
+    clock.set_awake_now(20_000_000_000);
+    assert!(
+        backend.facade().needs_temp_fan_curves_reconcile(),
+        "expired TempFanCurves lease must require reconciliation"
+    );
+    backend.reconcile_expired_temp_profile_leases();
+    assert!(
+        !backend.facade().needs_temp_fan_curves_reconcile(),
+        "reconcile_expired_temp_profile_leases must revert expired TempFanCurves lease"
+    );
+
+    // 2. SessionBound disconnect revokes and reconciles TempFanCurves.
+    let sess_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+            payload: fan_payload.clone(),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let sess_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &sess_req,
+        ":1.fan-sess",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(sess_resp.outcome, ActionOutcome::Applied { .. }));
+    backend.on_dbus_client_disconnected(":1.fan-sess");
+    assert!(
+        !backend.facade().needs_temp_fan_curves_reconcile(),
+        "disconnecting session owner must revoke and revert TempFanCurves lease"
+    );
+
+    // 3. Power-state change revokes and reconciles revoke_on_power_state_change TempFanCurves.
+    let pwr_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: fan_payload,
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let pwr_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &pwr_req,
+        ":1.fan-pwr",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(pwr_resp.outcome, ActionOutcome::Applied { .. }));
+    backend.reconcile_temp_profile_leases_on_power_change();
+    assert!(
+        !backend.facade().needs_temp_fan_curves_reconcile(),
+        "power-state change must revoke and revert TempFanCurves lease"
+    );
+}
+
+#[test]
+fn temp_fan_curves_reconcile_respects_suspend_and_delete_profile_avoids_arbiter_deadlock() {
+    use ucc_contracts::{ActionOutcome, LeaseResource, LeaseScope};
+    use ucc_hardware::MockPlatformBackend;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(MockClock::new());
+    clock.set_awake_now(10_000_000_000);
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = make_test_backend_with_sysfs(
+        dir.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::clone(&clock),
+    );
+    backend.facade().mark_running(false);
+
+    let fan_payload = serde_json::json!({
+        "fan_profiles_json": r#"{"tableCPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":25},{"temp":80,"speed":90}]}"#
+    });
+    let ttl_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(5_000),
+            payload: fan_payload,
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &ttl_req,
+        ":1.fan-w2",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+
+    // Expire lease while suspended: reconcile_temp_fan_curves_leases must bail out cleanly
+    // without spuriously degrading StateStore to PartialDegraded.
+    backend.on_system_suspend();
+    clock.set_awake_now(20_000_000_000);
+    backend.reconcile_temp_fan_curves_leases();
+    assert_ne!(
+        backend.facade().state_store().snapshot().transition_status,
+        ucc_daemon_core::TransitionStatus::PartialDegraded,
+        "suspended reconcile_temp_fan_curves_leases must not mark StateStore PartialDegraded"
+    );
+
+    // Resume and verify get_active_leases_json sees empty active leases cleanly.
+    let epoch = backend.begin_sleep_epoch();
+    backend.on_system_resume_epoch(epoch);
+    let leases_dto: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.fan-w2", Some(1000))).unwrap();
+    assert!(leases_dto.leases.is_empty());
+    assert!(!backend.facade().needs_temp_fan_curves_reconcile());
+}

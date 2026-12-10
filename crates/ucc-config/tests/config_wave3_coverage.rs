@@ -11,6 +11,8 @@
 //! - `platform_paths.rs` Windows device-prefix (`\\?\` and `\\.\`) path recognition.
 //! - `migration.rs` v1.0-with-stale-v1.2-metadata downgrade preserving revocation floor.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]

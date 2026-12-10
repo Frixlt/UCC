@@ -508,6 +508,7 @@ impl ActionExecutor {
                         fan_profiles_json: fan_profiles_json_from_lease(eff_fan),
                     };
                     let prev_unknown = self.snapshot_unknown_cursor();
+                    let clear_epoch = self.applied_temp_fan_clear_epoch();
                     let io_res = if let Some(port) = self.hardware_port.as_ref() {
                         // W22-02: If the effective TempFanCurves lease belongs to another
                         // pre-existing lease rather than the newly acquired handle, dispatch
@@ -541,8 +542,10 @@ impl ActionExecutor {
                         self.rollback_acquired_lease(prev_snapshot, handle.lease_id, &ctx.auth);
                         return ActionOutcome::Rejected(err);
                     }
-                    self.set_applied_temp_fan_key(target_key);
-                    fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
+                    let committed_key =
+                        self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
+                    fan_reconcile_degraded =
+                        self.post_io_reconcile_temp_fan_locked(target_key, committed_key);
                 }
             }
         }
@@ -758,6 +761,7 @@ impl ActionExecutor {
                     CoreCommand::RevertFanProfiles
                 };
                 let prev_unknown = self.snapshot_unknown_cursor();
+                let clear_epoch = self.applied_temp_fan_clear_epoch();
                 let io_res = if let Some(port) = self.hardware_port.as_ref() {
                     // W22-02: Fallback to a remaining TempFanCurves lease (which may require
                     // ManageHardware) or revert to baseline uses lease_reconciler internal_auth,
@@ -786,8 +790,9 @@ impl ActionExecutor {
                     );
                     return ActionOutcome::Rejected(err);
                 }
-                self.set_applied_temp_fan_key(target_key);
-                fan_reconcile_degraded = self.post_io_reconcile_temp_fan_locked(target_key);
+                let committed_key = self.set_applied_temp_fan_key_if_epoch(target_key, clear_epoch);
+                fan_reconcile_degraded =
+                    self.post_io_reconcile_temp_fan_locked(target_key, committed_key);
             }
         }
 

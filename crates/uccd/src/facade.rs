@@ -1221,6 +1221,24 @@ impl UccdFacade {
         self.lease_manager.revoke_session(&session).len()
     }
 
+    /// Clears the cached applied `TempFanCurves` lease key when `uccd` clears temporary fan curves
+    /// directly (suspend, profile switch, or legacy `RevertFanProfiles`).
+    pub fn clear_applied_temp_fan_lease(&self) {
+        self.executor.clear_applied_temp_fan_lease();
+    }
+
+    /// Returns `true` when `TempFanCurves` hardware state must be reconciled against active leases.
+    #[must_use]
+    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
+        self.executor.needs_temp_fan_curves_reconcile()
+    }
+
+    /// Reconciles `TempFanCurves` hardware state through `ActionExecutor` (requires an active
+    /// `ScopedM16DispatchGuard` on the calling thread).
+    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
+        self.executor.reconcile_temp_fan_curves_only()
+    }
+
     /// Marks the core lifecycle as running after startup hardware activation or resume.
     pub fn mark_running(&self, degraded: bool) {
         let _ = self.try_mark_running(degraded);

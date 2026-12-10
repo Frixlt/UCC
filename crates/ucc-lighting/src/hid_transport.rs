@@ -910,8 +910,9 @@ impl UniwillHidTransport {
         &self,
         product_ids: &[u16],
     ) -> Result<(Option<HidDeviceInfo>, u64), LightingError> {
-        // Serialize re-enumeration under `last_enumeration` so concurrent keyboard/lightbar
-        // enumerations cannot commit snapshots out of order relative to transport `known_ids`.
+        // Hold `last_enumeration` across `enumerate_devices()` + epoch publication so
+        // concurrent keyboard/lightbar enumerations cannot publish an older snapshot with
+        // a newer epoch, and return the exact published epoch to the caller.
         let mut last = self
             .last_enumeration
             .lock()

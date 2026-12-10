@@ -180,7 +180,9 @@ void MonitorTab::initializeMaxPowerFromHardware()
               if ( obj.contains( QStringLiteral( "max" ) ) && obj[ QStringLiteral( "max" ) ].isDouble() )
               {
                 const double d = obj[ QStringLiteral( "max" ) ].toDouble();
-                if ( std::isfinite( d ) )
+                if ( std::isfinite( d )
+                     && d >= static_cast< double >( std::numeric_limits< int >::min() )
+                     && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
                   limits.push_back( qRound( d ) );
               }
             }

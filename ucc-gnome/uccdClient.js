@@ -324,7 +324,7 @@ export class UccdClient {
     async _readJsonNum(method, key) {
         const parsed = await this._readJsonObject(method);
         const v = parsed?.[key];
-        return typeof v === 'number' && v >= 0 ? v : null;
+        return Number.isFinite(v) && v >= 0 ? v : null;
     }
 
     // Monitoring - fast poll (temperatures, frequencies, power, fans)
@@ -348,7 +348,7 @@ export class UccdClient {
             if (!parsed) continue;
             for (const key of ['coreFrequency', 'coreFreq']) {
                 const v = parsed[key];
-                if (typeof v === 'number' && v >= 0) return v;
+                if (Number.isFinite(v) && v >= 0) return v;
             }
         }
         return -1;
@@ -360,7 +360,7 @@ export class UccdClient {
             if (!obj) return null;
             for (const key of keys) {
                 const v = obj[key];
-                if (typeof v === 'number' && v >= 0) return v;
+                if (Number.isFinite(v) && v >= 0) return v;
             }
             return null;
         };

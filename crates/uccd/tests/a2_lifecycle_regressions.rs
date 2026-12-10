@@ -2293,6 +2293,7 @@ fn w10_facade_revoke_temp_profile_leases_uses_dual_clock() {
 
 #[test]
 fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
+    use ucc_contracts::LifecycleState;
     use ucc_daemon_core::TransitionStatus;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2311,6 +2312,20 @@ fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
     backend.on_system_suspend_epoch(epoch);
     backend.on_system_resume();
 
+    // Lifecycle must have transitioned back to Running while keeping startup_degraded active.
+    let after_light_resume = backend.facade().state_store().load();
+    assert_eq!(
+        after_light_resume.observed.lifecycle,
+        LifecycleState::Running,
+        "on_system_resume must transition lifecycle back to Running"
+    );
+    let health_degraded: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_degraded["startupState"], "degraded",
+        "startupState must remain degraded after resume without full reconciliation"
+    );
+
     // Startup degradation must remain active because resume did not perform full
     // reconciliation, so `sync_committed_base_profile` must NOT prematurely promote
     // PartialDegraded -> Converged.
@@ -2321,5 +2336,31 @@ fn r2_1_resume_preserves_startup_degraded_and_blocks_premature_converged() {
         backend.facade().state_store().load().transition_status,
         TransitionStatus::PartialDegraded,
         "startup_degraded must continue blocking PartialDegraded -> Converged after resume"
+    );
+
+    // Full post-resume reconciliation (`on_system_resume_epoch`) must clear startup_degraded
+    // once mark_reconciled() succeeds, and stay clean across a subsequent suspend/resume.
+    let epoch2 = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch2);
+    backend.on_system_resume_epoch(epoch2);
+    assert_eq!(
+        backend.facade().state_store().load().observed.lifecycle,
+        LifecycleState::Running
+    );
+    let health_ready: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_ready["startupState"], "ready",
+        "full post-resume reconciliation must clear startup_degraded to ready"
+    );
+
+    let epoch3 = backend.begin_sleep_epoch();
+    backend.on_system_suspend_epoch(epoch3);
+    backend.on_system_resume();
+    let health_still_ready: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(
+        health_still_ready["startupState"], "ready",
+        "cleared startup_degraded must remain ready across subsequent suspend/resume"
     );
 }

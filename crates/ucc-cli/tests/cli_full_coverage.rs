@@ -7,9 +7,9 @@
 
 mod common;
 
-use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon,
-};
+#[cfg(unix)]
+use common::cli_command_on_bus;
+use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -186,6 +186,12 @@ impl ErrorInjectingUccd {
             Some(Err(msg)) => Err(zbus::fdo::Error::AccessDenied(msg.to_string())),
             None => Ok(true),
         }
+    }
+
+    #[zbus(name = "SetTempProfile")]
+    async fn set_temp_profile(&self, profile_name: String) -> zbus::fdo::Result<bool> {
+        self.state.check("SetTempProfile")?;
+        self.set_active_profile(profile_name).await
     }
 
     #[zbus(name = "GetFanDataCPU")]
@@ -747,7 +753,7 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     );
     std::env::set_var("UCCD_DBUS_SERVICE", &svc);
 
-    // 10. run_wrapped_command: GetDeviceName Ok, GetActiveProfileJSON Denied (lines 892-897)
+    // 10. run_wrapped_command: GetDeviceName Ok, GetActiveProfileJSON Denied (best-effort for temp lease)
     state.set_denied(&["GetActiveProfileJSON"]);
     assert_eq!(
         run_wrapped_command(
@@ -758,7 +764,7 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
             true,
         )
         .await,
-        1
+        0
     );
 
     // 11. run_wrapped_command: set_active_profile(target) returns false (line 916)
@@ -885,9 +891,9 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             .success()
     );
 
-    // 3. `profile set --for 50ms` when GetActiveProfileJSON is denied (lines 292-297)
+    // 3. `profile set --for 50ms` when GetActiveProfileJSON is denied (best-effort for temp lease)
     state.set_denied(&["GetActiveProfileJSON"]);
-    assert!(!run_cli_on_bus(
+    assert!(run_cli_on_bus(
         &daemon.address,
         &svc,
         &[

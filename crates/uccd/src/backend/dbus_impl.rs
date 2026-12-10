@@ -1348,10 +1348,15 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
-            self.delete_custom_profile_impl(profile_id)
-        })
-        .unwrap_or(false)
+        let (deleted, reconcile_leases) = self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+                self.delete_custom_profile_impl(profile_id)
+            })
+            .unwrap_or((false, false));
+        if reconcile_leases && !self.write_aborted_by_shutdown() {
+            self.reconcile_expired_temp_profile_leases();
+        }
+        deleted
     }
 
     fn update_custom_profile(&self, profile_json: &str) -> bool {
@@ -1489,6 +1494,9 @@ impl UccdBackend for LiveUccdBackend {
                     })
                     .is_some();
                 if cleared {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let dec = self.current_decision();
                     let base_changed = self.base_profile_id_for_current_power_state()
                         != self.facade.state_store().load().desired.base_profile_id;
@@ -3166,6 +3174,9 @@ impl UccdBackend for LiveUccdBackend {
                     Some((id, from_lease)) if *from_lease && id == &resolved_lease_id
                 );
                 if !temp_matches_lease {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let base_id = self.base_profile_id_for_current_power_state();
                     let _ = self.apply_reconciled_lease_profile(&lease_target, &base_id, false);
                 }
@@ -3192,7 +3203,8 @@ impl UccdBackend for LiveUccdBackend {
                 self.read_rw(&self.temp_profile_name).as_ref(),
                 Some((_, true))
             ) && self.facade.active_temp_profile_lease_target().is_none();
-        if expired_power || temp_lease_needs_reconcile {
+        let fan_lease_needs_reconcile = self.facade.needs_temp_fan_curves_reconcile();
+        if expired_power || temp_lease_needs_reconcile || fan_lease_needs_reconcile {
             self.notify_power_event();
         }
         self.facade.get_active_leases_json(viewer, viewer_uid)
@@ -3301,7 +3313,19 @@ impl LiveUccdBackend {
                     return false;
                 }
                 if self.is_vendor_unsupported() {
+                    if self.expire_due_power_requests() {
+                        self.notify_power_event();
+                    }
                     let phys_src = self.detect_physical_power_source();
+                    if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                        let dec = self.current_decision_state_for(phys_src);
+                        let base_id = self.base_profile_id_for_decision(&dec);
+                        return self.apply_reconciled_lease_profile(
+                            &lease_target,
+                            &base_id,
+                            allow_during_resume,
+                        );
+                    }
                     let committed = {
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
@@ -3436,6 +3460,9 @@ impl LiveUccdBackend {
                 return false;
             }
             let owner = if sender.is_empty() { "local" } else { sender };
+            if self.expire_due_power_requests() {
+                self.notify_power_event();
+            }
             let ok = {
                 let _disc_guard = if owner.starts_with(':') {
                     let disconnected = self.lock_mutex(&self.disconnected_senders);
@@ -3504,6 +3531,12 @@ impl LiveUccdBackend {
         id: &str,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode};
+        let Some(_hw_guard) = self.enter_hardware_op() else {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "daemon is shutting down or activation blocks deferred base profile persistence",
+            ));
+        };
         if self
             .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()

@@ -62,7 +62,7 @@ pub struct ActionExecutor {
     pub(crate) dispatch_cv: Condvar,
     pub(crate) profile_io_lock: Mutex<()>,
     pub(crate) fan_curves_io_lock: Mutex<()>,
-    pub(crate) applied_temp_fan_lease: Mutex<Option<(u64, u64)>>,
+    pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
     idempotency: Mutex<IdempotencyCache>,
@@ -94,7 +94,7 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
-            applied_temp_fan_lease: Mutex::new(None),
+            applied_temp_fan_lease: Mutex::new((None, 0)),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -129,7 +129,7 @@ impl ActionExecutor {
             dispatch_cv: Condvar::new(),
             profile_io_lock: Mutex::new(()),
             fan_curves_io_lock: Mutex::new(()),
-            applied_temp_fan_lease: Mutex::new(None),
+            applied_temp_fan_lease: Mutex::new((None, 0)),
             display_io_lock: Mutex::new(()),
             misc_io_lock: Mutex::new(()),
             idempotency: Mutex::new(IdempotencyCache::default()),
@@ -183,6 +183,10 @@ impl ActionExecutor {
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
         let _in_flight = self.enter_non_cas_in_flight();
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.set_base_profile_id_locked(profile_id.into(), false);
     }
@@ -440,6 +444,47 @@ impl ActionExecutor {
         temp_res?;
         fan_res?;
         Ok(count)
+    }
+
+    /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
+    /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
+    pub fn clear_applied_temp_fan_lease(&self) {
+        let mut guard = self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = None;
+        guard.1 = guard.1.wrapping_add(1);
+    }
+
+    /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
+    /// `TempFanCurves` lease (after pruning expired leases at the current dual clock).
+    #[must_use]
+    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+    }
+
+    /// Reconciles `TempFanCurves` hardware state against the currently effective lease without
+    /// touching `TempProfile` state (for callers like `uccd` that reconcile `TempProfile` through
+    /// a dedicated two-phase transaction path).
+    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let needs_fan = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+        };
+        if !needs_fan {
+            return Ok(());
+        }
+        let res = self.reconcile_temp_fan_curves_io(true);
+        if res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
+        res
     }
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.

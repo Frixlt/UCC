@@ -2526,12 +2526,18 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
-            self.mark_startup_degraded(false);
             self.set_activation_pending(false);
-            self.facade.mark_running(false);
-            if applied_profile && !self.is_vendor_unsupported() {
+            let start_degraded = self.startup_degraded.load(Ordering::SeqCst) || !applied_profile;
+            if start_degraded {
+                self.mark_startup_degraded(true);
+            } else {
+                self.facade.mark_running(false);
+            }
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
         }
         tracing::info!(
@@ -2625,6 +2631,7 @@ impl LiveUccdBackend {
                 None => (false, false),
             };
         if has_legacy_temp && self.facade.active_temp_profile_lease_target().is_none() {
+            self.reconcile_temp_fan_curves_leases();
             return;
         }
         if let Some((target_id, base_id)) = self
@@ -2635,6 +2642,7 @@ impl LiveUccdBackend {
         {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
+        self.reconcile_temp_fan_curves_leases();
     }
 
     /// Revokes power-state-bound leases (`revoke_on_power_state_change == true`) and restores the
@@ -2647,6 +2655,85 @@ impl LiveUccdBackend {
         {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
+        self.reconcile_temp_fan_curves_leases();
+    }
+
+    /// Reconciles `TempFanCurves` leases (applying the next winning lease or reverting hardware
+    /// fan curves when leases expire or are revoked on disconnect/power-state change).
+    pub fn reconcile_temp_fan_curves_leases(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || !self.facade.needs_temp_fan_curves_reconcile()
+        {
+            return;
+        }
+        use crate::facade::{M16HardwareDispatchReq, M16HardwareEnvelope, ScopedM16DispatchGuard};
+        std::thread::scope(|scope| {
+            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<M16HardwareEnvelope>(1);
+            let facade = &self.facade;
+            let handle = match std::thread::Builder::new()
+                .name("uccd-fan-lease-rec".to_string())
+                .spawn_scoped(scope, move || {
+                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    facade.reconcile_temp_fan_curves_only()
+                }) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            while let Ok(envelope) = req_rx.recv() {
+                let res = match envelope.req {
+                    M16HardwareDispatchReq::DomainCommand(cmd) => match cmd.as_ref() {
+                        ucc_contracts::CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                            let applied = self
+                                .run_arbited_write(
+                                    ucc_daemon_core::HardwareDomain::Ec,
+                                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                    || self.apply_fan_profiles_impl(fan_profiles_json),
+                                )
+                                .unwrap_or(false);
+                            if applied {
+                                Ok(serde_json::json!({ "ok": true }))
+                            } else {
+                                Err(ucc_contracts::ActionError::retryable(
+                                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                                    "apply_fan_profiles hardware write failed",
+                                ))
+                            }
+                        }
+                        ucc_contracts::CoreCommand::RevertFanProfiles => {
+                            let reverted = self
+                                .run_arbited_write(
+                                    ucc_daemon_core::HardwareDomain::Ec,
+                                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                                    || self.revert_fan_profiles_impl(),
+                                )
+                                .unwrap_or(false);
+                            if reverted {
+                                Ok(serde_json::json!({ "ok": true }))
+                            } else {
+                                Err(ucc_contracts::ActionError::retryable(
+                                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                                    "revert_fan_profiles hardware write failed",
+                                ))
+                            }
+                        }
+                        _ => Err(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::CapabilityUnavailable,
+                            "unsupported domain command in fan lease reconciler",
+                        )),
+                    },
+                    _ => Err(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::CapabilityUnavailable,
+                        "unsupported hardware request in fan lease reconciler",
+                    )),
+                };
+                let _ = envelope.reply.send(res);
+            }
+            let _ = handle.join();
+        });
     }
 
     pub(super) fn apply_reconciled_lease_profile(
@@ -2884,6 +2971,7 @@ impl LiveUccdBackend {
                 self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
                 self.lock_mutex(&self.fan_controller)
                     .clear_temporary_curves();
+                self.facade.clear_applied_temp_fan_lease();
             }
         }
         // R3-W3-1: Drop `hw_reconcile_lock` before `suspend_with_platform` so a mutator holding
@@ -2910,10 +2998,11 @@ impl LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
         {
-            let degraded = self.run_direct_p0_triad_guarded(false);
-            if degraded || suspend_res.is_err() {
+            let (degraded, panicked) = self.run_direct_p0_triad_guarded(false);
+            if degraded || panicked || suspend_res.is_err() {
                 tracing::warn!(
                     degraded,
+                    panicked,
                     lifecycle_rejected = suspend_res.is_err(),
                     "Executed startup-phase fallback P0 suspend handoff"
                 );
@@ -2948,6 +3037,13 @@ impl LiveUccdBackend {
         // `claim_ownership()` and drop the new epoch's fence. `on_system_suspend_epoch` handles
         // the `Resuming` lifecycle via its fallback P0 triad while keeping the fence intact.
         let release_resuming_if_superseded = || {
+            let _ = self.facade.arbiter().wait_quiescent_until(
+                std::time::Duration::from_millis(250),
+                || {
+                    self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                },
+            );
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -3143,6 +3239,17 @@ impl LiveUccdBackend {
             false
         };
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            // W9-R3: Drain any pre-fence in-flight non-EC domain work before acquiring
+            // `fence_transition_lock` so `claim_ownership()` does not fail spuriously with
+            // `ArbiterError::Fenced` and strand lifecycle in `Resuming`.
+            let _ = self.facade.arbiter().wait_quiescent_until(
+                std::time::Duration::from_millis(250),
+                || {
+                    self.write_aborted_by_shutdown()
+                        || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                },
+            );
             let entered_running = {
                 let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
                 if self.write_aborted_by_shutdown()
@@ -3206,9 +3313,11 @@ impl LiveUccdBackend {
                 release_resuming_if_superseded();
                 return;
             }
-            if applied_profile && !self.is_vendor_unsupported() {
+            if applied_profile
+                && !self.is_vendor_unsupported()
+                && self.facade.mark_reconciled().is_ok()
+            {
                 self.mark_startup_degraded(false);
-                let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
             let _ = self
@@ -3301,8 +3410,11 @@ impl LiveUccdBackend {
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {
                 applied_profile = self.reconcile_power_state_checked(true, true);
-                if applied_profile && !self.is_vendor_unsupported() {
-                    let _ = self.facade.mark_reconciled();
+                if applied_profile
+                    && !self.is_vendor_unsupported()
+                    && self.facade.mark_reconciled().is_ok()
+                {
+                    self.mark_startup_degraded(false);
                 }
             }
             if !applied_profile {
@@ -3360,9 +3472,9 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
-    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> bool {
+    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> (bool, bool) {
         if self.is_ec_poisoned() {
-            return true;
+            return (true, false);
         }
         let mut degraded = false;
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3397,12 +3509,19 @@ impl LiveUccdBackend {
         ) {
             degraded = true;
         }
-        degraded
+        let panicked = pwup_res.is_err() || mode_res.is_err() || fans_res.is_err();
+        (degraded, panicked)
     }
 
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned
     /// or during startup abort (`W-R1 P0-1`).
     pub fn emergency_ec_handoff(&self) {
+        let _ = self.emergency_ec_handoff_checked();
+    }
+
+    /// Minimal non-blocking EC handoff fallback returning `Err` if the P0 hardware
+    /// handoff callback panicked.
+    pub fn emergency_ec_handoff_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
@@ -3410,28 +3529,42 @@ impl LiveUccdBackend {
             let _ = self
                 .facade
                 .shutdown_with_platform(Arc::clone(&self.platform), true);
-            return;
+            return Ok(());
         }
         let lc = self.facade.state_store().snapshot().observed.lifecycle;
         if lc == ucc_contracts::LifecycleState::ShuttingDown {
+            let mut direct_panicked = false;
             if !self.is_ec_poisoned() && !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
-                let _ = self.run_direct_p0_triad_guarded(false);
+                let (_, panicked) = self.run_direct_p0_triad_guarded(false);
+                direct_panicked = panicked;
             }
             self.platform.reset_deadman_lease();
-            return;
+            return if direct_panicked {
+                Err("P0 shutdown hardware handoff callback panicked".to_string())
+            } else {
+                Ok(())
+            };
         }
-        let (report, ran_fans_auto, _port_panicked) = self
+        let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), false);
+        let mut p0_panicked = port_panicked;
         if ran_fans_auto {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
-        } else if !report.ec_poisoned
+        } else if !p0_panicked
+            && !report.ec_poisoned
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
-            let _ = self.run_direct_p0_triad_guarded(false);
+            let (_, direct_panicked) = self.run_direct_p0_triad_guarded(false);
+            p0_panicked |= direct_panicked;
         }
         self.platform.reset_deadman_lease();
+        if p0_panicked {
+            Err("P0 shutdown hardware handoff callback panicked".to_string())
+        } else {
+            Ok(())
+        }
     }
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
@@ -3457,7 +3590,7 @@ impl LiveUccdBackend {
         let (report, ran_fans_auto, port_panicked) = self
             .facade
             .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
-        let p0_panicked = !skip_hw && port_panicked;
+        let mut p0_panicked = !skip_hw && port_panicked;
         if !skip_hw {
             if ran_fans_auto {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
@@ -3466,7 +3599,8 @@ impl LiveUccdBackend {
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {
-                let _ = self.run_direct_p0_triad_guarded(true);
+                let (_, direct_panicked) = self.run_direct_p0_triad_guarded(true);
+                p0_panicked |= direct_panicked;
             }
             self.platform.reset_deadman_lease();
         }

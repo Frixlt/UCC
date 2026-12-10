@@ -220,12 +220,9 @@ fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
+fn verify_journal_checksum(rec: &CliJournalRecordLine) -> Option<Option<[u8; 16]>> {
     let boot_id_bytes = match rec.boot_id.as_deref() {
-        Some(hex) => match parse_boot_id_hex(hex) {
-            Some(bytes) => Some(bytes),
-            None => return false,
-        },
+        Some(hex) => Some(parse_boot_id_hex(hex)?),
         None => None,
     };
     let mut hasher = Fnv1a64Writer::new();
@@ -234,10 +231,53 @@ fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
     if let Some(ref bid) = boot_id_bytes {
         hasher.update(bid);
     }
-    if serde_json::to_writer(&mut hasher, &rec.entry).is_err() {
-        return false;
+    serde_json::to_writer(&mut hasher, &rec.entry).ok()?;
+    if hasher.finish() == rec.checksum_fnv64 {
+        Some(boot_id_bytes)
+    } else {
+        None
     }
-    hasher.finish() == rec.checksum_fnv64
+}
+
+fn write_state_reachable(
+    from: ucc_contracts::WriteState,
+    target: ucc_contracts::WriteState,
+) -> bool {
+    use ucc_contracts::WriteState;
+    const ALL: [WriteState; 11] = [
+        WriteState::NotStarted,
+        WriteState::Dispatched,
+        WriteState::ConfirmedApplied,
+        WriteState::ConfirmedNotApplied,
+        WriteState::OutcomeUnknown,
+        WriteState::CompensationPending,
+        WriteState::Compensated,
+        WriteState::CompensationUnknown,
+        WriteState::CompensationFailed,
+        WriteState::CompensationConflict,
+        WriteState::Superseded,
+    ];
+    let mut visited = [false; 11];
+    let mut stack = [WriteState::NotStarted; 11];
+    let mut top = 1usize;
+    stack[0] = from;
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        for (idx, &cand) in ALL.iter().enumerate() {
+            if cur.can_transition_to(cand) {
+                if cand == target {
+                    return true;
+                }
+                if !visited[idx] {
+                    visited[idx] = true;
+                    stack[top] = cand;
+                    top += 1;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -417,6 +457,8 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
             u64,
             std::collections::BTreeMap<u64, (ucc_contracts::JournalEntry, bool)>,
         > = std::collections::BTreeMap::new();
+        let mut tx_boot_ids: std::collections::BTreeMap<u64, [u8; 16]> =
+            std::collections::BTreeMap::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -428,16 +470,56 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                     path.display()
                 ));
             };
-            if rec.schema_version != EXPECTED_TX_JOURNAL_SCHEMA_VERSION
-                || !verify_journal_checksum(&rec)
-            {
+            let verified_boot_id = if rec.schema_version == EXPECTED_TX_JOURNAL_SCHEMA_VERSION {
+                verify_journal_checksum(&rec)
+            } else {
+                None
+            };
+            let Some(boot_id_bytes) = verified_boot_id else {
                 return JournalCheckOutcome::Torn(format!(
                     "'{}' has unsupported schema_version or checksum mismatch",
                     path.display()
                 ));
+            };
+            if let Some(bid) = boot_id_bytes {
+                if let Some(prev_bid) = tx_boot_ids.insert(rec.tx_id, bid) {
+                    if prev_bid != bid {
+                        return JournalCheckOutcome::Torn(format!(
+                            "'{}' has inconsistent boot_id for tx {}",
+                            path.display(),
+                            rec.tx_id
+                        ));
+                    }
+                }
             }
             let ops = by_tx.entry(rec.tx_id).or_default();
-            let prev_mutated = ops.get(&rec.entry.op_id.0).is_some_and(|(_, m)| *m);
+            let prev_mutated = if let Some((prev_entry, prev_m)) = ops.get(&rec.entry.op_id.0) {
+                if prev_entry.resource != rec.entry.resource
+                    || prev_entry.expected_resource_rev != rec.entry.expected_resource_rev
+                {
+                    return JournalCheckOutcome::Torn(format!(
+                        "'{}' changed immutable op identity for tx {} op {}",
+                        path.display(),
+                        rec.tx_id,
+                        rec.entry.op_id.0
+                    ));
+                }
+                if prev_entry.state != rec.entry.state
+                    && !write_state_reachable(prev_entry.state, rec.entry.state)
+                {
+                    return JournalCheckOutcome::Torn(format!(
+                        "'{}' has invalid WriteState transition {:?} -> {:?} for tx {} op {}",
+                        path.display(),
+                        prev_entry.state,
+                        rec.entry.state,
+                        rec.tx_id,
+                        rec.entry.op_id.0
+                    ));
+                }
+                *prev_m
+            } else {
+                false
+            };
             let had_hw_mutation = prev_mutated
                 || matches!(
                     rec.entry.state,
@@ -913,10 +995,15 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
                     crate::format::write_stderr_line(&format!("Warning: {msg}"));
                 }
             }
+            let spawn_exit_code = if err.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
             return err_json(
                 &format!("Failed to spawn '{}': {err}", args.command[0]),
                 json_mode,
-                127,
+                spawn_exit_code,
             );
         }
     };
@@ -1151,7 +1238,7 @@ mod tests {
         );
         let legacy_rec: CliJournalRecordLine = serde_json::from_str(&legacy_line).unwrap();
         assert!(legacy_rec.boot_id.is_none());
-        assert!(verify_journal_checksum(&legacy_rec));
+        assert!(verify_journal_checksum(&legacy_rec).is_some());
 
         // New record with 32-char hex boot_id matching daemon journal_io.rs byte order.
         let boot_bytes: [u8; 16] = [
@@ -1170,20 +1257,97 @@ mod tests {
         );
         let boot_rec: CliJournalRecordLine = serde_json::from_str(&boot_line).unwrap();
         assert_eq!(boot_rec.boot_id.as_deref(), Some(boot_hex));
-        assert!(verify_journal_checksum(&boot_rec));
+        assert_eq!(verify_journal_checksum(&boot_rec), Some(Some(boot_bytes)));
 
         // Invalid boot_id hex length or non-hex digits must fail verification.
         let mut bad_len = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
         bad_len.boot_id = Some("0123".to_string());
-        assert!(!verify_journal_checksum(&bad_len));
+        assert!(verify_journal_checksum(&bad_len).is_none());
 
         let mut bad_hex = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
         bad_hex.boot_id = Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string());
-        assert!(!verify_journal_checksum(&bad_hex));
+        assert!(verify_journal_checksum(&bad_hex).is_none());
 
-        // Tampered boot_id with valid hex must fail checksum verification.
+        // Regression: mismatched boot_id within same tx_id must be flagged as Torn.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ucc_cli_journal_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let make_line = |tx_id: u64,
+                         boot_bytes: [u8; 16],
+                         boot_hex: &str,
+                         state: ucc_contracts::WriteState| {
+            let e = ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(1),
+                resource: ucc_contracts::ResourceKey::new("fan:0"),
+                expected_resource_rev: 0,
+                baseline_value: ucc_contracts::ResourceValue::U64(0),
+                target_value: ucc_contracts::ResourceValue::U64(50),
+                state,
+            };
+            let ej = serde_json::to_vec(&e).unwrap();
+            let es = std::str::from_utf8(&ej).unwrap();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&schema_version.to_le_bytes());
+            payload.extend_from_slice(&tx_id.to_le_bytes());
+            payload.extend_from_slice(&boot_bytes);
+            payload.extend_from_slice(&ej);
+            let csum = journal_fnv1a_64(&payload);
+            format!(
+                "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{csum},\"boot_id\":\"{boot_hex}\",\"entry\":{es}}}\n"
+            )
+        };
+        let p_boot = tmp_dir.join("boot_mismatch.jsonl");
+        let b1 = [0x11u8; 16];
+        let b2 = [0x22u8; 16];
+        let content_boot = format!(
+            "{}{}",
+            make_line(
+                7,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::Dispatched
+            ),
+            make_line(
+                7,
+                b2,
+                "22222222222222222222222222222222",
+                ucc_contracts::WriteState::ConfirmedApplied
+            ),
+        );
+        std::fs::write(&p_boot, content_boot).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_boot)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_boot);
+
+        // Regression: illegal WriteState transition (CompensationFailed -> ConfirmedApplied) must be Torn.
+        let p_dag = tmp_dir.join("dag_violation.jsonl");
+        let content_dag = format!(
+            "{}{}",
+            make_line(
+                8,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::CompensationFailed
+            ),
+            make_line(
+                8,
+                b1,
+                "11111111111111111111111111111111",
+                ucc_contracts::WriteState::ConfirmedApplied
+            ),
+        );
+        std::fs::write(&p_dag, content_dag).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_dag)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_dag);
+        let _ = std::fs::remove_dir(&tmp_dir);
+
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
-        tampered.boot_id = Some("00000000000000000000000000000000".to_string());
-        assert!(!verify_journal_checksum(&tampered));
+        tampered.boot_id = Some("ffffffffffffffffffffffffffffffff".to_string());
+        assert!(verify_journal_checksum(&tampered).is_none());
     }
 }

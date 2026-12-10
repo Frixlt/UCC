@@ -1669,6 +1669,91 @@ private slots:
                             .arg(maxConcurrent)));
   }
 
+  void testAsyncReadCancelQueuedOverflowAndBatchGenerationFence() {
+    control(QStringLiteral("TestReadDelayMs"), {80});
+
+    // 1. Saturate in-flight slots, enqueue extra direct reads + an ephemeral consumer +
+    //    a multi-method batch, then cancelQueued(). Verify queued (non-reentrant) nullopt
+    //    delivery, QPointer consumer cleanup, and single generation-fenced batch completion.
+    constexpr int kSaturateCalls = static_cast<int>(ucc::detail::kMaxGlobalAsyncReadsInFlight);
+    int inFlightCompleted = 0;
+    for (int i = 0; i < kSaturateCalls; ++i) {
+      ucc::readUccdAsync(this, QStringLiteral("GetAvailableGovernors"), {},
+                         [&inFlightCompleted](std::optional<QVariant>) { ++inFlightCompleted; });
+    }
+
+    int queuedNulloptCount = 0;
+    int queuedTotalCount = 0;
+    constexpr int kQueuedDirect = 4;
+    for (int i = 0; i < kQueuedDirect; ++i) {
+      ucc::readUccdAsync(this, QStringLiteral("GetAvailableEPPs"), {},
+                         [&queuedNulloptCount, &queuedTotalCount](std::optional<QVariant> val) {
+                           ++queuedTotalCount;
+                           if (!val.has_value()) ++queuedNulloptCount;
+                         });
+    }
+
+    auto *ephemeral = new QObject(this);
+    int ephemeralFired = 0;
+    ucc::readUccdAsync(ephemeral, QStringLiteral("GetAvailableEPPs"), {},
+                       [&ephemeralFired](std::optional<QVariant>) { ++ephemeralFired; });
+
+    int batchCompletions = 0;
+    int batchValuesSize = -1;
+    QStringList batchMethods;
+    for (int i = 0; i < 10; ++i) {
+      batchMethods.append((i % 2 == 0) ? QStringLiteral("GetAvailableGovernors")
+                                       : QStringLiteral("GetAvailableEPPs"));
+    }
+    ucc::readUccdBatch(this, batchMethods,
+                       [&batchCompletions, &batchValuesSize](const QVariantMap &values) {
+                         ++batchCompletions;
+                         batchValuesSize = values.size();
+                       });
+
+    ucc::detail::AsyncReadScheduler::instance().cancelQueued();
+    // Queued callbacks must NOT have fired synchronously (no re-entrancy during cancelQueued).
+    QCOMPARE(queuedTotalCount, 0);
+    QCOMPARE(batchCompletions, 0);
+    QVERIFY(ucc::detail::AsyncReadScheduler::instance().queue.empty());
+
+    // Delete ephemeral consumer before the queued deliverNullopt executes.
+    delete ephemeral;
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        inFlightCompleted == kSaturateCalls && queuedTotalCount == kQueuedDirect &&
+            batchCompletions == 1,
+        5000);
+    QCOMPARE(queuedNulloptCount, kQueuedDirect);
+    QCOMPARE(ephemeralFired, 0);
+    QCOMPARE(batchValuesSize, 0);
+
+    // 2. Overflow queue beyond kMaxQueuedAsyncReads and verify evicted entries are delivered
+    //    asynchronously as std::nullopt without exceeding kMaxQueuedAsyncReads.
+    constexpr int kOverflowExtra = 4;
+    const int kTotalOverflowCalls =
+        static_cast<int>(ucc::detail::kMaxGlobalAsyncReadsInFlight +
+                         ucc::detail::kMaxQueuedAsyncReads) +
+        kOverflowExtra;
+    int overflowNullopt = 0;
+    int overflowCompleted = 0;
+    for (int i = 0; i < kTotalOverflowCalls; ++i) {
+      ucc::readUccdAsync(this, QStringLiteral("GetAvailableGovernors"), {},
+                         [&overflowNullopt, &overflowCompleted](std::optional<QVariant> val) {
+                           ++overflowCompleted;
+                           if (!val.has_value()) ++overflowNullopt;
+                         });
+    }
+    QVERIFY(ucc::detail::AsyncReadScheduler::instance().queue.size() <=
+            ucc::detail::kMaxQueuedAsyncReads);
+    QCOMPARE(overflowCompleted, 0);
+
+    ucc::detail::AsyncReadScheduler::instance().cancelQueued();
+    control(QStringLiteral("TestReadDelayMs"), {0});
+    QTRY_VERIFY_WITH_TIMEOUT(overflowCompleted == kTotalOverflowCalls, 5000);
+    QCOMPARE(overflowNullopt, static_cast<int>(ucc::detail::kMaxQueuedAsyncReads) + kOverflowExtra);
+  }
+
   void testEmptyGovernorAndEppCombosRecoverOnProfileLoad() {
     control(QStringLiteral("TestVisualFixture"));
     control(QStringLiteral("TestCustomProfiles"),
