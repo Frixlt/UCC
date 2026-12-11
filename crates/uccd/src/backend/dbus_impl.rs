@@ -3193,14 +3193,21 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::ClearTempProfile | CoreCommand::ReleaseLease { .. })
         );
-        if !ucc_config::is_read_only_preview() && self.is_tx_journal_blocked() {
+        let is_profile_core_cmd = matches!(
+            &env.request.payload,
+            ActionPayload::Core(cmd) if Self::is_profile_core_command(cmd)
+        );
+        if !ucc_config::is_read_only_preview()
+            && is_profile_core_cmd
+            && self.is_tx_journal_blocked()
+        {
             drop(pre_registered_tracker);
             let dto = ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id: env.correlation_id,
-                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "profile transaction journal is blocked",
+                    "profile mutations blocked until durable TxJournal recovery completes",
                 )),
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
@@ -3215,7 +3222,7 @@ impl UccdBackend for LiveUccdBackend {
                 correlation_id: env.correlation_id,
                 outcome: ActionOutcome::Rejected(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "runtime hardware mutation is fenced by thermal watchdog",
+                    "runtime hardware mutation is fenced",
                 )),
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
