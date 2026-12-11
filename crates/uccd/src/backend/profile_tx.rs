@@ -545,6 +545,29 @@ impl LiveUccdBackend {
         None
     }
 
+    fn rollback_phase3_error_locked(
+        &self,
+        allow_during_resume: bool,
+        undo: &mut TxUndo,
+        start_epoch: u64,
+        rollback_failed: &mut bool,
+        guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> ApplyOutcome {
+        if let Some(aborted) = self.check_phase3_abort_locked(
+            allow_during_resume,
+            undo,
+            start_epoch,
+            rollback_failed,
+            guard,
+        ) {
+            return aborted;
+        }
+        if !self.rollback_tx_locked(undo, Some(start_epoch), guard) {
+            *rollback_failed = true;
+        }
+        ApplyOutcome::Failed
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn_inner<'a>(
         &'a self,
@@ -1209,6 +1232,9 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
                 let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+                }
                 if !matches!(readback, Some(Ok(actual)) if actual == w) {
                     warn!(
                         profile_id = %profile.id,
@@ -1312,6 +1338,13 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
+                    }
                     if !matches!(readback, Some(Ok(actual)) if actual == w) {
                         warn!(
                             profile_id = %profile.id,
@@ -1420,6 +1453,13 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     let readback = set_ok.then(|| self.platform.read_tdp(idx));
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
+                    }
                     if !matches!(readback, Some(Ok(actual)) if actual == w) {
                         warn!(
                             profile_id = %profile.id,
@@ -1824,7 +1864,7 @@ impl LiveUccdBackend {
         // Phase 2g: Keyboard backlight
         if Self::profile_has_keyboard(committed_profile) {
             undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
-            match self.apply_profile_keyboard(committed_profile, Some(tx_id)) {
+            match self.apply_profile_keyboard(committed_profile, Some(tx_id), allow_during_resume) {
                 Ok((applied, snap)) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
@@ -1927,10 +1967,13 @@ impl LiveUccdBackend {
                             code,
                             "Phase 3 ODM re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             } else if has_other_in_flight_tx
@@ -1950,10 +1993,13 @@ impl LiveUccdBackend {
                             base_odm,
                             "Phase 3 unmanaged ODM baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             }
@@ -1980,10 +2026,13 @@ impl LiveUccdBackend {
                                 target_w,
                                 "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 }
@@ -2003,10 +2052,13 @@ impl LiveUccdBackend {
                                 base_w,
                                 "Phase 3 unmanaged TDP baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 }
@@ -2045,10 +2097,13 @@ impl LiveUccdBackend {
                                 profile_id = %profile.id,
                                 "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                     Err(partial_rb) => {
@@ -2061,10 +2116,13 @@ impl LiveUccdBackend {
                             profile_id = %profile.id,
                             "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             } else if has_other_in_flight_tx
@@ -2074,10 +2132,13 @@ impl LiveUccdBackend {
                     profile_id = %profile.id,
                     "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
                 );
-                if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                    *rollback_failed = true;
-                }
-                return ApplyOutcome::Failed;
+                return self.rollback_phase3_error_locked(
+                    allow_during_resume,
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if let Some(outcome) = self.check_phase3_abort_locked(
                 allow_during_resume,
@@ -2128,10 +2189,13 @@ impl LiveUccdBackend {
                         profile_id = %profile.id,
                         "Phase 3 cTGP re-verification failed; rolling back under hw_reconcile_lock"
                     );
-                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                        *rollback_failed = true;
-                    }
-                    return ApplyOutcome::Failed;
+                    return self.rollback_phase3_error_locked(
+                        allow_during_resume,
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    );
                 }
             }
             if let Some(outcome) = self.check_phase3_abort_locked(
@@ -2147,7 +2211,8 @@ impl LiveUccdBackend {
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
             {
                 let kb_ok = if Self::profile_has_keyboard(committed_profile) {
-                    match self.apply_profile_keyboard(committed_profile, None) {
+                    match self.apply_profile_keyboard(committed_profile, None, allow_during_resume)
+                    {
                         Ok((applied, snap)) => {
                             if undo.prev_kb.is_none() {
                                 undo.prev_kb = snap;
@@ -2178,10 +2243,13 @@ impl LiveUccdBackend {
                         profile_id = %profile.id,
                         "Phase 3 keyboard re-verification failed; rolling back under hw_reconcile_lock"
                     );
-                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                        *rollback_failed = true;
-                    }
-                    return ApplyOutcome::Failed;
+                    return self.rollback_phase3_error_locked(
+                        allow_during_resume,
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    );
                 }
             }
             if let Some(outcome) = self.check_phase3_abort_locked(
@@ -2214,10 +2282,13 @@ impl LiveUccdBackend {
                             error = %err,
                             "Phase 3 CPU re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             }
@@ -2249,10 +2320,13 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 TCC offset re-verification failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 } else if let Some(base_tcc) = self.lookup_other_in_flight_tcc(tx_id) {
@@ -2265,10 +2339,13 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 unmanaged TCC baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 }
@@ -2297,10 +2374,13 @@ impl LiveUccdBackend {
                             brightness = profile.display.brightness,
                             "Phase 3 display brightness re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                     undo.wrote_brightness = true;
                     applied_brightness = Some(profile.display.brightness);
@@ -2311,10 +2391,13 @@ impl LiveUccdBackend {
                             base_br,
                             "Phase 3 unmanaged display brightness baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             }
@@ -2338,10 +2421,13 @@ impl LiveUccdBackend {
                             status = profile.webcam.status,
                             "Phase 3 webcam re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                     undo.wrote_webcam = true;
                     applied_webcam = Some(profile.webcam.status);
@@ -2352,10 +2438,13 @@ impl LiveUccdBackend {
                             base_wc,
                             "Phase 3 unmanaged webcam baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
-                        }
-                        return ApplyOutcome::Failed;
+                        return self.rollback_phase3_error_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        );
                     }
                 }
             }
@@ -2388,10 +2477,13 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 NVIDIA Dynamic Boost re-verification failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 } else if let Some(base_db) = self.lookup_other_in_flight_dynamic_boost(tx_id) {
@@ -2404,10 +2496,13 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 unmanaged NVIDIA Dynamic Boost baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                                *rollback_failed = true;
-                            }
-                            return ApplyOutcome::Failed;
+                            return self.rollback_phase3_error_locked(
+                                allow_during_resume,
+                                &mut undo,
+                                start_epoch,
+                                rollback_failed,
+                                &guard,
+                            );
                         }
                     }
                 }
@@ -2519,6 +2614,15 @@ impl LiveUccdBackend {
                 };
                 if !valid {
                     drop(mgr);
+                    if let Some(aborted) = self.check_phase3_abort_locked(
+                        allow_during_resume,
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    ) {
+                        return aborted;
+                    }
                     if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
                         *rollback_failed = true;
                     }
@@ -2591,6 +2695,15 @@ impl LiveUccdBackend {
                             "Rolling back legacy profile tx: TempProfile lease became active during Phase 2"
                         );
                         drop(cfg_mgr_guard);
+                        if let Some(aborted) = self.check_phase3_abort_locked(
+                            allow_during_resume,
+                            &mut undo,
+                            start_epoch,
+                            rollback_failed,
+                            &guard,
+                        ) {
+                            return aborted;
+                        }
                         if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
                             *rollback_failed = true;
                         }
@@ -2820,6 +2933,15 @@ impl LiveUccdBackend {
                 }
                 ucc_contracts::TxOutcome::RolledBack => {
                     drop(cfg_mgr_guard);
+                    if let Some(aborted) = self.check_phase3_abort_locked(
+                        allow_during_resume,
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    ) {
+                        return aborted;
+                    }
                     if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
                         *rollback_failed = true;
                     }
@@ -2842,10 +2964,28 @@ impl LiveUccdBackend {
                 *slot = pending_deleted_name;
             }
             if deferred_by_active_lease {
-                let rollback_ok = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                if !rollback_ok {
+                let rollback_ok = if self.write_aborted_by_shutdown() {
+                    let _ = self.abort_apply_on_shutdown_locked(
+                        &mut undo,
+                        start_epoch,
+                        rollback_failed,
+                        &guard,
+                    );
+                    !*rollback_failed && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                } else if self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !txn_lifecycle_ok()
+                {
                     *rollback_failed = true;
-                }
+                    self.mark_rollback_dirty_if_live_abort();
+                    false
+                } else {
+                    let ok = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    if !ok {
+                        *rollback_failed = true;
+                    }
+                    ok
+                };
                 *self.lock_mutex(&self.last_applied_profile_state) = None;
                 self.notify_power_event();
                 if !rollback_ok {
@@ -3570,14 +3710,20 @@ impl LiveUccdBackend {
                 ProfileState::Bat => LightbarPowerMode::Bat,
             };
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown()
+            let hard_abort = self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
-                || !lifecycle_allows()
                 || self.facade.is_profile_journal_blocked()
-            {
-                if self.facade.state_store().load().observed.lifecycle
-                    != ucc_contracts::LifecycleState::Resuming
+                || self.facade.arbiter().p0_latch_active()
+                || matches!(
+                    self.facade.arbiter().ownership(),
+                    ucc_contracts::OwnershipState::Fenced(_)
+                        | ucc_contracts::OwnershipState::Revoking(_)
+                );
+            if hard_abort || !lifecycle_allows() {
+                if hard_abort
+                    || self.facade.state_store().load().observed.lifecycle
+                        != ucc_contracts::LifecycleState::Resuming
                 {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }

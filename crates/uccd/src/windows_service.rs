@@ -846,7 +846,11 @@ where
     T: NamedPipeTransport,
     F: FnOnce(),
 {
-    server.prepare_listener()?;
+    match server.prepare_listener() {
+        Ok(()) => {}
+        Err(NamedPipeError::Shutdown) => return Ok(ServerStats::default()),
+        Err(err) => return Err(err),
+    }
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }

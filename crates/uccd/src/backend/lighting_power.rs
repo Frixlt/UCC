@@ -638,9 +638,15 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
+        allow_during_resume: bool,
     ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
     {
-        self.apply_profile_keyboard_for_reconcile(profile, in_flight_tx_id, false)
+        self.apply_profile_keyboard_for_reconcile(
+            profile,
+            in_flight_tx_id,
+            false,
+            allow_during_resume,
+        )
     }
 
     pub(super) fn apply_profile_keyboard_for_reconcile(
@@ -648,6 +654,7 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
         allow_during_shutdown_rollback: bool,
+        allow_during_resume: bool,
     ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
     {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
@@ -679,16 +686,20 @@ impl LiveUccdBackend {
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            let shutdown_aborted = if allow_during_shutdown_rollback {
-                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            let lifecycle_blocked = if allow_during_shutdown_rollback {
+                self.rollback_aborted()
+            } else if allow_during_resume {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_resume_reconcile()
             } else {
                 self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
             };
-            if shutdown_aborted
-                || self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
-            {
+            if lifecycle_blocked {
                 return Err((false, None));
             }
             if !ctrl.is_available() {
@@ -745,16 +756,20 @@ impl LiveUccdBackend {
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            let shutdown_aborted = if allow_during_shutdown_rollback {
-                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            let lb_blocked = if allow_during_shutdown_rollback {
+                self.rollback_aborted()
+            } else if allow_during_resume {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_resume_reconcile()
             } else {
                 self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_mutation()
             };
-            if !shutdown_aborted
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-                && (allow_during_shutdown_rollback || self.allows_runtime_resume_reconcile())
-            {
+            if !lb_blocked {
                 lb.keyboard_changed();
             }
         }
@@ -2052,6 +2067,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.facade.is_profile_journal_blocked()
             || !self.allows_runtime_resume_reconcile()
         {
             return;
