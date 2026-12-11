@@ -607,7 +607,8 @@ impl DaemonRuntime {
             }
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
-            let spawn_err_tx = handoff_guard.tx.clone();
+            let handoff_guard_slot = Arc::new(std::sync::Mutex::new(Some(handoff_guard)));
+            let thread_guard_slot = Arc::clone(&handoff_guard_slot);
             let total_budget = deadline.saturating_duration_since(tokio::time::Instant::from_std(
                 ucc_hardware::traits::RealClock.now(),
             ));
@@ -620,14 +621,20 @@ impl DaemonRuntime {
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
-                    run_shutdown_worker_body(
-                        backend.as_ref(),
-                        drain_deadline,
-                        drain_deadline,
-                        Vec::new(),
-                        handoff_guard,
-                        "startup-abort cleanup",
-                    );
+                    if let Some(guard) = thread_guard_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        run_shutdown_worker_body(
+                            backend.as_ref(),
+                            drain_deadline,
+                            drain_deadline,
+                            Vec::new(),
+                            guard,
+                            "startup-abort cleanup",
+                        );
+                    }
                     let _ = done_tx.send(());
                 }) {
                 Ok(_) => {
@@ -641,9 +648,13 @@ impl DaemonRuntime {
                 Err(err) => {
                     warn!("Failed to spawn startup-abort thread ({err}); executing minimal synchronous EC handoff");
                     backend_timeout.emergency_ec_handoff();
-                    let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
-                        "failed to spawn startup-abort thread: {err}"
-                    )));
+                    if let Some(guard) = handoff_guard_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        guard.fail(format!("failed to spawn startup-abort thread: {err}"));
+                    }
                 }
             }
         };
@@ -665,8 +676,14 @@ impl DaemonRuntime {
                     let _ = sleep_load_backend.load_sleep_state_read_only();
                 }),
             ) => {
-                if let Err(err) = res {
-                    warn!("Timed out loading sleep snapshot after {prime_timeout:?}: {err}");
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        error!("Failed loading sleep snapshot in uccd-sleep-load: {err}");
+                    }
+                    Err(err) => {
+                        warn!("Timed out loading sleep snapshot after {prime_timeout:?}: {err}");
+                    }
                 }
             }
         }
@@ -935,7 +952,17 @@ impl DaemonRuntime {
                     tokio::select! {
                         biased;
                         _ = rx_disc_stop.changed() => return,
-                        _ = rec_fut => {}
+                        res = rec_fut => {
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    error!("Disconnect reconcile worker uccd-disc-rec failed: {err}");
+                                }
+                                Err(_) => {
+                                    warn!("Timed out waiting for uccd-disc-rec after 4s");
+                                }
+                            }
+                        }
                     }
                 }
                 tokio::select! {
@@ -2081,18 +2108,25 @@ impl DaemonRuntime {
             total_budget / 5
         };
         let drain_deadline = backend.clock.now() + total_budget.saturating_sub(headroom);
-        let spawn_err_tx = handoff_guard.tx.clone();
+        let handoff_guard_slot = Arc::new(std::sync::Mutex::new(Some(handoff_guard)));
+        let thread_guard_slot = Arc::clone(&handoff_guard_slot);
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
-                run_shutdown_worker_body(
-                    backend.as_ref(),
-                    drain_deadline,
-                    join_deadline,
-                    os_workers,
-                    handoff_guard,
-                    "predecessor cleanup",
-                );
+                if let Some(guard) = thread_guard_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    run_shutdown_worker_body(
+                        backend.as_ref(),
+                        drain_deadline,
+                        join_deadline,
+                        os_workers,
+                        guard,
+                        "predecessor cleanup",
+                    );
+                }
                 let _ = done_tx.send(());
             }) {
             Ok(_) => {
@@ -2107,9 +2141,13 @@ impl DaemonRuntime {
             Err(err) => {
                 warn!("Failed to spawn detached shutdown thread ({err}); executing minimal synchronous EC handoff");
                 backend_timeout.emergency_ec_handoff();
-                let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
-                    "failed to spawn shutdown thread: {err}"
-                )));
+                if let Some(guard) = handoff_guard_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    guard.fail(format!("failed to spawn shutdown thread: {err}"));
+                }
             }
         }
     }
@@ -2289,7 +2327,18 @@ async fn seed_lid_state_blocking(
     tokio::select! {
         biased;
         _ = stop_rx.changed() => true,
-        _ = hw_fut => false,
+        res = hw_fut => {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    error!("Lid seed worker uccd-lid-seed failed: {err}");
+                }
+                Err(_) => {
+                    warn!("Timed out waiting for uccd-lid-seed after 4s");
+                }
+            }
+            false
+        }
     }
 }
 
@@ -2317,7 +2366,17 @@ async fn handle_lid_change(
     let action = tokio::select! {
         biased;
         _ = stop_rx.changed() => return,
-        res = hw_fut => res.ok().and_then(|r| r.ok()).flatten(),
+        res = hw_fut => match res {
+            Ok(Ok(act)) => act,
+            Ok(Err(err)) => {
+                error!("Lid hardware worker uccd-lid-hw failed: {err}");
+                None
+            }
+            Err(_) => {
+                warn!("Timed out waiting for uccd-lid-hw after 4s");
+                None
+            }
+        },
     };
 
     let Some(action) = action else {

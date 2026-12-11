@@ -114,7 +114,7 @@ fn entry_present_or_denied(p: &Path) -> bool {
 fn parent_is_symlink(p: &Path) -> bool {
     p.parent()
         .and_then(|parent| std::fs::symlink_metadata(parent).ok())
-        .is_some_and(|meta| meta.file_type().is_symlink())
+        .is_some_and(|meta| is_reparse_point(&meta))
 }
 
 #[cfg(not(windows))]
@@ -321,6 +321,7 @@ impl ConfigManager {
         if euid != 0 {
             if let Some(user_path) = user_config_path() {
                 if entry_present_or_denied(&user_path)
+                    || parent_is_symlink(&user_path)
                     || Self::backup_paths(&user_path)
                         .iter()
                         .any(|b| entry_present_or_denied(b))
@@ -332,22 +333,21 @@ impl ConfigManager {
 
         let sys_path = system_config_path();
         let sys_json = system_config_json_path();
-        if entry_exists(&sys_path) {
+        let sys_probe: fn(&Path) -> bool = if euid == 0 {
+            entry_present_or_denied
+        } else {
+            entry_exists
+        };
+        if sys_probe(&sys_path) || (euid == 0 && parent_is_symlink(&sys_path)) {
             return Some(sys_path);
         }
-        if entry_exists(&sys_json) {
+        if sys_probe(&sys_json) {
             return Some(sys_json);
         }
-        if Self::backup_paths(&sys_path)
-            .iter()
-            .any(|b| entry_exists(b))
-        {
+        if Self::backup_paths(&sys_path).iter().any(|b| sys_probe(b)) {
             return Some(sys_path);
         }
-        if Self::backup_paths(&sys_json)
-            .iter()
-            .any(|b| entry_exists(b))
-        {
+        if Self::backup_paths(&sys_json).iter().any(|b| sys_probe(b)) {
             return Some(sys_json);
         }
 

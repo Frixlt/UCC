@@ -886,7 +886,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
             || (require_claimed && self.facade.allows_claimed_runtime_mutation().is_none())
         {
             return self
@@ -923,6 +923,17 @@ impl LiveUccdBackend {
             return tick;
         }
         let mut ctrl = self.lock_mutex(&self.fan_controller);
+        let lifecycle = self.facade.state_store().load().observed.lifecycle;
+        let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            && matches!(
+                lifecycle,
+                ucc_contracts::LifecycleState::Starting
+                    | ucc_contracts::LifecycleState::Running
+                    | ucc_contracts::LifecycleState::Resuming
+            );
+        let require_claimed = !watchdog_fenced_recovery
+            && self.was_hardware_activated()
+            && lifecycle != ucc_contracts::LifecycleState::Starting;
         let claimed_epoch = if require_claimed {
             self.facade.allows_claimed_runtime_mutation()
         } else {
@@ -931,7 +942,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
-            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
             || (require_claimed && claimed_epoch.is_none())
         {
             drop(ctrl);
@@ -995,7 +1006,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || epoch_invalidated()
-                        || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+                        || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
                 },
             )
         };
@@ -1005,7 +1016,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || epoch_invalidated()
-            || (!self.facade.allows_mutation() && !watchdog_fenced_recovery)
+            || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
         {
             return tick;
         }
