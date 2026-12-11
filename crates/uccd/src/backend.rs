@@ -602,7 +602,8 @@ pub struct LiveUccdBackend {
     pub(super) tx_journal_io_lock: Mutex<(usize, bool)>,
     pub(super) p0_shutdown_done: AtomicBool,
     pub(super) p0_shutdown_in_progress: AtomicBool,
-    pub(super) p0_suspend_handed_off: AtomicBool,
+    pub(super) p0_suspend_handed_off: Arc<AtomicBool>,
+    pub(super) last_fan_lease_degraded_probe_rev: AtomicU64,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
@@ -1010,7 +1011,8 @@ impl LiveUccdBackend {
             tx_journal_io_lock: Mutex::new((0, false)),
             p0_shutdown_done: AtomicBool::new(false),
             p0_shutdown_in_progress: AtomicBool::new(false),
-            p0_suspend_handed_off: AtomicBool::new(false),
+            p0_suspend_handed_off: Arc::new(AtomicBool::new(false)),
+            last_fan_lease_degraded_probe_rev: AtomicU64::new(0),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
@@ -3201,8 +3203,21 @@ impl LiveUccdBackend {
         }
         #[cfg(not(windows))]
         {
-            if parent.exists() {
-                return Ok(());
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_dir() {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Transaction journal parent {} is a symlink or non-directory",
+                            parent.display()
+                        ),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
@@ -3212,6 +3227,16 @@ impl LiveUccdBackend {
                 builder.mode(0o700);
             }
             builder.create(parent)?;
+            let meta = std::fs::symlink_metadata(parent)?;
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Transaction journal parent {} is a symlink or non-directory",
+                        parent.display()
+                    ),
+                ));
+            }
             Ok(())
         }
     }
@@ -3220,6 +3245,7 @@ impl LiveUccdBackend {
     /// fan curves when leases expire or are revoked on disconnect/power-state change).
     pub fn reconcile_temp_fan_curves_leases(&self) {
         if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.allows_runtime_mutation()
@@ -3228,12 +3254,23 @@ impl LiveUccdBackend {
             return;
         }
         let needs_fan = self.facade.needs_temp_fan_curves_reconcile();
-        if !needs_fan
-            && self.facade.state_store().load().transition_status
-                != ucc_daemon_core::TransitionStatus::PartialDegraded
-        {
-            return;
-        }
+        let probe_degraded_rev = if !needs_fan {
+            let snap = self.facade.state_store().load();
+            if snap.transition_status != ucc_daemon_core::TransitionStatus::PartialDegraded {
+                return;
+            }
+            if snap.published_revision > 0
+                && self
+                    .last_fan_lease_degraded_probe_rev
+                    .load(Ordering::SeqCst)
+                    == snap.published_revision
+            {
+                return;
+            }
+            Some(snap.published_revision)
+        } else {
+            None
+        };
         use crate::facade::{M16HardwareDispatchReq, M16HardwareEnvelope, ScopedM16DispatchGuard};
         std::thread::scope(|scope| {
             let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<M16HardwareEnvelope>(1);
@@ -3298,7 +3335,18 @@ impl LiveUccdBackend {
                 };
                 let _ = envelope.reply.send(res);
             }
-            let _ = handle.join();
+            if let Ok(Ok(())) = handle.join() {
+                if let Some(rev) = probe_degraded_rev {
+                    let after = self.facade.state_store().load();
+                    if after.published_revision == rev
+                        && after.transition_status
+                            == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    {
+                        self.last_fan_lease_degraded_probe_rev
+                            .store(rev, Ordering::SeqCst);
+                    }
+                }
+            }
         });
     }
 
@@ -3562,9 +3610,11 @@ impl LiveUccdBackend {
         // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
         self.clear_lightbar_recovery();
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
-        let (suspend_res, ran_p0_triad) = self
-            .facade
-            .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
+        let (suspend_res, ran_p0_triad) = self.facade.suspend_with_platform_and_handoff(
+            Arc::clone(&self.platform),
+            skip_hw,
+            Some(Arc::clone(&self.p0_suspend_handed_off)),
+        );
         let suspend_ec_poisoned = matches!(&suspend_res, Ok(report) if report.ec_poisoned);
         let already_suspended_or_stopping = matches!(
             lc_before,

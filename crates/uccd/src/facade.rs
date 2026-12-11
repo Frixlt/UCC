@@ -188,9 +188,12 @@ pub struct PlatformP0SafetyPort {
     platform: Arc<dyn PlatformBackend>,
     skip_hardware: bool,
     has_fan_control: bool,
+    pwup_ok: AtomicBool,
+    mode_enable_ok: AtomicBool,
     ran_fans_auto: AtomicBool,
     ran_p0_port: AtomicBool,
     panicked: AtomicBool,
+    suspend_handed_off: Option<Arc<AtomicBool>>,
 }
 
 impl PlatformP0SafetyPort {
@@ -204,10 +207,19 @@ impl PlatformP0SafetyPort {
             platform,
             skip_hardware,
             has_fan_control,
+            pwup_ok: AtomicBool::new(false),
+            mode_enable_ok: AtomicBool::new(false),
             ran_fans_auto: AtomicBool::new(false),
             ran_p0_port: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
+            suspend_handed_off: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_suspend_handed_off(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.suspend_handed_off = flag;
+        self
     }
 
     #[must_use]
@@ -247,7 +259,11 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)))
+        let res = self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)));
+        if res.is_ok() {
+            self.pwup_ok.store(true, Ordering::Release);
+        }
+        res
     }
 
     fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
@@ -255,7 +271,11 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        self.run_guarded(true, || self.platform.set_mode_enable(enable))
+        let res = self.run_guarded(true, || self.platform.set_mode_enable(enable));
+        if res.is_ok() {
+            self.mode_enable_ok.store(true, Ordering::Release);
+        }
+        res
     }
 
     fn set_fans_auto(&self) -> Result<(), String> {
@@ -264,7 +284,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.platform.set_fans_auto()
         })) {
             Ok(Ok(())) => {
@@ -277,7 +297,16 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }
+        };
+        if res.is_ok()
+            && self.pwup_ok.load(Ordering::Acquire)
+            && self.mode_enable_ok.load(Ordering::Acquire)
+        {
+            if let Some(ref flag) = self.suspend_handed_off {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
+        res
     }
 }
 
@@ -1819,14 +1848,31 @@ impl UccdFacade {
         >,
         bool,
     ) {
+        self.suspend_with_platform_and_handoff(platform, skip_hardware, None)
+    }
+
+    /// Transitions the core lifecycle to `Suspended` via `PlatformP0SafetyPort`, atomically
+    /// publishing `suspend_handed_off` inside the P0 triad before `LifecycleCoordinator::suspend`
+    /// notifies `shutdown_cv` (`R22-R5-01`).
+    pub fn suspend_with_platform_and_handoff(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+        suspend_handed_off: Option<Arc<AtomicBool>>,
+    ) -> (
+        Result<
+            ucc_daemon_core::lifecycle::P0TriadReport,
+            ucc_daemon_core::lifecycle::LifecycleError,
+        >,
+        bool,
+    ) {
         self.lifecycle
             .record_suspend_clock(self.clock.awake_now(), self.clock.boot_now());
         let has_fan_control = platform.capabilities().device.fan_control;
-        let port = Arc::new(PlatformP0SafetyPort::new(
-            platform,
-            skip_hardware,
-            has_fan_control,
-        ));
+        let port = Arc::new(
+            PlatformP0SafetyPort::new(platform, skip_hardware, has_fan_control)
+                .with_suspend_handed_off(suspend_handed_off),
+        );
         let res = self.lifecycle.suspend(Arc::clone(&port));
         let ran_p0_triad = port.ran_fans_auto()
             || (!has_fan_control

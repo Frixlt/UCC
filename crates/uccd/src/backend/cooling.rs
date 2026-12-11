@@ -1014,12 +1014,6 @@ impl LiveUccdBackend {
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
             };
             *self.write_rw(&self.latest_fans) = Some(tick.clone());
-            if self.pwup_disable_pending.load(Ordering::SeqCst)
-                && !self.water_cooler_connected.load(Ordering::SeqCst)
-                && self.allows_runtime_mutation()
-            {
-                self.sync_water_cooler_pwup(false);
-            }
             let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
             let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
             if cpu_temp_c.is_some() || gpu_temp_c.is_some() {
@@ -1437,6 +1431,16 @@ impl LiveUccdBackend {
                     }
                 }
             }
+        }
+
+        if self.pwup_disable_pending.load(Ordering::SeqCst)
+            && !self.water_cooler_connected.load(Ordering::SeqCst)
+            && self.allows_runtime_mutation()
+            && !self.is_ec_poisoned()
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            self.sync_water_cooler_pwup(false);
         }
 
         if self.sensor_data_collection.load(Ordering::SeqCst) {
@@ -2625,6 +2629,10 @@ impl LiveUccdBackend {
         {
             return;
         }
+        if !enabled && self.water_cooler_connected.load(Ordering::SeqCst) {
+            self.pwup_disable_pending.store(false, Ordering::SeqCst);
+            return;
+        }
         let mut completed = false;
         let arbited = self.run_arbited_write(
             ucc_daemon_core::HardwareDomain::Ec,
@@ -2642,6 +2650,11 @@ impl LiveUccdBackend {
                     && (!self.water_cooler_connected.load(Ordering::SeqCst)
                         || self.facade.is_profile_journal_blocked())
                 {
+                    return;
+                }
+                if !enabled && self.water_cooler_connected.load(Ordering::SeqCst) {
+                    self.pwup_disable_pending.store(false, Ordering::SeqCst);
+                    completed = true;
                     return;
                 }
                 let level = if enabled {
@@ -3005,11 +3018,9 @@ pub async fn run_water_cooler_ble_loop(
 
                 let allow_runtime = backend.allows_runtime_mutation()
                     && !backend.facade.is_profile_journal_blocked();
-                let emergency_admit = (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
-                    || backend.facade.is_manual_thermal_override_blocked())
-                    && backend
-                        .lock_mutex(&backend.cooler_controller)
-                        .is_overheat_override_active();
+                let emergency_admit = backend
+                    .lock_mutex(&backend.cooler_controller)
+                    .is_overheat_override_active();
                 let packets = if allow_runtime {
                     backend.drain_cooler_commands()
                 } else if emergency_admit {
@@ -3046,9 +3057,12 @@ pub async fn run_water_cooler_ble_loop(
                         let runtime_allowed = backend.allows_runtime_mutation()
                             && !backend.facade.is_profile_journal_blocked();
                         let emergency_only_allowed = !runtime_allowed
+                            && is_emergency_wc_packet(&pkt)
                             && (backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
-                                || backend.facade.is_manual_thermal_override_blocked())
-                            && is_emergency_wc_packet(&pkt);
+                                || backend.facade.is_manual_thermal_override_blocked()
+                                || backend
+                                    .lock_mutex(&backend.cooler_controller)
+                                    .is_overheat_override_active());
                         if backend.cooler_suspending.load(Ordering::SeqCst)
                             || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                             || (!runtime_allowed && !emergency_only_allowed)
@@ -3105,13 +3119,10 @@ pub async fn run_water_cooler_ble_loop(
             let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
             let allow_runtime_sleep =
                 backend.allows_runtime_mutation() && !backend.facade.is_profile_journal_blocked();
-            let emergency_sleep_eligible = backend.thermal_watchdog_fenced.load(Ordering::SeqCst)
-                || backend.facade.is_manual_thermal_override_blocked();
-            if active_session.is_some() && (allow_runtime_sleep || emergency_sleep_eligible) {
+            if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0
-                    && (allow_runtime_sleep
-                        || (emergency_sleep_eligible && cooler.is_overheat_override_active()))
+                    && (allow_runtime_sleep || cooler.is_overheat_override_active())
                 {
                     let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
                     let gap_delay = last_ble_write_done

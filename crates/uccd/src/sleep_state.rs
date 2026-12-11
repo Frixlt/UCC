@@ -64,6 +64,15 @@ fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
 #[cfg(windows)]
 pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result<()> {
     use std::path::Component;
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to traverse parent-directory component in {}",
+                dir.display()
+            ),
+        ));
+    }
     let mut cur = PathBuf::new();
     for comp in dir.components() {
         match comp {

@@ -1039,19 +1039,18 @@ impl LiveUccdBackend {
                     mode = %parsed.as_str(),
                     "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
                 );
-                let matches_boot_mode = match prev_boot_mode {
-                    Some(prev) if prev == parsed => true,
-                    Some(prev)
-                        if matches!(
-                            outcome,
-                            ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged
-                        ) =>
-                    {
-                        ucc_hardware::oem_mux_mode_matches_boot_mode(parsed, prev)
-                    }
-                    _ => false,
-                };
-                {
+                let is_unchanged =
+                    matches!(outcome, ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged);
+                let preserve_existing_pending =
+                    prev_boot_mode != Some(parsed) && is_unchanged && prev_pending == Some(parsed);
+                if !preserve_existing_pending {
+                    let matches_boot_mode = match prev_boot_mode {
+                        Some(prev) if prev == parsed => true,
+                        Some(prev) if is_unchanged && prev_pending != Some(parsed) => {
+                            ucc_hardware::oem_mux_mode_matches_boot_mode(parsed, prev)
+                        }
+                        _ => false,
+                    };
                     let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
                     *guard = if matches_boot_mode {
                         None

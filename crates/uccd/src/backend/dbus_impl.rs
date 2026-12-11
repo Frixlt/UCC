@@ -1892,6 +1892,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
         let deleted = self
             .update_settings_with_commit(
@@ -3609,7 +3610,7 @@ impl LiveUccdBackend {
                             allow_during_resume,
                         );
                     }
-                    let committed = {
+                    let Some((committed_phys_src, wc_connected, dec_revision, policy_json)) = ({
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
                             self.allows_runtime_resume_reconcile()
@@ -3624,7 +3625,9 @@ impl LiveUccdBackend {
                         {
                             return false;
                         }
-                        let dec = self.current_decision_state_for(phys_src);
+                        let committed_phys_src = self.detect_physical_power_source();
+                        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+                        let dec = self.current_decision_state_for(committed_phys_src);
                         let apply_state = dec.profile_state.as_str().to_string();
                         let phys_fallback = dec.effective.as_str().to_string();
                         let target_profile = {
@@ -3673,14 +3676,28 @@ impl LiveUccdBackend {
                                 Some((&self.profile_commit_epoch, commit_epoch)),
                             );
                         self.emit_profile_changed(&committed);
-                        true
-                    };
-                    if !committed {
+                        let policy_json = self
+                            .current_decision_for(committed_phys_src)
+                            .status
+                            .to_string();
+                        Some((committed_phys_src, wc_connected, dec.revision, policy_json))
+                    }) else {
                         return false;
+                    };
+                    if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                        && self.detect_physical_power_source() == committed_phys_src
+                    {
+                        let policy_guard = self.read_rw(&self.power_policy);
+                        if policy_guard.revision() == dec_revision
+                            && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                        {
+                            *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                            drop(policy_guard);
+                            self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
+                                json: policy_json,
+                            });
+                        }
                     }
-                    let policy_json = self.current_decision_for(phys_src).status.to_string();
-                    *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                     if self.facade.needs_temp_fan_curves_reconcile() {
                         self.notify_power_event();
                     }

@@ -1670,14 +1670,17 @@ impl LiveUccdBackend {
         }
 
         // Phase 2d: Charging settings
-        match self.apply_charging_settings_checked(
+        let pre_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let post_phase2_charging_seq = match self.apply_charging_settings_checked(
             committed_profile,
             Some(start_epoch),
             Some(tx_id),
             super::charging::ChargingSkipMask::default(),
         ) {
             Ok(rb) => {
+                let own_bumps = rb.own_write_seq_bumps;
                 undo.charging_rb = Some(rb);
+                pre_phase2_charging_seq.wrapping_add(own_bumps)
             }
             Err(partial_rb) => {
                 undo.charging_rb = Some(*partial_rb);
@@ -1703,8 +1706,7 @@ impl LiveUccdBackend {
                 }
                 return ApplyOutcome::Failed;
             }
-        }
-        let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        };
 
         let mut post_phase2_ctgp_seq = self.ctgp_write_seq.load(Ordering::SeqCst);
         let prev_active_had_ctgp = self
@@ -1893,6 +1895,8 @@ impl LiveUccdBackend {
         }
 
         // Phase 2g: Keyboard backlight
+        let pre_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
+        let mut kb_own_writes: u64 = 0;
         if Self::profile_has_keyboard(committed_profile) {
             undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
             match self.apply_profile_keyboard(committed_profile, Some(tx_id), allow_during_resume) {
@@ -1901,6 +1905,9 @@ impl LiveUccdBackend {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = applied;
+                    if applied {
+                        kb_own_writes = 2;
+                    }
                 }
                 Err((wrote_hw, snap)) => {
                     if let Some(s) = snap {
@@ -1937,7 +1944,7 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let mut post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
+        let mut post_phase2_kb_seq = pre_phase2_kb_seq.wrapping_add(kb_own_writes);
 
         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
             return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
@@ -2316,6 +2323,7 @@ impl LiveUccdBackend {
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
             {
                 let kb_ok = if Self::profile_has_keyboard(committed_profile) {
+                    let pre_phase3_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
                     match self.apply_profile_keyboard(committed_profile, None, allow_during_resume)
                     {
                         Ok((applied, snap)) => {
@@ -2325,7 +2333,8 @@ impl LiveUccdBackend {
                             if applied {
                                 undo.wrote_kb = true;
                             }
-                            post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
+                            post_phase2_kb_seq =
+                                pre_phase3_kb_seq.wrapping_add(if applied { 2 } else { 0 });
                             true
                         }
                         Err((wrote_hw, snap)) => {
@@ -3657,7 +3666,11 @@ impl LiveUccdBackend {
             }
         }
         if profile_pending {
-            let temp_op = if state_changed || effective_profile_changed || force_apply {
+            let temp_op = if state_changed
+                || effective_profile_changed
+                || force_apply
+                || stale_lease_temp_profile
+            {
                 TempProfileOp::Clear
             } else {
                 TempProfileOp::Keep
