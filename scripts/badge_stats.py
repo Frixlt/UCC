@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-from itertools import islice
 import json
 import errno
 import os
@@ -719,9 +718,16 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     meta_path = Path(args.existing_meta)
     existing_meta: dict[str, object] | None = None
     prev_sha: str | None = None
-    if meta_path.is_symlink() or (meta_path.exists() and not meta_path.is_file()):
-        raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
-    if meta_path.exists():
+    try:
+        st = os.lstat(meta_path)
+    except FileNotFoundError as exc:
+        if exc.errno != errno.ENOENT:
+            raise ValueError(f"Invalid existing_meta ({meta_path}): {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid existing_meta ({meta_path}): {exc}") from exc
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
         existing_meta = _load_json_dict(meta_path, "existing_meta")
         prev_sha, _prev_ts, _prev_run = _validate_existing_meta(existing_meta)
 

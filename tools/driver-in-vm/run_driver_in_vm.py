@@ -682,8 +682,9 @@ def qmp_suspend_wakeup_watcher(
             time.sleep(0.05)
 
     if sock is None:
-        with state_lock:
-            qmp_state["error"] = "timed out waiting for QMP socket"
+        if not stop_ev.is_set():
+            with state_lock:
+                qmp_state["error"] = "timed out waiting for QMP socket"
         return
 
     try:

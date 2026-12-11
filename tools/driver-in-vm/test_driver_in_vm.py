@@ -903,7 +903,43 @@ class CausalVmRestoreTests(unittest.TestCase):
             self.assertIn("system_wakeup", received_cmds)
             self.assertIn("quit", received_cmds)
 
+            # Verify MAX_QMP_BUF_BYTES overflow guard records buffer exceeded error.
+            orig_cap = RUNNER.MAX_QMP_BUF_BYTES
+            try:
+                RUNNER.MAX_QMP_BUF_BYTES = 64
+                sock_path2 = pathlib.Path(tmp) / "qmp_cap.sock"
+                srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv2.bind(str(sock_path2))
+                srv2.listen(1)
+
+                def cap_server() -> None:
+                    conn2, _ = srv2.accept()
+                    with conn2:
+                        conn2.sendall(b"X" * 128)
+                    srv2.close()
+
+                t2 = threading.Thread(target=cap_server, daemon=True)
+                t2.start()
+                state2 = {
+                    "suspend_observed": False,
+                    "wakeup_observed": False,
+                    "request_quit": False,
+                    "error": None,
+                }
+                wt2 = threading.Thread(
+                    target=RUNNER.qmp_suspend_wakeup_watcher,
+                    args=(sock_path2, threading.Event(), state2, threading.Lock(), 5.0),
+                    daemon=True,
+                )
+                wt2.start()
+                wt2.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                self.assertIn("buffer exceeded", str(state2["error"]))
+            finally:
+                RUNNER.MAX_QMP_BUF_BYTES = orig_cap
+
     def test_escape_qemu_opt_and_nonblock_dir_rejection(self) -> None:
+        import os
         import tempfile
         self.assertEqual(RUNNER._escape_qemu_opt("/tmp/a,b/c.aml"), "/tmp/a,,b/c.aml")
         with self.assertRaisesRegex(RuntimeError, "newline"):
@@ -911,6 +947,11 @@ class CausalVmRestoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(RuntimeError, "not a regular file"):
                 RUNNER.sha256_file(pathlib.Path(tmp))
+            if hasattr(os, "mkfifo"):
+                fifo = pathlib.Path(tmp) / "pipe.fifo"
+                os.mkfifo(fifo)
+                with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                    RUNNER.sha256_file(fifo)
 
     def test_resolve_wmi_module_path_skips_nul_byte_in_modules_dep(self) -> None:
         import tempfile

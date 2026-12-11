@@ -808,7 +808,7 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
             if output_dir.is_some() {
                 return Err(format!("Unexpected extra argument: {}", args[i]));
             }
-            output_dir = Some(PathBuf::from(&args[i]));
+            output_dir = Some(require_non_empty_path("output directory", &args[i])?);
             i += 1;
             continue;
         }
@@ -927,25 +927,30 @@ fn run_deploy_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), S
                     return Err("Duplicate --install flag".to_string());
                 }
                 i += 1;
-                install = Some(PathBuf::from(
+                install = Some(require_non_empty_path(
+                    "--install",
                     args.get(i).ok_or("--install requires a path")?,
-                ));
+                )?);
             }
             "--rollback" => {
                 if rollback.is_some() {
                     return Err("Duplicate --rollback flag".to_string());
                 }
                 i += 1;
-                rollback = Some(PathBuf::from(
+                rollback = Some(require_non_empty_path(
+                    "--rollback",
                     args.get(i).ok_or("--rollback requires a path")?,
-                ));
+                )?);
             }
             "--root" => {
                 if root.is_some() {
                     return Err("Duplicate --root flag".to_string());
                 }
                 i += 1;
-                root = Some(PathBuf::from(args.get(i).ok_or("--root requires a path")?));
+                root = Some(require_non_empty_path(
+                    "--root",
+                    args.get(i).ok_or("--root requires a path")?,
+                )?);
             }
             other => return Err(format!("Unknown deploy argument: {other}")),
         }

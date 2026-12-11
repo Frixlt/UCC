@@ -2010,6 +2010,66 @@ impl<'a> DeploymentManager<'a> {
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+            let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+            if canonical_root == Path::new("/") {
+                if let Some(ucc_parent) = deployments_root.parent() {
+                    match fs::symlink_metadata(ucc_parent) {
+                        Ok(parent_meta) => {
+                            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                                return Err(format!(
+                                    "Deployments parent directory is not a real directory: {}",
+                                    ucc_parent.display()
+                                ));
+                            }
+                            check_trusted_root_dir_meta(
+                                ucc_parent,
+                                parent_meta.uid(),
+                                parent_meta.permissions().mode(),
+                            )?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            if let Some(var_lib) = ucc_parent.parent() {
+                                let vl_meta = fs::symlink_metadata(var_lib).map_err(|err| {
+                                    format!(
+                                        "Failed inspecting parent directory {}: {err}",
+                                        var_lib.display()
+                                    )
+                                })?;
+                                if vl_meta.file_type().is_symlink() || !vl_meta.is_dir() {
+                                    return Err(format!(
+                                        "Parent directory is not a real directory: {}",
+                                        var_lib.display()
+                                    ));
+                                }
+                                check_trusted_root_dir_meta(
+                                    var_lib,
+                                    vl_meta.uid(),
+                                    vl_meta.permissions().mode(),
+                                )?;
+                            }
+                            let mut builder = fs::DirBuilder::new();
+                            builder.mode(0o755);
+                            builder.create(ucc_parent).map_err(|err| {
+                                format!(
+                                    "Failed creating deployments parent directory {}: {err}",
+                                    ucc_parent.display()
+                                )
+                            })?;
+                            set_path_mode(ucc_parent, 0o755)?;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed inspecting deployments parent directory {}: {e}",
+                                ucc_parent.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         match fs::symlink_metadata(&deployments_root) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {

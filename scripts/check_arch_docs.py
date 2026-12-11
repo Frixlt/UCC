@@ -2564,7 +2564,15 @@ def check_candidate_manifest(
             else:
                 srp_file = verified_artifact_paths[norm_srp]
                 try:
-                    report_obj = _loads_strict_json(_read_text_bounded(srp_file))
+                    srp_text = _read_text_bounded(srp_file, disallow_symlink=True)
+                    expected_srp_sha = artifact_sha_cache.get(srp_file)
+                    actual_srp_sha = hashlib.sha256(srp_text.encode("utf-8")).hexdigest()
+                    if expected_srp_sha is not None and actual_srp_sha != expected_srp_sha:
+                        raise ValueError(
+                            f"suite_report_path SHA-256 changed after verification "
+                            f"(expected {expected_srp_sha}, got {actual_srp_sha})"
+                        )
+                    report_obj = _loads_strict_json(srp_text)
                 except Exception as exc:
                     errors.append(
                         f"candidate manifest `suite_report_path` `{srp_raw}` is not valid JSON ({exc})."
