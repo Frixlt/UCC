@@ -440,10 +440,27 @@ def _validate_existing_meta(existing_meta: object) -> tuple[str, int, int]:
     return prev_sha_raw.lower(), prev_ts, prev_run
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
+
+
 def _load_json_dict(path: Path, label: str) -> dict[str, object]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"Invalid JSON in {label} ({path}): {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(
@@ -500,7 +517,7 @@ def is_stale_publish(
 
 def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -793,6 +810,8 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
 def cmd_generate(args: argparse.Namespace) -> int:
     _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
+    if not isinstance(args.run_id, str) or not args.run_id.strip():
+        raise ValueError("Invalid --run-id: expected non-empty string.")
     rust_raw = _load_json_dict(Path(args.rust_stats), "rust_stats")
     ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
     repo_raw = _load_json_dict(Path(args.repo_stats), "repo_stats")

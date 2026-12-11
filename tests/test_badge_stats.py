@@ -1961,5 +1961,58 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         self.assertIn("safe.directory=/tmp/fake-repo", captured[0])
 
 
+
+    def test_load_json_dict_rejects_duplicate_keys_and_nonstandard_constants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = Path(tmp) / "dup.json"
+            dup_path.write_text(
+                '{"commit_sha": "abcdef1", "commit_timestamp": 1700000999, "commit_timestamp": 1, "run_number": 1}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                badge_stats._load_json_dict(dup_path, "existing_meta")
+
+            nan_path = Path(tmp) / "nan.json"
+            nan_path.write_text(
+                '{"commit_sha": "abcdef1", "commit_timestamp": 1700000000, "run_number": 1, "extra": NaN}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Non-standard JSON constant"):
+                badge_stats._load_json_dict(nan_path, "existing_meta")
+
+    def test_cmd_generate_rejects_empty_or_whitespace_run_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust_path = root / "rust.json"
+            ctest_path = root / "ctest.json"
+            repo_path = root / "repo.json"
+            rust_path.write_text('{"passed": 1, "failed": 0, "ignored": 0, "suites": 1}\n', encoding="utf-8")
+            ctest_path.write_text('{"passed": 1, "failed": 0, "skipped": 0, "total": 1}\n', encoding="utf-8")
+            repo_path.write_text('{"dbus": {"methods": 1, "signals": 1}, "spdx": {"covered": 1, "total": 1}}\n', encoding="utf-8")
+            for bad_run_id in ("", "   "):
+                rc = badge_stats.main(
+                    [
+                        "generate",
+                        "--rust-stats",
+                        str(rust_path),
+                        "--ctest-stats",
+                        str(ctest_path),
+                        "--repo-stats",
+                        str(repo_path),
+                        "--out-dir",
+                        str(root / "out"),
+                        "--commit-sha",
+                        "abcdef1",
+                        "--commit-timestamp",
+                        "1700000000",
+                        "--run-id",
+                        bad_run_id,
+                        "--run-number",
+                        "1",
+                    ]
+                )
+                self.assertEqual(rc, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1885,38 +1885,38 @@ fn collect_cfg_test_out_of_line_mod_targets(
                             let is_test = pending_cfg_test
                                 || file_is_cfg_test
                                 || inline_mod_stack.iter().any(|(_, _, t, _)| *t);
-                            if is_test {
-                                let first_is_path_override = inline_mod_stack
-                                    .first()
-                                    .is_some_and(|(_, _, _, is_po)| *is_po);
-                                if let Some(path_attr) = pending_path.take() {
-                                    let mut dir =
-                                        if inline_mod_stack.is_empty() || first_is_path_override {
-                                            parent_dir.to_path_buf()
-                                        } else {
-                                            file_base_dir.clone()
-                                        };
-                                    for (_, seg, _, _) in &inline_mod_stack {
-                                        dir.push(seg);
-                                    }
-                                    let target = normalize_lexical_path(&dir.join(path_attr));
-                                    changed |= excluded_files.insert(target.clone());
-                                    changed |= path_loaded_files.insert(target);
-                                } else {
-                                    let mut dir = if first_is_path_override {
+                            let first_is_path_override = inline_mod_stack
+                                .first()
+                                .is_some_and(|(_, _, _, is_po)| *is_po);
+                            if let Some(path_attr) = pending_path.take() {
+                                let mut dir =
+                                    if inline_mod_stack.is_empty() || first_is_path_override {
                                         parent_dir.to_path_buf()
                                     } else {
                                         file_base_dir.clone()
                                     };
-                                    for (_, seg, _, _) in &inline_mod_stack {
-                                        dir.push(seg);
-                                    }
-                                    changed |= excluded_files.insert(normalize_lexical_path(
-                                        &dir.join(format!("{mod_name}.rs")),
-                                    ));
-                                    changed |= excluded_dirs
-                                        .insert(normalize_lexical_path(&dir.join(mod_name)));
+                                for (_, seg, _, _) in &inline_mod_stack {
+                                    dir.push(seg);
                                 }
+                                let target = normalize_lexical_path(&dir.join(path_attr));
+                                changed |= path_loaded_files.insert(target.clone());
+                                if is_test {
+                                    changed |= excluded_files.insert(target);
+                                }
+                            } else if is_test {
+                                let mut dir = if first_is_path_override {
+                                    parent_dir.to_path_buf()
+                                } else {
+                                    file_base_dir.clone()
+                                };
+                                for (_, seg, _, _) in &inline_mod_stack {
+                                    dir.push(seg);
+                                }
+                                changed |= excluded_files.insert(normalize_lexical_path(
+                                    &dir.join(format!("{mod_name}.rs")),
+                                ));
+                                changed |= excluded_dirs
+                                    .insert(normalize_lexical_path(&dir.join(mod_name)));
                             }
                             pending_cfg_test = false;
                             pending_path = None;

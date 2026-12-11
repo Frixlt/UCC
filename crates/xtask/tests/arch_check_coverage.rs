@@ -2135,3 +2135,78 @@ fn r2_round21_clock_hygiene_rejects_assoc_default_braced_raw_and_ref_bindings_an
         "OS-boundary entrypoint must permit Clock::now(&RealClock), got {rep:?}"
     );
 }
+
+#[test]
+fn r2_round22_clock_hygiene_rejects_fn_items_const_static_and_qualified_default() {
+    let cases = [
+        (
+            "fn_item_monotonic",
+            "pub fn f() { let g = RealClock::monotonic_now; let _ = g(); }",
+        ),
+        (
+            "paren_monotonic",
+            "pub fn f() { let _ = (RealClock::monotonic_now)(); }",
+        ),
+        (
+            "fn_item_now",
+            "pub fn f() { let g = RealClock::now; let _ = g(&RealClock); }",
+        ),
+        (
+            "paren_now",
+            "pub fn f() { let _ = (RealClock::now)(&RealClock); }",
+        ),
+        (
+            "combinator_now",
+            "pub fn f() { let _ = Some(&RealClock).map(RealClock::now); }",
+        ),
+        (
+            "ufcs_fn_item",
+            "pub fn f() { let g = <RealClock as Clock>::now; let _ = g(&RealClock); }",
+        ),
+        (
+            "ufcs_combinator",
+            "pub fn f() { let _ = Some(&RealClock).map(<RealClock as Clock>::now); }",
+        ),
+        (
+            "const_binding",
+            "const CLK: RealClock = RealClock; pub fn f() { let _ = CLK.now(); }",
+        ),
+        (
+            "static_binding",
+            "static CLK: RealClock = RealClock; pub fn f() { let _ = Clock::now(&CLK); }",
+        ),
+        (
+            "const_ref_binding",
+            "const R: &RealClock = &RealClock; pub fn f() { let _ = Clock::now(R); }",
+        ),
+        (
+            "qual_default_direct",
+            "pub fn f() { let _ = <RealClock as Default>::default().now(); }",
+        ),
+        (
+            "qual_default_let",
+            "pub fn f() { let c = <RealClock>::default(); let _ = c.now(); }",
+        ),
+        (
+            "qual_as_default_let",
+            "pub fn f() { let c = <RealClock as Default>::default(); let _ = c.now(); }",
+        ),
+        (
+            "typed_default_let",
+            "pub fn f() { let c: RealClock = Default::default(); let _ = c.now(); }",
+        ),
+    ];
+    for (name, body) in cases {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "crates/uccd/src/worker.rs",
+            &format!("use ucc_hardware::traits::{{Clock, RealClock}};\n{body}\n"),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(
+            !report.violations.is_empty(),
+            "expected CLOCK_HYGIENE violation for case {name}: {body}"
+        );
+    }
+}

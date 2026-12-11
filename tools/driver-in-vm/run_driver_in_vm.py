@@ -1151,10 +1151,20 @@ def resolve_wmi_module_path(
             pathlib.Path(f"/lib/modules/{kver}"),
         )
     )
+    def _contained_file(path: pathlib.Path, root_real: pathlib.Path) -> bool:
+        try:
+            return path.is_file() and path.resolve().is_relative_to(root_real)
+        except OSError:
+            return False
+
     # 1. Prefer modules.dep when present so custom/distro layouts resolve accurately.
     for root in roots:
+        try:
+            root_real = root.resolve()
+        except OSError:
+            continue
         dep_file = root / "modules.dep"
-        if dep_file.is_file():
+        if _contained_file(dep_file, root_real):
             try:
                 for line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                     mod_rel = line.split(":", 1)[0].strip()
@@ -1164,19 +1174,23 @@ def resolve_wmi_module_path(
                     name = mod_posix.name
                     if name in ("wmi.ko", "wmi.ko.zst", "wmi.ko.xz", "wmi.ko.gz"):
                         cand = root / mod_rel
-                        if cand.is_file():
+                        if _contained_file(cand, root_real):
                             return cand
             except OSError:
                 pass
     # 2. Fallback to well-known platform/wmi and platform/x86 paths with all compression suffixes.
-    candidates: list[pathlib.Path] = []
+    candidates: list[tuple[pathlib.Path, pathlib.Path]] = []
     for subdir in ("kernel/drivers/platform/wmi", "kernel/drivers/platform/x86"):
         for suffix in (".zst", ".xz", ".gz", ""):
             for root in roots:
-                candidates.append(root / subdir / f"wmi.ko{suffix}")
+                try:
+                    root_real = root.resolve()
+                except OSError:
+                    continue
+                candidates.append((root / subdir / f"wmi.ko{suffix}", root_real))
     if not candidates:
         raise FileNotFoundError(f"no module roots provided for kernel {kver}")
-    return next((p for p in candidates if p.is_file()), candidates[0])
+    return next((p for p, root_real in candidates if _contained_file(p, root_real)), candidates[0][0])
 
 
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
