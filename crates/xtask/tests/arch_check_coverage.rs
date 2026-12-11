@@ -2642,3 +2642,169 @@ pub fn sample<C: Clock>(c: Option<&C>) -> Option<std::time::Instant> { c.map(Clo
         oct_rep.violations
     );
 }
+
+#[test]
+fn r2_round27_clock_hygiene_bypasses_and_false_positives() {
+    // 1. R2-P1-1: transparent generic alias without default arg
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/ucc-core/src/lib.rs",
+            r#"
+type Id<T> = T;
+pub fn bypass_turbofish() -> std::time::Instant { Id::<std::time::Instant>::now() }
+pub fn bypass_qualified() -> std::time::Instant { <Id<std::time::Instant>>::now() }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected transparent generic Instant bypasses to fail"
+        );
+        assert!(rep.violations.len() >= 2, "got {:?}", rep.violations);
+    }
+
+    // 2. R2-P1-2: private module-level const RealClock passed to bare Clock::now
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/uccd/src/lib.rs",
+            r#"
+use ucc_hardware::traits::{Clock, RealClock};
+const LOCAL_CLK: RealClock = RealClock;
+pub fn bypass() { let _ = (Clock::now)(&LOCAL_CLK); }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected private const LOCAL_CLK Clock::now bypass to fail"
+        );
+    }
+
+    // 3. R2-P1-3: array repeat syntax `[RealClock; 1][0]`, `let [c] = [RealClock; 1]`, `[RealClock; 1][0].now()`
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/uccd/src/lib.rs",
+            r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass_repeat_index() { let c = [RealClock; 1][0]; let _ = c.now(); }
+pub fn bypass_repeat_pat() { let [c] = [RealClock; 1]; let _ = c.now(); }
+pub fn bypass_direct_repeat() { let _ = [RealClock; 1][0].now(); }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected repeat array RealClock bypasses to fail"
+        );
+        assert!(rep.violations.len() >= 3, "got {:?}", rep.violations);
+    }
+
+    // 4. R2-P1-4: multiline `<SelfTy \n as Trait>::Assoc`
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/ucc-core/src/lib.rs",
+            r#"
+trait IdTrait { type Out; }
+impl<T> IdTrait for T { type Out = T; }
+type Sneaky = <std::time::Instant
+    as IdTrait>::Out;
+pub fn bypass() -> std::time::Instant { Sneaky::now() }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected multiline as-projection Instant bypass to fail"
+        );
+    }
+
+    // 5. R2-P1-5: generic fn bound containing `->` before RealClock param
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/uccd/src/lib.rs",
+            r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass<F: Fn() -> ()>(_cb: F, c: RealClock) { let _ = c.now(); }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected Fn() -> () generic bound RealClock param bypass to fail"
+        );
+    }
+
+    // 6. R2-P1-6: `&` destructuring in tuple pattern and fn param
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/uccd/src/lib.rs",
+            r#"
+use ucc_hardware::traits::{Clock, RealClock};
+pub fn bypass_tuple() { let (&c,) = (&RealClock,); let _ = c.now(); }
+pub fn bypass_param(&c: &RealClock) { let _ = c.now(); }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(rep.error.is_none());
+        assert!(
+            !rep.passed,
+            "expected &c tuple/param RealClock bypasses to fail"
+        );
+        assert!(rep.violations.len() >= 2, "got {:?}", rep.violations);
+    }
+
+    // 7. R2-P2-1, R2-P2-2, R2-P2-3: false positives must stay clean
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        seed_all_clock_targets_clean(root);
+        write_file(
+            root,
+            "crates/uccd/src/lib.rs",
+            r#"
+use ucc_hardware::traits::{Clock, RealClock};
+struct MockClock<T, U>(std::marker::PhantomData<(T, U)>);
+impl<T, U> MockClock<T, U> { pub fn now() -> u64 { 0 } }
+pub fn ok_generic() -> u64 { MockClock::<std::time::Instant, u32>::now() }
+pub fn make_clock() -> RealClock { let clock = RealClock; clock }
+pub fn tick_trait(clock: &dyn Clock) -> std::time::Instant { Clock::now(clock) }
+pub fn make_arr() -> [u8; { 1 }] { let c2 = RealClock; let _ = c2; [0] }
+pub fn tick_arr(c2: &dyn Clock) -> std::time::Instant { c2.now() }
+"#,
+        );
+        let rep = check_clock_hygiene(root);
+        assert!(
+            rep.error.is_none() && rep.passed,
+            "expected no false positives on clean sibling/generic/array-return functions: {rep:?}"
+        );
+    }
+}

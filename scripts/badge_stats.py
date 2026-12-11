@@ -584,7 +584,26 @@ def is_stale_publish(
     return False, "candidate run is current"
 
 
+def _reject_symlink_path_components(path: Path) -> None:
+    # Reject symlinks on the target leaf and any existing parent component.
+    cur = path
+    checked: list[Path] = []
+    while True:
+        checked.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for candidate in reversed(checked):
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"refusing symlink path component: {candidate}")
+
+
 def _write_json(path: Path, payload: dict[str, object]) -> None:
+    _reject_symlink_path_components(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     tmp_path: Path | None = None
@@ -600,7 +619,11 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
             tmp_path = Path(fh.name)
             fh.write(serialized)
             fh.flush()
-        os.chmod(tmp_path, 0o644)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o644)
+            os.fsync(fh.fileno())
+        if not hasattr(os, "fchmod"):
+            os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:

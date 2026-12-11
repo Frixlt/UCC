@@ -33,10 +33,61 @@ fn filter_slash_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
+fn split_yaml_flow_pairs(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut brace_d = 0usize;
+    let mut bracket_d = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'{' => brace_d += 1,
+                b'}' => brace_d = brace_d.saturating_sub(1),
+                b'[' => bracket_d += 1,
+                b']' => bracket_d = bracket_d.saturating_sub(1),
+                b',' if brace_d == 0 && bracket_d == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
 fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
     let mut offset = 0usize;
+    let mut in_jobs = false;
     let mut job_start: Option<usize> = None;
     let mut block_scalar_indent: Option<usize> = None;
+    let exact_key = format!("{job_name}:");
+    let inline_prefix = format!("{job_name}: ");
     for raw_line in workflow.split_inclusive('\n') {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed_start = line_no_nl.trim_start();
@@ -51,14 +102,18 @@ fn extract_yaml_job<'a>(workflow: &'a str, job_name: &str) -> &'a str {
         }
         let no_comment = xtask::strip_toml_comment(trimmed_start).trim_end();
         if let Some(js) = job_start {
-            if !no_comment.is_empty()
-                && ((indent == 0 && no_comment.ends_with(':'))
-                    || (indent == 2 && no_comment.ends_with(':')))
-            {
+            if !no_comment.is_empty() && indent <= 2 {
                 return &workflow[js..offset];
             }
-        } else if indent == 2 && no_comment == format!("{job_name}:") {
-            job_start = Some(offset);
+        } else {
+            if indent == 0 && !no_comment.is_empty() {
+                in_jobs = no_comment == "jobs:";
+            } else if in_jobs
+                && indent == 2
+                && (no_comment == exact_key || no_comment.starts_with(&inline_prefix))
+            {
+                job_start = Some(offset);
+            }
         }
         if let Some((_, val)) = no_comment.split_once(':') {
             let v = val.trim();
@@ -620,47 +675,53 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 .map(str::trim_start)
                 .unwrap_or(trimmed_start);
             let key_col = line.len() - without_dash_start.len();
-            let without_dash = without_dash_start.trim_end();
-            let candidate = without_dash
-                .strip_prefix('{')
-                .and_then(|inner| inner.strip_suffix('}'))
-                .map(str::trim)
-                .unwrap_or(without_dash);
-            if let Some((raw_k, raw_v)) = candidate.split_once(':') {
+            let without_dash = xtask::strip_toml_comment(without_dash_start).trim_end();
+            let is_flow_map = without_dash.starts_with('{') && without_dash.ends_with('}');
+            let pairs: Vec<&str> = if is_flow_map {
+                split_yaml_flow_pairs(&without_dash[1..without_dash.len() - 1])
+            } else {
+                vec![without_dash]
+            };
+            for pair in pairs {
+                let Some((raw_k, raw_v)) = pair.split_once(':') else {
+                    continue;
+                };
                 let k_unquoted = raw_k.trim().trim_matches(|c| c == '"' || c == '\'');
-                let v_clean = xtask::strip_toml_comment(raw_v).trim();
-                if v_clean.starts_with('|') || v_clean.starts_with('>') {
-                    scalar_indent = Some(key_col);
-                    continue;
-                }
-                if k_unquoted != "uses" {
-                    continue;
-                }
-                let rest = raw_v.split(',').next().unwrap_or(raw_v);
-                let rest_no_comment = xtask::strip_toml_comment(rest).trim();
-                let raw_spec = rest_no_comment.split_whitespace().next().unwrap_or("");
-                let spec = raw_spec
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .or_else(|| {
-                        raw_spec
-                            .strip_prefix('\'')
-                            .and_then(|s| s.strip_suffix('\''))
-                    })
-                    .unwrap_or(raw_spec);
-                let Some((_, rev)) = spec.split_once('@') else {
-                    panic!(
-                        "{}:{} uses entry missing '@<sha>': {trimmed}",
+                let v_clean = raw_v.trim();
+                if k_unquoted == "uses" {
+                    assert!(
+                        !(v_clean.starts_with('|') || v_clean.starts_with('>')),
+                        "{}:{} uses entry must not use a YAML block scalar: {trimmed}",
                         path.display(),
                         idx + 1
                     );
-                };
-                assert!(
-                    rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
-                    path.display(),
-                    idx + 1
-                );
+                    let raw_spec = v_clean.split_whitespace().next().unwrap_or("");
+                    let spec = raw_spec
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| {
+                            raw_spec
+                                .strip_prefix('\'')
+                                .and_then(|s| s.strip_suffix('\''))
+                        })
+                        .unwrap_or(raw_spec);
+                    let Some((_, rev)) = spec.split_once('@') else {
+                        panic!(
+                            "{}:{} uses entry missing '@<sha>': {trimmed}",
+                            path.display(),
+                            idx + 1
+                        );
+                    };
+                    assert!(
+                        rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
+                        path.display(),
+                        idx + 1
+                    );
+                } else if !is_flow_map && (v_clean.starts_with('|') || v_clean.starts_with('>')) {
+                    scalar_indent = Some(key_col);
+                    break;
+                }
             }
         }
     }
@@ -863,13 +924,13 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 .map(str::trim_start)
                 .unwrap_or(trimmed);
             let run_col = line.len() - without_dash_start.len();
-            let candidate = without_dash_start
-                .trim_end()
+            let without_dash_clean = xtask::strip_toml_comment(without_dash_start).trim_end();
+            let candidate = without_dash_clean
                 .strip_prefix('{')
                 .and_then(|inner| inner.strip_suffix('}'))
                 .map(str::trim)
-                .unwrap_or(without_dash_start.trim_end());
-            let is_run_key = candidate.split(',').any(|pair| {
+                .unwrap_or(without_dash_clean);
+            let is_run_key = split_yaml_flow_pairs(candidate).into_iter().any(|pair| {
                 pair.split_once(':')
                     .is_some_and(|(k, _)| k.trim().trim_matches(|c| c == '"' || c == '\'') == "run")
             });

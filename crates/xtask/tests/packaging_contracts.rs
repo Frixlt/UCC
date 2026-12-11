@@ -101,10 +101,65 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         !root.join("ucc-gui/qml").exists(),
         "retired ucc-gui/qml/ directory should be removed per ADR-01"
     );
-    // Strip inline `#` comments outside quotes so `)` in comments cannot truncate find_package(...)
+    // Strip inline `#` comments outside double quotes (CMake does not use `'` as a quote delimiter).
+    fn strip_cmake_inline_comment(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_dq = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+            } else if b == b'"' {
+                in_dq = true;
+            } else if b == b'#' {
+                return &line[..i];
+            }
+            i += 1;
+        }
+        line
+    }
+    fn find_cmake_closing_paren(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut in_dq = false;
+        let mut depth = 1usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_dq = true,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
     let top_cmake_clean: String = top_cmake
         .lines()
-        .map(xtask::strip_toml_comment)
+        .map(strip_cmake_inline_comment)
         .collect::<Vec<_>>()
         .join("\n");
     let top_cmake_lower = top_cmake_clean.to_ascii_lowercase();
@@ -123,8 +178,7 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         let after = &top_cmake_clean[after_pos..];
         let trimmed = after.trim_start();
         if let Some(body_start) = trimmed.strip_prefix('(') {
-            let body_end = body_start
-                .find(')')
+            let body_end = find_cmake_closing_paren(body_start)
                 .expect("unclosed find_package(...) in CMakeLists.txt");
             let tokens: Vec<&str> = body_start[..body_end]
                 .split(|c: char| c.is_ascii_whitespace() || c == ';')
@@ -563,13 +617,16 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         if prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        if cpp[..idx].trim_end().ends_with("::") {
-            continue;
-        }
         let after_ident = &cpp[idx + "callVoidMethod".len()..];
         let Some(after_paren) = after_ident.trim_start().strip_prefix('(') else {
             continue;
         };
+        if cpp[..idx].trim_end().ends_with("::") {
+            let first_arg = after_paren.trim_start();
+            if !first_arg.starts_with('"') && !first_arg.starts_with("QStringLiteral(") {
+                continue;
+            }
+        }
         let method = extract_first_string_arg(after_paren).unwrap_or_else(|| {
             let snippet: String = after_paren.chars().take(60).collect();
             panic!(
@@ -1447,6 +1504,29 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         !before_purge.contains("rm -rf /etc/ucc") && !before_purge.contains("/etc/ucc"),
         "debian/ucc.postrm must only delete /etc/ucc inside the explicit purge branch, preserving settings on remove/abort-upgrade"
     );
+    let mut if_depth = 0usize;
+    let mut purge_end_offset = None;
+    let mut pos_in_tail = 0usize;
+    let tail = &deb_postrm[purge_idx..];
+    for raw_line in tail.split_inclusive('\n') {
+        let t = raw_line.trim();
+        if t.starts_with("if ") || t == "if" {
+            if_depth += 1;
+        } else if t == "fi" || t.starts_with("fi ") || t.starts_with("fi;") {
+            if_depth = if_depth.saturating_sub(1);
+            if if_depth == 0 {
+                purge_end_offset = Some(pos_in_tail + raw_line.len());
+                break;
+            }
+        }
+        pos_in_tail += raw_line.len();
+    }
+    let after_purge =
+        &tail[purge_end_offset.expect("debian/ucc.postrm purge if-block missing closing fi")..];
+    assert!(
+        !after_purge.contains("rm -rf /etc/ucc") && !after_purge.contains("/etc/ucc"),
+        "debian/ucc.postrm must not reference /etc/ucc after the closing fi of the purge branch"
+    );
 
     for marker in [
         "override_dh_installsystemd:",
@@ -1767,21 +1847,66 @@ fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
 }
 
 fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String> {
-    let cleaned = strip_nix_comments(section);
+    let cleaned_full = strip_nix_comments(section);
+    let cleaned = match (cleaned_full.find('{'), cleaned_full.rfind('}')) {
+        (Some(open), Some(close)) if open < close => &cleaned_full[open + 1..close],
+        _ => cleaned_full.as_str(),
+    };
+    let bytes = cleaned.as_bytes();
     let mut map = std::collections::BTreeMap::new();
-    for line in cleaned.lines().map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if let Some(clean_val) = val.strip_suffix(';') {
-                if !clean_val.starts_with('[') && !clean_val.starts_with('{') {
-                    map.insert(key.to_string(), clean_val.trim().to_string());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_indented = false;
+    let mut brace_d = 0usize;
+    let mut bracket_d = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_indented {
+            if b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
                 }
+                in_indented = false;
+                i += 2;
+                continue;
+            }
+        } else {
+            if b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                in_indented = true;
+                i += 2;
+                continue;
+            }
+            match b {
+                b'"' => in_dq = true,
+                b'{' => brace_d += 1,
+                b'}' => brace_d = brace_d.saturating_sub(1),
+                b'[' => bracket_d += 1,
+                b']' => bracket_d = bracket_d.saturating_sub(1),
+                b';' if brace_d == 0 && bracket_d == 0 => {
+                    let stmt = cleaned[start..i].trim();
+                    if let Some((k, v)) = stmt.split_once('=') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        if !key.is_empty() && !val.starts_with('[') && !val.starts_with('{') {
+                            map.insert(key.to_string(), val.to_string());
+                        }
+                    }
+                    start = i + 1;
+                }
+                _ => {}
             }
         }
+        i += 1;
     }
     map
 }
@@ -1840,9 +1965,21 @@ fn parse_nix_string_list(section: &str, key: &str) -> Vec<String> {
                     break;
                 }
             }
-            _ => {}
+            w if w.is_whitespace() => {}
+            other => {
+                panic!(
+                    "nix list `{key}` contains unexpected non-string-literal token `{other}` (indented strings or expressions are not allowed in audited hardening lists)"
+                );
+            }
         }
     }
+    assert_eq!(bracket_depth, 0, "nix list `{key}` has unbalanced brackets");
+    let next_non_ws = chars.find(|c| !c.is_whitespace());
+    assert_eq!(
+        next_non_ws,
+        Some(';'),
+        "nix list `{key}` must terminate with `;` (concatenation like `++ [...]` is forbidden in audited hardening lists)"
+    );
     items
 }
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import errno
 import io
 import secrets
 import selectors
@@ -16,7 +15,6 @@ import os
 import stat
 import pathlib
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -688,8 +686,9 @@ def qmp_suspend_wakeup_watcher(
         return
 
     try:
-        with sock:
+        with sock, selectors.DefaultSelector() as sel:
             sock.settimeout(5.0)
+            sel.register(sock, selectors.EVENT_READ)
             buf = b""
             greeted = False
             quit_sent = False
@@ -699,8 +698,7 @@ def qmp_suspend_wakeup_watcher(
                 if greeted and not quit_sent and req_quit:
                     sock.sendall(b'{"execute":"quit"}\n')
                     quit_sent = True
-                rdy, _, _ = select.select([sock], [], [], 0.1)
-                if not rdy:
+                if not sel.select(timeout=0.1):
                     continue
                 chunk = sock.recv(4096)
                 if not chunk:

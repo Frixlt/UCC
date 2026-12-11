@@ -786,6 +786,76 @@ pub fn strip_toml_comment(line: &str) -> &str {
 /// when omitted).
 pub type MsrvVersion = (u32, u32, u32);
 
+fn find_closing_bracket_outside_quotes(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b']' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_commas_outside_quotes(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b',' => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
 pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
@@ -806,7 +876,7 @@ pub fn verify_workspace_msrv_and_members(
             continue;
         }
         if in_members {
-            if let Some(close_idx) = code.find(']') {
+            if let Some(close_idx) = find_closing_bracket_outside_quotes(code) {
                 members_buf.push_str(&code[..close_idx]);
                 in_members = false;
                 members_closed = true;
@@ -848,7 +918,8 @@ pub fn verify_workspace_msrv_and_members(
                     if let Some(after_bracket) = after_eq.strip_prefix('[') {
                         found_members = true;
                         in_members = true;
-                        if let Some(close_idx) = after_bracket.find(']') {
+                        if let Some(close_idx) = find_closing_bracket_outside_quotes(after_bracket)
+                        {
                             members_buf.push_str(&after_bracket[..close_idx]);
                             in_members = false;
                             members_closed = true;
@@ -900,7 +971,7 @@ pub fn verify_workspace_msrv_and_members(
         ));
     }
     let mut members = Vec::new();
-    for item in members_buf.split(',') {
+    for item in split_commas_outside_quotes(&members_buf) {
         let trimmed = item.trim();
         if trimmed.is_empty() {
             continue;
@@ -982,9 +1053,25 @@ pub fn verify_workspace_msrv_and_members(
             }
             if in_package {
                 if let Some((key, val)) = code.split_once('=') {
-                    if key.trim() == "rust-version.workspace" && val.trim() == "true" {
+                    let k = key.trim();
+                    let v = val.trim();
+                    if k == "rust-version.workspace" && v == "true" {
                         inherits_msrv = true;
                         break;
+                    }
+                    if k == "rust-version" {
+                        if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                            let ws_true =
+                                split_commas_outside_quotes(inner).into_iter().any(|kv| {
+                                    kv.split_once('=').is_some_and(|(ek, ev)| {
+                                        ek.trim() == "workspace" && ev.trim() == "true"
+                                    })
+                                });
+                            if ws_true {
+                                inherits_msrv = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
