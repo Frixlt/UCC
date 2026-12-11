@@ -599,17 +599,19 @@ impl LiveUccdBackend {
                             {
                                 return Err("Shutdown or suspend in progress".to_string());
                             }
+                            // Intentionally still issue the sysfs write even when `prev_epp`
+                            // matches the target so write faults (e.g. EIO) trigger full profile
+                            // transaction rollback; no-op rollback entries are suppressed below.
                             if let Err(err) = self
                                 .sysfs
                                 .write(&epp_path, &cpu.energy_performance_preference)
                             {
                                 if is_ebusy_error(&err) {
-                                    let is_perf_gov = cpu.governor == "performance"
-                                        || self
-                                            .sysfs
-                                            .read(&cpufreq.join("scaling_governor"))
-                                            .ok()
-                                            .is_some_and(|g| g.trim() == "performance");
+                                    let is_perf_gov = self
+                                        .sysfs
+                                        .read(&cpufreq.join("scaling_governor"))
+                                        .ok()
+                                        .is_some_and(|g| g.trim() == "performance");
                                     if is_perf_gov {
                                         debug!(
                                             "EPP '{}' locked by performance governor on {}; skipping",

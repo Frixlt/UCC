@@ -53,21 +53,35 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         "rust-toolchain.toml should use profile = \"minimal\" to skip downloading rust-docs"
     );
 
-    let xtask_src = filter_slash_comment_lines(
+    let xtask_main = filter_slash_comment_lines(
         &std::fs::read_to_string(root.join("crates/xtask/src/main.rs")).unwrap(),
     );
     assert!(
-        xtask_src.contains("\"dist\""),
+        xtask_main.contains("\"dist\""),
         "xtask must expose a 'dist' subcommand for packaging staging"
     );
+    let mut xtask_rs_files = 0usize;
+    for entry in std::fs::read_dir(root.join("crates/xtask/src")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        xtask_rs_files += 1;
+        let src = filter_slash_comment_lines(&std::fs::read_to_string(&path).unwrap());
+        assert!(
+            !src.contains("/tmp/ucc-stand-fixtures") && !src.contains("/tmp/ucc-extra-fixtures"),
+            "{} must not hardcode shared /tmp/ucc-* fixture build paths",
+            path.display()
+        );
+        assert!(
+            !src.contains(".to_str().unwrap()"),
+            "{} must avoid .to_str().unwrap() on filesystem paths",
+            path.display()
+        );
+    }
     assert!(
-        !xtask_src.contains("/tmp/ucc-stand-fixtures")
-            && !xtask_src.contains("/tmp/ucc-extra-fixtures"),
-        "xtask must not hardcode shared /tmp/ucc-* fixture build paths"
-    );
-    assert!(
-        !xtask_src.contains(".to_str().unwrap()"),
-        "xtask must avoid .to_str().unwrap() on filesystem paths"
+        xtask_rs_files >= 5,
+        "expected at least 5 crates/xtask/src/*.rs files"
     );
 }
 
@@ -87,9 +101,36 @@ fn t_pkg_03_cmake_adr01_and_no_qml_ghosts() {
         !root.join("ucc-gui/qml").exists(),
         "retired ucc-gui/qml/ directory should be removed per ADR-01"
     );
+    let mut qt6_calls = 0usize;
+    let mut rest = top_cmake.as_str();
+    while let Some(pos) = rest.find("find_package") {
+        let after = &rest[pos + "find_package".len()..];
+        let trimmed = after.trim_start();
+        if let Some(body_start) = trimmed.strip_prefix('(') {
+            let body_end = body_start
+                .find(')')
+                .expect("unclosed find_package(...) in CMakeLists.txt");
+            let tokens: Vec<&str> = body_start[..body_end]
+                .split(|c: char| c.is_ascii_whitespace() || c == ';')
+                .filter(|t| !t.is_empty())
+                .collect();
+            if tokens.first().copied() == Some("Qt6") {
+                qt6_calls += 1;
+                for forbidden_qt in ["Qml", "Quick", "QuickControls2"] {
+                    assert!(
+                        !tokens.contains(&forbidden_qt),
+                        "top-level CMakeLists.txt must not require Qt6 component `{forbidden_qt}`: {tokens:?}"
+                    );
+                }
+            }
+            rest = &body_start[body_end + 1..];
+        } else {
+            rest = after;
+        }
+    }
     assert!(
-        !top_cmake.contains("QuickControls2") && !top_cmake.contains("Quick\n"),
-        "top-level CMakeLists.txt must not unconditionally require Qt6 Qml/Quick/QuickControls2 when BUILD_TRAY=OFF"
+        qt6_calls > 0,
+        "top-level CMakeLists.txt missing find_package(Qt6 ...)"
     );
     assert!(
         !gui_cmake.contains("Bluetooth"),
@@ -149,11 +190,17 @@ fn t_pkg_04_packaging_manifests_consistent() {
         &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
     );
     if !sleep_svc.contains("/usr/bin/systemctl") {
-        assert!(
-            !nix.contains("for svc in uccd-pre-sleep.service uccd-sleep.service; do")
-                || !nix.contains("--replace-fail \"/usr/bin/systemctl\""),
-            "package.nix postFixup runs --replace-fail \"/usr/bin/systemctl\" on uccd-sleep.service where that string does not exist"
-        );
+        for stmt in nix.split("substituteInPlace") {
+            let head = stmt.split(';').next().unwrap_or(stmt);
+            let targets_sleep = head.contains("uccd-sleep.service");
+            let replaces_systemctl = head.contains("--replace-fail")
+                && (head.contains("\"/usr/bin/systemctl\"")
+                    || head.contains("'/usr/bin/systemctl'"));
+            assert!(
+                !(targets_sleep && replaces_systemctl),
+                "package.nix postFixup runs --replace-fail /usr/bin/systemctl on uccd-sleep.service where that string does not exist: {head}"
+            );
+        }
     }
     assert!(
         !nix.contains("wrapProgram $out/bin/uccd") && !nix.contains("wrapProgram \"$out/bin/uccd\""),
@@ -318,11 +365,11 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "Rust ucc-hardware must not hardcode one personal laptop DMI board_name blocking fan auto restore everywhere else"
     );
     assert!(
-        root.join("crates/uccd/src/bin").exists()
-            || std::fs::read_to_string(root.join("crates/uccd/Cargo.toml"))
+        root.join("crates/uccd/src/bin/ucc-hardware.rs").is_file()
+            && std::fs::read_to_string(root.join("crates/uccd/Cargo.toml"))
                 .unwrap()
                 .contains("ucc-hardware"),
-        "Rust workspace must provide ucc-hardware binary (ISSUE-04)"
+        "Rust workspace must provide crates/uccd/src/bin/ucc-hardware.rs and register ucc-hardware in Cargo.toml (ISSUE-04)"
     );
 
     let tray_svc =
@@ -1473,14 +1520,90 @@ fn parse_systemd_list_values(unit: &str, key: &str, split_whitespace: bool) -> V
     let mut out = Vec::new();
     for line in unit.lines() {
         if let Some(val) = line.trim().strip_prefix(&prefix) {
-            if split_whitespace {
-                out.extend(val.split_whitespace().map(|s| s.to_string()));
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                out.clear();
+            } else if split_whitespace {
+                out.extend(trimmed.split_whitespace().map(|s| s.to_string()));
             } else {
-                out.push(val.trim().to_string());
+                out.push(trimmed.to_string());
             }
         }
     }
     out
+}
+
+fn parse_systemd_scalars(unit: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in unit.lines().map(str::trim) {
+        if line.is_empty()
+            || line.starts_with('[')
+            || line.starts_with('#')
+            || line.starts_with(';')
+        {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+fn extract_balanced_nix_block<'a>(src: &'a str, header: &str) -> &'a str {
+    let start = src
+        .find(header)
+        .unwrap_or_else(|| panic!("nix file missing `{header}`"));
+    let open_rel = src[start..]
+        .find('{')
+        .unwrap_or_else(|| panic!("nix block `{header}` missing opening `{{`"));
+    let open = start + open_rel;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut prev_esc = false;
+    for (idx, b) in src.bytes().enumerate().skip(open) {
+        if in_str {
+            if prev_esc {
+                prev_esc = false;
+            } else if b == b'\\' {
+                prev_esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &src[start..=idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("nix block `{header}` has unbalanced braces");
+}
+
+fn parse_nix_scalars(section: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in section.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if let Some(clean_val) = val.strip_suffix(';') {
+                if !clean_val.starts_with('[') && !clean_val.starts_with('{') {
+                    map.insert(key.to_string(), clean_val.trim().to_string());
+                }
+            }
+        }
+    }
+    map
 }
 
 fn parse_nix_string_list(section: &str, key: &str) -> Vec<String> {
@@ -1520,28 +1643,28 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
     let sleep_svc = filter_systemd_comment_lines(
         &std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap(),
     );
+    let session_svc = filter_systemd_comment_lines(
+        &std::fs::read_to_string(root.join("packaging/systemd/ucc-session-agent.service")).unwrap(),
+    );
     let nix_mod = filter_hash_comment_lines(
         &std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap(),
     );
-    let uccd_start = nix_mod
-        .find("systemd.services.uccd = {")
-        .expect("nix/nixos-module.nix missing systemd.services.uccd = {");
-    let sleep_start = nix_mod
-        .find("systemd.services.uccd-sleep =")
-        .expect("nix/nixos-module.nix missing systemd.services.uccd-sleep =");
-    assert!(
-        uccd_start < sleep_start,
-        "systemd.services.uccd must precede systemd.services.uccd-sleep"
-    );
-    let uccd_section = &nix_mod[uccd_start..sleep_start];
-    let sleep_section = &nix_mod[sleep_start..];
+    let uccd_section = extract_balanced_nix_block(&nix_mod, "systemd.services.uccd =");
+    let sleep_section = extract_balanced_nix_block(&nix_mod, "systemd.services.uccd-sleep =");
+    let uccd_svc_cfg = extract_balanced_nix_block(uccd_section, "serviceConfig =");
+    let sleep_svc_cfg = extract_balanced_nix_block(sleep_section, "serviceConfig =");
+
+    let uccd_scalars = parse_systemd_scalars(&uccd_svc);
+    let sleep_scalars = parse_systemd_scalars(&sleep_svc);
+    let nix_uccd_scalars = parse_nix_scalars(uccd_svc_cfg);
+    let nix_sleep_scalars = parse_nix_scalars(sleep_svc_cfg);
 
     // 1. Exact list parity between systemd units and NixOS serviceConfig.
     for (label, svc, nix_sec, expected_caps, expected_devs) in [
         (
             "uccd",
             &uccd_svc,
-            uccd_section,
+            uccd_svc_cfg,
             vec!["CAP_NET_ADMIN", "CAP_SYS_ADMIN", "CAP_LINUX_IMMUTABLE"],
             vec![
                 "char-misc rw",
@@ -1554,7 +1677,7 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         (
             "uccd-sleep",
             &sleep_svc,
-            sleep_section,
+            sleep_svc_cfg,
             vec!["CAP_SYS_ADMIN"],
             vec!["char-misc rw"],
         ),
@@ -1626,71 +1749,136 @@ fn t_pkg_nixos_module_matches_uccd_service_hardening() {
         );
     }
 
-    // 2. ProtectKernelModules parity: absent in uccd (conflicts with ReadOnlyPaths=-/usr/lib/modules), present in uccd-sleep.
-    assert!(
-        !uccd_svc.contains("ProtectKernelModules=")
-            && !uccd_section.contains("ProtectKernelModules"),
-        "uccd must not set ProtectKernelModules (conflicts with ReadOnlyPaths=-/usr/lib/modules)"
+    // 2. Conflicts parity for uccd.
+    let svc_conflicts = parse_systemd_list_values(&uccd_svc, "Conflicts", true);
+    let nix_conflicts = parse_nix_string_list(uccd_section, "conflicts");
+    assert_eq!(
+        svc_conflicts,
+        vec!["tccd.service", "tuxedo-power.service"],
+        "uccd.service Conflicts mismatch"
     );
-    assert!(
-        sleep_svc.contains("ProtectKernelModules=yes")
-            && sleep_section.contains("ProtectKernelModules = true;"),
-        "uccd-sleep must set ProtectKernelModules=yes / true"
+    assert_eq!(
+        nix_conflicts, svc_conflicts,
+        "nix/nixos-module.nix uccd conflicts must match uccd.service"
     );
 
-    // 3. Complete scalar sandbox hardening parity across both units and NixOS sections.
-    for (svc_dir, nix_dir) in [
-        ("PrivateTmp=yes", "PrivateTmp = true;"),
-        ("ProtectSystem=strict", r#"ProtectSystem = "strict";"#),
-        ("ProtectHome=yes", "ProtectHome = true;"),
-        ("ProtectKernelTunables=yes", "ProtectKernelTunables = true;"),
-        ("ProtectKernelLogs=yes", "ProtectKernelLogs = true;"),
-        ("ProtectControlGroups=yes", "ProtectControlGroups = true;"),
-        ("ProtectClock=yes", "ProtectClock = true;"),
-        ("ProtectHostname=yes", "ProtectHostname = true;"),
-        ("PrivateIPC=yes", "PrivateIPC = true;"),
-        ("KeyringMode=private", r#"KeyringMode = "private";"#),
-        ("DevicePolicy=closed", r#"DevicePolicy = "closed";"#),
-        ("RestrictNamespaces=yes", "RestrictNamespaces = true;"),
-        ("RestrictSUIDSGID=yes", "RestrictSUIDSGID = true;"),
-        ("RestrictRealtime=yes", "RestrictRealtime = true;"),
-        (
-            "SystemCallArchitectures=native",
-            r#"SystemCallArchitectures = "native";"#,
-        ),
-        (
-            "SystemCallErrorNumber=EPERM",
-            r#"SystemCallErrorNumber = "EPERM";"#,
-        ),
-        ("LockPersonality=yes", "LockPersonality = true;"),
-        (
-            "MemoryDenyWriteExecute=yes",
-            "MemoryDenyWriteExecute = true;",
-        ),
+    // 3. ProtectKernelModules parity: absent in uccd, enabled in uccd-sleep.
+    assert!(!uccd_scalars.contains_key("ProtectKernelModules"));
+    assert!(!nix_uccd_scalars.contains_key("ProtectKernelModules"));
+    assert_eq!(
+        sleep_scalars
+            .get("ProtectKernelModules")
+            .map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(
+        nix_sleep_scalars
+            .get("ProtectKernelModules")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // 4. Last-wins scalar sandbox hardening parity across both units and NixOS serviceConfig.
+    for (key, expected_svc, expected_nix) in [
+        ("User", "root", "\"root\""),
+        ("UMask", "0077", "\"0077\""),
+        ("RuntimeDirectoryMode", "0700", "\"0700\""),
+        ("PrivateTmp", "yes", "true"),
+        ("ProtectSystem", "strict", "\"strict\""),
+        ("ProtectHome", "yes", "true"),
+        ("ProtectKernelTunables", "yes", "true"),
+        ("ProtectKernelLogs", "yes", "true"),
+        ("ProtectControlGroups", "yes", "true"),
+        ("ProtectClock", "yes", "true"),
+        ("ProtectHostname", "yes", "true"),
+        ("PrivateIPC", "yes", "true"),
+        ("KeyringMode", "private", "\"private\""),
+        ("DevicePolicy", "closed", "\"closed\""),
+        ("RestrictNamespaces", "yes", "true"),
+        ("RestrictSUIDSGID", "yes", "true"),
+        ("RestrictRealtime", "yes", "true"),
+        ("SystemCallArchitectures", "native", "\"native\""),
+        ("SystemCallErrorNumber", "EPERM", "\"EPERM\""),
+        ("LockPersonality", "yes", "true"),
+        ("MemoryDenyWriteExecute", "yes", "true"),
     ] {
-        assert!(uccd_svc.contains(svc_dir), "uccd.service missing {svc_dir}");
-        assert!(
-            sleep_svc.contains(svc_dir),
-            "uccd-sleep.service missing {svc_dir}"
+        assert_eq!(
+            uccd_scalars.get(key).map(String::as_str),
+            Some(expected_svc),
+            "uccd.service scalar `{key}` mismatch"
         );
-        assert!(uccd_section.contains(nix_dir), "nix uccd missing {nix_dir}");
-        assert!(
-            sleep_section.contains(nix_dir),
-            "nix uccd-sleep missing {nix_dir}"
+        assert_eq!(
+            sleep_scalars.get(key).map(String::as_str),
+            Some(expected_svc),
+            "uccd-sleep.service scalar `{key}` mismatch"
+        );
+        assert_eq!(
+            nix_uccd_scalars.get(key).map(String::as_str),
+            Some(expected_nix),
+            "nix uccd serviceConfig `{key}` mismatch"
+        );
+        assert_eq!(
+            nix_sleep_scalars.get(key).map(String::as_str),
+            Some(expected_nix),
+            "nix uccd-sleep serviceConfig `{key}` mismatch"
         );
     }
+
+    // Unit-specific directory modes, NoNewPrivileges, and resource limits.
+    for (key, expected_svc, expected_nix) in [
+        ("StateDirectoryMode", "0700", "\"0700\""),
+        ("ConfigurationDirectoryMode", "0755", "\"0755\""),
+        ("NoNewPrivileges", "true", "true"),
+        ("TasksMax", "128", "128"),
+        ("MemoryMax", "512M", "\"512M\""),
+    ] {
+        assert_eq!(
+            uccd_scalars.get(key).map(String::as_str),
+            Some(expected_svc),
+            "uccd.service `{key}` mismatch"
+        );
+        assert_eq!(
+            nix_uccd_scalars.get(key).map(String::as_str),
+            Some(expected_nix),
+            "nix uccd `{key}` mismatch"
+        );
+    }
+    for (key, expected_svc, expected_nix) in [
+        ("NoNewPrivileges", "yes", "true"),
+        ("TasksMax", "64", "64"),
+        ("MemoryMax", "128M", "\"128M\""),
+    ] {
+        assert_eq!(
+            sleep_scalars.get(key).map(String::as_str),
+            Some(expected_svc),
+            "uccd-sleep.service `{key}` mismatch"
+        );
+        assert_eq!(
+            nix_sleep_scalars.get(key).map(String::as_str),
+            Some(expected_nix),
+            "nix uccd-sleep `{key}` mismatch"
+        );
+    }
+
+    // 5. User unit `packaging/systemd/ucc-session-agent.service` hardening contract.
+    let session_scalars = parse_systemd_scalars(&session_svc);
     assert!(
-        uccd_svc.contains("NoNewPrivileges=true")
-            && uccd_section.contains("NoNewPrivileges = true;")
+        !session_scalars.contains_key("PrivateTmp"),
+        "ucc-session-agent.service must omit PrivateTmp so X11/XWayland sockets remain reachable"
     );
-    assert!(
-        sleep_svc.contains("NoNewPrivileges=yes")
-            && sleep_section.contains("NoNewPrivileges = true;")
-    );
-    assert!(uccd_svc.contains("TasksMax=128") && uccd_section.contains("TasksMax = 128;"));
-    assert!(uccd_svc.contains("MemoryMax=512M") && uccd_section.contains(r#"MemoryMax = "512M";"#));
-    assert!(sleep_svc.contains("TasksMax=64") && sleep_section.contains("TasksMax = 64;"));
-    assert!(
-        sleep_svc.contains("MemoryMax=128M") && sleep_section.contains(r#"MemoryMax = "128M";"#)
-    );
+    for (key, expected) in [
+        ("NoNewPrivileges", "yes"),
+        ("LockPersonality", "yes"),
+        ("RestrictNamespaces", "yes"),
+        ("RestrictAddressFamilies", "AF_UNIX"),
+        ("RestrictSUIDSGID", "yes"),
+        ("RestrictRealtime", "yes"),
+        ("SystemCallArchitectures", "native"),
+    ] {
+        assert_eq!(
+            session_scalars.get(key).map(String::as_str),
+            Some(expected),
+            "ucc-session-agent.service missing/changed `{key}={expected}`"
+        );
+    }
 }

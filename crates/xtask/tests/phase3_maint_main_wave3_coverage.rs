@@ -1286,7 +1286,10 @@ fn xtask_cli_wiring_enforce_unexpected_arg_parser_check_and_capture_gallery_defa
         .output()
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    if json["passed"] == serde_json::Value::Bool(true) {
+    let passed = json["passed"]
+        .as_bool()
+        .expect("wiring-check JSON must include boolean `passed`");
+    if passed {
         assert!(out.status.success());
     } else {
         assert!(!out.status.success());

@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   tla-model-check:
@@ -246,6 +246,8 @@ jobs:
           persist-credentials: false
 
       - name: Run QEMU/KVM driver-in-vm harness (fail-closed if KVM unavailable)
+        env:
+          UCC_DRIVER_VM_KVER: ${{ vars.UCC_DRIVER_VM_KVER }}
         run: |
           set -euo pipefail
           if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then

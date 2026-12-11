@@ -1497,6 +1497,7 @@ impl UccdBackend for LiveUccdBackend {
                 let cleared = self
                     .update_settings(|s| {
                         if self.facade.is_profile_journal_blocked()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
                             || !self.allows_runtime_mutation()
                         {
                             return None;
@@ -1560,6 +1561,7 @@ impl UccdBackend for LiveUccdBackend {
                     let updated = self
                         .update_settings(|s| {
                             if self.facade.is_profile_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || !s.profiles.contains_key(&prof.id)
                             {
@@ -1691,6 +1693,7 @@ impl UccdBackend for LiveUccdBackend {
                     let updated = self
                         .update_settings(|s| {
                             if self.facade.is_profile_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || updates.iter().any(|(_, prof_id)| {
                                     !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
@@ -3895,7 +3898,10 @@ impl LiveUccdBackend {
             .to_string();
         let mut validation_err: Option<ActionError> = None;
         let persisted = self.update_settings(|s| {
-            if self.facade.is_profile_journal_blocked() || !self.allows_runtime_mutation() {
+            if self.facade.is_profile_journal_blocked()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.allows_runtime_mutation()
+            {
                 return None;
             }
             let Some(live_prof) = s.get_profile(&prof.id).cloned() else {

@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import errno
+import io
+import secrets
+import selectors
 import hashlib
 import json
 import os
@@ -81,10 +85,30 @@ MAX_QMP_BUF_BYTES = 1024 * 1024
 MAX_QMP_MESSAGES = 1000
 
 
+def _open_regular_file_nonblock(path: pathlib.Path, *, label: str = "file"):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"{label} {path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb"), st
+
+
+def _escape_qemu_opt(value: str) -> str:
+    if "\n" in value or "\r" in value:
+        raise RuntimeError(f"QEMU option value contains newline: {value!r}")
+    return value.replace(",", ",,")
+
+
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
+    fh, _ = _open_regular_file_nonblock(path, label="file")
+    with fh:
+        while chunk := fh.read(65536):
             h.update(chunk)
     return h.hexdigest()
 
@@ -113,11 +137,11 @@ def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], li
         if cand.is_file() and os.access(cand, os.X_OK):
             extra_args: list[str] = []
             # If using bundled non-system host-tools QEMU, point LD_LIBRARY_PATH and -L to sibling dirs.
-            prefix = cand.parent.parent
+            prefix = cand.resolve().parent.parent
             lib_dir = prefix / "lib"
             qemu_lib_dir = lib_dir / "qemu"
             share_qemu = prefix / "share" / "qemu"
-            if str(prefix) != "/usr" and lib_dir.is_dir():
+            if prefix not in (pathlib.Path("/usr"), pathlib.Path("/")) and lib_dir.is_dir():
                 ld_parts = [str(lib_dir)]
                 if qemu_lib_dir.is_dir():
                     ld_parts.append(str(qemu_lib_dir))
@@ -618,7 +642,8 @@ def parse_and_verify_observer_log(
     obs_path: pathlib.Path,
     guest_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    with obs_path.open("rb") as fh:
+    fh, _ = _open_regular_file_nonblock(obs_path, label="observer log")
+    with fh:
         raw = fh.read(MAX_OBS_LOG_BYTES + 1)
     if len(raw) > MAX_OBS_LOG_BYTES:
         raise RuntimeError(f"observer log exceeds safety bound ({MAX_OBS_LOG_BYTES} bytes)")
@@ -892,13 +917,13 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                 "-serial",
                 "stdio",
                 "-acpitable",
-                f"file={aml_path}",
+                f"file={_escape_qemu_opt(str(aml_path))}",
                 "-chardev",
-                f"file,id=ecobs,path={obs_log}",
+                f"file,id=ecobs,path={_escape_qemu_opt(str(obs_log))}",
                 "-device",
                 "isa-debugcon,iobase=0x502,chardev=ecobs",
                 "-qmp",
-                f"unix:{qmp_sock},server=on,wait=off",
+                f"unix:{_escape_qemu_opt(str(qmp_sock))},server=on,wait=off",
             ]
         )
 
@@ -1136,8 +1161,8 @@ def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
         flags |= os.O_NOFOLLOW
     tmp_path = None
     fd = -1
-    for seq in range(32):
-        candidate = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{seq}"
+    for _ in range(32):
+        candidate = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
         try:
             fd = os.open(candidate, flags, 0o600)
             tmp_path = candidate
@@ -1152,7 +1177,7 @@ def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -1226,10 +1251,8 @@ MAX_KERNEL_MODULE_BYTES = 32 * 1024 * 1024
 
 
 def _read_file_bytes_bounded(path: pathlib.Path, max_bytes: int, *, label: str) -> bytes:
-    with path.open("rb") as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"{label} {path} is not a regular file")
+    fh, st = _open_regular_file_nonblock(path, label=label)
+    with fh:
         if st.st_size > max_bytes:
             raise RuntimeError(f"{label} {path} exceeds {max_bytes}-byte safety bound")
         data = fh.read(max_bytes + 1)
@@ -1242,74 +1265,126 @@ def _decompress_cmd_bounded(
     cmd: list[str],
     mod_path: pathlib.Path,
     *,
-    max_bytes: int = MAX_KERNEL_MODULE_BYTES,
-    timeout: float = 60.0,
+    input_bytes: bytes | None = None,
+    max_bytes: int | None = None,
+    timeout_s: float = 60.0,
 ) -> bytes:
-    with subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    ) as proc:
-        assert proc.stdout is not None and proc.stderr is not None
-        stdout_fd = proc.stdout.fileno()
-        stderr_fd = proc.stderr.fileno()
-        open_fds = [stdout_fd, stderr_fd]
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
-        deadline = time.monotonic() + timeout
-        try:
-            while open_fds:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(
-                        cmd, timeout, output=bytes(stdout_buf), stderr=bytes(stderr_buf)
-                    )
-                ready, _, _ = select.select(open_fds, [], [], min(remaining, 0.5))
-                for fd in ready:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        open_fds.remove(fd)
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    sel = selectors.DefaultSelector()
+    stdout_chunks: list[bytes] = []
+    stdout_len = 0
+    stderr_chunks: list[bytes] = []
+    stderr_kept = 0
+    max_stderr_keep = 64 * 1024
+    in_view = memoryview(input_bytes) if input_bytes is not None else None
+    in_off = 0
+    limit = MAX_KERNEL_MODULE_BYTES if max_bytes is None else max_bytes
+    deadline = time.monotonic() + timeout_s
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        if proc.stdin is not None:
+            if in_view is not None and len(in_view) > 0:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+            else:
+                proc.stdin.close()
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
+            events = sel.select(timeout=min(remaining, 0.25))
+            for key, _ in events:
+                tag = key.data
+                if tag == "stdin":
+                    assert proc.stdin is not None and in_view is not None
+                    try:
+                        written = os.write(proc.stdin.fileno(), in_view[in_off : in_off + 65536])
+                        in_off += written
+                        if in_off >= len(in_view):
+                            sel.unregister(proc.stdin)
+                            proc.stdin.close()
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        sel.unregister(proc.stdin)
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                elif tag == "stdout":
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                    except BlockingIOError:
                         continue
-                    if fd == stdout_fd:
-                        stdout_buf.extend(chunk)
-                        if len(stdout_buf) > max_bytes:
-                            proc.kill()
-                            proc.wait(timeout=5)
-                            raise RuntimeError(
-                                f"decompressed kernel module {mod_path} exceeds {max_bytes}-byte safety bound"
-                            )
-                    else:
-                        if len(stderr_buf) < 64 * 1024:
-                            stderr_buf.extend(chunk[: 64 * 1024 - len(stderr_buf)])
-            remaining = max(0.1, deadline - time.monotonic())
-            rc = proc.wait(timeout=remaining)
-            data = bytes(stdout_buf)
-            stderr = bytes(stderr_buf)
-            if rc != 0:
-                raise subprocess.CalledProcessError(rc, cmd, output=data, stderr=stderr)
-            return data
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
+                    if not chunk:
+                        sel.unregister(proc.stdout)
+                        continue
+                    stdout_len += len(chunk)
+                    if stdout_len > limit:
+                        raise RuntimeError(
+                            f"decompressed kernel module {mod_path} exceeds {limit}-byte safety bound"
+                        )
+                    stdout_chunks.append(chunk)
+                elif tag == "stderr":
+                    try:
+                        chunk = os.read(proc.stderr.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(proc.stderr)
+                        continue
+                    if stderr_kept < max_stderr_keep:
+                        take = chunk[: max_stderr_keep - stderr_kept]
+                        stderr_chunks.append(take)
+                        stderr_kept += len(take)
+
+        wait_rem = max(0.05, deadline - time.monotonic())
+        rc = proc.wait(timeout=wait_rem)
+        data = b"".join(stdout_chunks)
+        stderr = b"".join(stderr_chunks)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, output=data, stderr=stderr)
+        return data
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    finally:
+        sel.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                    pipe.close()
+                except OSError:
                     pass
-            raise
 
 
 def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
     """Read and decompress a kernel module (.zst, .xz, .gz, or raw .ko) with size bounds."""
-    # Verify input file size before spawning a decompressor or reading into memory.
+    # Read compressed/raw input once with O_NONBLOCK + S_ISREG + size bound to avoid TOCTOU.
     raw = _read_file_bytes_bounded(mod_path, MAX_KERNEL_MODULE_BYTES, label="kernel module")
     if mod_path.suffix == ".zst":
-        return _decompress_cmd_bounded(["zstd", "-dc", "--", str(mod_path)], mod_path)
+        return _decompress_cmd_bounded(["zstd", "-dc"], mod_path, input_bytes=raw)
     if mod_path.suffix == ".xz":
-        return _decompress_cmd_bounded(["xz", "-dc", "--", str(mod_path)], mod_path)
+        return _decompress_cmd_bounded(
+            ["xz", "-dc", "--memlimit=256MiB"], mod_path, input_bytes=raw
+        )
     if mod_path.suffix == ".gz":
-        with gzip.open(mod_path, "rb") as gz_fh:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz_fh:
             data = gz_fh.read(MAX_KERNEL_MODULE_BYTES + 1)
         if len(data) > MAX_KERNEL_MODULE_BYTES:
             raise RuntimeError(

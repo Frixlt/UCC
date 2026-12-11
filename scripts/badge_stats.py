@@ -8,6 +8,7 @@ import argparse
 from dataclasses import asdict, dataclass
 from itertools import islice
 import json
+import errno
 import os
 from pathlib import Path
 import re
@@ -393,16 +394,18 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(str(path), flags)
-        except OSError:
-            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
+                continue
+            raise ValueError(f"Failed to read tracked file {rel}: {exc}") from exc
         try:
             with os.fdopen(fd, "rb") as fh:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 head_bytes = fh.read(SPDX_HEADER_MAX_BYTES)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise ValueError(f"Failed to read tracked file {rel}: {exc}") from exc
         checked += 1
         head_lines = head_bytes.decode("utf-8", errors="replace").splitlines()[:10]
         if not any(SPDX_HEADER_RE.search(line) for line in head_lines):

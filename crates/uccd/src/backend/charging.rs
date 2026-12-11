@@ -1499,7 +1499,7 @@ impl LiveUccdBackend {
             return false;
         }
         let field_seq = self.charging_u8_seq(is_start);
-        let _in_flight = ChargingFieldInFlightGuard::enter(field_seq);
+        let in_flight = ChargingFieldInFlightGuard::enter(field_seq);
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_baseline_guard, prev_hw) =
             self.register_in_flight_charging_u8_baseline(is_start, my_seq, prev_hw);
@@ -1512,6 +1512,15 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
+                    // R17-R7-P1: If we superseded an earlier in-flight writer and cannot reconcile
+                    // hardware due to lifecycle/journal gating, latch PartialDegraded so hardware
+                    // is reconciled once mutations resume.
+                    if in_flight.had_prior_in_flight()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        needs_degraded = true;
+                    }
                     break 'reconcile false;
                 }
                 // R10-A2-003: Re-read the paired threshold under `hw_reconcile_lock` before writing sysfs
@@ -1534,6 +1543,19 @@ impl LiveUccdBackend {
                         peer_val >= 0 && i32::from(target) <= peer_val
                     };
                     if invariant_violated {
+                        // R17-R7-P1: If we superseded an in-flight writer that delegated rollback
+                        // ownership to `my_seq`, reconcile hardware back to the committed value.
+                        if in_flight.had_prior_in_flight()
+                            && field_seq.seq.load(Ordering::SeqCst) == my_seq
+                            && !self.reconcile_charging_u8_to_committed(
+                                path,
+                                is_start,
+                                prev_hw,
+                                Some(my_seq),
+                            )
+                        {
+                            needs_degraded = true;
+                        }
                         break 'reconcile false;
                     }
                 }
@@ -1752,7 +1774,7 @@ impl LiveUccdBackend {
             return false;
         }
         let field_seq = self.charging_token_seq(kind);
-        let _in_flight = ChargingFieldInFlightGuard::enter(field_seq);
+        let in_flight = ChargingFieldInFlightGuard::enter(field_seq);
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_baseline_guard, prev_hw_owned) =
             self.register_in_flight_charging_token_baseline(kind, my_seq, prev_hw);
@@ -1766,6 +1788,12 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
+                    if in_flight.had_prior_in_flight()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        needs_degraded = true;
+                    }
                     break 'reconcile false;
                 }
                 let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
@@ -2119,7 +2147,7 @@ impl LiveUccdBackend {
             return false;
         }
         let field_seq = &self.charging_op_seq.charging_profile;
-        let _in_flight = ChargingFieldInFlightGuard::enter(field_seq);
+        let in_flight = ChargingFieldInFlightGuard::enter(field_seq);
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_baseline_guard, prev_hw_owned) = self.register_in_flight_charging_token_baseline(
             ChargingTokenKind::ChargingProfile,
@@ -2137,6 +2165,12 @@ impl LiveUccdBackend {
                     || !self.allows_runtime_mutation()
                     || self.facade.is_profile_journal_blocked()
                 {
+                    if in_flight.had_prior_in_flight()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        needs_degraded = true;
+                    }
                     break 'reconcile false;
                 }
                 let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);

@@ -139,9 +139,7 @@ impl LiveUccdBackend {
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {
-                if self.rollback_aborted()
-                    || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
-                {
+                if shutdown_aborted() {
                     device_ok = false;
                     self.set_mode_reapply_pending(true);
                 } else if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
@@ -179,9 +177,7 @@ impl LiveUccdBackend {
             } else {
                 ucc_hardware::CoolerMode::Manual
             });
-            if self.rollback_aborted()
-                || (!allow_during_shutdown_rollback && !self.allows_runtime_resume_reconcile())
-            {
+            if shutdown_aborted() {
                 device_ok = false;
                 self.set_mode_reapply_pending(true);
             } else {
@@ -3584,6 +3580,8 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || !lifecycle_allows()
+                    || self.facade.is_profile_journal_blocked()
                 {
                     break;
                 }

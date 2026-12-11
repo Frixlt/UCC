@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import pathlib
+import time
 import unittest
 
 
@@ -769,6 +770,148 @@ class CausalVmRestoreTests(unittest.TestCase):
                 self.assertIn(expected_err, str(qmp_state.get("error", "")))
 
 
+
+    def test_decompress_cmd_bounded_valid_oversized_heavy_stderr_and_timeout(self) -> None:
+        import subprocess
+        import sys
+
+        fake_mod = pathlib.Path("/tmp/fake.ko.zst")
+        # Valid stdin->stdout round-trip
+        out = RUNNER._decompress_cmd_bounded(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+            fake_mod,
+            input_bytes=b"hello-ko",
+            timeout_s=5.0,
+        )
+        self.assertEqual(out, b"hello-ko")
+
+        # Heavy stderr (>128 KiB) must not deadlock
+        out2 = RUNNER._decompress_cmd_bounded(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.buffer.write(b'E' * 200000); sys.stderr.buffer.flush(); sys.stdout.buffer.write(b'OK')",
+            ],
+            fake_mod,
+            input_bytes=b"",
+            timeout_s=5.0,
+        )
+        self.assertEqual(out2, b"OK")
+
+        # Non-zero exit raises CalledProcessError
+        with self.assertRaises(subprocess.CalledProcessError):
+            RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"],
+                fake_mod,
+                timeout_s=5.0,
+            )
+
+        # Oversized stdout rejected
+        orig_cap = RUNNER.MAX_KERNEL_MODULE_BYTES
+        try:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = 16
+            with self.assertRaisesRegex(RuntimeError, "safety bound"):
+                RUNNER._decompress_cmd_bounded(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'A' * 64)"],
+                    fake_mod,
+                    timeout_s=5.0,
+                )
+        finally:
+            RUNNER.MAX_KERNEL_MODULE_BYTES = orig_cap
+
+        # Timeout fires even when stdout never closes
+        with self.assertRaises(subprocess.TimeoutExpired):
+            RUNNER._decompress_cmd_bounded(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                fake_mod,
+                timeout_s=0.3,
+            )
+
+    def test_qmp_watcher_suspend_wakeup_quit_and_buffer_cap(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / "qmp.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            received_cmds: list[str] = []
+
+            def server_thread() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.sendall(b'{"QMP": {"version": {"qemu": {}}}}\n')
+                    buf = b""
+                    while b"\n" not in buf:
+                        buf += conn.recv(4096)
+                    received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                    conn.sendall(b'{"return": {}}\n')
+                    conn.sendall(b'{"event": "SUSPEND"}\n')
+                    buf = b""
+                    while b"\n" not in buf:
+                        buf += conn.recv(4096)
+                    received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                    conn.sendall(b'{"return": {}}\n')
+                    conn.sendall(b'{"event": "WAKEUP"}\n')
+                    conn.settimeout(2.0)
+                    try:
+                        buf = b""
+                        while b"\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if buf:
+                            received_cmds.append(json.loads(buf.splitlines()[0])["execute"])
+                            conn.sendall(b'{"return": {}}\n')
+                    except OSError:
+                        pass
+                srv.close()
+
+            t = threading.Thread(target=server_thread, daemon=True)
+            t.start()
+            lock = threading.Lock()
+            state = {
+                "suspend_observed": False,
+                "wakeup_observed": False,
+                "request_quit": False,
+                "error": None,
+            }
+            stop_ev = threading.Event()
+            wt = threading.Thread(
+                target=RUNNER.qmp_suspend_wakeup_watcher,
+                args=(sock_path, stop_ev, state, lock, 5.0),
+                daemon=True,
+            )
+            wt.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with lock:
+                    if state["wakeup_observed"]:
+                        state["request_quit"] = True
+                        break
+                time.sleep(0.02)
+            wt.join(timeout=5.0)
+            t.join(timeout=5.0)
+            self.assertIsNone(state["error"])
+            self.assertTrue(state["suspend_observed"])
+            self.assertTrue(state["wakeup_observed"])
+            self.assertIn("qmp_capabilities", received_cmds)
+            self.assertIn("system_wakeup", received_cmds)
+            self.assertIn("quit", received_cmds)
+
+    def test_escape_qemu_opt_and_nonblock_dir_rejection(self) -> None:
+        import tempfile
+        self.assertEqual(RUNNER._escape_qemu_opt("/tmp/a,b/c.aml"), "/tmp/a,,b/c.aml")
+        with self.assertRaisesRegex(RuntimeError, "newline"):
+            RUNNER._escape_qemu_opt("/tmp/a\nb")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                RUNNER.sha256_file(pathlib.Path(tmp))
+
     def test_resolve_wmi_module_path_skips_nul_byte_in_modules_dep(self) -> None:
         import tempfile
 
@@ -794,7 +937,7 @@ class CausalVmRestoreTests(unittest.TestCase):
             [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok')"],
             pathlib.Path("/dev/null"),
             max_bytes=16,
-            timeout=5.0,
+            timeout_s=5.0,
         )
         self.assertEqual(out, b"ok")
         gc.collect()
@@ -804,7 +947,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                 [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 64)"],
                 pathlib.Path("/dev/null"),
                 max_bytes=16,
-                timeout=5.0,
+                timeout_s=5.0,
             )
         gc.collect()
 
@@ -813,7 +956,7 @@ class CausalVmRestoreTests(unittest.TestCase):
                 [sys.executable, "-c", "import time; time.sleep(5)"],
                 pathlib.Path("/dev/null"),
                 max_bytes=16,
-                timeout=0.2,
+                timeout_s=0.2,
             )
         gc.collect()
 

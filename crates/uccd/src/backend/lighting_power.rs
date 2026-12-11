@@ -1601,6 +1601,8 @@ impl LiveUccdBackend {
                 return false;
             }
         }
+        let my_direct_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
+        let my_profile_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
         drop(_reconcile_guard);
 
         if self.facade.is_profile_journal_blocked() {
@@ -1620,8 +1622,13 @@ impl LiveUccdBackend {
         if self.facade.is_profile_journal_blocked() {
             return false;
         }
-        if let Some(updated) = updated_profile {
-            self.emit_profile_changed(&updated);
+        if !is_superseded()
+            && self.kb_direct_commit_seq.load(Ordering::SeqCst) == my_direct_seq
+            && self.profile_commit_epoch.load(Ordering::SeqCst) == my_profile_epoch
+        {
+            if let Some(updated) = updated_profile {
+                self.emit_profile_changed(&updated);
+            }
         }
         true
     }
