@@ -1302,6 +1302,7 @@ fn integration_tests_must_not_use_real_sysfs() {
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
             let mut in_block_comment = 0usize;
             let mut in_dq = false;
+            let mut in_raw_str: Option<usize> = None;
             for (idx, line) in content.lines().enumerate() {
                 let bytes = line.as_bytes();
                 let mut code = String::with_capacity(line.len());
@@ -1319,6 +1320,21 @@ fn integration_tests_must_not_use_real_sysfs() {
                             continue;
                         }
                         i += 1;
+                        continue;
+                    }
+                    if let Some(hashes) = in_raw_str {
+                        if bytes[i] == b'"'
+                            && i + 1 + hashes <= bytes.len()
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            code.push_str(&line[i..i + 1 + hashes]);
+                            i += 1 + hashes;
+                            in_raw_str = None;
+                            continue;
+                        }
+                        let ch = line[i..].chars().next().unwrap();
+                        code.push(ch);
+                        i += ch.len_utf8();
                         continue;
                     }
                     if in_dq {
@@ -1343,6 +1359,33 @@ fn integration_tests_must_not_use_real_sysfs() {
                         in_block_comment += 1;
                         i += 2;
                         continue;
+                    }
+                    // Detect Rust raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+                    let left_boundary =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if left_boundary {
+                        let r_pos = if bytes[i] == b'r' {
+                            Some(i)
+                        } else if matches!(bytes[i], b'b' | b'c')
+                            && i + 1 < bytes.len()
+                            && bytes[i + 1] == b'r'
+                        {
+                            Some(i + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(rp) = r_pos {
+                            let mut h = rp + 1;
+                            while h < bytes.len() && bytes[h] == b'#' {
+                                h += 1;
+                            }
+                            if h < bytes.len() && bytes[h] == b'"' {
+                                code.push_str(&line[i..=h]);
+                                in_raw_str = Some(h - (rp + 1));
+                                i = h + 1;
+                                continue;
+                            }
+                        }
                     }
                     // Skip Rust character literals such as `'"'` or `'\''` so they do not toggle `in_dq`.
                     if bytes[i] == b'\'' && i + 1 < bytes.len() {
@@ -1658,6 +1701,111 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
     let mut ti = 0usize;
     let mut in_sq = false;
     let mut in_dq = false;
+    fn skip_shell_param_exp(bytes: &[u8], mut i: usize) -> usize {
+        // Assumes bytes[i - 2..i] == b"${"
+        let mut depth = 1usize;
+        let mut sq = false;
+        let mut dq = false;
+        while i < bytes.len() && depth > 0 {
+            let c = bytes[i];
+            if sq {
+                if c == b'\'' {
+                    sq = false;
+                }
+                i += 1;
+            } else if dq {
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i = skip_shell_param_exp(bytes, i + 2);
+                } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    i = skip_shell_cmd_sub(bytes, i + 2);
+                } else if c == b'"' {
+                    dq = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            } else if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if c == b'\'' {
+                sq = true;
+                i += 1;
+            } else if c == b'"' {
+                dq = true;
+                i += 1;
+            } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                i = skip_shell_cmd_sub(bytes, i + 2);
+            } else if c == b'{' {
+                depth += 1;
+                i += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        i
+    }
+    fn skip_shell_cmd_sub(bytes: &[u8], mut i: usize) -> usize {
+        // Assumes bytes[i - 2..i] == b"$("
+        let mut depth = 1usize;
+        let mut sq = false;
+        let mut dq = false;
+        while i < bytes.len() && depth > 0 {
+            let c = bytes[i];
+            if sq {
+                if c == b'\'' {
+                    sq = false;
+                }
+                i += 1;
+            } else if dq {
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i = skip_shell_param_exp(bytes, i + 2);
+                } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    i = skip_shell_cmd_sub(bytes, i + 2);
+                } else if c == b'"' {
+                    dq = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            } else if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if c == b'#'
+                && (i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i - 1],
+                        b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'\n'
+                    ))
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if c == b'\'' {
+                sq = true;
+                i += 1;
+            } else if c == b'"' {
+                dq = true;
+                i += 1;
+            } else if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i = skip_shell_param_exp(bytes, i + 2);
+            } else if c == b'(' {
+                depth += 1;
+                i += 1;
+            } else if c == b')' {
+                depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        i
+    }
     let mut at_cmd_start = true;
     while ti < tbytes.len() {
         let b = tbytes[ti];
@@ -1671,6 +1819,14 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         if in_dq {
             if b == b'\\' && ti + 1 < tbytes.len() {
                 ti += 2;
+                continue;
+            }
+            if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
+                ti = skip_shell_param_exp(tbytes, ti + 2);
+                continue;
+            }
+            if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'(' {
+                ti = skip_shell_cmd_sub(tbytes, ti + 2);
                 continue;
             }
             if b == b'"' {
@@ -1711,52 +1867,22 @@ fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
         }
         // Skip `${...}` parameter expansions so braces/keywords inside them do not affect command boundaries.
         if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'{' {
-            ti += 2;
-            let mut p_depth = 1usize;
-            while ti < tbytes.len() && p_depth > 0 {
-                match tbytes[ti] {
-                    b'\\' if ti + 1 < tbytes.len() => ti += 2,
-                    b'{' => {
-                        p_depth += 1;
-                        ti += 1;
-                    }
-                    b'}' => {
-                        p_depth -= 1;
-                        ti += 1;
-                    }
-                    _ => ti += 1,
-                }
-            }
+            ti = skip_shell_param_exp(tbytes, ti + 2);
             at_cmd_start = false;
             continue;
         }
         // Skip `$(...)` command substitutions as a single word token.
         if b == b'$' && ti + 1 < tbytes.len() && tbytes[ti + 1] == b'(' {
-            ti += 2;
-            let mut c_depth = 1usize;
-            while ti < tbytes.len() && c_depth > 0 {
-                match tbytes[ti] {
-                    b'\\' if ti + 1 < tbytes.len() => ti += 2,
-                    b'(' => {
-                        c_depth += 1;
-                        ti += 1;
-                    }
-                    b')' => {
-                        c_depth -= 1;
-                        ti += 1;
-                    }
-                    _ => ti += 1,
-                }
-            }
+            ti = skip_shell_cmd_sub(tbytes, ti + 2);
             at_cmd_start = false;
             continue;
         }
-        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b'{') {
+        if matches!(b, b';' | b'\n' | b'&' | b'|' | b'(' | b')' | b'{') {
             at_cmd_start = true;
             ti += 1;
             continue;
         }
-        if matches!(b, b')' | b'}') {
+        if b == b'}' {
             at_cmd_start = false;
             ti += 1;
             continue;

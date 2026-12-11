@@ -211,7 +211,9 @@ fn collect_yaml_flow_pairs_recursive<'a>(s: &'a str, out: &mut Vec<&'a str>, dep
         if trimmed.is_empty() {
             continue;
         }
-        out.push(trimmed);
+        if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            out.push(trimmed);
+        }
         for inner in extract_yaml_flow_map_interiors(trimmed) {
             if inner != trimmed {
                 collect_yaml_flow_pairs_recursive(inner, out, depth + 1);
@@ -971,6 +973,7 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let mut scalar_indent: Option<usize> = None;
+        let mut flow_depth: isize = 0;
         for (idx, line) in content.lines().enumerate() {
             let trimmed_start = line.trim_start();
             let indent = line.len() - trimmed_start.len();
@@ -992,10 +995,11 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             let key_col = line.len() - without_dash_start.len();
             let without_dash = strip_yaml_comment(without_dash_start).trim_end();
             let flow_interiors = extract_yaml_flow_map_interiors(without_dash);
-            let is_flow_map = !flow_interiors.is_empty();
+            let is_flow_map = !flow_interiors.is_empty() || flow_depth > 0;
             let mut pairs: Vec<&str> = Vec::new();
             if is_flow_map {
                 collect_yaml_flow_pairs_recursive(without_dash, &mut pairs, 0);
+                flow_depth = (flow_depth + yaml_flow_brace_delta(without_dash)).max(0);
             } else {
                 let stripped_closing = without_dash.trim_end_matches(|c: char| {
                     c == '}' || c == ']' || c == ',' || c.is_whitespace()
@@ -1220,6 +1224,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         let wf_raw = fs::read_to_string(&wf_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_path.display()));
         let mut run_indent: Option<usize> = None;
+        let mut scalar_indent: Option<usize> = None;
         let mut run_buf = String::new();
         let mut run_start_line = 0usize;
         let mut flow_depth: isize = 0;
@@ -1237,6 +1242,13 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                     continue;
                 }
             }
+            if let Some(si) = scalar_indent {
+                if !trimmed.is_empty() && indent <= si {
+                    scalar_indent = None;
+                } else {
+                    continue;
+                }
+            }
             if trimmed.starts_with('#') {
                 continue;
             }
@@ -1251,6 +1263,14 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 && without_dash_clean.split_once(':').is_some_and(|(k, _)| {
                     k.trim().trim_matches(|c| c == '"' || c == '\'') == "run"
                 });
+            let starts_non_run_block_scalar = flow_depth == 0
+                && !is_direct_run_key
+                && !without_dash_clean.starts_with('{')
+                && !without_dash_clean.starts_with('[')
+                && without_dash_clean.split_once(':').is_some_and(|(_, v)| {
+                    let vt = v.trim_start();
+                    vt.starts_with('|') || vt.starts_with('>')
+                });
             let starts_flow_container = without_dash_clean.starts_with('{')
                 || without_dash_clean.starts_with('[')
                 || without_dash_clean.split_once(':').is_some_and(|(_, v)| {
@@ -1263,6 +1283,8 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                 run_buf.clear();
                 run_buf.push_str(line);
                 run_buf.push('\n');
+            } else if starts_non_run_block_scalar {
+                scalar_indent = Some(run_col);
             } else if starts_flow_container || flow_depth > 0 {
                 let mut flow_pairs: Vec<&str> = Vec::new();
                 collect_yaml_flow_pairs_recursive(without_dash_clean, &mut flow_pairs, 0);

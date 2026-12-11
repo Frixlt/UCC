@@ -816,15 +816,18 @@ def _open_file_nofollow(
 def _sha256_regular_file_nofollow(path: Path, *, root: Path | None = None) -> str:
     """Hash a regular file using O_BINARY | O_NONBLOCK | O_NOFOLLOW + fstat(S_ISREG)."""
     fd = _open_file_nofollow(path, root=root, disallow_symlink=True)
+    fd_owned = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(path))
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    finally:
+        if fd_owned:
+            os.close(fd)
 
 
 def _read_text_bounded(
@@ -1114,7 +1117,12 @@ def _load_trust_anchors(
 ) -> tuple[dict[str, dict], list[str]]:
     """Load composite public trust anchors (`ML-DSA-87 + Ed25519`, schema_version=3) for release evidence verification."""
     try:
-        effective_root = _containing_root(path, root) if root is not None else None
+        if root is not None:
+            effective_root = _containing_root(path, root)
+            if effective_root is None:
+                return {}, [f"trust anchors path `{path}` escapes root `{root}`."]
+        else:
+            effective_root = None
         raw = _loads_strict_json(
             _read_text_bounded(path, disallow_symlink=disallow_symlink, root=effective_root)
         )

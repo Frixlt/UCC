@@ -319,7 +319,9 @@ def _read_regular_text_bounded(
     try:
         fd = _open_file_nofollow(path, root=root, allow_symlink=allow_symlink)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno == errno.ELOOP or (
+            exc.errno in (errno.EACCES, errno.EISDIR) and path.is_dir()
+        ):
             raise ValueError(f"Invalid {label} ({path}): expected regular file ({exc})") from exc
         raise ValueError(f"Invalid {label} ({path}): {exc}") from exc
     fd_owned = True
@@ -649,26 +651,32 @@ def is_stale_publish(
 
 
 def _reject_symlink_path_components(path: Path, *, base_dir: Path | None = None) -> None:
-    # Always reject a symlink at the target leaf itself.
-    # If `base_dir` is provided, also reject any symlink components beneath `base_dir`
-    # without failing on legitimate OS-level symlinks above it (e.g. macOS `/var -> /private/var`).
+    # Reject any symlink component along `path` and its ancestor directories (including
+    # ancestors of `base_dir`, e.g. `--out-dir link_dir/nested`), exempting only
+    # well-known macOS OS-level root aliases (`/var`, `/tmp`, `/etc`).
+    darwin_os_aliases = (
+        {Path("/var"), Path("/tmp"), Path("/etc")} if sys.platform == "darwin" else set()
+    )
     candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_with_parents(target: Path) -> None:
+        chain = list(reversed(target.parents)) + [target]
+        for cand in chain:
+            if not cand.parts or cand in seen:
+                continue
+            if len(cand.parts) == 1 and cand.parts[0] in ("/", "\\", "."):
+                continue
+            seen.add(cand)
+            candidates.append(cand)
+
     if base_dir is not None:
-        candidates.append(base_dir)
-        try:
-            rel = path.relative_to(base_dir)
-        except ValueError:
-            rel = None
-        if rel is not None:
-            cur = base_dir
-            for part in rel.parts:
-                cur = cur / part
-                candidates.append(cur)
-        else:
-            candidates.append(path)
-    else:
-        candidates.append(path)
+        _add_with_parents(base_dir)
+    _add_with_parents(path)
+
     for candidate in candidates:
+        if candidate in darwin_os_aliases:
+            continue
         try:
             st = os.lstat(candidate)
         except FileNotFoundError:

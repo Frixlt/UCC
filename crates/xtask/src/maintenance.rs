@@ -253,9 +253,11 @@ fn open_regular_file_nofollow(
     Ok((file, meta))
 }
 
-fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    let (mut src_file, src_meta) =
-        open_regular_file_nofollow(src, "opening for restore copy", "copy")?;
+fn copy_open_regular_file_atomic(
+    src_file: &mut fs::File,
+    src_meta: &fs::Metadata,
+    dst: &Path,
+) -> Result<(), String> {
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -273,7 +275,7 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     let (tmp, mut dst_file) = create_unique_temp_file(dst, mode)
         .map_err(|e| format!("Failed creating temp file for {}: {e}", dst.display()))?;
     let copy_res = (|| -> io::Result<()> {
-        io::copy(&mut src_file, &mut dst_file)?;
+        io::copy(src_file, &mut dst_file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -293,6 +295,12 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     crate::sync_parent_dir(dst)
         .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(())
+}
+
+fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let (mut src_file, src_meta) =
+        open_regular_file_nofollow(src, "opening for restore copy", "copy")?;
+    copy_open_regular_file_atomic(&mut src_file, &src_meta, dst)
 }
 
 fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
@@ -3062,8 +3070,9 @@ impl<'a> DesktopTransition<'a> {
                         .to_string(),
                 );
             }
-            let source_path = Path::new(&state.source);
-            let source_meta = fs::symlink_metadata(source_path).map_err(|e| {
+            // Normalize via `components()` so a trailing slash cannot bypass `lstat` symlink detection.
+            let source_path: PathBuf = Path::new(&state.source).components().collect();
+            let source_meta = fs::symlink_metadata(&source_path).map_err(|e| {
                 format!(
                     "Failed inspecting original desktop source {}: {e}",
                     source_path.display()
@@ -3106,10 +3115,18 @@ impl<'a> DesktopTransition<'a> {
                 }
             }
         }
-        let mut restore_plan: Vec<(PathBuf, Option<PathBuf>)> =
+        let mut restore_plan: Vec<(PathBuf, Option<(fs::File, fs::Metadata)>)> =
             Vec::with_capacity(state.files.len());
         for (relative, existed) in &state.files {
             let target = self.resolve_safe_home_path(relative, "restore")?;
+            if let Ok(target_meta) = fs::symlink_metadata(&target) {
+                if target_meta.is_dir() {
+                    return Err(format!(
+                        "Refusing to restore over existing directory: {}",
+                        target.display()
+                    ));
+                }
+            }
             if *existed {
                 let safe_rel = sanitize_root_relative_path(relative)?;
                 let mut cur = backup_files_root.clone();
@@ -3128,19 +3145,9 @@ impl<'a> DesktopTransition<'a> {
                         ));
                     }
                 }
-                let final_meta = fs::symlink_metadata(&cur).map_err(|e| {
-                    format!(
-                        "Failed inspecting backup restore file {}: {e}",
-                        cur.display()
-                    )
-                })?;
-                if final_meta.file_type().is_symlink() || !final_meta.is_file() {
-                    return Err(format!(
-                        "Refusing to restore non-regular backup file: {}",
-                        cur.display()
-                    ));
-                }
-                restore_plan.push((target, Some(cur)));
+                let opened =
+                    open_regular_file_nofollow(&cur, "opening for restore copy", "restore")?;
+                restore_plan.push((target, Some(opened)));
             } else {
                 restore_plan.push((target, None));
             }
@@ -3170,8 +3177,8 @@ impl<'a> DesktopTransition<'a> {
         }
 
         for (target, backup_src) in restore_plan {
-            if let Some(src) = backup_src {
-                copy_regular_file_atomic(&src, &target)?;
+            if let Some((mut src_file, src_meta)) = backup_src {
+                copy_open_regular_file_atomic(&mut src_file, &src_meta, &target)?;
             } else {
                 match fs::remove_file(&target) {
                     Ok(()) => {}

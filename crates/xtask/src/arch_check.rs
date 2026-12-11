@@ -1152,9 +1152,13 @@ fn is_pub_before(code: &str, kw_pos: usize) -> bool {
         let start = prefix.len() - 3;
         return start == 0 || !is_ident_continue(prefix.as_bytes()[start - 1]);
     }
-    // Handle `pub(crate)`, `pub(super)`, `pub(in ...)`
+    // Handle `pub(crate)`, `pub(super)`, `pub(in ...)` (excluding `pub(self)` / `pub(in self)`).
     if prefix.ends_with(')') {
         if let Some(open) = prefix.rfind('(') {
+            let scope = prefix[open + 1..prefix.len() - 1].trim();
+            if scope == "self" || scope == "in self" {
+                return false;
+            }
             let before_paren = prefix[..open].trim_end();
             if before_paren.ends_with("pub") {
                 let start = before_paren.len() - 3;
@@ -1988,7 +1992,9 @@ fn collect_real_clock_bindings(
                         b'[' => r_kd += 1,
                         b']' => r_kd = r_kd.saturating_sub(1),
                         _ if r_pd == 0 && r_bd == 0 && r_kd == 0 => {
-                            let left_ok = ri == 0 || !is_ident_continue(rb[ri - 1]);
+                            let is_raw_ident = ri >= 2 && rb[ri - 2] == b'r' && rb[ri - 1] == b'#';
+                            let left_ok =
+                                !is_raw_ident && (ri == 0 || !is_ident_continue(rb[ri - 1]));
                             if left_ok
                                 && rb[ri..].starts_with(b"if")
                                 && (ri + 2 == rb.len() || !is_ident_continue(rb[ri + 2]))
@@ -17505,6 +17511,32 @@ struct Fields {
         assert!(
             violations.is_empty(),
             "explicit non-Instant override inside nested transparent generic must not false-positive: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round31_pub_self_const_private_and_raw_if_ident_in_let_else() {
+        assert!(!is_pub_before("pub(self) const X: u32 = 1;", 10));
+        assert!(!is_pub_before("pub(in self) const X: u32 = 1;", 13));
+        assert!(is_pub_before("pub(crate) const X: u32 = 1;", 11));
+        assert!(is_pub_before("pub const X: u32 = 1;", 4));
+
+        let rc_names: std::collections::BTreeSet<String> =
+            ["RealClock".to_string()].into_iter().collect();
+        let empty = std::collections::BTreeSet::new();
+        let raw_if_src =
+            "fn f(r#if: Option<u32>) { let Some(c) = r#if else { let _ = RealClock; return; }; }
+";
+        let (vars, _) = collect_real_clock_bindings(
+            raw_if_src,
+            &rc_names,
+            &empty,
+            &empty,
+            RealClockBindingScope::AllLocal,
+        );
+        assert!(
+            !vars.contains("c"),
+            "raw ident r#if must not prevent stripping let-else diverging block: {vars:?}"
         );
     }
 }

@@ -353,8 +353,58 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
                 let name_start = after_dollar + 1;
                 if bytes[name_start..].starts_with(var_bytes) {
                     let after_name = name_start + var_bytes.len();
-                    if after_name < bytes.len() && !is_var_char(bytes[after_name]) {
-                        return true;
+                    if after_name < bytes.len()
+                        && matches!(
+                            bytes[after_name],
+                            b'}' | b':'
+                                | b'-'
+                                | b'+'
+                                | b'?'
+                                | b'='
+                                | b'#'
+                                | b'%'
+                                | b'/'
+                                | b'^'
+                                | b','
+                                | b'@'
+                        )
+                    {
+                        // Verify the `${...}` expansion has a matching closing `}`.
+                        let mut k = after_name;
+                        let mut brace_depth = 1usize;
+                        let mut p_sq = false;
+                        let mut p_dq = false;
+                        while k < bytes.len() && brace_depth > 0 {
+                            let cb = bytes[k];
+                            if p_sq {
+                                if cb == b'\'' {
+                                    p_sq = false;
+                                }
+                            } else if p_dq {
+                                if cb == b'\\' && k + 1 < bytes.len() {
+                                    k += 2;
+                                    continue;
+                                }
+                                if cb == b'"' {
+                                    p_dq = false;
+                                }
+                            } else if cb == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            } else if cb == b'\'' {
+                                p_sq = true;
+                            } else if cb == b'"' {
+                                p_dq = true;
+                            } else if cb == b'{' {
+                                brace_depth += 1;
+                            } else if cb == b'}' {
+                                brace_depth -= 1;
+                            }
+                            k += 1;
+                        }
+                        if brace_depth == 0 {
+                            return true;
+                        }
                     }
                 }
             } else if bytes[after_dollar..].starts_with(var_bytes) {
@@ -369,39 +419,100 @@ fn shell_expr_references_var(expr: &str, var_name: &str) -> bool {
     false
 }
 
+fn scan_bash_array_line(line: &str, in_single: &mut bool, in_double: &mut bool) -> (String, bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(line.len());
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_single {
+            if b == b'\'' {
+                *in_single = false;
+            }
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if *in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
+                out.push('\\');
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                *in_double = false;
+            }
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_ch = line[i + 1..].chars().next().unwrap_or('\0');
+            out.push('\\');
+            out.push(next_ch);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if b == b'#'
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'(' | b')' | b';' | b'&' | b'|'))
+        {
+            break;
+        }
+        if b == b'\'' {
+            *in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            *in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            return (out, true);
+        }
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, false)
+}
+
 fn sha256sums_references_release_var(lines: &[String]) -> bool {
     let mut i = 0usize;
     while i < lines.len() {
-        let code = strip_bash_comment(&lines[i]);
-        let trimmed = code.trim_start();
+        let trimmed = lines[i].trim_start();
         let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
             i += 1;
             continue;
         };
+        let mut in_single = false;
+        let mut in_double = false;
         let mut combined = String::new();
-        let mut closed = false;
-        if let Some(close_pos) = find_unquoted_close_paren(rest) {
-            combined.push_str(&rest[..close_pos]);
-            closed = true;
+        let (first_part, mut closed) = scan_bash_array_line(rest, &mut in_single, &mut in_double);
+        combined.push_str(&first_part);
+        i += 1;
+        while !closed && i < lines.len() {
+            let (part, found_close) =
+                scan_bash_array_line(&lines[i], &mut in_single, &mut in_double);
+            combined.push('\n');
+            combined.push_str(&part);
+            closed = found_close;
             i += 1;
-        } else {
-            combined.push_str(rest);
-            i += 1;
-            while i < lines.len() {
-                let line_code = strip_bash_comment(&lines[i]);
-                if let Some(close_pos) = find_unquoted_close_paren(line_code) {
-                    combined.push(' ');
-                    combined.push_str(&line_code[..close_pos]);
-                    closed = true;
-                    i += 1;
-                    break;
-                }
-                combined.push(' ');
-                combined.push_str(line_code);
-                i += 1;
-            }
         }
-        if closed && shell_expr_references_var(&combined, "_release_sha256") {
+        if closed
+            && !in_single
+            && !in_double
+            && shell_expr_references_var(&combined, "_release_sha256")
+        {
             return true;
         }
     }
@@ -995,5 +1106,36 @@ prepare() {
         // R5-P3-2: `#` after escaped space is not a comment.
         assert_eq!(strip_bash_comment(r"foo\ #bar"), r"foo\ #bar");
         assert_eq!(strip_bash_comment("foo #bar"), "foo ");
+    }
+
+    #[test]
+    fn round31_unterminated_param_expansion_and_multiline_quoted_sha256sums() {
+        assert!(!shell_expr_references_var(
+            "${_release_sha256",
+            "_release_sha256"
+        ));
+        assert!(!shell_expr_references_var(
+            "${_release_sha256:-fallback",
+            "_release_sha256"
+        ));
+        assert!(shell_expr_references_var(
+            "${_release_sha256}",
+            "_release_sha256"
+        ));
+        assert!(shell_expr_references_var(
+            "${_release_sha256:-SKIP}",
+            "_release_sha256"
+        ));
+
+        let multiline_quoted = vec![
+            "sha256sums=(".to_string(),
+            "  'line1)".to_string(),
+            "  $_release_sha256'".to_string(),
+            ")".to_string(),
+        ];
+        assert!(
+            !sha256sums_references_release_var(&multiline_quoted),
+            "single-quoted $_release_sha256 across lines must not be treated as a live reference"
+        );
     }
 }

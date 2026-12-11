@@ -2112,6 +2112,9 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 link_out.symlink_to(real_out)
                 with self.assertRaises(OSError):
                     badge_stats._write_json(link_out / "tests.json", {"ok": 1}, base_dir=link_out)
+                nested_out = link_out / "nested"
+                with self.assertRaises(OSError):
+                    badge_stats._write_json(nested_out / "tests.json", {"ok": 1}, base_dir=nested_out)
 
 
 if __name__ == "__main__":

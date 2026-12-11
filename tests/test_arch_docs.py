@@ -6514,39 +6514,40 @@ UNBLOCKED only here
                     )
 
                 # --- 7. [P2] Symlink inside evidence/ rejected (both escaping to ../other/ and intra-evidence symlink) ---
-                with self.subTest("p2_evidence_symlink_rejected"):
-                    (repo / "other").mkdir(exist_ok=True)
-                    ext_ev = repo / "other" / "ext.evidence.json"
-                    ext_ev.write_text(json.dumps(make_ev_record(rev_c2, "evidence/art.bin", art_sha, tested_sha=rev_c2)), encoding="utf-8")
-                    link_escape = repo / "evidence" / "link_escape.evidence.json"
-                    link_escape.symlink_to("../other/ext.evidence.json")
-                    link_local = repo / "evidence" / "link_local.evidence.json"
-                    link_local.symlink_to("M16.CORE.evidence.json")
-                    for sym_rel in ("evidence/link_escape.evidence.json", "evidence/link_local.evidence.json"):
-                        errs_s1 = check_arch_docs._verify_signed_evidence_record(
-                            req_id="M16.CORE",
-                            req_rank=1,
-                            target_release="1.2.0",
-                            target_rank=1,
-                            evidence_rel=sym_rel,
-                            repo_root=repo,
-                            anchors=anchors_loaded,
-                            expected_revision=rev_c2,
-                            has_git=True,
-                            git_cache={},
-                        )
-                        self.assertTrue(any("symlink" in e or "does not resolve" in e for e in errs_s1), errs_s1)
-                        errs_s2 = check_arch_docs._verify_candidate_evidence_ref(
-                            label="candidate",
-                            evidence_rel=sym_rel,
-                            repo_root=repo,
-                            artifacts_dir=art_dir,
-                            anchors=anchors_loaded,
-                            expected_release_version="1.2.0",
-                            expected_source_tree_sha=rev_c2,
-                            expected_target_triple=target_triple,
-                        )
-                        self.assertTrue(any("symlink" in e or "escapes" in e for e in errs_s2), errs_s2)
+                if os.name != "nt":
+                    with self.subTest("p2_evidence_symlink_rejected"):
+                        (repo / "other").mkdir(exist_ok=True)
+                        ext_ev = repo / "other" / "ext.evidence.json"
+                        ext_ev.write_text(json.dumps(make_ev_record(rev_c2, "evidence/art.bin", art_sha, tested_sha=rev_c2)), encoding="utf-8")
+                        link_escape = repo / "evidence" / "link_escape.evidence.json"
+                        link_escape.symlink_to("../other/ext.evidence.json")
+                        link_local = repo / "evidence" / "link_local.evidence.json"
+                        link_local.symlink_to("M16.CORE.evidence.json")
+                        for sym_rel in ("evidence/link_escape.evidence.json", "evidence/link_local.evidence.json"):
+                            errs_s1 = check_arch_docs._verify_signed_evidence_record(
+                                req_id="M16.CORE",
+                                req_rank=1,
+                                target_release="1.2.0",
+                                target_rank=1,
+                                evidence_rel=sym_rel,
+                                repo_root=repo,
+                                anchors=anchors_loaded,
+                                expected_revision=rev_c2,
+                                has_git=True,
+                                git_cache={},
+                            )
+                            self.assertTrue(any("symlink" in e or "does not resolve" in e for e in errs_s1), errs_s1)
+                            errs_s2 = check_arch_docs._verify_candidate_evidence_ref(
+                                label="candidate",
+                                evidence_rel=sym_rel,
+                                repo_root=repo,
+                                artifacts_dir=art_dir,
+                                anchors=anchors_loaded,
+                                expected_release_version="1.2.0",
+                                expected_source_tree_sha=rev_c2,
+                                expected_target_triple=target_triple,
+                            )
+                            self.assertTrue(any("symlink" in e or "escapes" in e for e in errs_s2), errs_s2)
 
                 # --- 5. [P2] SemVer: " v1.2.0" rejected, 1.2.1 vs 1.2.1-rc.1 rejected, 1.2.0 vs 1.2.0-rc.1 allowed ---
                 with self.subTest("p2_semver_leading_space_and_prerelease_strict_lt"):
@@ -7043,29 +7044,30 @@ UNBLOCKED only here
                     self.assertEqual(errs_cand_flat, [], errs_cand_flat)
 
                 # 3c. Symlinked artifact inside evidence_dir is rejected (disallow_symlink=True)
-                with self.subTest("p1_evidence_dir_symlink_artifact_rejected"):
-                    oob_sym = td_path / "oob_sym"
-                    (oob_sym / "artifacts").mkdir(parents=True)
-                    outside_log = td_path / "outside_run.log"
-                    outside_log.write_bytes(fresh_log_bytes)
-                    (oob_sym / "M16.CORE.evidence.json").write_text(json.dumps(ev_obj), encoding="utf-8")
-                    (oob_sym / "artifacts" / "run.log").symlink_to(outside_log)
+                if os.name != "nt":
+                    with self.subTest("p1_evidence_dir_symlink_artifact_rejected"):
+                        oob_sym = td_path / "oob_sym"
+                        (oob_sym / "artifacts").mkdir(parents=True)
+                        outside_log = td_path / "outside_run.log"
+                        outside_log.write_bytes(fresh_log_bytes)
+                        (oob_sym / "M16.CORE.evidence.json").write_text(json.dumps(ev_obj), encoding="utf-8")
+                        (oob_sym / "artifacts" / "run.log").symlink_to(outside_log)
 
-                    # Symlink in evidence_dir must not be followed; fallback hits stale repo file -> SHA mismatch
-                    errs_sym = check_arch_docs.check_candidate_manifest(
-                        repo_art,
-                        m_r19_path,
-                        artifacts_dir=art_dir,
-                        release_version="1.2.0",
-                        expected_revision=rev,
-                        trust_anchors_path=ta_r19,
-                        gate_mode="release-gate",
-                        evidence_dir=oob_sym,
-                    )
-                    self.assertTrue(
-                        any("SHA-256 mismatch" in e or "does not exist" in e for e in errs_sym),
-                        errs_sym,
-                    )
+                        # Symlink in evidence_dir must not be followed; fallback hits stale repo file -> SHA mismatch
+                        errs_sym = check_arch_docs.check_candidate_manifest(
+                            repo_art,
+                            m_r19_path,
+                            artifacts_dir=art_dir,
+                            release_version="1.2.0",
+                            expected_revision=rev,
+                            trust_anchors_path=ta_r19,
+                            gate_mode="release-gate",
+                            evidence_dir=oob_sym,
+                        )
+                        self.assertTrue(
+                            any("SHA-256 mismatch" in e or "does not exist" in e for e in errs_sym),
+                            errs_sym,
+                        )
 
                 # --- 4. [P2] check_candidate_manifest fails closed without .git and without expected_revision ---
                 with self.subTest("p2_candidate_manifest_non_git_without_expected_revision_fails_closed"):
@@ -8070,6 +8072,7 @@ UNBLOCKED only here
                     check_arch_docs.main(bad_args)
             self.assertEqual(ctx.exception.code, 2, f"expected argparse exit 2 for {bad_args}")
 
+    @unittest.skipIf(os.name == "nt", "symlinks may require elevated privileges on Windows")
     def test_r5_aud_02_in_repo_trust_anchors_rejects_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -8257,17 +8260,18 @@ UNBLOCKED only here
             self.assertEqual(resolved, fresh.resolve())
 
             # Symlink in flat oob_dir must still be rejected (fail-closed)
-            fresh.unlink()
-            outside = Path(td) / "outside.json"
-            outside.write_text('{"evil": true}\n', encoding="utf-8")
-            fresh.symlink_to(outside)
-            resolved_sym = check_arch_docs._resolve_evidence_artifact_file(
-                root,
-                "evidence/artifacts/stand_driver_vm_report.json",
-                evidence_dir=oob_dir,
-                from_evidence_dir=True,
-            )
-            self.assertIsNone(resolved_sym)
+            if os.name != "nt":
+                fresh.unlink()
+                outside = Path(td) / "outside.json"
+                outside.write_text('{"evil": true}\n', encoding="utf-8")
+                fresh.symlink_to(outside)
+                resolved_sym = check_arch_docs._resolve_evidence_artifact_file(
+                    root,
+                    "evidence/artifacts/stand_driver_vm_report.json",
+                    evidence_dir=oob_dir,
+                    from_evidence_dir=True,
+                )
+                self.assertIsNone(resolved_sym)
 
 
     def test_r5_round21_evidence_dir_fail_closed_normalization_and_strict_json(self) -> None:
@@ -8299,15 +8303,16 @@ UNBLOCKED only here
                 self.assertEqual(resolved_art, oob_art.resolve())
 
             # R5-P2-1: symlink in oob_dir must fail closed (None), not fall back to stale in-repo
-            oob_ev.unlink()
             outside = Path(td) / "outside.json"
             outside.write_text('{"evil": true}\n', encoding="utf-8")
-            oob_ev.symlink_to(outside)
-            sym_ev, sym_oob = check_arch_docs._resolve_evidence_file(
-                root, "evidence/STAND.X.evidence.json", oob_dir
-            )
-            self.assertIsNone(sym_ev)
-            self.assertTrue(sym_oob)
+            if os.name != "nt":
+                oob_ev.unlink()
+                oob_ev.symlink_to(outside)
+                sym_ev, sym_oob = check_arch_docs._resolve_evidence_file(
+                    root, "evidence/STAND.X.evidence.json", oob_dir
+                )
+                self.assertIsNone(sym_ev)
+                self.assertTrue(sym_oob)
 
             # R5-P1-1: missing or non-dir --evidence-dir fails closed in CLI
             missing_dir = Path(td) / "does-not-exist"

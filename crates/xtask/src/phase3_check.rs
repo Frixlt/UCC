@@ -1227,7 +1227,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         .filter(|crate_ident| {
             uccd_sources
                 .iter()
-                .any(|src| src.contains(crate_ident.as_str()))
+                .any(|src| count_ident_occurrences(src, crate_ident.as_str()) > 0)
         })
         .cloned()
         .collect();
@@ -1239,7 +1239,9 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
             if let Some(ref_srcs) = dep_sources_by_crate.get(ref_crate) {
                 for candidate in dep_aliases_by_crate.keys() {
                     if !initial_referenced_crates.contains(candidate)
-                        && ref_srcs.iter().any(|src| src.contains(candidate.as_str()))
+                        && ref_srcs
+                            .iter()
+                            .any(|src| count_ident_occurrences(src, candidate.as_str()) > 0)
                     {
                         initial_referenced_crates.insert(candidate.clone());
                         added = true;
@@ -1263,7 +1265,7 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                     || effective_aliases
                         .values()
                         .flatten()
-                        .any(|rhs| rhs.contains(crate_ident.as_str()));
+                        .any(|rhs| count_ident_occurrences(rhs, crate_ident.as_str()) > 0);
                 if !is_ref {
                     continue;
                 }
@@ -1277,11 +1279,11 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
                     }
                     // Merge cross-crate alias if imported/mentioned in the facade file
                     // or referenced by any already-merged alias (multi-hop transitive re-export).
-                    let mentioned = cleaned.contains(k.as_str())
+                    let mentioned = count_ident_occurrences(cleaned, k.as_str()) > 0
                         || effective_aliases
                             .values()
                             .flatten()
-                            .any(|rhs| rhs.contains(k.as_str()));
+                            .any(|rhs| count_ident_occurrences(rhs, k.as_str()) > 0);
                     if mentioned {
                         merged_keys.insert(key_pair);
                         let entry = effective_aliases.entry(k.clone()).or_default();

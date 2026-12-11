@@ -458,7 +458,7 @@ verify_expected_packages() {
     usage >&2
     exit 2
   fi
-  if [[ ! -s "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
+  if [[ -L "${ARCH_OUT_DIR}/SHA256SUMS" || ! -f "${ARCH_OUT_DIR}/SHA256SUMS" || ! -s "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
     echo "ERROR: missing SHA256SUMS in ${ARCH_OUT_DIR}" >&2
     exit 1
   fi
@@ -619,7 +619,7 @@ run_index_db() {
     fi
   done
 
-  if [[ ! -s SHA256SUMS ]]; then
+  if [[ -L SHA256SUMS || ! -f SHA256SUMS || ! -s SHA256SUMS ]]; then
     echo "ERROR: missing or empty SHA256SUMS in ${ARCH_OUT_DIR}; run build-only first" >&2
     exit 1
   fi
@@ -679,7 +679,7 @@ render_site_html() {
   local resolved_key_base="${KEY_BASE_URL:-${REPO_URL}/releases/download/v${VERSION}}"
   local release_page="${REPO_URL}/releases/tag/v${VERSION}"
 
-  if [[ -f "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
+  if [[ ! -L "${ARCH_OUT_DIR}/SHA256SUMS" && -f "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
     sha_pre="$(cat "${ARCH_OUT_DIR}/SHA256SUMS")"
   fi
 

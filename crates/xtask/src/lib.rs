@@ -991,37 +991,97 @@ pub fn parse_toml_table_header(trimmed: &str) -> Option<(Vec<String>, bool)> {
     None
 }
 
+fn skip_toml_string(s: &str, i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+        let mut j = i + 3;
+        while j < len {
+            if bytes[j] == b'\\' && j + 1 < len {
+                let next_ch = s[j + 1..].chars().next().unwrap_or('\0');
+                j += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if j + 2 < len && bytes[j] == b'"' && bytes[j + 1] == b'"' && bytes[j + 2] == b'"' {
+                j += 3;
+                let mut extra = 0usize;
+                while extra < 2 && j < len && bytes[j] == b'"' {
+                    j += 1;
+                    extra += 1;
+                }
+                return Some(j);
+            }
+            let ch = s[j..].chars().next().unwrap_or('\0');
+            j += ch.len_utf8();
+        }
+        return Some(len);
+    }
+    if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+        let mut j = i + 3;
+        while j < len {
+            if j + 2 < len && bytes[j] == b'\'' && bytes[j + 1] == b'\'' && bytes[j + 2] == b'\'' {
+                j += 3;
+                let mut extra = 0usize;
+                while extra < 2 && j < len && bytes[j] == b'\'' {
+                    j += 1;
+                    extra += 1;
+                }
+                return Some(j);
+            }
+            let ch = s[j..].chars().next().unwrap_or('\0');
+            j += ch.len_utf8();
+        }
+        return Some(len);
+    }
+    if bytes[i] == b'"' {
+        let mut j = i + 1;
+        while j < len {
+            if bytes[j] == b'\\' && j + 1 < len {
+                let next_ch = s[j + 1..].chars().next().unwrap_or('\0');
+                j += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            let ch = s[j..].chars().next().unwrap_or('\0');
+            j += ch.len_utf8();
+        }
+        return Some(len);
+    }
+    if bytes[i] == b'\'' {
+        let mut j = i + 1;
+        while j < len {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            let ch = s[j..].chars().next().unwrap_or('\0');
+            j += ch.len_utf8();
+        }
+        return Some(len);
+    }
+    None
+}
+
 fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut in_dq = false;
-    let mut in_sq = false;
     let mut b_delta = 0isize;
     let mut brace_delta = 0isize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-        } else {
-            match b {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b'[' => b_delta += 1,
-                b']' => b_delta -= 1,
-                b'{' => brace_delta += 1,
-                b'}' => brace_delta -= 1,
-                _ => {}
-            }
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => b_delta += 1,
+            b']' => b_delta -= 1,
+            b'{' => brace_delta += 1,
+            b'}' => brace_delta -= 1,
+            _ => {}
         }
         i += 1;
     }
@@ -1031,29 +1091,13 @@ fn toml_bracket_brace_deltas(s: &str) -> (isize, isize) {
 fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut in_dq = false;
-    let mut in_sq = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-        } else {
-            match b {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b'=' => return Some((&s[..i], &s[i + 1..])),
-                _ => {}
-            }
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'=' {
+            return Some((&s[..i], &s[i + 1..]));
         }
         i += 1;
     }
@@ -1061,16 +1105,16 @@ fn split_once_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
 }
 
 fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        } else if pi < p.len() && p[pi] == '*' {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -1082,7 +1126,7 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
@@ -1175,11 +1219,27 @@ fn expand_workspace_member_glob(
         }
         current = next;
     }
-    let matched: Vec<String> = current
-        .into_iter()
-        .filter(|(dir, _)| dir.join("Cargo.toml").exists())
-        .map(|(_, rel)| rel)
-        .collect();
+    let mut matched: Vec<String> = Vec::new();
+    for (dir, rel) in current {
+        let manifest = dir.join("Cargo.toml");
+        match std::fs::symlink_metadata(&manifest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{label} refuses symlinked workspace member manifest: {}",
+                    manifest.display()
+                ));
+            }
+            Ok(meta) if meta.is_file() => matched.push(rel),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{label} failed to inspect workspace member manifest {}: {e}",
+                    manifest.display()
+                ));
+            }
+        }
+    }
     if matched.is_empty() {
         return Err(format!(
             "{label} workspace member glob `{pattern}` matched no crates"
@@ -1199,29 +1259,13 @@ pub type MsrvVersion = (u32, u32, u32);
 fn find_closing_bracket_outside_quotes(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut in_dq = false;
-    let mut in_sq = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-        } else {
-            match b {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b']' => return Some(i),
-                _ => {}
-            }
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b']' {
+            return Some(i);
         }
         i += 1;
     }
@@ -1233,32 +1277,14 @@ fn split_commas_outside_quotes(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
-    let mut in_dq = false;
-    let mut in_sq = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-        } else {
-            match b {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b',' => {
-                    out.push(&s[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
+        if let Some(next_i) = skip_toml_string(s, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b',' {
+            out.push(&s[start..i]);
+            start = i + 1;
         }
         i += 1;
     }
@@ -1824,5 +1850,42 @@ mod tests {
         fs::create_dir_all(tmp.path().join("crates/b")).unwrap();
         let expanded = expand_workspace_member_glob(tmp.path(), "crates/*/sub", "test").unwrap();
         assert_eq!(expanded, vec!["crates/a/sub"]);
+    }
+
+    #[test]
+    fn round31_toml_triple_quoted_odd_quotes_unicode_glob_and_symlink_manifest() {
+        assert_eq!(toml_bracket_brace_deltas(r##"x = """a " [b""""##), (0, 0));
+        assert_eq!(
+            split_once_eq_outside_quotes(r##"x = """a " = b""""##),
+            Some(("x ", r##" """a " = b""""##))
+        );
+        let arr = r##""""a " ]""", "ok"]"##;
+        assert_eq!(
+            find_closing_bracket_outside_quotes(arr),
+            Some(arr.len() - 1)
+        );
+        assert_eq!(
+            split_commas_outside_quotes(r#"'''a ' , b''', 'c'"#),
+            vec![r#"'''a ' , b'''"#, " 'c'"]
+        );
+        assert!(glob_match_segment("a?b", "aé b".replace(' ', "").as_str()));
+        assert!(!glob_match_segment(
+            "a?b",
+            "aéé b".replace(' ', "").as_str()
+        ));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::create_dir_all(tmp.path().join("crates/sym")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("nonexistent/Cargo.toml"),
+                tmp.path().join("crates/sym/Cargo.toml"),
+            )
+            .unwrap();
+            let err = expand_workspace_member_glob(tmp.path(), "crates/*", "test")
+                .expect_err("dangling symlink Cargo.toml must fail closed");
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+        }
     }
 }

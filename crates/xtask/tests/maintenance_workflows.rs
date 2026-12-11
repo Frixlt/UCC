@@ -1585,17 +1585,23 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
         let runner = RecordingRunner::default();
         let transition =
             DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
-        let _ = tx2.send(transition.restore());
+        let res = transition.restore();
+        let calls = runner.calls();
+        let _ = tx2.send((res, calls));
     });
 
-    let restore_err = rx2
+    let (restore_res, restore_calls) = rx2
         .recv_timeout(Duration::from_secs(2))
-        .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)")
-        .expect_err("FIFO in restore state must be rejected");
+        .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)");
+    let restore_err = restore_res.expect_err("FIFO in restore state must be rejected");
     restore_handle.join().unwrap();
     assert!(
         restore_err.contains("non-regular"),
         "expected non-regular file rejection from restore(), got: {restore_err}"
+    );
+    assert!(
+        restore_calls.is_empty(),
+        "restore preflight failure must not invoke systemctl: {restore_calls:?}"
     );
 }
 
@@ -1704,6 +1710,62 @@ fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
     assert!(
         !home.join(rel).exists(),
         "restore must not copy file through symlinked backup directory"
+    );
+    assert!(
+        runner.calls().is_empty(),
+        "restore preflight symlink rejection must not invoke systemctl: {:?}",
+        runner.calls()
+    );
+}
+
+#[test]
+fn desktop_transition_restore_preflight_rejects_dir_target_without_mutating_earlier_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+
+    let first_rel = ".config/autostart/a-first.desktop";
+    let second_rel = ".config/autostart/z-second.desktop";
+    // Pre-existing file at first target that must remain untouched if second target fails preflight.
+    fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    fs::write(home.join(first_rel), b"original-home-content").unwrap();
+    // Directory occupying second target path must be rejected in preflight.
+    fs::create_dir_all(home.join(second_rel)).unwrap();
+
+    fs::create_dir_all(state_dir.join("files/.config/autostart")).unwrap();
+    fs::write(state_dir.join("files").join(first_rel), b"backup-first").unwrap();
+    fs::write(state_dir.join("files").join(second_rel), b"backup-second").unwrap();
+    fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "phase": "quiesced",
+            "source": tmp.path().display().to_string(),
+            "oldUnits": [],
+            "files": { first_rel: true, second_rel: true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let err = transition
+        .restore()
+        .expect_err("restore must reject directory occupying target path in preflight");
+    assert!(
+        err.contains("directory"),
+        "expected directory rejection in restore preflight, got: {err}"
+    );
+    assert!(
+        runner.calls().is_empty(),
+        "restore preflight directory rejection must not invoke systemctl: {:?}",
+        runner.calls()
+    );
+    assert_eq!(
+        fs::read(home.join(first_rel)).unwrap(),
+        b"original-home-content",
+        "earlier target file in $HOME must remain untouched on preflight failure"
     );
 }
 
