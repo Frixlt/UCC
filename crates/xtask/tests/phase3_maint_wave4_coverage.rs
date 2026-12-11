@@ -277,6 +277,18 @@ mod inline_tests {
 
     let report = run_wiring_check(root);
     assert!(!report.passed);
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_none_or(|e| !e.contains("edge_unclosed.rs")),
+        "unclosed attrs/escapes in edge_unclosed.rs must not cause scanner I/O error: {:?}",
+        report.error
+    );
+    assert!(
+        !report.targets.is_empty() && !report.blockers.is_empty(),
+        "run_wiring_check must populate targets and blockers diagnostics: {report:?}"
+    );
 
     // Exercise `crates/uccd/src` being a symlink -> `check_path_no_symlinks` error.
     #[cfg(unix)]

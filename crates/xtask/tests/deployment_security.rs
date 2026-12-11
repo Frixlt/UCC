@@ -97,6 +97,38 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
         epoch > 0 || parsed > (0, 3, 0),
         "R14: debian/changelog top version '{raw_version}' is not monotonic above previous 0.3.0 for same-pkgname package `ucc`"
     );
+
+    let pkgbuild = fs::read_to_string(workspace_root().join("PKGBUILD")).expect("read PKGBUILD");
+    let pb_epoch: u64 = pkgbuild
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("epoch="))
+        .and_then(|v| v.trim_matches(|c| c == '\'' || c == '"').parse().ok())
+        .unwrap_or(0);
+    let pb_ver = pkgbuild
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pkgver="))
+        .expect("PKGBUILD missing pkgver=")
+        .trim_matches(|c| c == '\'' || c == '"');
+    assert!(
+        pb_epoch > 0 || parse_semver_triple(pb_ver) > (0, 3, 0),
+        "R14: PKGBUILD epoch={pb_epoch} pkgver={pb_ver} is not monotonic above 0.3.0"
+    );
+
+    let spec = fs::read_to_string(workspace_root().join("ucc.spec")).expect("read ucc.spec");
+    let spec_epoch: u64 = spec
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Epoch:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let spec_ver = spec
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Version:"))
+        .expect("ucc.spec missing Version:")
+        .trim();
+    assert!(
+        spec_epoch > 0 || parse_semver_triple(spec_ver) > (0, 3, 0),
+        "R14: ucc.spec Epoch={spec_epoch} Version={spec_ver} is not monotonic above 0.3.0"
+    );
 }
 
 /// R15: `debian/control` must depend on `polkitd | policykit-1` or `polkitd`, not bare
@@ -439,9 +471,39 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         &fs::read_to_string(workflows_dir.join("build.yml"))
             .expect("read .github/workflows/build.yml"),
     );
+    let cargo_toml =
+        fs::read_to_string(workspace_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let msrv = cargo_toml
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("rust-version = "))
+        .expect("Cargo.toml missing rust-version")
+        .trim()
+        .trim_matches('"');
+    let msrv_job_start = build_yml
+        .find("\n  rust-msrv:\n")
+        .expect("build.yml missing rust-msrv job");
+    let msrv_job_rest = &build_yml[msrv_job_start + 1..];
+    let msrv_job_end = msrv_job_rest[1..]
+        .lines()
+        .enumerate()
+        .find_map(|(i, l)| {
+            if i > 0 && l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':')
+            {
+                let offset = msrv_job_rest[1..].find(l)?;
+                Some(offset + 1)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(msrv_job_rest.len());
+    let msrv_job = &msrv_job_rest[..msrv_job_end];
+    let expected_exact = format!("RUSTUP_TOOLCHAIN: \"{msrv}\"");
+    let expected_patch0 = format!("RUSTUP_TOOLCHAIN: \"{msrv}.0\"");
+    let has_msrv_toolchain = msrv_job.contains(&expected_exact)
+        || (msrv.matches('.').count() == 1 && msrv_job.contains(&expected_patch0));
     assert!(
-        build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
-        ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
+        has_msrv_toolchain,
+        ".github/workflows/build.yml rust-msrv job must set {expected_exact} (or {expected_patch0}) matching Cargo.toml rust-version"
     );
     assert!(
         !build_yml.contains("neon/docker-images/plasma:unstable"),
@@ -462,8 +524,18 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         }
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let mut run_indent: Option<usize> = None;
         for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
+            let trimmed_start = line.trim_start();
+            let indent = line.len() - trimmed_start.len();
+            if let Some(ri) = run_indent {
+                if !trimmed_start.is_empty() && indent <= ri {
+                    run_indent = None;
+                } else {
+                    continue;
+                }
+            }
+            let trimmed = trimmed_start.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -471,6 +543,11 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
                 .strip_prefix('-')
                 .map(str::trim_start)
                 .unwrap_or(trimmed);
+            if without_dash.starts_with("run:") {
+                let run_col = line.len() - without_dash.len();
+                run_indent = Some(run_col);
+                continue;
+            }
             let Some(rest) = without_dash.strip_prefix("uses:") else {
                 continue;
             };
@@ -688,14 +765,19 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         let wf_raw = fs::read_to_string(&wf_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_path.display()));
         let mut run_indent: Option<usize> = None;
+        let mut run_buf = String::new();
+        let mut run_start_line = 0usize;
         for (idx, line) in wf_raw.lines().enumerate() {
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
             if let Some(ri) = run_indent {
                 if !trimmed.is_empty() && indent <= ri {
+                    assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
+                    run_buf.clear();
                     run_indent = None;
                 } else {
-                    assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+                    run_buf.push_str(line);
+                    run_buf.push('\n');
                     continue;
                 }
             }
@@ -709,8 +791,14 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             if without_dash.starts_with("run:") {
                 let run_col = line.len() - without_dash.len();
                 run_indent = Some(run_col);
-                assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+                run_start_line = idx + 1;
+                run_buf.clear();
+                run_buf.push_str(line);
+                run_buf.push('\n');
             }
+        }
+        if run_indent.is_some() {
+            assert_no_secrets_in_run_expressions(wf_name, &run_buf, run_start_line);
         }
     }
 }
@@ -927,13 +1015,23 @@ fn r17_release_workflow_enforces_trust_floor_and_sidecar_integrity() {
         "UCC-20 trust floor gate must run before ARCH_REPO_GPG_KEY signing"
     );
 
+    let pub_pos = rel.find("\n  publish:\n").expect("publish job");
+    let arch_pkgs_pos = rel.find("\n  arch-packages:\n").expect("arch-packages job");
+    let pub_block = &rel[pub_pos..arch_pkgs_pos];
     assert!(
-        rel.contains("Promoted sidecar"),
-        "publish job must verify .sha256 sidecar assets against candidate-manifest.json"
+        pub_block.contains("actual_sidecar != expected_line")
+            && pub_block.contains("Promoted sidecar")
+            && pub_block.contains("raise SystemExit("),
+        "publish job must compare .sha256 sidecar contents against expected manifest digest and fail closed"
     );
+    let sync_pos = pub_block
+        .find("Sync PKGBUILD _release_sha256 on main via PR")
+        .expect("publish job must define Sync PKGBUILD step");
+    let sync_step = &pub_block[sync_pos..];
     assert!(
-        !rel.contains(r#"SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")""#),
-        "Sync PKGBUILD must read SHA256 from verified candidate-manifest.json, not an unverified sidecar"
+        sync_step.contains("release-assets/candidate-manifest.json")
+            && !sync_step.contains(".tar.gz.sha256"),
+        "Sync PKGBUILD must extract SHA256 from verified release-assets/candidate-manifest.json, never from .tar.gz.sha256"
     );
 }
 
@@ -956,25 +1054,40 @@ fn r10_001_release_workflow_wires_out_of_band_evidence_dir_and_export_ignore() {
     );
     let verify_pos = rel.find("\n  verify:\n").expect("verify job");
     let dist_pos = rel.find("\n  dist:\n").expect("dist job");
+    let gui_pos = rel.find("\n  gui-and-ctest:\n").expect("gui-and-ctest job");
     let pub_pos = rel.find("\n  publish:\n").expect("publish job");
+    let arch_pkgs_pos = rel.find("\n  arch-packages:\n").expect("arch-packages job");
     let arch_pos = rel
         .find("\n  publish-arch-repo:\n")
         .expect("publish-arch-repo job");
     let verify_block = &rel[verify_pos..dist_pos];
-    let dist_block = &rel[dist_pos..pub_pos];
-    let pub_block = &rel[pub_pos..arch_pos];
+    let dist_block = &rel[dist_pos..gui_pos];
+    let pub_block = &rel[pub_pos..arch_pkgs_pos];
     let arch_block = &rel[arch_pos..];
     assert!(
         verify_block.contains("evidence-v${VERSION}") && verify_block.contains("--evidence-dir"),
         "verify must download out-of-band evidence-v${{VERSION}} and pass --evidence-dir (R7-001/R10-01)"
     );
-    // Every check_arch_docs.py invocation line in release.yml must pass --evidence-dir
-    for line in rel.lines() {
-        if line.contains("scripts/check_arch_docs.py") {
-            assert!(
-                (line.contains("--evidence-dir") || line.contains("EXTRA_GATE_FLAGS")),
-                "every check_arch_docs.py invocation in release.yml must pass --evidence-dir: {line}"
-            );
+    // Every check_arch_docs.py invocation in each job must pass --evidence-dir directly
+    // or via an EXTRA_GATE_FLAGS array defined with --evidence-dir in the same job.
+    for (job_name, block) in [
+        ("verify", verify_block),
+        ("dist", dist_block),
+        ("publish", pub_block),
+        ("publish-arch-repo", arch_block),
+    ] {
+        let defines_extra_ev = block.contains("EXTRA_GATE_FLAGS=(")
+            && block
+                .lines()
+                .any(|l| l.contains("EXTRA_GATE_FLAGS=") && l.contains("--evidence-dir"));
+        for line in block.lines() {
+            if line.contains("scripts/check_arch_docs.py") {
+                assert!(
+                    line.contains("--evidence-dir")
+                        || (line.contains("EXTRA_GATE_FLAGS") && defines_extra_ev),
+                    "job `{job_name}` check_arch_docs.py invocation must pass --evidence-dir: {line}"
+                );
+            }
         }
     }
     assert!(

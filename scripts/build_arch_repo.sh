@@ -692,6 +692,7 @@ EOF
 }
 
 verify_pacman_db_contents() {
+  local require_pgpsig="${1:-0}"
   local db_tar_listing desc_list_raw files_tar_listing files_desc_raw files_list_raw
   local -a desc_entries=()
   local -a files_desc_entries=()
@@ -813,6 +814,9 @@ verify_pacman_db_contents() {
         echo "ERROR: db entry '${entry}' (${db_file}) %PGPSIG% does not match '${db_file}.sig'" >&2
         exit 1
       fi
+    elif [[ "$require_pgpsig" -eq 1 ]]; then
+      echo "ERROR: db entry '${entry}' (${db_file}) is missing required %PGPSIG% in signed mode" >&2
+      exit 1
     fi
 
     files_desc_content="$(tar --no-wildcards -xOzf ucc-rusted.files.tar.gz -- "$entry")"
@@ -872,7 +876,7 @@ run_finalize_signed() {
     fi
   done
 
-  verify_pacman_db_contents
+  verify_pacman_db_contents 1
 
   shopt -s nullglob
   local pkgs=(./*.pkg.tar.zst)
@@ -936,7 +940,7 @@ case "$MODE" in
       echo "::warning::Assembling unsigned pacman repository (--allow-unsigned)"
       run_index_db
       pushd "$ARCH_OUT_DIR" >/dev/null
-      verify_pacman_db_contents
+      verify_pacman_db_contents 0
       popd >/dev/null
       render_site_html 0
       chmod -R a+rX "$OUT_DIR"

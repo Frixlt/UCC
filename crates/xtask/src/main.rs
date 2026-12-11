@@ -210,6 +210,9 @@ fn parse_positional_args(
                 return Err(format!("{subcommand} does not accept option '{lossy}'"));
             }
         }
+        if arg.is_empty() {
+            return Err(format!("{subcommand} does not accept an empty argument"));
+        }
         if positionals.len() >= max_args {
             return Err(format!(
                 "{subcommand} received unexpected trailing argument '{}'",
@@ -780,6 +783,13 @@ fn json_escape(input: &str) -> String {
     out
 }
 
+fn require_non_empty_path(flag_or_arg: &str, value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err(format!("{flag_or_arg} must not be empty"));
+    }
+    Ok(PathBuf::from(value))
+}
+
 fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArgs, String> {
     let mut build_dir = None;
     let mut data_dir = None;
@@ -811,59 +821,70 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
                     return Err("Duplicate --build flag".to_string());
                 }
                 i += 1;
-                build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
+                build_dir = Some(require_non_empty_path(
+                    "--build",
+                    args.get(i).ok_or("--build requires a path")?,
+                )?);
             }
             "--data" => {
                 if data_dir.is_some() {
                     return Err("Duplicate --data flag".to_string());
                 }
                 i += 1;
-                data_dir = Some(PathBuf::from(args.get(i).ok_or("--data requires a path")?));
+                data_dir = Some(require_non_empty_path(
+                    "--data",
+                    args.get(i).ok_or("--data requires a path")?,
+                )?);
             }
             "--tcc-dir" => {
                 if tcc_dir.is_some() {
                     return Err("Duplicate --tcc-dir flag".to_string());
                 }
                 i += 1;
-                tcc_dir = Some(PathBuf::from(
+                tcc_dir = Some(require_non_empty_path(
+                    "--tcc-dir",
                     args.get(i).ok_or("--tcc-dir requires a path")?,
-                ));
+                )?);
             }
             "--tcc-archive" => {
                 if tcc_archive.is_some() {
                     return Err("Duplicate --tcc-archive flag".to_string());
                 }
                 i += 1;
-                tcc_archive = Some(PathBuf::from(
+                tcc_archive = Some(require_non_empty_path(
+                    "--tcc-archive",
                     args.get(i).ok_or("--tcc-archive requires a path")?,
-                ));
+                )?);
             }
             "--normal-tests" => {
                 if normal_tests.is_some() {
                     return Err("Duplicate --normal-tests flag".to_string());
                 }
                 i += 1;
-                normal_tests = Some(PathBuf::from(
+                normal_tests = Some(require_non_empty_path(
+                    "--normal-tests",
                     args.get(i).ok_or("--normal-tests requires a path")?,
-                ));
+                )?);
             }
             "--preview-tests" => {
                 if preview_tests.is_some() {
                     return Err("Duplicate --preview-tests flag".to_string());
                 }
                 i += 1;
-                preview_tests = Some(PathBuf::from(
+                preview_tests = Some(require_non_empty_path(
+                    "--preview-tests",
                     args.get(i).ok_or("--preview-tests requires a path")?,
-                ));
+                )?);
             }
             "--sysfs-leds" => {
                 if sysfs_leds.is_some() {
                     return Err("Duplicate --sysfs-leds flag".to_string());
                 }
                 i += 1;
-                sysfs_leds = Some(PathBuf::from(
+                sysfs_leds = Some(require_non_empty_path(
+                    "--sysfs-leds",
                     args.get(i).ok_or("--sysfs-leds requires a path")?,
-                ));
+                )?);
             }
             "--allow-gui-audit-failure" => allow_gui_audit_failure = true,
             other if other.starts_with('-') => {
@@ -873,7 +894,7 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
                 if output_dir.is_some() {
                     return Err(format!("Unexpected extra argument: {other}"));
                 }
-                output_dir = Some(PathBuf::from(other));
+                output_dir = Some(require_non_empty_path("output directory", other)?);
             }
         }
         i += 1;
@@ -992,34 +1013,40 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
                     return Err("Duplicate --source flag".to_string());
                 }
                 i += 1;
-                source = Some(PathBuf::from(
+                source = Some(require_non_empty_path(
+                    "--source",
                     args.get(i).ok_or("--source requires a path")?,
-                ));
+                )?);
             }
             "--preferences" => {
                 if preferences.is_some() {
                     return Err("Duplicate --preferences flag".to_string());
                 }
                 i += 1;
-                preferences = Some(PathBuf::from(
+                preferences = Some(require_non_empty_path(
+                    "--preferences",
                     args.get(i).ok_or("--preferences requires a path")?,
-                ));
+                )?);
             }
             "--home" => {
                 if home_flag.is_some() {
                     return Err("Duplicate --home flag".to_string());
                 }
                 i += 1;
-                home_flag = Some(PathBuf::from(args.get(i).ok_or("--home requires a path")?));
+                home_flag = Some(require_non_empty_path(
+                    "--home",
+                    args.get(i).ok_or("--home requires a path")?,
+                )?);
             }
             "--user-unit-dir" => {
                 if user_unit_dir.is_some() {
                     return Err("Duplicate --user-unit-dir flag".to_string());
                 }
                 i += 1;
-                user_unit_dir = Some(PathBuf::from(
+                user_unit_dir = Some(require_non_empty_path(
+                    "--user-unit-dir",
                     args.get(i).ok_or("--user-unit-dir requires a path")?,
-                ));
+                )?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown desktop-transition flag: {other}"));
@@ -1036,7 +1063,7 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
         );
     }
     let action = positional[0].as_str();
-    let state_dir = PathBuf::from(&positional[1]);
+    let state_dir = require_non_empty_path("<state-dir>", &positional[1])?;
     let home = home_flag
         .or_else(|| {
             std::env::var_os("HOME")
@@ -1103,16 +1130,20 @@ fn parse_capture_gallery_args(
                     return Err("Duplicate --build flag".to_string());
                 }
                 i += 1;
-                build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
+                build_dir = Some(require_non_empty_path(
+                    "--build",
+                    args.get(i).ok_or("--build requires a path")?,
+                )?);
             }
             "--output" => {
                 if output_dir.is_some() {
                     return Err("Duplicate --output flag".to_string());
                 }
                 i += 1;
-                output_dir = Some(PathBuf::from(
+                output_dir = Some(require_non_empty_path(
+                    "--output",
                     args.get(i).ok_or("--output requires a path")?,
-                ));
+                )?);
             }
             other => return Err(format!("Unknown capture-gallery argument: {other}")),
         }

@@ -1161,7 +1161,9 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
         };
         if let Some(led_id) = id {
             let path = entry.path();
-            if path.join("multi_intensity").exists() {
+            if fs::symlink_metadata(path.join("multi_intensity"))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
                 nodes.push((led_id, path));
             }
         }
@@ -1174,7 +1176,7 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
 
     const MAX_SYSFS_ATTR_BYTES: u64 = 64 * 1024;
     let read_sysfs_attr = |attr_path: &Path| -> Result<String, io::Error> {
-        let (file, _) = crate::open_regular_file_nonblock(attr_path)?;
+        let (file, _) = crate::open_regular_file_nofollow(attr_path)?;
         let mut buf = String::new();
         io::Read::read_to_string(
             &mut io::Read::take(file, MAX_SYSFS_ATTR_BYTES + 1),
@@ -1197,6 +1199,12 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
             .trim()
             .parse::<i64>()
             .map_err(|_| format!("Invalid max_brightness in {}", path.display()))?;
+        if max_val <= 0 {
+            return Err(format!(
+                "Invalid max_brightness ({max_val}) in {}: expected > 0",
+                path.display()
+            ));
+        }
         maxima.insert(max_val);
     }
     if maxima.len() != 1 {
@@ -1210,6 +1218,12 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
         .trim()
         .parse::<i64>()
         .map_err(|_| format!("Invalid brightness in {}", nodes[0].1.display()))?;
+    if !(0..=max_brightness).contains(&brightness) {
+        return Err(format!(
+            "Invalid brightness ({brightness}) in {}: expected 0..={max_brightness}",
+            nodes[0].1.display()
+        ));
+    }
 
     let led_ids: Vec<i64> = nodes.iter().map(|(id, _)| *id).collect();
     let capabilities = json!({
@@ -1221,6 +1235,16 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
 }
 
 fn dir_files_total_size(root: &Path) -> Result<u64, String> {
+    dir_files_total_size_inner(root, 0)
+}
+
+fn dir_files_total_size_inner(root: &Path, depth: usize) -> Result<u64, String> {
+    if depth > MAX_COPY_DIR_DEPTH {
+        return Err(format!(
+            "Refusing to traverse staged directory beyond depth {MAX_COPY_DIR_DEPTH}: {}",
+            root.display()
+        ));
+    }
     let mut total = 0_u64;
     let entries = fs::read_dir(root)
         .map_err(|e| format!("Failed reading staged dir {}: {e}", root.display()))?;
@@ -1231,7 +1255,7 @@ fn dir_files_total_size(root: &Path) -> Result<u64, String> {
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("Failed inspecting staged {}: {e}", path.display()))?;
         if meta.is_dir() {
-            total = total.saturating_add(dir_files_total_size(&path)?);
+            total = total.saturating_add(dir_files_total_size_inner(&path, depth + 1)?);
         } else if meta.is_file() {
             total = total.saturating_add(meta.len());
         }
@@ -1756,6 +1780,19 @@ impl<'a> DeploymentManager<'a> {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             if canonical_root == Path::new("/") {
+                if let Some(parent_dir) = canonical_deployments.parent() {
+                    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments parent directory {}: {e}",
+                            parent_dir.display()
+                        )
+                    })?;
+                    check_trusted_root_dir_meta(
+                        parent_dir,
+                        parent_meta.uid(),
+                        parent_meta.permissions().mode(),
+                    )?;
+                }
                 let deployments_meta =
                     fs::symlink_metadata(&canonical_deployments).map_err(|e| {
                         format!(
@@ -2003,6 +2040,19 @@ impl<'a> DeploymentManager<'a> {
                         deployments_root.display()
                     )
                 })?;
+                if let Some(parent_dir) = canonical_deployments.parent() {
+                    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments parent directory {}: {e}",
+                            parent_dir.display()
+                        )
+                    })?;
+                    check_trusted_root_dir_meta(
+                        parent_dir,
+                        parent_meta.uid(),
+                        parent_meta.permissions().mode(),
+                    )?;
+                }
                 let deployments_meta =
                     fs::symlink_metadata(&canonical_deployments).map_err(|e| {
                         format!(
@@ -2010,15 +2060,11 @@ impl<'a> DeploymentManager<'a> {
                             canonical_deployments.display()
                         )
                     })?;
-                let deployments_mode = deployments_meta.permissions().mode() & 0o777;
-                if deployments_meta.uid() != 0 || (deployments_mode & 0o022) != 0 {
-                    return Err(format!(
-                        "Refusing untrusted deployments directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
-                        canonical_deployments.display(),
-                        deployments_meta.uid(),
-                        deployments_mode
-                    ));
-                }
+                check_trusted_root_dir_meta(
+                    &canonical_deployments,
+                    deployments_meta.uid(),
+                    deployments_meta.permissions().mode(),
+                )?;
             }
         }
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));

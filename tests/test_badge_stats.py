@@ -2069,5 +2069,22 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 badge_stats._load_json_dict(big, "big_meta")
 
 
+
+
+    def test_scan_spdx_coverage_fails_closed_on_eacces(self) -> None:
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "crates" / "ucc-dbus" / "src" / "a.rs"
+            src.parent.mkdir(parents=True)
+            src.write_text("// SPDX-License-Identifier: GPL-3.0-or-later\n", encoding="utf-8")
+            with mock.patch("subprocess.check_output", return_value="crates/ucc-dbus/src/a.rs\0"):
+                with mock.patch("os.open", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+                    with self.assertRaisesRegex(ValueError, "Failed to read tracked file"):
+                        badge_stats.scan_spdx_coverage(root, require_full=True)
+
+
 if __name__ == "__main__":
     unittest.main()

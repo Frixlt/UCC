@@ -2423,3 +2423,106 @@ fn r2_round24_clock_hygiene_handles_clock_now_fn_items_blocks_and_cross_file_con
         "expected CLOCK_HYGIENE violation for cross-file const SYS_CLOCK"
     );
 }
+
+#[test]
+fn r2_round25_clock_hygiene_propagation_false_positive_and_wrappers() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Entrypoint defines pub const SYS_CLOCK and private const PRIV_CLK.
+    write_file(
+        root,
+        "crates/uccd/src/main.rs",
+        "pub const SYS_CLOCK: RealClock = RealClock;\nconst PRIV_CLK: RealClock = RealClock;\n",
+    );
+
+    // Non-entrypoint bypass attempts: cross-file const re-binding, typed param re-binding,
+    // forward const declaration, .clone(), tuple destructuring, trait-object cast, array index, branch.
+    write_file(
+        root,
+        "crates/uccd/src/worker.rs",
+        r#"
+pub fn tick_rebind() {
+    let c = crate::SYS_CLOCK;
+    let _ = c.now();
+}
+pub fn tick_rebind_ref() {
+    let r = &crate::SYS_CLOCK;
+    let _ = Clock::now(r);
+}
+pub fn tick_param_rebind(c: &RealClock) {
+    let d = c;
+    let _ = d.now();
+}
+pub fn tick_forward_const() {
+    let c = LOCAL_CLK;
+    let _ = c.now();
+}
+const LOCAL_CLK: RealClock = RealClock;
+pub fn tick_clone() {
+    let _ = RealClock.clone().now();
+    let c = RealClock.clone();
+    let _ = c.now();
+}
+pub fn tick_tuple() {
+    let (c,) = (RealClock,);
+    let _ = c.now();
+}
+pub fn tick_cast_and_index() {
+    let _ = (&RealClock as &dyn Clock).now();
+    let _ = [RealClock][0].now();
+}
+pub fn tick_branch(flag: bool) {
+    let c = if flag { RealClock } else { RealClock };
+    let _ = c.now();
+}
+"#,
+    );
+
+    // Deterministic-core crate referencing cross-file pub const SYS_CLOCK must be flagged.
+    write_file(
+        root,
+        "crates/ucc-core/src/bad_const.rs",
+        "pub fn bad() { let c = ucc_hardware::SYS_CLOCK; let _ = c.now(); }\n",
+    );
+
+    // Negative control: generic Clock::now function item in a file that mentions RealClock
+    // only in doc comments / #[cfg(test)] (and has substring PRIV_CLK_HZ) must NOT trigger FP.
+    write_file(
+        root,
+        "crates/ucc-core/src/clean_generic.rs",
+        r#"
+/// Callers pass RealClock in production.
+pub const PRIV_CLK_HZ: u64 = 1000;
+pub fn sample<C: Clock>(c: Option<&C>) -> Option<Instant> {
+    c.map(Clock::now)
+}
+#[cfg(test)]
+mod tests {
+    fn helper() { let _ = RealClock; }
+}
+"#,
+    );
+
+    let rep = check_clock_hygiene(root);
+    assert!(!rep.passed);
+    let files: Vec<&str> = rep.violations.iter().map(|v| v.file.as_str()).collect();
+    assert!(
+        files.contains(&"crates/ucc-core/src/bad_const.rs"),
+        "expected deterministic-core cross-file const violation: {rep:?}"
+    );
+    assert!(
+        !files.contains(&"crates/ucc-core/src/clean_generic.rs"),
+        "unexpected false positive on clean generic Clock::now: {rep:?}"
+    );
+    let worker_lines: Vec<usize> = rep
+        .violations
+        .iter()
+        .filter(|v| v.file == "crates/uccd/src/worker.rs")
+        .map(|v| v.line)
+        .collect();
+    assert!(
+        worker_lines.len() >= 10,
+        "expected all worker.rs bypasses flagged, got lines {worker_lines:?}: {rep:?}"
+    );
+}

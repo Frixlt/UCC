@@ -45,25 +45,25 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Workspace Inventory (12 Crates, 134 Integration Targets)
+### Rust Workspace Inventory (12 Crates, 204 Integration Targets)
 
 All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
 | Crate | Integration Targets | Integration Suites (`crates/<crate>/tests/`) |
 | --- | ---: | --- |
-| `ucc-core` | 12 | `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
-| `ucc-contracts` | 0 | Unit tests only (canonical DTO & command wire contracts) |
-| `ucc-daemon-core` | 6 | `executor_eventbus_and_controllers`, `hardware_port_dispatch`, `p0_barrier_and_lifecycle`, `tx_fault_matrix_and_journal`, `wave_c_round1_regressions`, `wave_d_issues` |
-| `ucc-config` | 18 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_migration_v1_2`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
-| `ucc-hardware` | 37 | `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `deadman_and_cloexec`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
-| `ucc-dbus` | 11 | `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing`, `m16_superset_contract`, `named_pipe_ipc`, `v1_security_regressions` |
-| `uccd` | 14 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `m15_9_event_driven_workers`, `m16_facade_and_leases`, `uwcc_backend_integration`, `v1_1_contracts`, `windows_service_lifecycle` |
-| `ucc-cli` | 11 | `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_2_commands`, `cli_v1_regressions` |
-| `ucc-desktop` | 8 | `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
-| `ucc-session-agent` | 4 | `session_agent_integration`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
-| `ucc-lighting` | 9 | `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `phase1_lighting_fixes`, `windows_hid_transport` |
-| `xtask` | 4 | `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
-| **Total** | **134** | **12 workspace crates (unit + integration suites)** |
+| `ucc-core` | 14 | `a1_rc007_core_regressions`, `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_remaining_coverage`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
+| `ucc-contracts` | 2 | `a1_rc007_action_regressions`, `contracts_action_coverage` |
+| `ucc-daemon-core` | 26 | `a1_rc001_arbiter_regressions`, `a1_rc002_tx_journal_regressions`, `a1_rc006_lifecycle_regressions`, `agent1_audit_regressions`, `daemon_core_dispatch_controllers_coverage`, `daemon_core_full_coverage`, `daemon_core_wave3_coverage`, `daemon_core_wave4_coverage`, `executor_eventbus_and_controllers`, `ha_formal_model_check`, `ha_mcdc_and_faults`, `ha_perf_bench`, `ha_plus_crash_and_soak`, `ha_plus_model_checker`, `hardware_port_dispatch`, `loom_arbiter_fencing`, `p0_barrier_and_lifecycle`, `rca_systemic_gates`, `tx_fault_matrix_and_journal`, `w3_f1_regressions`, `w4_f1_regressions`, `w5_f2_regressions`, `w6_f2_regressions`, `wave2_telemetry_regressions`, `wave_c_round1_regressions`, `wave_d_issues` |
+| `ucc-config` | 22 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_coverage`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_migration_v1_2`, `config_persistence`, `config_policy_parsing`, `config_remaining_coverage`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `config_wave3_coverage`, `config_wave4_coverage`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
+| `ucc-hardware` | 43 | `a1_rc008_hardware_regressions`, `agent1_hardware_regressions`, `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `deadman_and_cloexec`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_full_coverage`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `hardware_wave3_coverage`, `hardware_wave4_coverage`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `rca_thermal_and_eintr_gates`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
+| `ucc-dbus` | 15 | `a2_rc_004_regressions`, `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_ipc_pipe_auth_coverage`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `dbus_wave3_coverage`, `dbus_wave4_coverage`, `ipc_framing`, `m16_superset_contract`, `named_pipe_ipc`, `v1_security_regressions` |
+| `uccd` | 25 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `backend_subsystems_wave3_coverage`, `backend_subsystems_wave4_coverage`, `daemon_concurrency_and_faults`, `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `dbus_charging_backend_wave3_coverage`, `dbus_charging_wave4_coverage`, `dbus_impl_and_charging_coverage`, `fault_matrix`, `import_check_corpus`, `m15_9_event_driven_workers`, `m16_facade_and_leases`, `orch_sleep_wave4_coverage`, `orchestrator_facade_and_sleep_coverage`, `profile_tx_and_rollback_coverage`, `profile_tx_rollback_wave3_coverage`, `profile_tx_wave4_coverage`, `sleep_orch_main_wave3_coverage`, `uwcc_backend_integration`, `v1_1_contracts`, `windows_service_lifecycle` |
+| `ucc-cli` | 15 | `cli_coverage`, `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_full_coverage`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_2_commands`, `cli_v1_regressions`, `cli_wave3_coverage`, `cli_wave4_coverage` |
+| `ucc-desktop` | 11 | `desktop_full_coverage`, `desktop_wave3_coverage`, `desktop_wave4_coverage`, `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
+| `ucc-session-agent` | 7 | `session_agent_full_coverage`, `session_agent_integration`, `session_agent_wave3_coverage`, `session_agent_wave4_coverage`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
+| `ucc-lighting` | 13 | `a1_rc008_lighting_regressions`, `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_full_coverage`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `lighting_wave3_coverage`, `lighting_wave4_coverage`, `phase1_lighting_fixes`, `windows_hid_transport` |
+| `xtask` | 11 | `arch_check_coverage`, `arch_check_wave3_coverage`, `arch_check_wave4_coverage`, `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts`, `phase3_and_maintenance_coverage`, `phase3_maint_main_wave3_coverage`, `phase3_maint_wave4_coverage`, `semantic_validator_fixtures` |
+| **Total** | **204** | **12 workspace crates (unit + integration suites)** |
 
 ---
 
@@ -71,9 +71,9 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 
 The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Host `no_std` Unit Tests (21 Tests)
+### Host `no_std` Unit Tests (22 Tests)
 
-Compile and run the `ring_buffer` (6 tests) and `validation` (15 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
+Compile and run the `ring_buffer` (7 tests) and `validation` (15 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -85,10 +85,10 @@ rustfmt --edition 2021 --check \
   kernel/uwcc-rs/src/validation.rs
 
 # Run no_std unit tests
-rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o "$OUT_DIR/uwcc_ring_buffer_test"
+rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/ring_buffer.rs -o "$OUT_DIR/uwcc_ring_buffer_test"
 "$OUT_DIR/uwcc_ring_buffer_test"
 
-rustc --edition 2021 --test -o "$OUT_DIR/uwcc_validation_test" - << 'EOF'
+rustc --edition 2021 -D warnings --test -o "$OUT_DIR/uwcc_validation_test" - << 'EOF'
 #[path = "kernel/uwcc-rs/src/validation_gen.rs"]
 mod validation_gen;
 #[path = "kernel/uwcc-rs/src/validation.rs"]
@@ -207,7 +207,7 @@ UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
 - **11 Qt6 GUI tests** (when `BUILD_GUI=ON` and `dbus-run-session` is installed):
   - `test_fan_curve_editor` (`QT_QPA_PLATFORM=offscreen`);
   - 5 shards of `test_gui_audit` (53 slots total: `test_gui_audit_profiles_cpu` [17], `test_gui_audit_dashboard_cooling` [7], `test_gui_audit_lighting_devices` [8], `test_gui_audit_monitor_theme` [12], `test_gui_audit_preview_gallery` [9]);
-  - `test_gui_regressions` (20 regression slots in normal builds; compiled with `-DUCC_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"` so `n26_preview_mode_allows_readonly_webcam_sw_available` can reliably locate `libucc-dbus/PreviewMode.hpp` even in out-of-tree or `ccache` builds where `__FILE__` may be rewritten);
+  - `test_gui_regressions` (29 regression slots in normal builds; compiled with `-DUCC_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"` so `n26_preview_mode_allows_readonly_webcam_sw_available` can reliably locate `libucc-dbus/PreviewMode.hpp` even in out-of-tree or `ccache` builds where `__FILE__` may be rewritten);
   - `test_gui_instance` (`QT_QPA_PLATFORM=offscreen`);
   - `test_gui_rust_e2e` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);
   - `test_system_monitor` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);
@@ -305,7 +305,7 @@ Run standalone with `unittest` (or via CTest target `test_contrib_packaging`):
 python3 -m unittest tests/test_contrib_packaging.py
 ```
 
-This 11-test suite verifies:
+This 17-test suite verifies:
 - `R18` / `R19`: `sysfs_path_containment.rs` never silently skips when the `LD_PRELOAD` shim is inactive, and `tests/run_rust_interop_test.sh` preserves original `HOME/.cargo/bin` and `rust-toolchain.toml` selection;
 - `N22` / `M-EXT-10`: legacy `ucc-tray/` remains removed and `BUILD_TRAY` defaults to `OFF` per `ADR-03`;
 - `N32`: write-expecting CTest targets (`test_gui_rust_e2e`, `test_system_monitor`, `test_rust_uccd_interop`) are gated under `if(NOT UCC_READ_ONLY_PREVIEW)`;
@@ -341,7 +341,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `s
 
 ## 5. CI Workflow Structure
 
-The repository ships **7** GitHub Actions workflows (pinning all **17** unique actions across **71** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, and `phase3/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **104** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, and `phase3/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 
@@ -351,7 +351,7 @@ The repository ships **7** GitHub Actions workflows (pinning all **17** unique a
 | `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `specs/**/*.json`, `evidence/**/*.json`, `ucc-gnome/metadata.json`, `ucc-gui/resources/keyboard-layout.json`), `scripts/check_arch_docs.py`, `scripts/badge_stats.py`, `tests/test_pkgbuild_sha_only.py`, `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
 | `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` and `cargo deny --locked check`. |
 | `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/*.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs`, and Arch `PKGBUILD`/DKMS/udev/modprobe/`modules-load` checks. |
-| `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `cargo run -p xtask --locked -- check-versions` / `arch-check` / `baseline-check` / `phase2-check` / `phase3-check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`, and `tools/Cargo.toml` `sim-mode-a` clippy/test/`ucc-e6-verify` checks. |
+| `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `cargo run -p xtask --locked -- check-versions` / `arch-check` / `baseline-check` / `phase2-check` / `phase3-check` / `semantic-check --inventory-only` / `parser-check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`, and `tools/Cargo.toml` `sim-mode-a` clippy/test/`ucc-e6-verify` checks. |
 | `rust-interop-fixtures` | `ubuntu-24.04`, Rust `1.99.1` | Builds `interop_daemon` and `ucc-import-check` (`--locked`) and uploads them as the `interop-daemon` artifact for the CMake job. |
 | `rust-msrv` | `ubuntu-24.04`, Rust `1.89.0` (`RUSTUP_TOOLCHAIN=1.89.0`) | Verifies `rustc 1.89.0` is active and runs `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`. |
 | `build` | `ubuntu-24.04` (`needs: [rust-interop-fixtures]`), matrix `Debug` & `RelWithDebInfo` | Builds and tests natively on `ubuntu-24.04` as unprivileged `runner` with `-DUCC_WERROR=ON -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" -DBUILD_GUI=ON -DBUILD_GNOME=ON -DBUILD_TESTS=ON`, runs `scripts/check_gui_ldd.sh` and full CTest (with `UCC_INTEROP_DAEMON_BIN` & `UCC_IMPORT_CHECK_BIN`). On `RelWithDebInfo`, additionally verifies standalone `-DUCC_PACKAGE_RUST_RUNTIME=ON` and `-DUCC_READ_ONLY_PREVIEW=ON` builds and uploads `compile_commands.json`. |
@@ -363,8 +363,8 @@ The repository ships **7** GitHub Actions workflows (pinning all **17** unique a
 | --- | --- | --- |
 | `changes` | `ubuntu-24.04`, `pull_request` only | Runs `scripts/check_pkgbuild_sha_only.py` (`pkgbuild_sha_only`) to skip Windows jobs on `PKGBUILD` `_release_sha256`-only PRs. |
 | `linux-contract-tests` | `ubuntu-24.04`, `workflow_dispatch` only, Rust `1.99.1` | Runs Windows-seam contract tests on Linux: `ucc-dbus` (`named_pipe_ipc`, `ipc_framing`), `ucc-hardware` (`windows_wmi_backend`, `windows_power_display_lid`, `winrt_ble_cooler`), `ucc-lighting` (`windows_hid_transport`, `hid_transport`), `ucc-config` (`windows_platform_paths`), and `uccd` (`windows_service_lifecycle`). |
-| `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui`) for `x86_64-pc-windows-gnu` with `--locked`. |
-| `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings`, `cargo test ... --no-fail-fast`, and CLI/tools builds for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` on `x86_64-pc-windows-msvc`. |
+| `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui`) for `x86_64-pc-windows-gnu` with `--locked`. |
+| `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings`, `cargo test ... --no-fail-fast`, and CLI/tools builds for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` on `x86_64-pc-windows-msvc`. |
 
 ---
 
