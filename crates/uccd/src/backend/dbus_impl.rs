@@ -1892,7 +1892,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let mut updated_active_after_delete: Option<UccProfile> = None;
+        let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
         let deleted = self
             .update_settings_with_commit(
                 |s| {
@@ -1930,13 +1930,16 @@ impl UccdBackend for LiveUccdBackend {
                     if let Some(ref prof) = updated {
                         self.sync_latest_committed_profile(prof);
                     }
-                    updated_active_after_delete = updated;
+                    updated_active_after_delete = updated
+                        .map(|prof| (prof, self.profile_commit_epoch.load(Ordering::SeqCst)));
                 },
             )
             .is_some();
         if deleted && !self.facade.is_profile_journal_blocked() {
-            if let Some(ref prof) = updated_active_after_delete {
-                self.emit_profile_changed(prof);
+            if let Some((ref prof, commit_epoch)) = updated_active_after_delete {
+                if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch {
+                    self.emit_profile_changed(prof);
+                }
             }
             true
         } else {
@@ -3595,6 +3598,9 @@ impl LiveUccdBackend {
                     }
                     let phys_src = self.detect_physical_power_source();
                     if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                        if !from_lease {
+                            return false;
+                        }
                         let dec = self.current_decision_state_for(phys_src);
                         let base_id = self.base_profile_id_for_decision(&dec);
                         return self.apply_reconciled_lease_profile(

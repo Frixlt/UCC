@@ -640,6 +640,7 @@ pub struct LiveUccdBackend {
     pub(super) water_cooler_user_disabled: AtomicBool,
     pub(super) water_cooler_available: AtomicBool,
     pub(super) water_cooler_connected: AtomicBool,
+    pub(super) pwup_disable_pending: AtomicBool,
     pub(super) cooler_suspending: AtomicBool,
     pub(super) thermal_watchdog_fenced: AtomicBool,
     pub(super) suspend_fans_auto_verified: AtomicBool,
@@ -1039,6 +1040,7 @@ impl LiveUccdBackend {
             water_cooler_user_disabled: AtomicBool::new(initial_wc_user_disabled),
             water_cooler_available: AtomicBool::new(wc_supported),
             water_cooler_connected: AtomicBool::new(false),
+            pwup_disable_pending: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
             thermal_watchdog_fenced: AtomicBool::new(false),
             suspend_fans_auto_verified: AtomicBool::new(true),
@@ -2224,6 +2226,7 @@ impl LiveUccdBackend {
         {
             let (lock, cvar) = &*self.activation_wait;
             let _guard = self.lock_mutex(lock);
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             self.shutting_down.store(true, Ordering::SeqCst);
             cvar.notify_all();
         }
@@ -2384,16 +2387,17 @@ impl LiveUccdBackend {
                 };
                 if !marked
                     && !self.is_ec_poisoned()
-                    && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.facade.state_store().load().observed.lifecycle
                         == ucc_contracts::LifecycleState::Starting
                 {
-                    let _ = self
-                        .facade
-                        .arbiter()
-                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                    if !self.is_vendor_unsupported() {
+                        let _ = self
+                            .facade
+                            .arbiter()
+                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                    }
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
@@ -2428,24 +2432,27 @@ impl LiveUccdBackend {
                 };
                 if !marked
                     && !self.is_ec_poisoned()
-                    && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.facade.state_store().load().observed.lifecycle
                         == ucc_contracts::LifecycleState::Starting
                 {
-                    let _ = self
-                        .facade
-                        .arbiter()
-                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                    if !self.is_vendor_unsupported() {
+                        let _ = self
+                            .facade
+                            .arbiter()
+                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                    }
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
             }
         }
-        if !self.shutting_down.load(Ordering::SeqCst) {
+        if !self.write_aborted_by_shutdown() && !self.cooler_suspending.load(Ordering::SeqCst) {
             self.hardware_activation_pending
                 .store(false, Ordering::SeqCst);
             *pending = false;
+            cvar.notify_all();
+        } else if self.write_aborted_by_shutdown() {
             cvar.notify_all();
         }
         true
@@ -2796,6 +2803,10 @@ impl LiveUccdBackend {
                 self.prime_read_only();
             }
             if !should_abort() {
+                let _ = self
+                    .facade
+                    .arbiter()
+                    .wait_quiescent_until(std::time::Duration::from_millis(250), should_abort);
                 let (lock, cvar) = &*self.activation_wait;
                 let mut pending = self.lock_mutex(lock);
                 {
@@ -2812,24 +2823,31 @@ impl LiveUccdBackend {
                         );
                         if !marked
                             && !self.is_ec_poisoned()
-                            && !self.is_vendor_unsupported()
                             && !self.write_aborted_by_shutdown()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                             && self.facade.state_store().load().observed.lifecycle
                                 == ucc_contracts::LifecycleState::Starting
                         {
-                            let _ = self
-                                .facade
-                                .arbiter()
-                                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                            if !self.is_vendor_unsupported() {
+                                let _ = self
+                                    .facade
+                                    .arbiter()
+                                    .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                            }
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }
                     }
                 }
-                self.hardware_activation_pending
-                    .store(false, Ordering::SeqCst);
-                *pending = false;
-                cvar.notify_all();
+                if !self.write_aborted_by_shutdown()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    self.hardware_activation_pending
+                        .store(false, Ordering::SeqCst);
+                    *pending = false;
+                    cvar.notify_all();
+                } else if self.write_aborted_by_shutdown() {
+                    cvar.notify_all();
+                }
             }
             return;
         }
@@ -3014,10 +3032,14 @@ impl LiveUccdBackend {
             {
                 self.mark_startup_degraded(false);
             }
-            self.hardware_activation_pending
-                .store(false, Ordering::SeqCst);
-            *pending = false;
-            cvar.notify_all();
+            if !self.write_aborted_by_shutdown() && !self.cooler_suspending.load(Ordering::SeqCst) {
+                self.hardware_activation_pending
+                    .store(false, Ordering::SeqCst);
+                *pending = false;
+                cvar.notify_all();
+            } else if self.write_aborted_by_shutdown() {
+                cvar.notify_all();
+            }
         }
         tracing::info!(
             prime_ms,
@@ -3170,22 +3192,28 @@ impl LiveUccdBackend {
         let Some(parent) = self.tx_journal.path().parent() else {
             return Ok(());
         };
-        #[cfg(windows)]
-        crate::sleep_state::verify_windows_ancestors_no_reparse(parent)?;
-        if parent.exists() {
+        if parent.as_os_str().is_empty() {
             return Ok(());
         }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
         #[cfg(windows)]
-        crate::sleep_state::verify_windows_ancestors_no_reparse(parent)?;
-        Ok(())
+        {
+            crate::sleep_state::create_windows_dir_all_no_reparse(parent)
+        }
+        #[cfg(not(windows))]
+        {
+            if parent.exists() {
+                return Ok(());
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+            Ok(())
+        }
     }
 
     /// Reconciles `TempFanCurves` leases (applying the next winning lease or reverting hardware
@@ -3462,6 +3490,9 @@ impl LiveUccdBackend {
     /// or reject immediately and P0 fencing is active before releasing `sleep_inhibitor_fd`.
     pub fn mark_suspending_immediate(&self) {
         let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         let _ = self
@@ -3531,9 +3562,6 @@ impl LiveUccdBackend {
         // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
         self.clear_lightbar_recovery();
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
-        if !skip_hw {
-            self.p0_suspend_handed_off.store(true, Ordering::SeqCst);
-        }
         let (suspend_res, ran_p0_triad) = self
             .facade
             .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
@@ -3549,6 +3577,13 @@ impl LiveUccdBackend {
                 .store(true, Ordering::SeqCst);
             self.watchdog_auto_verified.store(true, Ordering::SeqCst);
         } else if let Ok(ref report) = suspend_res {
+            if ran_p0_triad
+                && report.pwup_ok
+                && report.mode_enable_ok
+                && (report.fans_auto_ok || !self.capabilities.device.fan_control)
+            {
+                self.p0_suspend_handed_off.store(true, Ordering::SeqCst);
+            }
             self.suspend_fans_auto_verified
                 .store(report.fans_auto_ok, Ordering::SeqCst);
             if report.fans_auto_ok {
@@ -3567,6 +3602,9 @@ impl LiveUccdBackend {
             && !self.is_ec_poisoned()
         {
             let (degraded, panicked, fans_auto_ok) = self.run_direct_p0_triad_guarded(false);
+            if !degraded && !panicked && (fans_auto_ok || !self.capabilities.device.fan_control) {
+                self.p0_suspend_handed_off.store(true, Ordering::SeqCst);
+            }
             self.suspend_fans_auto_verified
                 .store(fans_auto_ok, Ordering::SeqCst);
             if fans_auto_ok {
@@ -4168,7 +4206,10 @@ impl LiveUccdBackend {
     /// Minimal non-blocking EC handoff fallback returning `Err` if the P0 hardware
     /// handoff callback panicked.
     pub fn emergency_ec_handoff_checked(&self) -> Result<(), String> {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        {
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            self.shutting_down.store(true, Ordering::SeqCst);
+        }
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         if skip_hw {
@@ -4226,7 +4267,8 @@ impl LiveUccdBackend {
                 && report.mode_enable_ok);
         if p0_triad_completed || p0_panicked {
             self.p0_shutdown_done.store(true, Ordering::SeqCst);
-        } else if !report.ec_poisoned
+        } else if _p0_in_progress.active
+            && !report.ec_poisoned
             && !self.is_ec_poisoned()
             && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
         {
@@ -4250,7 +4292,10 @@ impl LiveUccdBackend {
     /// Bounded hardware cleanup on shutdown returning `Err` if the P0 hardware
     /// handoff callback panicked instead of panicking directly (`R3-1`).
     pub fn shutdown_checked(&self) -> Result<(), String> {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        {
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            self.shutting_down.store(true, Ordering::SeqCst);
+        }
         self.platform.reset_deadman_lease();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
@@ -4295,7 +4340,8 @@ impl LiveUccdBackend {
                     && report.mode_enable_ok);
             if p0_triad_completed || p0_panicked {
                 self.p0_shutdown_done.store(true, Ordering::SeqCst);
-            } else if !report.ec_poisoned
+            } else if _p0_in_progress.active
+                && !report.ec_poisoned
                 && !self.is_ec_poisoned()
                 && !self.p0_shutdown_done.swap(true, Ordering::SeqCst)
             {

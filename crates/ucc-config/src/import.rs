@@ -2572,6 +2572,7 @@ pub fn write_offline_import_bundle(
     #[cfg(windows)]
     {
         crate::persistence::windows_io::sync_parent_dir(parent)?;
+        crate::persistence::windows_io::sync_parent_dir(output_dir)?;
     }
     #[cfg(all(not(unix), not(windows)))]
     {

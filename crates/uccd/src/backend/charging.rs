@@ -2449,6 +2449,7 @@ impl LiveUccdBackend {
                                     prev_start,
                                     prev_end,
                                     !raise_end_first,
+                                    true,
                                 );
                             if restored {
                                 clean_rollback = Some("first charge threshold write failed");
@@ -2472,6 +2473,7 @@ impl LiveUccdBackend {
                                     prev_start,
                                     prev_end,
                                     !raise_end_first,
+                                    true,
                                 );
                                 if restored {
                                     clean_rollback = Some("second charge threshold write failed");
@@ -2490,12 +2492,31 @@ impl LiveUccdBackend {
                                     start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
                                 let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
                                 if start_sup != end_sup {
-                                    let (rb_path, rb_val) = if !start_sup {
-                                        (&start_path, prev_start)
+                                    let (rb_path, rb_val, peer_ok) = if !start_sup {
+                                        let cur_end = self
+                                            .sysfs
+                                            .read(&end_path)
+                                            .ok()
+                                            .and_then(|v| v.trim().parse::<u8>().ok());
+                                        (
+                                            &start_path,
+                                            prev_start,
+                                            cur_end.is_some_and(|ce| prev_start < ce),
+                                        )
                                     } else {
-                                        (&end_path, prev_end)
+                                        let cur_start = self
+                                            .sysfs
+                                            .read(&start_path)
+                                            .ok()
+                                            .and_then(|v| v.trim().parse::<u8>().ok());
+                                        (
+                                            &end_path,
+                                            prev_end,
+                                            cur_start.is_some_and(|cs| cs < prev_end),
+                                        )
                                     };
-                                    let restored = !self.cooler_suspending.load(Ordering::SeqCst)
+                                    let restored = peer_ok
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
                                         && !self.rollback_aborted()
                                         && self.write_charging_u8_checked(rb_path, rb_val, true)
                                         && self
@@ -2548,14 +2569,31 @@ impl LiveUccdBackend {
                                     let end_sup =
                                         end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
                                     if start_sup != end_sup {
-                                        let (rb_path, rb_val) = if !start_sup {
-                                            (&start_path, prev_start)
+                                        let (rb_path, rb_val, peer_ok) = if !start_sup {
+                                            let cur_end = self
+                                                .sysfs
+                                                .read(&end_path)
+                                                .ok()
+                                                .and_then(|v| v.trim().parse::<u8>().ok());
+                                            (
+                                                &start_path,
+                                                prev_start,
+                                                cur_end.is_some_and(|ce| prev_start < ce),
+                                            )
                                         } else {
-                                            (&end_path, prev_end)
+                                            let cur_start = self
+                                                .sysfs
+                                                .read(&start_path)
+                                                .ok()
+                                                .and_then(|v| v.trim().parse::<u8>().ok());
+                                            (
+                                                &end_path,
+                                                prev_end,
+                                                cur_start.is_some_and(|cs| cs < prev_end),
+                                            )
                                         };
-                                        let restored = !self
-                                            .cooler_suspending
-                                            .load(Ordering::SeqCst)
+                                        let restored = peer_ok
+                                            && !self.cooler_suspending.load(Ordering::SeqCst)
                                             && !self.rollback_aborted()
                                             && self
                                                 .write_charging_u8_checked(rb_path, rb_val, true)
@@ -2582,6 +2620,7 @@ impl LiveUccdBackend {
                                         prev_start,
                                         prev_end,
                                         !raise_end_first,
+                                        true,
                                     );
                                     if restored {
                                         clean_rollback =
@@ -2638,12 +2677,13 @@ impl LiveUccdBackend {
                                                         start,
                                                         end,
                                                         !raise_end_first,
+                                                        false,
                                                     )
                                                 } else if !start_sup {
                                                     self.write_charging_u8_checked(
                                                         &start_path,
                                                         start,
-                                                        true,
+                                                        false,
                                                     ) && self
                                                         .sysfs
                                                         .read(&start_path)
@@ -2652,7 +2692,7 @@ impl LiveUccdBackend {
                                                         == Some(start)
                                                 } else {
                                                     self.write_charging_u8_checked(
-                                                        &end_path, end, true,
+                                                        &end_path, end, false,
                                                     ) && self
                                                         .sysfs
                                                         .read(&end_path)
@@ -2946,6 +2986,7 @@ impl LiveUccdBackend {
         prev_start: u8,
         prev_end: u8,
         restore_end_first: bool,
+        allow_during_shutdown_rollback: bool,
     ) -> bool {
         if self.cooler_suspending.load(Ordering::SeqCst) {
             return false;
@@ -2958,13 +2999,21 @@ impl LiveUccdBackend {
         let effective_end_first = cur_end.map_or(restore_end_first, |ce| prev_start >= ce);
         let (a_ok, b_ok) = if effective_end_first {
             (
-                self.write_charging_u8_checked(end_path, prev_end, true),
-                self.write_charging_u8_checked(start_path, prev_start, true),
+                self.write_charging_u8_checked(end_path, prev_end, allow_during_shutdown_rollback),
+                self.write_charging_u8_checked(
+                    start_path,
+                    prev_start,
+                    allow_during_shutdown_rollback,
+                ),
             )
         } else {
             (
-                self.write_charging_u8_checked(start_path, prev_start, true),
-                self.write_charging_u8_checked(end_path, prev_end, true),
+                self.write_charging_u8_checked(
+                    start_path,
+                    prev_start,
+                    allow_during_shutdown_rollback,
+                ),
+                self.write_charging_u8_checked(end_path, prev_end, allow_during_shutdown_rollback),
             )
         };
         if !a_ok || !b_ok {

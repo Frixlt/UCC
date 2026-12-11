@@ -1145,11 +1145,29 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
     ) -> bool {
-        self.commit_reconciled_temp_profile_with_pending_at_epoch(
+        self.commit_reconciled_temp_profile_inner(
             target_id,
             base_profile_id,
             mode_reapply_pending,
             None,
+            false,
+        )
+    }
+
+    /// Commits a reconciled legacy (non-lease) temporary profile retry when no `TempProfile`
+    /// lease is currently active (`R21-R3-02`).
+    pub fn commit_reconciled_legacy_temp_profile_with_pending(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            None,
+            true,
         )
     }
 
@@ -1161,6 +1179,23 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            commit_epoch_guard,
+            false,
+        )
+    }
+
+    fn commit_reconciled_temp_profile_inner(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        allow_legacy_temp: bool,
     ) -> bool {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
@@ -1241,9 +1276,15 @@ impl UccdFacade {
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned)
                 });
-            let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
-            if expected != target_id {
-                return Err(());
+            if allow_legacy_temp {
+                if active_lease_target.is_some() {
+                    return Err(());
+                }
+            } else {
+                let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
+                if expected != target_id {
+                    return Err(());
+                }
             }
             if base_changed {
                 st.desired.base_profile_id = base_profile_id.to_string();

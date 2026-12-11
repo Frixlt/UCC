@@ -16,7 +16,8 @@ pub(super) type KeyboardRollbackSnapshot = (
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyboardRollbackOutcome {
     Restored,
-    SupersededOrAborted,
+    Superseded,
+    Aborted,
     HardwareFailed,
 }
 use std::path::Path;
@@ -537,8 +538,11 @@ impl LiveUccdBackend {
         if self.is_ec_poisoned() {
             return KeyboardRollbackOutcome::HardwareFailed;
         }
-        if self.rollback_aborted() || superseded {
-            return KeyboardRollbackOutcome::SupersededOrAborted;
+        if superseded {
+            return KeyboardRollbackOutcome::Superseded;
+        }
+        if self.rollback_aborted() {
+            return KeyboardRollbackOutcome::Aborted;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
@@ -546,11 +550,11 @@ impl LiveUccdBackend {
             if self.is_ec_poisoned() {
                 return KeyboardRollbackOutcome::HardwareFailed;
             }
-            if self.rollback_aborted()
-                || expected_seq
-                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
-            {
-                return KeyboardRollbackOutcome::SupersededOrAborted;
+            if expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq) {
+                return KeyboardRollbackOutcome::Superseded;
+            }
+            if self.rollback_aborted() {
+                return KeyboardRollbackOutcome::Aborted;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
@@ -831,11 +835,14 @@ impl LiveUccdBackend {
     }
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
-        self.lid_closed.store(closed, Ordering::SeqCst);
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(self.is_lid_closed());
+        {
+            let _lid_pub_guard = self.lock_mutex(&self.lid_publish_lock);
+            self.lid_closed.store(closed, Ordering::SeqCst);
+            let _ = self
+                .facade
+                .display_controller()
+                .set_lid_closed(self.is_lid_closed());
+        }
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
@@ -858,11 +865,7 @@ impl LiveUccdBackend {
             self.set_lightbar_animating(false);
             return;
         }
-        let effective_closed = self.is_lid_closed();
-        let _ = self
-            .facade
-            .display_controller()
-            .set_lid_closed(effective_closed);
+        let effective_closed = self.publish_current_lid_state_to_display();
         if let Err(err) = lb.set_lid_closed(effective_closed) {
             tracing::warn!(
                 "Failed to sync initial lid state ({effective_closed}) to lightbar: {err}"
@@ -1587,11 +1590,14 @@ impl LiveUccdBackend {
                             *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
                             self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                         }
-                        KeyboardRollbackOutcome::HardwareFailed => {
+                        KeyboardRollbackOutcome::HardwareFailed
+                        | KeyboardRollbackOutcome::Aborted => {
                             rollback_hw_failed = true;
                         }
-                        KeyboardRollbackOutcome::SupersededOrAborted => {}
+                        KeyboardRollbackOutcome::Superseded => {}
                     }
+                } else if !passive_mode && !ucc_config::is_read_only_preview() {
+                    rollback_hw_failed = true;
                 }
                 drop(_reconcile_guard);
                 if rollback_hw_failed
@@ -1848,7 +1854,10 @@ impl LiveUccdBackend {
                 Some(())
             }
         }) else {
-            if rollback_failed {
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.set_mode_reapply_pending(true);
                 self.facade.state_store().commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;

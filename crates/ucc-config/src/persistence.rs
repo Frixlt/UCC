@@ -784,8 +784,8 @@ mod unix_io {
         Ok(TempFileGuard::new(dir_fd, dst_name))
     }
 
-    /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
-    /// and disarms the cleanup guard on success.
+    /// Updates permissions on a guarded temporary regular file inside `dir_fd`
+    /// and syncs its metadata to disk.
     pub(crate) fn chmod_temp_in_dir(
         dir_fd: BorrowedFd<'_>,
         temp_name: &OsStr,
@@ -795,7 +795,11 @@ mod unix_io {
         let fd = openat(
             dir_fd,
             temp_name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY,
             Mode::empty(),
         )
         .map_err(|err| {
@@ -807,6 +811,21 @@ mod unix_io {
                 ),
             )
         })?;
+        let st = nix::sys::stat::fstat(&fd).map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "inspecting temporary file before mode update in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        if !is_regular_mode(st.st_mode) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to update permissions on non-regular temporary file in {}",
+                context_dir.display()
+            )));
+        }
         fchmod(
             &fd,
             Mode::from_bits_truncate(mode as nix::sys::stat::mode_t),
@@ -838,6 +857,8 @@ mod unix_io {
         Ok(())
     }
 
+    /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
+    /// and disarms the cleanup guard on success.
     pub(crate) fn rename_temp_in_dir(
         dir_fd: BorrowedFd<'_>,
         guard: &mut TempFileGuard<'_>,
@@ -1436,6 +1457,8 @@ fn write_atomic_with_gate_inner(
         if !commit_gate() {
             return Ok(false);
         }
+
+        check_parent_and_target(parent, target_path)?;
 
         let rotate_backup = |src_content: &[u8], dest_path: &Path| -> Result<(), std::io::Error> {
             let bak_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));

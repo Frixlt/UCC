@@ -157,6 +157,16 @@ impl LiveUccdBackend {
         brightness: i32,
         allow_during_shutdown_rollback: bool,
     ) -> bool {
+        self.set_display_brightness_internal_counted(brightness, allow_during_shutdown_rollback)
+            .0
+    }
+
+    pub(super) fn set_display_brightness_internal_counted(
+        &self,
+        brightness: i32,
+        allow_during_shutdown_rollback: bool,
+    ) -> (bool, u64) {
+        let mut own_writes = 0u64;
         let aborted = || {
             let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -166,15 +176,15 @@ impl LiveUccdBackend {
             shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if !(0..=100).contains(&brightness) || aborted() {
-            return false;
+            return (false, own_writes);
         }
         let Some((dev, max_val)) = self.discover_backlight_device() else {
-            return false;
+            return (false, own_writes);
         };
         let brightness_path = dev.join("brightness");
         let prev_raw = self.sysfs.read(&brightness_path).ok();
         if aborted() {
-            return false;
+            return (false, own_writes);
         }
         let raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
             .round()
@@ -189,17 +199,19 @@ impl LiveUccdBackend {
             match self.sysfs.read(&actual_path) {
                 Ok(s) => {
                     if s.trim().parse::<i32>().ok() == Some(raw) {
-                        return true;
+                        return (true, own_writes);
                     }
                 }
-                Err(_) => return true,
+                Err(_) => return (true, own_writes),
             }
         }
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        own_writes = own_writes.wrapping_add(1);
         let write_ok = self.sysfs.write(&brightness_path, &raw.to_string()).is_ok();
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        own_writes = own_writes.wrapping_add(1);
         if !write_ok {
-            return false;
+            return (false, own_writes);
         }
         let raw_to_percent = |v: i32| -> i32 {
             let adjusted = v.clamp(0, max_val);
@@ -236,7 +248,7 @@ impl LiveUccdBackend {
                 break;
             }
             if actual >= 0 && (actual - brightness).abs() <= tol {
-                return true;
+                return (true, own_writes);
             }
             let now = self.clock.now();
             if now >= deadline {
@@ -252,11 +264,13 @@ impl LiveUccdBackend {
         {
             if let Some(prev) = prev_raw {
                 self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+                own_writes = own_writes.wrapping_add(1);
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
                 self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+                own_writes = own_writes.wrapping_add(1);
             }
         }
-        false
+        (false, own_writes)
     }
 
     fn parse_drm_mode_line(line: &str) -> Option<(i32, i32, Option<i32>)> {
@@ -269,8 +283,9 @@ impl LiveUccdBackend {
                 .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
                 .parse::<f64>()
                 .ok()
+                .filter(|v| v.is_finite())
                 .map(|v| v.round() as i32)
-                .filter(|&v| v > 0);
+                .filter(|&v| (20..=1000).contains(&v));
             (left, hz_num)
         } else {
             (trimmed, None)
@@ -912,6 +927,10 @@ impl LiveUccdBackend {
         let writable = !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.is_ec_poisoned()
+            && !self.write_aborted_by_shutdown()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked()
+            && self.allows_runtime_mutation()
             && self.platform.is_available();
         let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
             Err(ucc_hardware::PlatformError::Unavailable)
@@ -1013,21 +1032,34 @@ impl LiveUccdBackend {
             prev_pending,
         ) {
             Ok(
-                ucc_hardware::UniwillOemMuxWriteOutcome::Written
-                | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged,
+                outcome @ (ucc_hardware::UniwillOemMuxWriteOutcome::Written
+                | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged),
             ) => {
                 tracing::info!(
                     mode = %parsed.as_str(),
                     "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
                 );
+                let matches_boot_mode = match prev_boot_mode {
+                    Some(prev) if prev == parsed => true,
+                    Some(prev)
+                        if matches!(
+                            outcome,
+                            ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged
+                        ) =>
+                    {
+                        ucc_hardware::oem_mux_mode_matches_boot_mode(parsed, prev)
+                    }
+                    _ => false,
+                };
                 {
                     let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
-                    *guard = match prev_boot_mode {
-                        Some(prev) if prev == parsed => None,
-                        _ => Some(super::PendingMuxChange {
+                    *guard = if matches_boot_mode {
+                        None
+                    } else {
+                        Some(super::PendingMuxChange {
                             mode: parsed,
                             cold_reboot_required: false,
-                        }),
+                        })
                     };
                 }
                 *self.lock_mutex(&self.prime_state_cache) = None;

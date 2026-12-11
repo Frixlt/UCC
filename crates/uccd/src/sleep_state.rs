@@ -71,7 +71,16 @@ pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result
                 cur.push(comp);
             }
             Component::CurDir => {}
-            Component::ParentDir | Component::Normal(_) => {
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to traverse parent-directory component in {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            Component::Normal(_) => {
                 cur.push(comp);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
@@ -96,6 +105,66 @@ pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn create_windows_dir_all_no_reparse(dir: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    verify_windows_ancestors_no_reparse(dir)?;
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to create directory with parent-directory component in {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Refusing to traverse reparse-point or non-directory {}",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        match fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e),
+                        }
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Refusing to use reparse-point or non-directory {}",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<PathBuf>, String> {
     let dir = path
@@ -108,37 +177,51 @@ fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<Pa
     verify_windows_ancestors_no_reparse(dir)
         .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
     if create_dir {
-        use std::path::Component;
-        let mut cur = PathBuf::new();
-        for comp in dir.components() {
-            match comp {
-                Component::Prefix(_) | Component::RootDir => cur.push(comp),
-                Component::CurDir => {}
-                Component::ParentDir | Component::Normal(_) => {
-                    cur.push(comp);
-                    match fs::symlink_metadata(&cur) {
-                        Ok(meta) => {
-                            if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                return Err("Unsafe sleep snapshot directory".to_string());
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            match fs::create_dir(&cur) {
-                                Ok(()) => {}
-                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                                Err(_) => {
-                                    return Err(
-                                        "Cannot create sleep snapshot directory".to_string()
-                                    );
+        #[cfg(windows)]
+        create_windows_dir_all_no_reparse(dir).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                "Unsafe sleep snapshot directory".to_string()
+            } else {
+                "Cannot create sleep snapshot directory".to_string()
+            }
+        })?;
+        #[cfg(not(windows))]
+        {
+            use std::path::Component;
+            let mut cur = PathBuf::new();
+            for comp in dir.components() {
+                match comp {
+                    Component::Prefix(_) | Component::RootDir => cur.push(comp),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        return Err("Unsafe sleep snapshot directory".to_string());
+                    }
+                    Component::Normal(_) => {
+                        cur.push(comp);
+                        match fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                    return Err("Unsafe sleep snapshot directory".to_string());
                                 }
                             }
-                            let meta = fs::symlink_metadata(&cur)
-                                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-                            if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                return Err("Unsafe sleep snapshot directory".to_string());
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                match fs::create_dir(&cur) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                    Err(_) => {
+                                        return Err(
+                                            "Cannot create sleep snapshot directory".to_string()
+                                        );
+                                    }
+                                }
+                                let meta = fs::symlink_metadata(&cur)
+                                    .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                    return Err("Unsafe sleep snapshot directory".to_string());
+                                }
                             }
+                            Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
                         }
-                        Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
                     }
                 }
             }
